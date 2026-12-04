@@ -20,4 +20,14 @@ python3 rust/package_windows.py --output /path/to/Calibre-Rune-Standalone-Window
 
 The build script uses the two locked Cargo manifests and checks both resulting PE32+ images and the ZIP. Python is used only to build the archive. On Windows with the native MSVC Rust toolchain and Visual Studio C++ build tools, use `py -3 rust/package_windows.py --target x86_64-pc-windows-msvc`.
 
-The Windows GNU binaries were cross-built on macOS. Using Wine 11, the packaged CLI imported an EPUB, edited its metadata, exported it and restored a removed book. The packaged desktop opened a visible 1100 × 720 window under Wine. Testing on a Windows PC with physical USB readers remains open.
+## Windows verification
+
+These checks ran on the Windows x64 executables under Wine. The packaged desktop paired with an independent SmartDevice client, copied its read flag into a custom library column and returned the exact newer book bytes at the client's original path. The repair settings were exercised in a visible 1100 × 720 window, including saving and clearing a disposable Google Books key.
+
+To repeat the wireless check on a Windows machine with Python installed for testing, run this from the source checkout. The test creates a temporary library and uses a loopback connection.
+
+```powershell
+py -3 rust/devices/tests/packaged_wireless_sync.py rust/dist/Standalone/Windows/Calibre-Rune-Standalone-Windows-x64.zip
+```
+
+The Windows mounted-device resolver passed eight stock calibre 9.20 volume and USB ancestry examples. The Windows device-send code also matched the stock driver in 16 metadata and cover cases, including EPUB, Kindle and DOCX copies, with the source library files preserved. Testing on a Windows PC with physical USB readers remains open.

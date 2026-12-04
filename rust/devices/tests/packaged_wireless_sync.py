@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import socket
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -239,6 +240,21 @@ if __name__ == '__main__':
         if platform.startswith('linux/'):
             linux(package, platform, opts.image, Path(temp))
         elif platform in ('macos', 'windows'):
-            local(package, platform, opts.wine, Path(temp))
+            try:
+                local(package, platform, opts.wine, Path(temp))
+            finally:
+                if opts.wine and not os.environ.get("WINEPREFIX"):
+                    # Let this test's private Wine service finish its registry writes.
+                    bin_path = Path(shutil.which(opts.wine) or opts.wine).parent
+                    server = shutil.which("wineserver", path=str(bin_path)) or shutil.which(
+                        "wineserver"
+                    )
+                    if server:
+                        subprocess.run(
+                            [server, "-w"],
+                            env=dict(os.environ, WINEPREFIX=str(Path(temp) / "wine")),
+                            timeout=60,
+                            check=True,
+                        )
         else:
             parser.error(f'Unknown platform {platform}')
