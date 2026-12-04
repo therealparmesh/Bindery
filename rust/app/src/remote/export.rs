@@ -99,9 +99,22 @@ impl Remote {
         } else {
             None
         };
+        let setup = if opts.extra_files || opts.update {
+            self.binary_command(
+                "export",
+                vec!["setup".into(), id.into(), opts.formats.as_str().into()],
+            )?
+        } else {
+            V::Nil
+        };
+        let boards = if opts.update {
+            rmpv::ext::from_value::<Value>(setup[1].clone())?
+        } else {
+            Value::Null
+        };
         dest.companions(cover.as_deref(), opf.as_deref())?;
         if opts.extra_files {
-            self.export_data_files(&dest.directory, id, &opts.formats)?;
+            self.export_data_files(&dest.directory, id, &setup[1]["extra_files_for_export"])?;
         }
         for f in m["formats"]
             .as_array()
@@ -113,7 +126,9 @@ impl Remote {
             dest.format(f, |p| {
                 self.copy_export_format(id, f, p)?;
                 if opts.update && conversion::can_embed(p) {
-                    conversion::embed_export(&m, p, cover.as_deref())?;
+                    let written =
+                        calibre_catalogue::plugboard::apply(&m, &boards, f, "save_to_disk")?;
+                    conversion::embed_export(&written, p, cover.as_deref())?;
                 }
                 Ok(())
             })?;

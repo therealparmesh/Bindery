@@ -131,6 +131,9 @@ def compare(tmp, exe):
             ('cache-clear', {'kepubify': True}),
             ('tolino-common-id', {'kepubify': True}),
             ('program-tag', {'kepubify': True, 'template_for_kepubify': "program: contains(field('tags'), 'Kobo', 'yes', 'no')"}),
+            ('program-branches', {'kepubify': True, 'template_for_kepubify': "program: t=$tags; if '^kob' inlist t then 'yes' else 'no' fi"}),
+            ('program-skip', {'kepubify': True, 'template_for_kepubify': "program: t=$tags; if 'Excluded' in t then 1 else 0 fi"}),
+            ('program-lazy', {'kepubify': True, 'template_for_kepubify': "program: test($title, 'yes', 1/0)"}),
             ('program-negative', {'kepubify': True, 'template_for_kepubify': "program: contains($tags, 'Excluded', 'yes', 'no')"}),
         ]
     )
@@ -184,7 +187,7 @@ def compare(tmp, exe):
         d.get_pref = lambda key: prefs.get(key, getattr(defaults, key))
         d.files_to_rename_to_kepub = set()
         forconvert = (
-            settings['kepubify'] and fmt == 'epub' and label not in ('disabled-template', 'negative-tag', 'encrypted', 'tolino-common-id', 'program-negative')
+            settings['kepubify'] and fmt == 'epub' and label not in ('disabled-template', 'negative-tag', 'encrypted', 'tolino-common-id', 'program-negative', 'program-skip')
         )
         name = 'Book.' + fmt
         d.files_to_rename_to_kepub = {mi.uuid} if forconvert else set()

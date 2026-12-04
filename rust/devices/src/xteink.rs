@@ -207,7 +207,7 @@ impl Session {
             .join(" - ");
         let leaf = filename(&label);
         let path = transport::join(&folder_path(dir)?, &leaf);
-        let prepared = book.prepared()?;
+        let prepared = book.prepared_for("XteinkCalibrePlugin")?;
         let size = self.reader.upload(dir, &leaf, &prepared.path)?;
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
         cache.insert(path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":book.metadata["uuid"],"size":size}));

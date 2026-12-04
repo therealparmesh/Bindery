@@ -120,15 +120,24 @@ fn edit_gui(
     dir: &Path,
     change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> io::Result<()>,
 ) -> io::Result<()> {
+    edit_config(dir, "gui.json", ".rune-gui-prefs.lock", change)
+}
+
+pub(crate) fn edit_config(
+    dir: &Path,
+    filename: &str,
+    lock_name: &str,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> io::Result<()>,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(".rune-gui-prefs.lock"))?;
+        .open(dir.join(lock_name))?;
     lock.lock()?;
-    let path = dir.join("gui.json");
+    let path = dir.join(filename);
     let mut prefs: serde_json::Map<String, serde_json::Value> = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),

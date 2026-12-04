@@ -299,7 +299,7 @@ pub fn run(root: &Path, mut args: Vec<String>) -> Result<()> {
             .to_string_lossy()
             .replace('\\', "/")
     };
-    let filter = lib.search(&filter);
+    let filter = lib.search_checked(&filter)?;
     let books: Vec<_> = lib.books.iter().filter(|b| filter.matches(b)).collect();
     let mut rows = calibre_catalogue::metadata_for_books(root, books.iter().map(|b| b.id))?;
     let need = |k: &str| keys.iter().any(|s| s == k) || sorts.contains(&k) || has_template;

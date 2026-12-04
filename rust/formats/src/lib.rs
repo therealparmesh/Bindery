@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cover;
+pub mod languages;
 /// Read Kindle device-side metadata using the same native Ion decoder.
 pub use ebook_rs::kfx::ion as kfx_ion;
 /// XML document parser shared by ebook packages and device catalogues.
@@ -20,6 +21,7 @@ mod flow;
 pub use flow::{FlowOptions, extract_book};
 pub use epub_options::{EpubOptions, EpubVersion, ImageSize, convert_epub, convert_epub_flow};
 mod haodoo;
+mod html_input;
 mod kepub;
 mod kepub_frontmatter;
 mod kobo_css;
@@ -183,6 +185,12 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     if !INPUT_FORMATS.contains(&input.as_str()) {
         return Err(format!("Unsupported input format: {input}"));
     }
+    if html_input::is_html(&input)
+        && matches!(output.as_str(), "epub" | "azw3")
+        && let Some(epub) = html_input::package(source)?
+    {
+        return convert(epub.path(), destination);
+    }
     if input == "kepub" && output != "kepub" {
         let clean=kepub_input::cleaned(source)?;
         return convert(clean.path(),destination);
@@ -215,7 +223,13 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     } else if let (Some(src), Some(dst)) = (kindle_format(&input), kindle_format(&output))
         && matches!(output.as_str(), "epub" | "azw3")
     {
-        boko::Book::open_format(source, src)
+        let prepared = if input == "epub" && output == "azw3" {
+            epub_options::kindle::prepare(source)?
+        } else {
+            None
+        };
+        let path = prepared.as_ref().map_or(source, |f| f.path());
+        boko::Book::open_format(path, src)
             .and_then(|book| book.export(dst, tmp.as_file_mut()))
             .map_err(|e| e.to_string())?;
     } else {

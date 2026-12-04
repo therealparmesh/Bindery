@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 
-def kfx_fixture(content_id):
+def kfx_fixture(content_id, extra_metadata=()):
     # Encode just the original metadata entity. The stock KFX reader verifies it.
     def number(n):
         b=bytes([128|(n&127)])
@@ -24,6 +24,7 @@ def kfx_fixture(content_id):
     def pair(k,v):return obj([(492,value(8,k.encode())),(307,value(8,v.encode()))])
     pairs=[pair('ASIN','B00MTPTST1'),pair('cde_content_type','EBOK')]
     if content_id:pairs.append(pair('content_id','fixture-content-id'))
+    pairs.extend(pair(k,v) for k,v in extra_metadata)
     marker=bytes.fromhex('e00100ea')
     ion=marker+obj([(491,seq([obj([(258,seq(pairs))])]))])
     entity=struct.pack('<4sHI',b'ENTY',1,10)+ion

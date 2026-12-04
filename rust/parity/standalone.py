@@ -153,7 +153,8 @@ print(checker.extra_formats[0][1]); db.close()
     edit_db('add', '--empty', '--duplicates', '--title', 'Catalogue only', '--authors', 'Smith && Co.')
     assert len(json.loads(edit_db('list', '--for-machine'))) == 2
     for invalid in ['(', 'title:', 'title:Harbor or', 'title:"unfinished']:
-        assert not edit_db('search', invalid).strip(), invalid
+        result = subprocess.run([cli, 'calibredb', 'search', invalid, '--with-library', scratch_library], env=env, capture_output=True)
+        assert result.returncode == 1 and not result.stdout and result.stderr, invalid
     run('ebook-meta', epub, '--title', 'Ports after dark', '--to-opf', temp / 'edited.opf')
     edit_db('set_metadata', '2', temp / 'edited.opf')
     assert json.loads(edit_db('show_metadata', '2'))['title'] == 'Ports after dark'

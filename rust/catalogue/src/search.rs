@@ -1,199 +1,648 @@
-//! Parse calibre's common boolean and fielded library queries once per search.
-use crate::library::Book;
+//! Compile library queries once against the catalogue's registered field types.
+mod predicate;
+use crate::library::{Book, Format};
+use predicate::{Date, Number, NumberKind, Text};
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Text,
+    Multiple,
+    Number(NumberKind),
+    Date,
+    Bool,
+    Identifiers,
+}
+#[derive(Debug)]
+pub(crate) struct Fields {
+    types: BTreeMap<String, Kind>,
+    virtual_libraries: BTreeMap<String, String>,
+    groups: BTreeMap<String, Vec<String>>,
+    categories: BTreeMap<String, Vec<(String, String, u32)>>,
+    grouped_categories: Vec<String>,
+    limits: Vec<String>,
+    tristate: bool,
+    sensitive: bool,
+    primary: bool,
+}
+impl Default for Fields {
+    fn default() -> Self {
+        let mut types = BTreeMap::new();
+        for (kind, fields) in [
+            (
+                Kind::Text,
+                &[
+                    "title",
+                    "author_sort",
+                    "title_sort",
+                    "publisher",
+                    "series",
+                    "series_sort",
+                    "comments",
+                    "uuid",
+                ][..],
+            ),
+            (
+                Kind::Multiple,
+                &["authors", "tags", "formats", "languages"][..],
+            ),
+            (
+                Kind::Number(NumberKind::Integer),
+                &["id", "size", "cover", "pages"][..],
+            ),
+            (Kind::Number(NumberKind::Float), &["series_index"][..]),
+            (Kind::Number(NumberKind::Rating), &["rating"][..]),
+            (Kind::Identifiers, &["identifiers"][..]),
+            (Kind::Date, &["date", "pubdate", "last_modified"][..]),
+        ] {
+            for field in fields {
+                types.insert((*field).into(), kind);
+            }
+        }
+        Self {
+            types,
+            groups: BTreeMap::new(),
+            categories: BTreeMap::new(),
+            virtual_libraries: BTreeMap::new(),
+            limits: Vec::new(),
+            grouped_categories: Vec::new(),
+            tristate: true,
+            sensitive: false,
+            primary: true,
+        }
+    }
+}
+impl Fields {
+    pub(crate) fn virtual_expression(&self, name: &str) -> &str {
+        self.virtual_libraries
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+    pub(crate) fn load(db: &Connection, columns: &[crate::custom::Column]) -> crate::Result<Self> {
+        let global = crate::preferences::read_json("global.py.json");
+        let mut f = Self {
+            primary: global["use_primary_find_in_search"]
+                .as_bool()
+                .unwrap_or(true),
+            sensitive: global["case_sensitive"].as_bool().unwrap_or(false),
+            ..Self::default()
+        };
+        fn preference<T: serde::de::DeserializeOwned>(
+            db: &Connection,
+            key: &str,
+        ) -> crate::Result<Option<T>> {
+            let val: Option<String> = db
+                .query_row("SELECT val FROM preferences WHERE key=?", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(val.and_then(|s| serde_json::from_str(&s).ok()))
+        }
+        f.tristate = preference(db, "bools_are_tristate")?.unwrap_or(true);
+        f.virtual_libraries = preference(db, "virtual_libraries")?.unwrap_or_default();
+        f.groups = preference(db, "grouped_search_terms")?.unwrap_or_default();
+        f.categories = preference(db, "user_categories")?.unwrap_or_default();
+        f.grouped_categories =
+            preference(db, "grouped_search_make_user_categories")?.unwrap_or_default();
+        if global["limit_search_columns"].as_bool() == Some(true) {
+            f.limits = if global["limit_search_columns_to"].is_null() {
+                ["title", "authors", "tags", "series", "publisher"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                global["limit_search_columns_to"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .map(|v| v.trim().to_lowercase())
+                    .collect()
+            };
+        }
+        for c in columns {
+            let kind = match c.kind.as_str() {
+                "int" => Kind::Number(NumberKind::Integer),
+                "float" => Kind::Number(NumberKind::Float),
+                "rating" if c.display["allow_half_stars"] == true => {
+                    Kind::Number(NumberKind::HalfRating)
+                }
+                "rating" => Kind::Number(NumberKind::CustomRating),
+                "datetime" => Kind::Date,
+                "bool" => Kind::Bool,
+                "composite" => continue,
+                _ if c.multiple => Kind::Multiple,
+                _ => Kind::Text,
+            };
+            f.types.insert(c.key.clone(), kind);
+            if c.kind == "series" {
+                f.types
+                    .insert(format!("{}_index", c.key), Kind::Number(NumberKind::Float));
+            }
+        }
+        Ok(f)
+    }
+}
+
+enum Values<'a> {
+    One(&'a str),
+    Many(&'a [String]),
+    Formats(&'a [Format]),
+    Empty,
+}
+impl Values<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(s) => usize::from(!s.trim().is_empty()),
+            Self::Many(s) => s.len(),
+            Self::Formats(s) => s.len(),
+            Self::Empty => 0,
+        }
+    }
+    fn any(&self, mut f: impl FnMut(&str) -> bool) -> bool {
+        match self {
+            Self::One(s) => f(s),
+            Self::Many(a) => a.iter().any(|s| f(s)),
+            Self::Formats(a) => a.iter().any(|x| f(&x.name)),
+            Self::Empty => false,
+        }
+    }
+}
+fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
+    match field {
+        "title" => Values::One(&book.title),
+        "authors" => Values::Many(&book.authors),
+        "tags" => Values::Many(&book.tags),
+        "formats" => Values::Formats(&book.formats),
+        "series" => book
+            .series
+            .as_deref()
+            .map(Values::One)
+            .unwrap_or(Values::Empty),
+        "last_modified" => Values::One(&book.modified),
+        _ => book
+            .extra
+            .get(field)
+            .map(|v| Values::Many(v))
+            .unwrap_or(Values::Empty),
+    }
+}
+
+#[derive(Debug)]
+enum Test {
+    Text(Text),
+    Presence(bool, Kind),
+    Number(Number),
+    Date(Date),
+    Count(Number),
+    Bool {
+        wanted: String,
+        tristate: bool,
+    },
+    Pair {
+        key: Option<Text>,
+        value: Option<Text>,
+    },
+    PairPresence {
+        key: String,
+        present: bool,
+    },
+}
+#[derive(Debug)]
+pub struct Term {
+    field: String,
+    test: Test,
+    known: bool,
+}
+impl Term {
+    fn matches(&self, book: &Book) -> bool {
+        let field = self.field.as_str();
+        let v = values(book, field);
+        match &self.test {
+            Test::Text(t) => v.any(|s| t.test(s)),
+            Test::Date(d) => v.any(|s| d.test(s)),
+            Test::Number(n) => match field {
+                "id" => n.test(book.id as f64),
+                "cover" => n.test(if v.len() > 0 { 1. } else { 0. }),
+                _ => v.any(|s| s.parse::<f64>().is_ok_and(|x| n.test(x))),
+            },
+            Test::Presence(wanted, kind) => {
+                *wanted
+                    == match (field, kind) {
+                        ("id", _) => true,
+                        (_, Kind::Date) => v.any(predicate::defined_date),
+                        (
+                            _,
+                            Kind::Number(
+                                NumberKind::Rating
+                                | NumberKind::HalfRating
+                                | NumberKind::CustomRating,
+                            ),
+                        ) => v.any(|s| s.parse::<f64>().is_ok_and(|v| v > 0.)),
+                        _ => v.len() > 0,
+                    }
+            }
+            Test::Count(n) => n.test(v.len() as f64),
+            Test::Bool { wanted, tristate } => {
+                let is_true = v.any(|x| matches!(x, "1" | "true" | "True"));
+                let defined = v.len() > 0;
+                match wanted.as_str() {
+                    "true" if *tristate => defined,
+                    "false" if *tristate => !defined,
+                    "blank" | "empty" => *tristate && !defined,
+                    "true" | "checked" | "yes" => is_true,
+                    _ => !is_true && (!*tristate || defined),
+                }
+            }
+            Test::Pair { key, value } => v.any(|s| {
+                s.split_once(':').is_some_and(|(k, v)| {
+                    key.as_ref().is_none_or(|t| t.test(k))
+                        && value.as_ref().is_none_or(|t| t.test(v))
+                })
+            }),
+            Test::PairPresence { key, present } => {
+                *present
+                    == v.any(|s| {
+                        s.split_once(':')
+                            .is_some_and(|(k, v)| (key.is_empty() || key == k) && !v.is_empty())
+                    })
+            }
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Search {
     All,
     None,
-    Term(String, String),
+    Term(Term),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
+    Any(Vec<Self>),
 }
+fn bool_word(q: &str) -> Option<bool> {
+    match q {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 impl Search {
     pub fn parse(query: &str) -> Self {
-        if query.trim().is_empty() {
-            return Self::All;
-        }
-        let mut tokens = Vec::new();
-        let mut word = String::new();
-        let mut quoted = false;
-        let mut escaped = false;
-        for c in query.chars() {
-            if escaped {
-                word.push(c);
-                escaped = false;
-                continue;
-            }
-            match c {
-                '\\' => escaped = true,
-                '"' => quoted = !quoted,
-                '(' | ')' if !quoted => {
-                    if !word.is_empty() {
-                        tokens.push(std::mem::take(&mut word));
-                    }
-                    tokens.push(c.to_string());
-                }
-                c if c.is_whitespace() && !quoted => {
-                    if !word.is_empty() {
-                        tokens.push(std::mem::take(&mut word));
-                    }
-                }
-                c => word.extend(c.to_lowercase()),
-            }
-        }
-        if escaped || quoted {
-            return Self::None;
-        }
-        if !word.is_empty() {
-            tokens.push(word);
-        }
-        if tokens.len() > 256 {
-            return Self::None;
-        }
-        let mut parser = Parser {
-            tokens: &tokens,
-            pos: 0,
-        };
-        match parser.or() {
-            Some(result) if parser.peek().is_none() => result,
-            _ => Self::None,
-        }
+        Self::checked(query, &Fields::default(), &BTreeMap::new()).unwrap_or(Self::None)
     }
-    pub(crate) fn parse_saved(query: &str, saved: &crate::saved::Searches) -> Self {
-        fn expand(
-            node: &mut Search,
+    pub(crate) fn checked(
+        query: &str,
+        fields: &Fields,
+        saved: &crate::saved::Searches,
+    ) -> Result<Self, String> {
+        fn bind(
+            node: Node,
+            fields: &Fields,
             saved: &crate::saved::Searches,
             stack: &mut Vec<String>,
             budget: &mut usize,
-        ) -> Option<()> {
-            match node {
-                Search::Term(field, name) if field == "search" => {
-                    let name = name.strip_prefix('=').unwrap_or(name);
-                    if stack.len() >= 32 || *budget == 0 || stack.iter().any(|n| n == name) {
-                        return None;
+        ) -> Result<Search, String> {
+            Ok(match node {
+                Node::And(a, b) => Search::And(
+                    Box::new(bind(*a, fields, saved, stack, budget)?),
+                    Box::new(bind(*b, fields, saved, stack, budget)?),
+                ),
+                Node::Or(a, b) => Search::Or(
+                    Box::new(bind(*a, fields, saved, stack, budget)?),
+                    Box::new(bind(*b, fields, saved, stack, budget)?),
+                ),
+                Node::Not(a) => Search::Not(Box::new(bind(*a, fields, saved, stack, budget)?)),
+                Node::Term(field, raw) if matches!(field.as_str(), "search" | "vl") => {
+                    let (name, q) = if field == "search" {
+                        let name = raw.strip_prefix('=').unwrap_or(&raw).to_lowercase();
+                        let q = saved
+                            .iter()
+                            .find(|(k, _)| k.to_lowercase() == name)
+                            .map(|(_, s)| s)
+                            .ok_or_else(|| format!("No such saved search: {name}"))?;
+                        (name, q)
+                    } else {
+                        let q = fields
+                            .virtual_libraries
+                            .get(&raw)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| format!("No such virtual library: {raw}"))?;
+                        (raw, q)
+                    };
+                    let reference = format!("{field}:{name}");
+                    if stack.contains(&reference) || stack.len() >= 32 || *budget == 0 {
+                        return Err(format!("Recursive library search: {reference}"));
                     }
-                    let value = saved
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name) || k.to_lowercase() == name)?
-                        .1;
                     *budget -= 1;
-                    stack.push(name.to_owned());
-                    *node = Search::parse(value);
-                    expand(node, saved, stack, budget)?;
+                    stack.push(reference);
+                    let result = bind(parse(q)?, fields, saved, stack, budget)?;
                     stack.pop();
+                    result
                 }
-                Search::And(l, r) | Search::Or(l, r) => {
-                    expand(l, saved, stack, budget)?;
-                    expand(r, saved, stack, budget)?;
-                }
-                Search::Not(v) => {
-                    expand(v, saved, stack, budget)?;
-                }
-                _ => (),
-            }
-            Some(())
+                Node::Term(field, raw) => compile(&field, &raw, fields)?,
+                Node::All => Search::All,
+            })
         }
-        let mut query = Self::parse(query);
-        if expand(&mut query, saved, &mut Vec::new(), &mut 256).is_none() {
-            return Self::None;
+        bind(parse(query)?, fields, saved, &mut vec![], &mut 256)
+    }
+    pub(crate) fn valid_access_filter(&self) -> bool {
+        match self {
+            Self::All | Self::None => false,
+            Self::Term(t) => t.known,
+            Self::Any(v) => !v.is_empty() && v.iter().all(Self::valid_access_filter),
+            Self::And(a, b) | Self::Or(a, b) => a.valid_access_filter() && b.valid_access_filter(),
+            Self::Not(a) => a.valid_access_filter(),
         }
-        query
     }
     pub fn matches(&self, b: &Book) -> bool {
         match self {
             Self::All => true,
             Self::None => false,
-            Self::Not(v) => !v.matches(b),
+            Self::Term(t) => t.matches(b),
+            Self::Any(v) => v.iter().any(|q| q.matches(b)),
             Self::And(a, c) => a.matches(b) && c.matches(b),
             Self::Or(a, c) => a.matches(b) || c.matches(b),
-            Self::Term(field, needle) => {
-                let check = |value: &str| {
-                    let value = value.to_lowercase();
-                    if let Some(exact) = needle.strip_prefix('=') {
-                        value == exact
-                    } else {
-                        value.contains(needle)
-                    }
-                };
-                let any = |list: &[String]| match needle.as_str() {
-                    "true" => !list.is_empty(),
-                    "false" => list.is_empty(),
-                    _ => list.iter().any(|v| check(v)),
-                };
-                match field.as_str() {
-                    "title" => check(&b.title),
-                    "author" | "authors" => any(&b.authors),
-                    "tag" | "tags" => any(&b.tags),
-                    "series" => match needle.as_str() {
-                        "false" => b.series.is_none(),
-                        "true" => b.series.is_some(),
-                        _ => b.series.as_deref().is_some_and(check),
-                    },
-                    "formats" | "format" => match needle.as_str() {
-                        "false" => b.formats.is_empty(),
-                        "true" => !b.formats.is_empty(),
-                        _ => b.formats.iter().any(|f| check(&f.name)),
-                    },
-                    "id" => needle.trim_start_matches('=').parse::<i64>().ok() == Some(b.id),
-                    "all" | "" => check(&b.search),
-                    "rating" => {
-                        let rating = b
-                            .extra
-                            .get("rating")
-                            .and_then(|v| v.first())
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.);
-                        match needle.as_str() {
-                            "true" => rating > 0.,
-                            "false" => rating == 0.,
-                            v => numeric(rating, v),
-                        }
-                    }
-                    name => {
-                        let name = match name {
-                            "language" => "languages",
-                            "identifier" => "identifiers",
-                            "comment" => "comments",
-                            "timestamp" => "date",
-                            n => n,
-                        };
-                        if let Some(values) = b.extra.get(name) {
-                            any(values)
-                        } else {
-                            needle == "false"
-                                && matches!(
-                                    name,
-                                    "publisher"
-                                        | "comments"
-                                        | "languages"
-                                        | "identifiers"
-                                        | "isbn"
-                                        | "cover"
-                                )
-                        }
-                    }
-                }
-            }
+            Self::Not(t) => !t.matches(b),
         }
     }
 }
-fn numeric(value: f64, query: &str) -> bool {
-    for op in [">=", "<=", ">", "<", "=", ""] {
-        if let Some(raw) = query.strip_prefix(op) {
-            let Ok(goal) = raw.parse::<f64>() else {
-                return false;
+fn canonical(field: &str) -> &str {
+    match field {
+        "author" => "authors",
+        "tag" => "tags",
+        "format" => "formats",
+        "language" => "languages",
+        "identifier" | "isbn" => "identifiers",
+        "comment" => "comments",
+        v => v,
+    }
+}
+fn language_pattern(raw: &str) -> Option<String> {
+    let (prefix, value) = raw.strip_prefix('=').map_or(("", raw), |s| ("=", s));
+    crate::languages::canonical(value).map(|c| format!("{prefix}{c}"))
+}
+fn compile(field: &str, raw: &str, f: &Fields) -> Result<Search, String> {
+    compile_field(field, raw, f, true)
+}
+fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Search, String> {
+    let normalized = raw.to_lowercase();
+    let canonical = canonical(field);
+    let mut group = canonical;
+    if let Some(name) = canonical.strip_prefix('@')
+        && f.grouped_categories
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+    {
+        group = name;
+    }
+    if let Some(columns) = f.groups.get(group) {
+        if !expand {
+            return Err(format!("Recursive search group: {group}"));
+        }
+        let invert = normalized == "false";
+        let query = if invert { "true" } else { raw };
+        let any = Search::Any(
+            columns
+                .iter()
+                .map(|c| compile_field(c, query, f, false))
+                .collect::<Result<_, _>>()?,
+        );
+        return Ok(if invert {
+            Search::Not(Box::new(any))
+        } else {
+            any
+        });
+    }
+    if let Some(name) = canonical.strip_prefix('@')
+        && let Some(key) = f.categories.keys().find(|k| k.to_lowercase() == name)
+    {
+        if !expand {
+            return Err(format!("Recursive user category: {key}"));
+        }
+        if normalized.chars().count() < 2 {
+            return Ok(Search::None);
+        }
+        let (sub, q) = normalized
+            .strip_prefix('.')
+            .map_or((false, normalized.as_str()), |s| (true, s));
+        let prefix = format!("{key}.");
+        let mut members = Vec::new();
+        for (category, values) in &f.categories {
+            if category == key || (sub && category.starts_with(&prefix)) {
+                for (value, col, _) in values {
+                    members.push(compile_field(col, &format!("={value}"), f, false)?);
+                }
+            }
+        }
+        let any = Search::Any(members);
+        return Ok(if q == "false" {
+            Search::Not(Box::new(any))
+        } else {
+            any
+        });
+    }
+    let text = |q: &str| Text::new(q, f.sensitive, f.primary);
+    let as_term = |k: &str, test, known| {
+        Search::Term(Term {
+            field: k.to_owned(),
+            test,
+            known,
+        })
+    };
+    let Some(&kind) = f.types.get(canonical) else {
+        let known = matches!(field, "all" | "");
+        let literal = if known {
+            raw.to_owned()
+        } else {
+            format!("{field}:{raw}")
+        };
+        if known && expand && !f.limits.is_empty() {
+            let allowed: Vec<_> = f
+                .limits
+                .iter()
+                .filter(|col| {
+                    f.types.contains_key(self::canonical(col)) || f.groups.contains_key(*col)
+                })
+                .collect();
+            if !allowed.is_empty() {
+                return Ok(Search::Any(
+                    allowed
+                        .into_iter()
+                        .filter_map(|col| compile_field(col, &literal, f, true).ok())
+                        .collect(),
+                ));
+            }
+        }
+        // Compile the shared text matcher once even if the library has many text columns.
+        let matcher = text(&literal)?;
+        let presence = bool_word(&literal.to_lowercase());
+        let mut terms = Vec::new();
+        for (key, kind) in &f.types {
+            if matches!(key.as_str(), "id" | "uuid" | "series_sort") {
+                continue;
+            }
+            let test = if let Some(v) = presence {
+                Test::Presence(v, *kind)
+            } else if matches!(kind, Kind::Identifiers) {
+                // calibre iterates the identifier map's keys in an unqualified text search.
+                Test::Pair {
+                    key: Some(matcher.clone()),
+                    value: None,
+                }
+            } else if key == "languages" {
+                Test::Text(match language_pattern(&literal) {
+                    Some(pattern) => text(&pattern)?,
+                    None => matcher.clone(),
+                })
+            } else if matches!(kind, Kind::Text | Kind::Multiple) {
+                Test::Text(matcher.clone())
+            } else if let Kind::Number(ty) = kind
+                && let Ok(n) = literal.trim_start_matches('=').parse::<f64>()
+            {
+                if matches!(
+                    ty,
+                    NumberKind::Integer | NumberKind::CustomRating | NumberKind::Rating
+                ) && n.fract() != 0.
+                {
+                    continue;
+                }
+                let Ok(number) = Number::parse(&n.to_string(), *ty) else {
+                    continue;
+                };
+                Test::Number(number)
+            } else {
+                continue;
             };
-            return match op {
-                ">=" => value >= goal,
-                "<=" => value <= goal,
-                ">" => value > goal,
-                "<" => value < goal,
-                _ => value == goal,
-            };
+            terms.push(as_term(key, test, known));
+        }
+        return Ok(Search::Any(terms));
+    };
+    let test = if field != "isbn"
+        && matches!(kind, Kind::Identifiers | Kind::Multiple)
+        && raw
+            .strip_prefix('#')
+            .is_some_and(|n| n.starts_with(['<', '>', '=', '!']))
+    {
+        Test::Count(Number::parse(&raw[1..], NumberKind::Integer)?)
+    } else if matches!(kind, Kind::Identifiers) {
+        let (key, val) = if field == "isbn" {
+            ("=isbn", raw)
+        } else {
+            raw.split_once(':').unwrap_or(("", raw))
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if let Some(present) = bool_word(val.trim_start_matches('=').to_lowercase().as_str()) {
+            Test::PairPresence {
+                key: key.trim_start_matches('=').to_lowercase(),
+                present,
+            }
+        } else {
+            Test::Pair {
+                key: (!key.is_empty()).then(|| text(key)).transpose()?,
+                value: (!val.is_empty()).then(|| text(val)).transpose()?,
+            }
+        }
+    } else if matches!(kind, Kind::Bool) {
+        let wanted = normalized.trim_start_matches('_');
+        if !matches!(
+            wanted,
+            "true" | "false" | "yes" | "no" | "checked" | "unchecked" | "blank" | "empty"
+        ) {
+            return Err(format!("Invalid boolean query: {raw}"));
+        }
+        Test::Bool {
+            wanted: wanted.to_string(),
+            tristate: f.tristate,
+        }
+    } else if let Some(b) = bool_word(&normalized) {
+        Test::Presence(b, kind)
+    } else {
+        match kind {
+            Kind::Number(k) => Test::Number(Number::parse(&normalized, k)?),
+            Kind::Date => Test::Date(Date::parse(&normalized)?),
+            _ => {
+                let lang = (canonical == "languages")
+                    .then(|| language_pattern(raw))
+                    .flatten();
+                Test::Text(text(lang.as_deref().unwrap_or(raw))?)
+            }
+        }
+    };
+    Ok(as_term(canonical, test, true))
+}
+
+enum Node {
+    All,
+    Term(String, String),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+}
+fn parse(query: &str) -> Result<Node, String> {
+    if query.trim().is_empty() {
+        return Ok(Node::All);
+    }
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut literal = false;
+    let finish = |word: &mut String, literal: bool, tokens: &mut Vec<String>| {
+        if !word.is_empty() {
+            let lower = word.to_lowercase();
+            if !literal && matches!(lower.as_str(), "and" | "or" | "not") {
+                tokens.push(lower);
+            } else if literal && matches!(lower.as_str(), "and" | "or" | "not" | "(" | ")") {
+                tokens.push(format!("\0{word}"));
+            } else {
+                tokens.push(std::mem::take(word));
+            }
+            word.clear();
+        }
+    };
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars
+                .peek()
+                .is_some_and(|c| matches!(c, '\\' | '"' | '(' | ')')) =>
+            {
+                word.push(chars.next().unwrap());
+                literal = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                literal = true;
+            }
+            '(' | ')' if !quoted => {
+                finish(&mut word, literal, &mut tokens);
+                literal = false;
+                tokens.push(c.to_string());
+            }
+            c if c.is_whitespace() && !quoted => {
+                finish(&mut word, literal, &mut tokens);
+                literal = false;
+            }
+            c => word.push(c),
         }
     }
-    false
+    finish(&mut word, literal, &mut tokens);
+    if quoted || tokens.len() > 256 {
+        return Err("Invalid search expression".into());
+    }
+    let mut p = Parser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    let node = p
+        .or()
+        .filter(|_| p.peek().is_none())
+        .ok_or("Invalid search expression")?;
+    Ok(node)
 }
 struct Parser<'a> {
     tokens: &'a [String],
@@ -203,34 +652,34 @@ impl Parser<'_> {
     fn peek(&self) -> Option<&str> {
         self.tokens.get(self.pos).map(String::as_str)
     }
-    fn or(&mut self) -> Option<Search> {
+    fn or(&mut self) -> Option<Node> {
         let mut left = self.and()?;
         while self.peek() == Some("or") {
             self.pos += 1;
             let right = self.and()?;
-            left = Search::Or(Box::new(left), Box::new(right));
+            left = Node::Or(Box::new(left), Box::new(right));
         }
         Some(left)
     }
-    fn and(&mut self) -> Option<Search> {
+    fn and(&mut self) -> Option<Node> {
         let mut left = self.term()?;
         while !matches!(self.peek(), None | Some("or" | ")")) {
             if self.peek() == Some("and") {
                 self.pos += 1;
             }
             let right = self.term()?;
-            left = Search::And(Box::new(left), Box::new(right));
+            left = Node::And(Box::new(left), Box::new(right));
         }
         Some(left)
     }
-    fn term(&mut self) -> Option<Search> {
+    fn term(&mut self) -> Option<Node> {
         let token = self.tokens.get(self.pos)?;
         if matches!(&token[..], ")" | "or" | "and") {
             return None;
         }
         self.pos += 1;
         match token.as_str() {
-            "not" => Some(Search::Not(Box::new(self.term()?))),
+            "not" => Some(Node::Not(Box::new(self.term()?))),
             "(" => {
                 let inner = self.or()?;
                 if self.peek() != Some(")") {
@@ -240,11 +689,12 @@ impl Parser<'_> {
                 Some(inner)
             }
             term => {
+                let term = term.strip_prefix('\0').unwrap_or(term);
                 let (field, needle) = term.split_once(':').unwrap_or(("", term));
                 if needle.is_empty() {
                     return None;
                 }
-                Some(Search::Term(field.into(), needle.into()))
+                Some(Node::Term(field.to_lowercase(), needle.into()))
             }
         }
     }
@@ -253,6 +703,25 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::Search;
+    #[test]
+    fn malformed_and_recursive_references_fail_under_negation() {
+        let mut fields = super::Fields::default();
+        fields
+            .virtual_libraries
+            .insert("loop".into(), "search:again".into());
+        let saved = crate::saved::Searches::from([("again".into(), "vl:loop".into())]);
+        for q in [
+            "not vl:loop",
+            "not search:missing",
+            "not date:nope",
+            "not id:>nope",
+            "not title:~[",
+        ] {
+            assert!(Search::checked(q, &fields, &saved).is_err(), "{q}");
+        }
+        assert!(!Search::parse("not unavailable:hello").valid_access_filter());
+    }
+
     #[test]
     fn invalid_filters_never_select_the_whole_library() {
         assert!(matches!(Search::parse("  "), Search::All));

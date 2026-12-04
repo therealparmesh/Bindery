@@ -143,8 +143,15 @@ fn modify_fields(
                 });
             }
             let author_names;
+            let language_codes;
             let values: Vec<_> = match key.as_str() {
-                "tags" | "languages" => value.split(',').collect(),
+                "tags" => value.split(',').collect(),
+                "languages" => {
+                    // calibre preserves an existing language when no library value was supplied.
+                    if value.is_empty(){continue;}
+                    language_codes=crate::languages::for_opf(nodes.iter().filter_map(|n|n.text()),value);
+                    language_codes.iter().map(String::as_str).collect()
+                }
                 "authors" => {
                     author_names = split_authors(value);
                     author_names.iter().map(String::as_str).collect()

@@ -90,11 +90,11 @@ fn main() -> io::Result<()> {
                     Ok(json!(true))
                 }
                 Some("send") => {
-                    c.send(TransferBook{file:root.join("original.txt"),format:"txt".into(),metadata:req.get("metadata").cloned().unwrap_or_else(||json!({"title":"La lumière","authors":["June Reader"],"author_sort":"Reader, June","uuid":"e844fc05-0534-4bbb-b0a2-da73e448a079","last_modified":"2026-12-01T00:00:00+00:00"}))})?;
+                    c.send(TransferBook{plugboards:serde_json::Value::Null,template_fields:Default::default(),file:root.join("original.txt"),format:"txt".into(),metadata:req.get("metadata").cloned().unwrap_or_else(||json!({"title":"La lumière","authors":["June Reader"],"author_sort":"Reader, June","uuid":"e844fc05-0534-4bbb-b0a2-da73e448a079","last_modified":"2026-12-01T00:00:00+00:00"}))})?;
                     Ok(json!(true))
                 }
                 Some("update") => {
-                    c.update_metadata(TransferBook{file:root.join("original.txt"),format:"txt".into(),metadata:json!({"title":"Revised title","authors":["Updated Author"],"uuid":req["uuid"],"last_modified":"2026-12-03T00:00:00+00:00"})})?;
+                    c.update_metadata(TransferBook{plugboards:serde_json::Value::Null,template_fields:Default::default(),file:root.join("original.txt"),format:"txt".into(),metadata:json!({"title":"Revised title","authors":["Updated Author"],"uuid":req["uuid"],"last_modified":"2026-12-03T00:00:00+00:00"})})?;
                     Ok(json!(true))
                 }
                 Some("receive") => {

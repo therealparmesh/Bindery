@@ -144,14 +144,18 @@ pub(crate) fn change(
         _ => Err("Unknown library operation".into()),
     }
 }
-pub(crate) fn search(lib: &Library, url: &url::Url) -> Value {
+pub(crate) fn search(lib: &Library, url: &url::Url, library_id: &str, prefix: &str) -> Value {
     let params: BTreeMap<_, _> = url.query_pairs().collect();
     let value = |key: &str| params.get(key).map(|v| v.as_ref()).unwrap_or_default();
     let query = value("query");
     let offset = value("offset").parse().unwrap_or(0);
     let num = value("num").parse::<usize>().unwrap_or(100);
     let filter = lib.search(query);
-    let mut items: Vec<_> = lib.books.iter().filter(|b| filter.matches(b)).collect();
+    let vl = value("vl");
+    let effective = lib.virtual_library(vl);
+    let mut items: Vec<_> = lib.books.iter().filter(|b| effective.matches(b)).collect();
+    let num_books_without_search = items.len();
+    items.retain(|b| filter.matches(b));
     let sort = if value("sort").is_empty() {
         "title"
     } else {
@@ -174,5 +178,5 @@ pub(crate) fn search(lib: &Library, url: &url::Url) -> Value {
         .take(num)
         .map(|b| b.id)
         .collect::<Vec<_>>();
-    json!({"total_num":items.len(),"sort_order":if value("sort_order")=="desc"{"desc"}else{"asc"},"offset":offset,"num":ids.len(),"sort":sort,"query":query,"base_url":"/ajax/search/library","book_ids":ids})
+    json!({"total_num":items.len(),"sort_order":if value("sort_order")=="desc"{"desc"}else{"asc"},"offset":offset,"num":ids.len(),"sort":sort,"query":query,"base_url":format!("{prefix}/ajax/search/{library_id}"),"book_ids":ids,"library_id":library_id,"vl":vl,"num_books_without_search":num_books_without_search})
 }

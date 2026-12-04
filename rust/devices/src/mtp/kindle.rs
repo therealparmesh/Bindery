@@ -30,7 +30,7 @@ fn components(path: &str) -> io::Result<Vec<String>> {
 fn list(v: &Value) -> Option<Vec<String>> {
     serde_json::from_value(v.clone()).ok()
 }
-async fn directory(
+pub(super) async fn directory(
     storage: &Storage,
     parts: &[String],
     create: bool,
@@ -142,7 +142,7 @@ pub(super) async fn put_file(
     }));
     put(storage, parent, name, len, chunks, replace).await
 }
-async fn put_bytes(
+pub(super) async fn put_bytes(
     storage: &Storage,
     parent: Option<ObjectHandle>,
     name: &str,
@@ -199,22 +199,10 @@ pub(super) async fn send(
     book: &TransferBook,
     settings: &Value,
     kindle: bool,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     let path = default_path(storage, book, settings).await?;
-    let folded = path.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
-    let excluded = settings["ignored_folders"][storage.id().0.to_string()].as_array();
-    let ignored = folded.iter().enumerate().any(|(i, d)| {
-        (kindle && d.ends_with(".sdr"))
-            || excluded.is_some_and(|rules| {
-                rules
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|s| s.to_lowercase() == folded[..=i].join("/"))
-            })
-    }) || (excluded.is_none()
-        && folded
-            .first()
-            .is_some_and(|d| d == "system" || (d.starts_with('.') && d != ".tolino")));
+    let ignored = (1..path.len())
+        .any(|n| super::catalogue::ignored(&path[..n], storage.id().0, kindle, settings));
     if ignored {
         return Err(io::Error::other(
             "The configured MTP destination is an ignored reader folder",
@@ -224,10 +212,10 @@ pub(super) async fn send(
         .split_last()
         .ok_or_else(|| io::Error::other("Missing Kindle book name"))?;
     let parent = directory(storage, parents, true).await?;
-    let prepared = book.prepared()?;
+    let prepared = book.prepared_for("MTP_DEVICE")?;
     put_file(storage, parent, name, &prepared.path, true).await?;
     if !kindle {
-        return Ok(());
+        return Ok(path);
     }
     extras(storage, book, &path, name, parents, &prepared.path)
         .await
@@ -235,7 +223,8 @@ pub(super) async fn send(
             io::Error::other(format!(
                 "Book sent. Kindle cover or page-number update was incomplete: {e}"
             ))
-        })
+        })?;
+    Ok(path)
 }
 
 async fn extras(

@@ -13,6 +13,8 @@ fn main() {
         drivers()
     };
     let sample = TransferBook {
+        plugboards: serde_json::Value::Null,
+        template_fields: Default::default(),
         file: "Original.txt".into(),
         format: "txt".into(),
         metadata: serde_json::json!({"title":"Lumière","authors":["Test Author"],"author_sort":"Author, Test"}),

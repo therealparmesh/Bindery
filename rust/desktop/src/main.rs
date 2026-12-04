@@ -10,6 +10,7 @@ mod attachments;
 mod device;
 mod duplicates;
 mod kepub_settings;
+mod export_settings;
 mod library;
 mod mail;
 mod metadata;
@@ -64,6 +65,7 @@ struct State {
     format: usize,
     conversion_visible: bool,
     kepub_editor: Option<kepub_settings::Editor>,
+    export_editor: Option<export_settings::Editor>,
     query: TextEdit,
     order: usize,
     editor: Option<metadata::Editor>,
@@ -96,6 +98,7 @@ impl Default for State {
             format: 0,
             conversion_visible: false,
             kepub_editor: None,
+            export_editor: None,
             query: TextEdit::new(""),
             order: 0,
             editor: None,
@@ -379,10 +382,7 @@ impl State {
             move |s: &mut State, answer, _| {
                 if let Some(out) = s.picked(answer) {
                     s.run("Saving book…", move || {
-                        let options = calibre_catalogue::export::Options {
-                            asciiize: false,
-                            ..Default::default()
-                        };
+                        let options = calibre_catalogue::export::Options::desktop();
                         options
                             .save_book(&root, &book, &out)
                             .map_err(|e| e.to_string())?;

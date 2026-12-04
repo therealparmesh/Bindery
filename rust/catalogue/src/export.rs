@@ -41,13 +41,13 @@ impl Default for Options {
     }
 }
 
-fn field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<String> {
+pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<String> {
     let key = match key {
         "author" => "authors",
         "tag" => "tags",
         other => other,
     };
-    let v = &m[key];
+    let v = m.get(key).unwrap_or(&m["user_metadata"][key]["#value#"]);
     let text = v.as_str().unwrap_or_default();
     let value = match key {
         "title" => m["title_sort"]
@@ -156,94 +156,98 @@ fn field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<String> {
     Ok(value.replace(['/', '\\'], "_"))
 }
 
-// Calibre's single-field templates support a conditional prefix and suffix
-// ({series_index:0>2s| [|]}), both of which disappear when the field is empty.
-fn formatted(spec: &str, value: &str) -> Result<String> {
-    let mut parts = spec.splitn(3, '|');
-    let fmt = parts.next().unwrap_or_default();
-    let prefix = parts.next().unwrap_or_default();
-    let suffix = parts.next().unwrap_or_default();
-    if value.is_empty() {
-        return Ok(String::new());
+/// Apply the Python-style display specifier after a field or program returns its value.
+pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
+    if value.is_empty() || fmt.is_empty() || fmt == "s" {
+        return Ok(value.to_owned());
     }
-    let v = match fmt {
-        "" | "s" => value.to_owned(),
-        "uppercase()" => value.to_uppercase(),
-        "lowercase()" => value.to_lowercase(),
-        _ => {
-            let width = |s: &str| -> Result<usize> {
-                let w: usize = s.parse()?;
-                if w > 1024 {
-                    return Err("Template width exceeds 1024".into());
-                }
-                Ok(w)
+    let width = |s: &str| -> Result<usize> {
+        let n = if s.is_empty() { 0 } else { s.parse()? };
+        if n > 1024 {
+            return Err("Template width exceeds 1024".into());
+        }
+        Ok(n)
+    };
+    let mut chars = fmt.chars();
+    let first = chars.next().unwrap();
+    let second = chars.next();
+    let align = |c: char| matches!(c, '<' | '>' | '^');
+    let (fill, dir, rest) = if let Some(d) = second.filter(|c| align(*c)) {
+        (first, Some(d), chars.as_str())
+    } else if align(first) {
+        (' ', Some(first), &fmt[first.len_utf8()..])
+    } else {
+        (' ', None, fmt)
+    };
+    let ty = rest
+        .chars()
+        .next_back()
+        .filter(|c| c.is_ascii_alphabetic() || *c == '%')
+        .unwrap_or('s');
+    let rest = rest.strip_suffix(ty).unwrap_or(rest);
+    let (digits, prec) = rest
+        .split_once('.')
+        .map_or((rest, None), |(w, p)| (w, Some(p)));
+    let w = width(digits)?;
+    let p = prec.map(width).transpose()?;
+    let string = match ty {
+        's' => value.chars().take(p.unwrap_or(usize::MAX)).collect(),
+        'd' | 'x' | 'X' | 'o' | 'b' => {
+            let n: i64 = value.parse()?;
+            let magnitude = n.unsigned_abs();
+            let magnitude = match ty {
+                'x' => format!("{magnitude:x}"),
+                'X' => format!("{magnitude:X}"),
+                'o' => format!("{magnitude:o}"),
+                'b' => format!("{magnitude:b}"),
+                _ => magnitude.to_string(),
             };
-            if let Some(d) = fmt.strip_suffix('d') {
-                let w = if d.is_empty() { 0 } else { width(d)? };
-                let n: i64 = value.parse()?;
-                if d.starts_with('0') {
-                    format!("{n:0w$}")
-                } else {
-                    format!("{n:w$}")
-                }
-            } else if let Some(f) = fmt.strip_prefix('.').and_then(|v| v.strip_suffix('f')) {
-                let p = width(f)?;
-                let n: f64 = value.parse()?;
-                format!("{n:.p$}")
+            if n < 0 {
+                format!("-{magnitude}")
             } else {
-                let align = fmt.trim_end_matches('s');
-                let (pad, direction, digits) = if let Some(d) = align.strip_prefix('>') {
-                    (' ', '>', d)
-                } else if let Some(d) = align.strip_prefix('<') {
-                    (' ', '<', d)
-                } else if let Some((p, w)) = align
-                    .split_once('>')
-                    .filter(|(p, _)| p.chars().count() == 1)
-                {
-                    (p.chars().next().unwrap(), '>', w)
-                } else {
-                    return Err(format!("Unsupported save template format: {fmt}").into());
-                };
-                let padding = pad
-                    .to_string()
-                    .repeat(width(digits)?.saturating_sub(value.chars().count()));
-                if direction == '>' {
-                    format!("{padding}{value}")
-                } else {
-                    format!("{value}{padding}")
-                }
+                magnitude
             }
         }
+        'f' | 'F' | '%' => {
+            let v: f64 = value.parse()?;
+            let p = p.unwrap_or(6);
+            if ty == '%' {
+                format!("{:.p$}%", 100. * v)
+            } else {
+                format!("{v:.p$}")
+            }
+        }
+        _ => return Err(format!("Unsupported save template format: {fmt}").into()),
     };
-    Ok(format!("{prefix}{v}{suffix}"))
+    let gap = w.saturating_sub(string.chars().count());
+    if dir.is_none() && digits.starts_with('0') && ty != 's' {
+        let sign = if string.starts_with('-') { "-" } else { "" };
+        return Ok(format!(
+            "{sign}{}{}",
+            "0".repeat(gap),
+            string.trim_start_matches('-')
+        ));
+    }
+    let left = match dir.unwrap_or(if ty == 's' { '<' } else { '>' }) {
+        '<' => 0,
+        '^' => gap / 2,
+        _ => gap,
+    };
+    Ok(format!(
+        "{}{}{}",
+        fill.to_string().repeat(left),
+        string,
+        fill.to_string().repeat(gap - left)
+    ))
 }
 
 fn render(m: &Value, id: i64, opts: &Options) -> Result<String> {
-    let mut rest = opts.template.as_str();
-    let mut output = String::new();
-    while let Some(i) = rest.find(['{', '}']) {
-        output.push_str(&rest[..i]);
-        rest = &rest[i..];
-        if rest.starts_with("{{") || rest.starts_with("}}") {
-            output.push(char::from(rest.as_bytes()[0]));
-            rest = &rest[2..];
-            continue;
-        }
-        if !rest.starts_with('{') {
-            return Err("Unmatched } in save template".into());
-        }
-        let (field_spec, remaining) = rest[1..]
-            .split_once('}')
-            .ok_or("Unclosed field in save template")?;
-        let (key, spec) = field_spec.split_once(':').unwrap_or((field_spec, ""));
-        output.push_str(&formatted(
-            spec,
-            &field(m, &key.to_lowercase(), id, &opts.timefmt)?,
-        )?);
-        rest = remaining;
+    let lookup = |key: &str| filename_field(m, &key.to_lowercase(), id, &opts.timefmt);
+    crate::template::Context {
+        metadata: m,
+        field: &lookup,
     }
-    output.push_str(rest);
-    Ok(output.split_whitespace().collect::<Vec<_>>().join(" "))
+    .render(&opts.template)
 }
 
 fn sanitize(raw: &str, opts: &Options) -> String {
@@ -269,7 +273,11 @@ fn sanitize(raw: &str, opts: &Options) -> String {
     if s.chars().all(|c| c == '.') && !s.is_empty() {
         s = "_".into()
     }
-    s = s.replace("..", "_");
+    let ext_start = s
+        .rfind('.')
+        .filter(|i| s[..*i].chars().any(|c| c != '.'))
+        .unwrap_or(s.len());
+    s = s[..ext_start].replace("..", "_") + &s[ext_start..];
     if s.ends_with('.') {
         s.pop();
         s.push('_')
@@ -403,6 +411,67 @@ impl Destination {
     }
 }
 impl Options {
+    pub fn desktop() -> Self {
+        let prefs = crate::preferences::read_json("save_to_disk.py.json");
+        let mut opts = Self {
+            asciiize: false,
+            ..Self::default()
+        };
+        for (key, dest) in [
+            ("template", &mut opts.template),
+            ("timefmt", &mut opts.timefmt),
+            ("formats", &mut opts.formats),
+        ] {
+            if let Some(s) = prefs[key].as_str() {
+                *dest = s.to_owned();
+            }
+        }
+        for (key, dest) in [
+            ("update_metadata", &mut opts.update),
+            ("write_opf", &mut opts.opf),
+            ("save_cover", &mut opts.cover),
+            ("save_extra_files", &mut opts.extra_files),
+            ("asciiize", &mut opts.asciiize),
+            ("replace_whitespace", &mut opts.underscores),
+            ("to_lowercase", &mut opts.lowercase),
+        ] {
+            if let Some(b) = prefs[key].as_bool() {
+                *dest = b;
+            }
+        }
+        opts
+    }
+    /// Update the desktop export defaults, leaving the device-send preferences in the same file intact.
+    pub fn save_desktop(&self) -> Result<()> {
+        let dir = crate::preferences::config_dir().ok_or("Missing calibre settings directory")?;
+        crate::preferences::edit_config(
+            &dir,
+            "save_to_disk.py.json",
+            ".rune-save-to-disk.lock",
+            |prefs| {
+                for (k, v) in [
+                    ("template", &self.template),
+                    ("formats", &self.formats),
+                    ("timefmt", &self.timefmt),
+                ] {
+                    prefs.insert(k.into(), v.clone().into());
+                }
+                for (k, v) in [
+                    ("update_metadata", self.update),
+                    ("save_cover", self.cover),
+                    ("write_opf", self.opf),
+                    ("save_extra_files", self.extra_files),
+                    ("asciiize", self.asciiize),
+                    ("to_lowercase", self.lowercase),
+                    ("replace_whitespace", self.underscores),
+                ] {
+                    prefs.insert(k.into(), v.into());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
     pub fn includes(&self, f: &str) -> bool {
         self.formats.eq_ignore_ascii_case("all")
             || self
@@ -431,12 +500,18 @@ impl Options {
         if self.extra_files {
             BookData::open(root, book.id)?.export(&dest.directory)?;
         }
+        let boards = if self.update {
+            crate::plugboard::for_library(root)?
+        } else {
+            Value::Null
+        };
         for f in book.formats.iter().filter(|f| self.includes(&f.name)) {
             let src = book.file(root, f)?;
             dest.format(&f.name, |p| {
                 fs::copy(&src, p)?;
                 if self.update && conversion::can_embed(p) {
-                    conversion::embed_export(&m, p, cover.as_deref())?;
+                    let written = crate::plugboard::apply(&m, &boards, &f.name, "save_to_disk")?;
+                    conversion::embed_export(&written, p, cover.as_deref())?;
                 }
                 Ok(())
             })?;

@@ -196,6 +196,7 @@ pub fn view(s: &State, t: Theme) -> El {
         .grow(1.)
         .gap(10.)
         .child(heading("Library tools", 26., t))
+        .child(button("export-settings", "Export settings…", t, ready && s.library.is_some(), |s,_| crate::export_settings::Editor::open(s)))
         .child(button(
             "email-settings",
             "Email settings…",

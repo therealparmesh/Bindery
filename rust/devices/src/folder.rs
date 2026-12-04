@@ -27,6 +27,8 @@ pub struct TransferBook {
     pub file: PathBuf,
     pub metadata: Value,
     pub format: String,
+    pub plugboards: Value,
+    pub template_fields: serde_json::Map<String, Value>,
 }
 
 pub(crate) struct PreparedBook {
@@ -55,9 +57,17 @@ pub(crate) fn wireless_component(text: &str) -> String {
     s
 }
 impl TransferBook {
+    pub(crate) fn template_metadata(&self) -> std::borrow::Cow<'_, Value> {
+        if self.template_fields.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.metadata);
+        }
+        let mut data = self.metadata.clone();
+        data["user_metadata"] = Value::Object(self.template_fields.clone());
+        std::borrow::Cow::Owned(data)
+    }
     /// DeviceManager writes the library's current metadata into a disposable
     /// book before invoking any transport. The library format itself stays intact.
-    pub(crate) fn prepared(&self) -> io::Result<PreparedBook> {
+    pub(crate) fn prepared_for(&self, device: &str) -> io::Result<PreparedBook> {
         let original = || PreparedBook {
             path: self.file.clone(),
             _temporary: None,
@@ -76,6 +86,10 @@ impl TransferBook {
         if fs::copy(&self.file, &path).is_err() {
             return Ok(original());
         }
+        let source = self.template_metadata();
+        let metadata =
+            calibre_catalogue::plugboard::apply(&source, &self.plugboards, &self.format, device)
+                .map_err(io::Error::other)?;
         let mut fields = BTreeMap::new();
         for key in [
             "title",
@@ -89,7 +103,7 @@ impl TransferBook {
             "author_sort",
             "rating",
         ] {
-            if let Some(v) = self.metadata.get(key) {
+            if let Some(v) = metadata.get(key) {
                 fields.insert(
                     key.into(),
                     if v.is_null() {
@@ -103,7 +117,7 @@ impl TransferBook {
             }
         }
         for (key, delimiter) in [("authors", " & "), ("tags", ","), ("languages", ",")] {
-            if let Some(v) = self.metadata[key].as_array() {
+            if let Some(v) = metadata[key].as_array() {
                 fields.insert(
                     key.into(),
                     v.iter()
@@ -120,7 +134,7 @@ impl TransferBook {
                 );
             }
         }
-        if let Some(ids) = self.metadata["identifiers"].as_object() {
+        if let Some(ids) = metadata["identifiers"].as_object() {
             fields.insert(
                 "identifiers".into(),
                 ids.iter()
@@ -253,8 +267,13 @@ impl TransferBook {
                 .first_or_octet_stream()
                 .essence_str()
         );
+        let plugboards = calibre_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
+        let template_fields =
+            calibre_catalogue::custom::device_fields(&root, Some(id)).map_err(io::Error::other)?;
         Ok(Self {
             file,
+            plugboards,
+            template_fields,
             metadata: m,
             format,
         })
@@ -274,7 +293,8 @@ impl TransferBook {
         template: &str,
         maximum: Option<usize>,
     ) -> io::Result<Vec<String>> {
-        let m = &self.metadata;
+        let data = self.template_metadata();
+        let m = data.as_ref();
         let authors = m["authors"]
             .as_array()
             .into_iter()
@@ -292,46 +312,31 @@ impl TransferBook {
                 .trim_matches([' ', '.'])
                 .to_string()
         };
-        let mut parts = Vec::new();
-        for part in template.split('/') {
-            let mut rendered = String::new();
-            let mut rest = part;
-            while let Some((prefix, suffix)) = rest.split_once('{') {
-                rendered.push_str(prefix);
-                let (key, tail) = suffix
-                    .split_once('}')
-                    .ok_or_else(|| io::Error::other("Invalid device save template"))?;
-                let val = match key {
-                    "authors" => authors.clone(),
-                    "id" => m["application_id"].to_string(),
-                    "title" if maximum.is_none() => m["title_sort"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            calibre_catalogue::title_sort(m["title"].as_str().unwrap_or_default())
-                        }),
-                    "series" if maximum.is_none() => {
-                        calibre_catalogue::title_sort(m["series"].as_str().unwrap_or_default())
-                    }
-                    "title" | "author_sort" | "series" | "title_sort" => {
-                        m[key].as_str().unwrap_or_default().to_owned()
-                    }
-                    _ => {
-                        return Err(io::Error::other(format!(
-                            "Unsupported device template field: {key}"
-                        )));
-                    }
-                };
-                rendered.push_str(&clean(&val));
-                rest = tail;
-            }
-            rendered.push_str(rest);
-            let part = if maximum.is_none() {
-                clean(&rendered.split_whitespace().collect::<Vec<_>>().join(" "))
-            } else {
-                clean(&rendered)
+        let lookup = |key: &str| {
+            let key = key.to_lowercase();
+            let value = match key.as_str() {
+                "authors" | "author" => authors.clone(),
+                "title" | "series" if maximum.is_some() => {
+                    m[&key].as_str().unwrap_or_default().to_owned()
+                }
+                _ => calibre_catalogue::export::filename_field(
+                    m,
+                    &key,
+                    m["application_id"].as_i64().unwrap_or_default(),
+                    "%b %Y",
+                )?,
             };
+            Ok(value.replace(['/', '\\'], "_"))
+        };
+        let rendered = calibre_catalogue::template::Context {
+            metadata: m,
+            field: &lookup,
+        }
+        .render(template)
+        .map_err(io::Error::other)?;
+        let mut parts = Vec::new();
+        for component in rendered.split('/') {
+            let part = clean(component);
             if !part.is_empty() {
                 parts.push(if let Some(limit) = maximum {
                     part.chars().take(limit).collect()
@@ -802,6 +807,8 @@ pub fn remove_mounted(
     if profile.config == "KINDLE2" && storage == Storage::Main {
         let mobi = crate::kindle::Mobi::read(&path)?;
         let book = TransferBook {
+            plugboards: Value::Null,
+            template_fields: Default::default(),
             file: path.clone(),
             metadata: Value::Null,
             format: path
@@ -946,18 +953,9 @@ pub fn send_mounted(
     };
     let profile = profile.configured(&settings);
     let library_cover = book.file.with_file_name("cover.jpg");
-    let prepared = book.prepared()?;
+    let prepared = book.prepared_for(&profile.config)?;
     let mut name = profile.book_name(&book, &settings)?;
     let converted = if profile.config == "KOBOTOUCH" {
-        if settings["template_for_kepubify"]
-            .as_str()
-            .is_some_and(|s| s.contains('#'))
-        {
-            book.metadata["user_metadata"] = Value::Object(
-                calibre_catalogue::custom::device_fields(&library, Some(id))
-                    .map_err(io::Error::other)?,
-            );
-        }
         let main = if storage == Storage::Main {
             Some(root.as_path())
         } else {

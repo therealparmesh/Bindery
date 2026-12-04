@@ -44,7 +44,7 @@ def compare(stock, cli):
         )
         data = subprocess.check_output([stock, "-c", REFERENCE], text=True, env=env)
         short, codes, names = json.loads(data.strip().splitlines()[-1])
-        table = Path(__file__).resolve().parents[1] / "catalogue/src/languages.tsv"
+        table = Path(__file__).resolve().parents[1] / "formats/src/languages.tsv"
         with table.open(encoding="utf-8") as source:
             rows = list(csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE))
         assert sorted(r[0] for r in rows) == codes

@@ -1,0 +1,221 @@
+//! Library-defined metadata transformations for an outgoing copy.
+use crate::{Result, template::Context};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
+use std::{borrow::Cow, path::Path};
+
+pub fn read(db: &Connection) -> Result<Value> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT val FROM preferences WHERE key='plugboards'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match raw {
+        Some(s) => serde_json::from_str(&s)?,
+        None => json!({}),
+    })
+}
+pub fn for_library(root: &Path) -> Result<Value> {
+    read(&crate::connect_read(root)?)
+}
+
+fn select<'a>(boards: &'a Value, format: &str, device: &str) -> Option<&'a Vec<Value>> {
+    for family in [&format.to_lowercase(), "any format"] {
+        let devices = &boards[family];
+        if let Some(ops) = devices
+            .get(device)
+            .or_else(|| devices.get("any device"))
+            .and_then(Value::as_array)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(ops);
+        }
+    }
+    None
+}
+/// Each expression sees the original edition, including when an earlier rule changed a field.
+pub fn apply<'a>(
+    book: &'a Value,
+    boards: &Value,
+    format: &str,
+    device: &str,
+) -> Result<Cow<'a, Value>> {
+    let Some(ops) = select(boards, format, device) else {
+        return Ok(Cow::Borrowed(book));
+    };
+    let mut output = book.clone();
+    let lookup = |key: &str| -> Result<String> {
+        let key = key.to_lowercase();
+        let v = book
+            .get(&key)
+            .unwrap_or(&book["user_metadata"][&key]["#value#"]);
+        Ok(match key.as_str() {
+            "title" | "series" => v.as_str().unwrap_or_default().into(),
+            "authors" | "author" => book["authors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|s| s.replace('&', "&&"))
+                .collect::<Vec<_>>()
+                .join(" & "),
+            "tags" | "tag" => {
+                let mut v: Vec<_> = book["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                v.sort_by_cached_key(|s| deunicode::deunicode(s).to_lowercase());
+                v.join(", ")
+            }
+            "id" => book["id"]
+                .as_i64()
+                .or_else(|| book["application_id"].as_i64())
+                .map(|i| i.to_string())
+                .unwrap_or_default(),
+            "isbn" => book["identifiers"]["isbn"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            _ => match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
+                Value::Array(xs) => xs
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
+                _ => String::new(),
+            },
+        })
+    };
+    let ctx = Context {
+        metadata: book,
+        field: &lookup,
+    };
+    for op in ops {
+        let Some(template) = op[0].as_str() else {
+            continue;
+        };
+        let Some(field) = op[1].as_str() else {
+            continue;
+        };
+        let value = ctx.render(template)?;
+        if field == "language" {
+            output["languages"] = if value.is_empty() || value.eq_ignore_ascii_case("und") {
+                json!([])
+            } else {
+                json!([value])
+            };
+            continue;
+        }
+        output[field] = match field {
+            "series_index" => value.parse::<f64>().ok().map_or(Value::Null, |n| json!(n)),
+            "tags" | "authors" => json!(
+                value
+                    .split(if field == "tags" { ',' } else { '&' })
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+            ),
+            _ => value.into(),
+        };
+    }
+    Ok(Cow::Owned(output))
+}
+
+pub const DESTINATIONS: &[&str] = &[
+    "authors",
+    "author_sort",
+    "language",
+    "publisher",
+    "series",
+    "series_index",
+    "tags",
+    "title",
+    "title_sort",
+    "comments",
+];
+
+/// Only replace the selected combination of format and reader. Retain concurrent edits to other combinations.
+pub fn save(
+    root: &Path,
+    format: &str,
+    device: &str,
+    expected: &Value,
+    rules: Vec<(String, String)>,
+) -> Result<()> {
+    if format.is_empty() || device.is_empty() {
+        return Err("Choose a format and a destination".into());
+    }
+    if rules
+        .iter()
+        .any(|(s, field)| s.trim().is_empty() || !DESTINATIONS.contains(&field.as_str()))
+    {
+        return Err(format!(
+            "Enter a template and a destination field ({})",
+            DESTINATIONS.join(", ")
+        )
+        .into());
+    }
+    crate::journal::recover(root)?;
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut db = crate::connect(root)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut all = read(&tx)?;
+    if &all[format][device] != expected {
+        return Err("These rules changed in another window. Reopen them before saving.".into());
+    }
+    if rules.is_empty() {
+        if let Some(devices) = all[format].as_object_mut() {
+            devices.remove(device);
+            if devices.is_empty() {
+                all.as_object_mut().unwrap().remove(format);
+            }
+        }
+    } else {
+        all[format][device] = json!(rules);
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+        [serde_json::to_string(&all)?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saving_rules_merges_other_destinations_and_detects_stale_edits() {
+        let root = tempfile::tempdir().unwrap();
+        crate::create(root.path()).unwrap();
+        let title = vec![("{series} {title}".to_owned(), "title".to_owned())];
+        save(
+            root.path(),
+            "epub",
+            "FOLDER_DEVICE",
+            &Value::Null,
+            title.clone(),
+        )
+        .unwrap();
+        save(
+            root.path(),
+            "epub",
+            "save_to_disk",
+            &Value::Null,
+            title.clone(),
+        )
+        .unwrap();
+        assert!(save(root.path(), "epub", "FOLDER_DEVICE", &Value::Null, vec![]).is_err());
+        let expected = json!(title);
+        save(root.path(), "epub", "FOLDER_DEVICE", &expected, vec![]).unwrap();
+        let remaining = for_library(root.path()).unwrap();
+        assert_eq!(remaining, json!({"epub":{"save_to_disk":expected}}));
+    }
+}

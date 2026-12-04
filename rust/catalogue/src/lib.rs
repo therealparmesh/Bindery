@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 pub mod data_files;
 pub mod export;
+pub mod template;
+pub mod plugboard;
 pub mod automerge;
 pub mod kepub_preferences;
 pub mod check;
@@ -12,7 +14,7 @@ mod journal;
 mod schema;
 mod title_order;
 mod author_order;
-mod languages;
+use calibre_formats::languages;
 pub mod library;
 mod metadata;
 mod opf;

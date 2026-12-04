@@ -1,0 +1,556 @@
+//! General Program Mode and field functions shared by filename and reader templates.
+use crate::Result;
+use serde_json::Value;
+use std::{cmp::Ordering, collections::HashMap};
+mod functions;
+mod syntax;
+use syntax::Expr;
+
+pub struct Context<'a> {
+    pub metadata: &'a Value,
+    pub field: &'a dyn Fn(&str) -> Result<String>,
+}
+impl Context<'_> {
+    fn value(&self, key: &str) -> &Value {
+        self.metadata
+            .get(key)
+            .unwrap_or(&self.metadata["user_metadata"][key]["#value#"])
+    }
+    fn raw(&self, key: &str, default: Option<&str>) -> String {
+        match self.value(key) {
+            Value::Null => default.unwrap_or("None").into(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(if key == "authors" { " & " } else { ", " }),
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+            v => v.to_string(),
+        }
+    }
+    pub fn program(&self, source: &str, current: &str) -> Result<String> {
+        let tree = syntax::parse(source)?;
+        let mut state = State {
+            ctx: self,
+            vars: HashMap::from([("$".to_owned(), current.to_owned())]),
+            steps: 0,
+            functions: HashMap::new(),
+            call_depth: 0,
+        };
+        returned(state.eval(&tree))
+    }
+    /// Simple template mode supplies the current field as the first function parameter.
+    pub(crate) fn simple_call(&self, name: &str, current: &str, args: &str) -> Result<String> {
+        let mut values = vec![current.to_owned()];
+        if matches!(
+            name,
+            "ifempty" | "field" | "list_count" | "count" | "select" | "format_number"
+        ) {
+            values.push(args.into());
+        } else if !args.is_empty() || functions::has_empty_argument(name) {
+            let mut text = String::new();
+            let mut chars = args.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' && chars.peek() == Some(&',') {
+                    chars.next();
+                    text.push(',');
+                } else if c == ',' {
+                    values.push(std::mem::take(&mut text));
+                } else {
+                    text.push(c);
+                }
+            }
+            values.push(text);
+        }
+        functions::apply(self, name, &values)
+    }
+}
+
+fn number(s: &str) -> Result<f64> {
+    Ok(if matches!(s, "" | "None") {
+        0.0
+    } else {
+        s.trim().parse()?
+    })
+}
+fn truth(b: bool) -> String {
+    if b { "1" } else { "" }.into()
+}
+fn regex(pattern: &str) -> Result<fancy_regex::Regex> {
+    Ok(fancy_regex::Regex::new(&format!("(?i){pattern}"))?)
+}
+fn compare(a: &str, b: &str) -> Ordering {
+    use icu_collator::{
+        Collator,
+        options::{CollatorOptions, Strength},
+    };
+    // calibre's strcmp uses the case-insensitive sort collator.
+    let mut opts = CollatorOptions::default();
+    opts.strength = Some(Strength::Secondary);
+    let settings = crate::preferences::read_json("global.py.json");
+    let tweaks = crate::preferences::read_json("tweaks.json");
+    let locale = tweaks["locale_for_sorting"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| settings["language"].as_str())
+        .unwrap_or("en")
+        .replace('_', "-");
+    let locale = locale
+        .parse::<icu_locale_core::Locale>()
+        .unwrap_or(icu_locale_core::Locale::UNKNOWN);
+    let mut prefs: icu_collator::CollatorPreferences = locale.into();
+    if settings["numeric_collation"] == true {
+        prefs.numeric_ordering = Some(icu_collator::preferences::CollationNumericOrdering::True);
+    }
+    Collator::try_new(prefs, opts)
+        .map(|collator| collator.compare(a, b))
+        .unwrap_or_else(|_| a.to_lowercase().cmp(&b.to_lowercase()))
+}
+fn test_order(op: &str, order: Option<Ordering>) -> bool {
+    match op {
+        "==" => order == Some(Ordering::Equal),
+        "!=" => order != Some(Ordering::Equal),
+        "<" => order == Some(Ordering::Less),
+        "<=" => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+        ">" => order == Some(Ordering::Greater),
+        _ => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+    }
+}
+
+#[derive(Debug)]
+enum Flow {
+    Return(String),
+    Break(String),
+    Continue(String),
+}
+impl std::fmt::Display for Flow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Return(_) => "Return outside program",
+            Self::Break(_) => "Break outside loop",
+            Self::Continue(_) => "Continue outside loop",
+        })
+    }
+}
+impl std::error::Error for Flow {}
+fn returned(result: Result<String>) -> Result<String> {
+    match result {
+        Err(e) => match e.downcast::<Flow>() {
+            Ok(flow) => match *flow {
+                Flow::Return(v) => Ok(v),
+                other => Err(other.into()),
+            },
+            Err(e) => Err(e),
+        },
+        ok => ok,
+    }
+}
+struct State<'a, 'b> {
+    ctx: &'a Context<'b>,
+    vars: HashMap<String, String>,
+    steps: usize,
+    functions: HashMap<String, std::rc::Rc<syntax::Function>>,
+    call_depth: usize,
+}
+impl State<'_, '_> {
+    fn eval(&mut self, e: &Expr) -> Result<String> {
+        self.steps += 1;
+        if self.steps > 100_000 {
+            return Err("Template evaluation exceeded the operation limit".into());
+        }
+        let value = match e {
+            Expr::Literal(v) => v.clone(),
+            Expr::Define(name, f) => {
+                self.functions.insert(name.clone(), f.clone());
+                String::new()
+            }
+            Expr::Return(expr) => return Err(Flow::Return(self.eval(expr)?).into()),
+            Expr::Continue => return Err(Flow::Continue(String::new()).into()),
+            Expr::Break => return Err(Flow::Break(String::new()).into()),
+            Expr::Field(k, raw) => {
+                if *raw {
+                    self.ctx.raw(k, None)
+                } else {
+                    (self.ctx.field)(k)?
+                }
+            }
+            Expr::Variable(k) => self
+                .vars
+                .get(k)
+                .ok_or_else(|| format!("Unknown template variable {k}"))?
+                .clone(),
+            Expr::Assign(k, expr) => {
+                let v = self.eval(expr)?;
+                self.vars.insert(k.clone(), v.clone());
+                v
+            }
+            Expr::Block(items) => {
+                let mut last = String::new();
+                for x in items {
+                    match self.eval(x) {
+                        Ok(v) => last = v,
+                        Err(e) => {
+                            return match e.downcast::<Flow>() {
+                                Ok(flow) => Err(match *flow {
+                                    Flow::Continue(_) => Flow::Continue(last),
+                                    Flow::Break(_) => Flow::Break(last),
+                                    f => f,
+                                }
+                                .into()),
+                                Err(e) => Err(e),
+                            };
+                        }
+                    }
+                }
+                last
+            }
+            Expr::If(test, yes, no) => {
+                if self.eval(test)?.is_empty() {
+                    self.eval(no)?
+                } else {
+                    self.eval(yes)?
+                }
+            }
+            Expr::For(var, source, separator, body) => {
+                if let Expr::Call(name, args) = source.as_ref()
+                    && name == "range"
+                {
+                    let args = args
+                        .iter()
+                        .map(|e| {
+                            let s = self.eval(e)?;
+                            Ok(number(&s)? as i64)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let (mut i, end, step, limit) = match args.as_slice() {
+                        [end] => (0, *end, 1, 1000),
+                        [start, end] => (*start, *end, 1, 1000),
+                        [start, end, step] => (*start, *end, *step, 1000),
+                        [start, end, step, limit] => (*start, *end, *step, *limit),
+                        _ => return Err("range expects 1 to 4 numbers".into()),
+                    };
+                    if step == 0 {
+                        return Err("Zero range step".into());
+                    }
+                    let distance = if step > 0 {
+                        i128::from(end) - i128::from(i)
+                    } else {
+                        i128::from(i) - i128::from(end)
+                    };
+                    let size = if distance <= 0 {
+                        0
+                    } else {
+                        (distance - 1) / i128::from(step.unsigned_abs()) + 1
+                    };
+                    if size > i128::from(limit) {
+                        return Err("Template range exceeds its limit".into());
+                    }
+                    return self.iterate(
+                        var,
+                        (0..size).map(|_| {
+                            let v = i;
+                            i = i.saturating_add(step);
+                            v.to_string()
+                        }),
+                        body,
+                    );
+                }
+                let value = self.eval(source)?;
+                let sep = match separator {
+                    Some(s) => self.eval(s)?,
+                    None => ",".to_owned(),
+                };
+                if sep.is_empty() {
+                    return Err("Empty template list separator".into());
+                }
+                let items = match self.ctx.value(&value) {
+                    Value::Array(v) => v
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                    v => v
+                        .as_str()
+                        .unwrap_or(&value)
+                        .split(&sep)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                };
+                self.iterate(var, items.into_iter(), body)?
+            }
+            Expr::Unary(op, expr) => {
+                let v = self.eval(expr)?;
+                match op.as_str() {
+                    "!" => truth(v.is_empty()),
+                    "-" => (-v.parse::<f64>()?).to_string(),
+                    _ => v.parse::<f64>()?.to_string(),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let a = self.eval(a)?;
+                match op.as_str() {
+                    "&&" => truth(!a.is_empty() && !self.eval(b)?.is_empty()),
+                    "||" => truth(!a.is_empty() || !self.eval(b)?.is_empty()),
+                    _ => {
+                        let b = self.eval(b)?;
+                        match op.as_str() {
+                            "&" => a + &b,
+                            "+" => (number(&a)? + number(&b)?).to_string(),
+                            "-" => (number(&a)? - number(&b)?).to_string(),
+                            "*" => (number(&a)? * number(&b)?).to_string(),
+                            "/" => {
+                                let divisor = number(&b)?;
+                                if divisor == 0. {
+                                    return Err("Division by zero in template".into());
+                                }
+                                (number(&a)? / divisor).to_string()
+                            }
+                            "in" => truth(regex(&a)?.is_match(&b)?),
+                            "inlist" | "inlist_field" => {
+                                let pattern = regex(&a)?;
+                                let items = if op == "inlist_field" {
+                                    self.ctx.raw(&b, Some(""))
+                                } else {
+                                    b
+                                };
+                                let mut found = false;
+                                for item in
+                                    items.split(',').map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    if pattern.is_match(item)? {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                truth(found)
+                            }
+                            op if op.ends_with('#') => truth(test_order(
+                                &op[..op.len() - 1],
+                                number(&a)?.partial_cmp(&number(&b)?),
+                            )),
+                            _ => truth(test_order(op, Some(compare(&a, &b)))),
+                        }
+                    }
+                }
+            }
+            Expr::Call(name, args) => self.call(name, args)?,
+        };
+        if value.len() > 1024 * 1024 {
+            return Err("Template result is too long".into());
+        }
+        Ok(value)
+    }
+    fn iterate(
+        &mut self,
+        name: &str,
+        items: impl Iterator<Item = String>,
+        body: &Expr,
+    ) -> Result<String> {
+        let mut result = String::new();
+        for item in items {
+            self.vars.insert(name.to_owned(), item);
+            match self.eval(body) {
+                Ok(v) => result = v,
+                Err(e) => match *e.downcast::<Flow>()? {
+                    Flow::Continue(v) => result = v,
+                    Flow::Break(v) => return Ok(v),
+                    f => return Err(f.into()),
+                },
+            }
+        }
+        Ok(result)
+    }
+    fn call(&mut self, name: &str, args: &[Expr]) -> Result<String> {
+        if let Some(f) = self.functions.get(name).cloned() {
+            if args.len() > f.parameters.len() {
+                return Err(format!("Too many arguments for {name}").into());
+            }
+            if self.call_depth >= 32 {
+                return Err("Template call nesting is too deep".into());
+            }
+            let mut vars = HashMap::new();
+            for (i, (key, default)) in f.parameters.iter().enumerate() {
+                vars.insert(key.clone(), self.eval(args.get(i).unwrap_or(default))?);
+            }
+            let outer = std::mem::replace(&mut self.vars, vars);
+            self.call_depth += 1;
+            let value = returned(self.eval(&f.body));
+            self.call_depth -= 1;
+            self.vars = outer;
+            return value;
+        }
+        match (name, args) {
+            ("test", [cond, yes, no]) => {
+                if self.eval(cond)?.is_empty() {
+                    self.eval(no)
+                } else {
+                    self.eval(yes)
+                }
+            }
+            ("contains", [s, p, yes, no]) => {
+                let s = self.eval(s)?;
+                let p = regex(&self.eval(p)?)?;
+                if p.is_match(&s)? {
+                    self.eval(yes)
+                } else {
+                    self.eval(no)
+                }
+            }
+            ("first_non_empty", items) => {
+                for e in items {
+                    let v = self.eval(e)?;
+                    if !v.is_empty() {
+                        return Ok(v);
+                    }
+                }
+                Ok(String::new())
+            }
+            ("switch_if", items) if items.len() % 2 == 1 => {
+                let (default, pairs) = items.split_last().unwrap();
+                for pair in pairs.as_chunks::<2>().0 {
+                    if !self.eval(&pair[0])?.is_empty() {
+                        return self.eval(&pair[1]);
+                    }
+                }
+                self.eval(default)
+            }
+            ("switch", [value, rest @ ..]) if rest.len() % 2 == 1 => {
+                let value = self.eval(value)?;
+                let (default, pairs) = rest.split_last().unwrap();
+                for pair in pairs.as_chunks::<2>().0 {
+                    if regex(&self.eval(&pair[0])?)?.is_match(&value)? {
+                        return self.eval(&pair[1]);
+                    }
+                }
+                self.eval(default)
+            }
+            _ => {
+                let args = args
+                    .iter()
+                    .map(|e| self.eval(e))
+                    .collect::<Result<Vec<_>>>()?;
+                functions::apply(self.ctx, name, &args)
+            }
+        }
+    }
+}
+
+impl Context<'_> {
+    fn formatted(&self, spec: &str, current: &str) -> Result<String> {
+        // The final two bars delimit the conditional prefix and suffix. Bars in regexes
+        // and General Program Mode expressions before them remain part of the format.
+        let (fmt, prefix, suffix) = spec
+            .rsplit_once('|')
+            .and_then(|(before, suffix)| {
+                before
+                    .rsplit_once('|')
+                    .map(|(fmt, prefix)| (fmt, prefix, suffix))
+            })
+            .unwrap_or((spec, "", ""));
+        let (display, value) =
+            if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
+                let (display, program) = if let Some(p) = fmt.strip_prefix('\'') {
+                    ("", p)
+                } else {
+                    fmt.split_once(":'").unwrap()
+                };
+                (
+                    display,
+                    self.program(
+                        program
+                            .strip_suffix('\'')
+                            .ok_or("Unclosed template expression")?,
+                        current,
+                    )?,
+                )
+            } else if let Some((head, rest)) = fmt.split_once('(').filter(|_| fmt.ends_with(')')) {
+                let (display, name) = head.split_once(':').unwrap_or(("", head));
+                (
+                    display,
+                    self.simple_call(name.trim(), current, &rest[..rest.len() - 1])?
+                        .trim()
+                        .to_owned(),
+                )
+            } else {
+                (fmt, current.to_owned())
+            };
+        if value.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "{prefix}{}{suffix}",
+            crate::export::display(display, &value)?
+        ))
+    }
+    pub fn render(&self, template: &str) -> Result<String> {
+        if let Some(program) = template.strip_prefix("program:") {
+            return self
+                .program(program, "")
+                .map(|v| v.trim_matches(' ').to_owned());
+        }
+        if template.starts_with("python:") {
+            return Err("Python templates require an external interpreter".into());
+        }
+        let mut rest = template;
+        let mut output = String::new();
+        while let Some(i) = rest.find(['{', '}']) {
+            output.push_str(&rest[..i]);
+            rest = &rest[i..];
+            if rest.starts_with("{{") || rest.starts_with("}}") {
+                output.push(char::from(rest.as_bytes()[0]));
+                rest = &rest[2..];
+                continue;
+            }
+            if !rest.starts_with('{') {
+                return Err("Unmatched } in template".into());
+            }
+            let (spec, remaining) = rest[1..]
+                .split_once('}')
+                .ok_or("Unclosed field in template")?;
+            let (key, fmt) = spec.split_once(':').unwrap_or((spec, ""));
+            let current = (self.field)(key)?;
+            output.push_str(&self.formatted(fmt, &current)?);
+            rest = remaining;
+        }
+        output.push_str(rest);
+        Ok(output.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn control_flow_preserves_scope_and_reports_program_errors() {
+        let m = json!({"title":"Harbor"});
+        let lookup = |key: &str| Ok(m[key].as_str().unwrap_or_default().to_owned());
+        let ctx = Context {
+            metadata: &m,
+            field: &lookup,
+        };
+        assert_eq!(
+            ctx.program("def f(v): v='inner'; return v fed; v='outer'; f(v) & v", "")
+                .unwrap(),
+            "innerouter"
+        );
+        assert_eq!(
+            ctx.program(
+                "for i in range(5): if i ==# 3 then return i fi rof; 'wrong'",
+                ""
+            )
+            .unwrap(),
+            "3"
+        );
+        assert!(ctx.program("for i in range(0, 10, 0): i rof", "").is_err());
+        assert!(ctx.program("for i in range(1001): i rof", "").is_err());
+        assert!(ctx.program("if 1 then 'missing end'", "").is_err());
+        assert!(ctx.program("continue", "").is_err());
+        assert!(ctx.program("1/0", "").is_err());
+        assert!(ctx.program(&"(".repeat(1000), "").is_err());
+    }
+}

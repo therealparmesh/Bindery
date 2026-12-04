@@ -118,7 +118,7 @@ raise SystemExit(cli.main(['calibredb','list']+sys.argv[1:]))""",'--',*flags,'--
     db('saved_searches','add','Favourites','search:coast')
     assert db('search','search:FAVOURITES').strip() == b'1'
     db('saved_searches','add','Favourites','not search:Favourites')
-    assert not db('search','search:Favourites').strip()
+    assert not db('search','search:Favourites',expected=1).strip()
     db('saved_searches','remove','Favourites')
     bad = lib / 'Broken author' / 'Wrong ID (999)'
     bad.mkdir(parents=True)

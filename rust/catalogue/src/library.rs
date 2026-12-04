@@ -21,7 +21,6 @@ pub struct Book {
     pub modified: String,
     pub formats: Vec<Format>,
     pub directory: PathBuf,
-    pub(crate) search: String,
     pub extra: BTreeMap<String, Vec<String>>,
 }
 
@@ -87,12 +86,20 @@ pub fn format_file(
 pub struct Library {
     pub root: PathBuf,
     pub books: Vec<Book>,
+    search_fields: crate::search::Fields,
     pub saved_searches: crate::saved::Searches,
 }
 
 impl Library {
     pub fn search(&self, query: &str) -> crate::search::Search {
-        crate::search::Search::parse_saved(query, &self.saved_searches)
+        self.search_checked(query)
+            .unwrap_or(crate::search::Search::None)
+    }
+    pub fn search_checked(&self, query: &str) -> Result<crate::search::Search, String> {
+        crate::search::Search::checked(query, &self.search_fields, &self.saved_searches)
+    }
+    pub(crate) fn virtual_library(&self, name: &str) -> crate::search::Search {
+        self.search(self.search_fields.virtual_expression(name))
     }
     pub fn open(root: &Path) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -128,7 +135,6 @@ impl Library {
                         authors: Vec::new(),
                         tags: Vec::new(),
                         formats: Vec::new(),
-                        search: String::new(),
                         extra: BTreeMap::new(),
                     },
                 );
@@ -171,6 +177,11 @@ impl Library {
             }
         }
         let mut extra=vec![
+            ("size".to_string(),"SELECT book, CAST(MAX(uncompressed_size) AS TEXT) FROM data GROUP BY book".to_string()),
+            ("series_index".into(),"SELECT id, CAST(series_index AS TEXT) FROM books".into()),
+            ("title_sort".into(),"SELECT id,sort FROM books WHERE sort IS NOT NULL".into()),
+            ("uuid".into(),"SELECT id,uuid FROM books WHERE uuid IS NOT NULL".into()),
+            ("pages".into(),"SELECT book,cast(pages as text) FROM books_pages_link".into()),
             ("publisher".to_string(),"SELECT l.book,p.name FROM books_publishers_link l JOIN publishers p ON l.publisher=p.id".to_string()),
             ("languages".into(),"SELECT l.book,p.lang_code FROM books_languages_link l JOIN languages p ON l.lang_code=p.id ORDER BY l.item_order".into()),
             ("identifiers".into(),"SELECT book,type || ':' || val FROM identifiers".into()),
@@ -182,50 +193,49 @@ impl Library {
             ("author_sort".into(),"SELECT id,author_sort FROM books WHERE author_sort IS NOT NULL".into()),
             ("cover".into(),"SELECT id,'yes' FROM books WHERE has_cover=1".into()),
         ];
-        for c in crate::custom::columns(&tx)? {
-            let sql = c.search_rows_sql();
-            extra.push((c.key, sql));
+        let columns = crate::custom::columns(&tx)?;
+        let search_fields = crate::search::Fields::load(&tx, &columns)?;
+        for c in &columns {
+            if c.kind == "composite" {
+                continue;
+            }
+            if let Some(sql) = c.index_rows_sql() {
+                extra.push((format!("{}_index", c.key), sql));
+            }
+            extra.push((c.key.clone(), c.search_rows_sql()));
         }
         for (key, sql) in extra {
             let mut stmt = tx.prepare(&sql)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                if let Some(b) = books.get_mut(&row.get::<_, i64>(0)?) {
-                    let value = row.get::<_, String>(1)?;
-                    if !value.is_empty() {
-                        b.extra.entry(key.clone()).or_default().push(value);
-                    }
+                if let Some(b) = books.get_mut(&row.get::<_, i64>(0)?)
+                    && let Some(value) = row.get::<_, Option<String>>(1)?
+                    && !value.is_empty()
+                {
+                    b.extra.entry(key.clone()).or_default().push(value);
                 }
             }
         }
         let saved_searches = crate::saved::read(&tx)?;
         tx.commit()?;
         let mut books: Vec<_> = books.into_values().collect();
-        for b in &mut books {
-            b.search = format!(
-                "{} {} {} {} {} {}",
-                b.title,
-                b.authors.join(" "),
-                b.tags.join(" "),
-                b.series.as_deref().unwrap_or_default(),
-                b.formats
-                    .iter()
-                    .map(|f| f.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                b.extra
-                    .values()
-                    .flat_map(|v| v.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-            .to_lowercase();
+        let mut orders = BTreeMap::new();
+        for book in &mut books {
+            if let Some(series) = &book.series {
+                let language = book.extra.get("languages").and_then(|v| v.first()).cloned();
+                let order = orders.entry(language.clone()).or_insert_with(|| {
+                    crate::title_order::TitleOrder::for_language(language.as_deref())
+                });
+                book.extra
+                    .insert("series_sort".into(), vec![order.sort(series)]);
+            }
         }
         books.sort_by_cached_key(|b| b.title.to_lowercase());
         Ok(Self {
             root: root.to_owned(),
             books,
             saved_searches,
+            search_fields,
         })
     }
 }

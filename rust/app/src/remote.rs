@@ -151,11 +151,8 @@ impl Remote {
             .send(&bytes[..])?)
     }
 
-    fn export_data_files(&self, dir: &Path, id: i64, selected: &str) -> Result<()> {
+    fn export_data_files(&self, dir: &Path, id: i64, extra: &rmpv::Value) -> Result<()> {
         use rmpv::Value as V;
-        let setup =
-            self.binary_command("export", vec!["setup".into(), id.into(), selected.into()])?;
-        let extra = &setup[1]["extra_files_for_export"];
         if extra.is_nil() {
             return Ok(());
         }
@@ -316,15 +313,7 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
                 _ => return Err("Invalid saved_searches arguments".into()),
             }
         }
-        "search" => println!(
-            "{}",
-            remote
-                .ids(&args.join(" "), usize::MAX)?
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
+        "search" => super::search_command(args, |query| remote.ids(query, usize::MAX))?,
         "list" => {
             let machine = flag(&mut args, &["--for-machine"]);
             let fields = pop_value(&mut args, &["--fields", "-f"])?

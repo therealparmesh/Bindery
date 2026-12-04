@@ -417,7 +417,7 @@ impl Peer {
                 self.path_lengths.get(&book.format).copied().unwrap_or(40),
             )?
         };
-        let prepared = book.prepared()?;
+        let prepared = book.prepared_for("SMART_DEVICE_APP")?;
         let size = prepared.path.metadata()?.len();
         self.check_space(size)?;
         self.send_payload(&book, path, &prepared.path, size, (0, 1))
@@ -434,7 +434,7 @@ impl Peer {
         let mut batch = Vec::with_capacity(books.len());
         let mut bytes = 0u64;
         for (index, path, book) in books {
-            let prepared = book.prepared()?;
+            let prepared = book.prepared_for("SMART_DEVICE_APP")?;
             let len = prepared.path.metadata()?.len();
             bytes = bytes
                 .checked_add(len)

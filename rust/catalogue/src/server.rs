@@ -212,39 +212,7 @@ pub fn tls_config(cert: &Path, key: &Path) -> Result<tiny_http::SslConfig> {
     })
 }
 fn supported_access_filter(q: &crate::search::Search) -> bool {
-    use crate::search::Search;
-    match q {
-        Search::All | Search::None => false,
-        Search::Not(a) => supported_access_filter(a),
-        Search::And(a, b) | Search::Or(a, b) => {
-            supported_access_filter(a) && supported_access_filter(b)
-        }
-        Search::Term(field, value) => {
-            matches!(
-                field.as_str(),
-                "" | "all"
-                    | "tags"
-                    | "tag"
-                    | "authors"
-                    | "author"
-                    | "title"
-                    | "id"
-                    | "formats"
-                    | "format"
-                    | "series"
-                    | "publisher"
-                    | "languages"
-                    | "language"
-                    | "comments"
-                    | "comment"
-                    | "isbn"
-                    | "identifier"
-                    | "identifiers"
-            ) && !value.trim_start_matches('=').is_empty()
-                && !value.starts_with(['~', '<', '>'])
-                && (field != "id" || value.trim_start_matches('=').parse::<i64>().is_ok())
-        }
-    }
+    q.valid_access_filter()
 }
 fn browser_write_allowed(req: &Request, ctx: &Context, authenticated: bool) -> bool {
     let header_value = |name: &'static str| {
@@ -515,7 +483,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
         return response(
             req,
             200,
-            crate::remote::search(&lib, &url).to_string(),
+            crate::remote::search(&lib, &url, &selected.id, prefix).to_string(),
             "application/json",
         );
     }

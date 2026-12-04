@@ -113,6 +113,10 @@ def compare(root, executable, bins):
     if owned:
         shutil.copyfile(owned, source / 'owned.azw3')
         cases.append('owned.azw3')
+    for ext in ('epub', 'mobi', 'azw3'):
+        name = 'plugboard.' + ext
+        shutil.copyfile(source / ('book.' + ext), source / name)
+        cases.append(name)
     for name in cases:
         src = source / name
         ext = src.suffix[1:]
@@ -122,6 +126,13 @@ def compare(root, executable, bins):
         # Stock preserves the edition's embedded ASIN on send.
         mi.set_identifier('amazon', 'DIFFERENT-LIBRARY-ID')
         mi.languages = ['fra']
+        rules = {}
+        if name.startswith('plugboard.'):
+            rules = {ext: {'any device': [['Wrong device', 'title']], 'FOLDER_DEVICE': [
+                ["program: $publisher & ' - ' & $title", 'title'],
+                ['Original title was {title}', 'publisher'], ['Edited One & Edited Two', 'authors'],
+            ]}}
+        api.set_pref('plugboards', rules)
         i = api.create_book_entry(mi)
         api.add_format(i, ext, str(src))
         if name != 'no-library-cover.azw3':
@@ -148,7 +159,7 @@ def compare(root, executable, bins):
             [str(temp)],
             [name],
             metadata=[api.get_metadata(i, get_cover=True)],
-            plugboards={},
+            plugboards=rules,
         )
         stock_path = Path(path)
         output = subprocess.check_output(
@@ -160,20 +171,23 @@ def compare(root, executable, bins):
             == digest
             == hashlib.sha256(src.read_bytes()).digest()
         )
+        expected_title = (mi.publisher + ' - ' + mi.title) if rules else mi.title
+        expected_authors = ['Edited One', 'Edited Two'] if rules else mi.authors
+        expected_publisher = ('Original title was ' + mi.title) if rules else mi.publisher
         if name in ('book.pobi', 'invalid.docx', 'no-exth.azw', 'owned.azw3'):
             assert native_path.read_bytes() == stock_path.read_bytes() == src.read_bytes(), name
         else:
             for delivered in (stock_path, native_path):
                 with delivered.open('rb') as stream:
                     read = get_metadata(stream, ext)
-                assert (read.title, read.authors) == (mi.title, mi.authors), (
+                assert (read.title, read.authors) == (expected_title, expected_authors), (
                     name,
                     delivered,
                     read.title,
                     read.authors,
                 )
                 if ext not in ('docx',):
-                    assert read.publisher == mi.publisher, (name, delivered, read.publisher)
+                    assert read.publisher == expected_publisher, (name, delivered, read.publisher)
                 if read.cover_data[1]:
                     red, _, blue = (
                         Image

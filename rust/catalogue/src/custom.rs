@@ -8,10 +8,10 @@ pub struct Column {
     pub key: String,
     pub name: String,
     pub kind: String,
-    multiple: bool,
+    pub(crate) multiple: bool,
     pub(crate) normalized: bool,
     pub editable: bool,
-    display: Value,
+    pub(crate) display: Value,
 }
 pub(crate) fn columns(db: &Connection) -> Result<Vec<Column>> {
     let mut q=db.prepare("SELECT id,label,name,datatype,is_multiple,normalized,editable,display FROM custom_columns WHERE mark_for_delete=0 ORDER BY id")?;
@@ -57,6 +57,9 @@ impl Column {
             Value::Null => String::new(),
             v => v.to_string(),
         }
+    }
+    pub(crate) fn index_rows_sql(&self)->Option<String>{
+        (self.kind=="series").then(||format!("SELECT book,cast(extra AS TEXT) FROM books_custom_column_{}_link WHERE extra IS NOT NULL",self.id))
     }
     pub(crate) fn search_rows_sql(&self) -> String {
         let table = format!("custom_column_{}", self.id);

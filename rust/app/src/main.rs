@@ -30,6 +30,35 @@ const PUBLIC: &[&str] = &[
     "markdown-calibre",
     "calibre-complete",
 ];
+fn search_command(
+    mut args: Vec<String>,
+    find: impl FnOnce(&str) -> Result<Vec<i64>>,
+) -> Result<()> {
+    let limit = pop_value(&mut args, &["--limit", "-l"])?
+        .map(|s| s.parse::<i64>())
+        .transpose()?
+        .unwrap_or(-1);
+    if args.is_empty() {
+        return Err("Error: You must specify the search expression".into());
+    }
+    let query = args.join(" ");
+    let mut ids = find(&query)?;
+    if ids.is_empty() {
+        return Err(format!("No books matching the search expression: {query}").into());
+    }
+    ids.sort_unstable();
+    if let Ok(limit) = usize::try_from(limit) {
+        ids.truncate(limit);
+    }
+    print!(
+        "{}",
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    Ok(())
+}
 fn pop_value(args: &mut Vec<String>, names: &[&str]) -> Result<Option<String>> {
     if let Some(pos) = args
         .iter()
@@ -447,20 +476,18 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 }
             }
         }
-        "search" => {
+        "search" => search_command(args, |text| {
             let library = Library::open(&root)?;
-            let query = library.search(&args.join(" "));
-            println!(
-                "{}",
-                library
-                    .books
-                    .iter()
-                    .filter(|b| query.matches(b))
-                    .map(|b| b.id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-        }
+            let query = library
+                .search_checked(text)
+                .map_err(|e| format!("Failed to parse search query: ({text}) with error: {e}"))?;
+            Ok(library
+                .books
+                .iter()
+                .filter(|b| query.matches(b))
+                .map(|b| b.id)
+                .collect())
+        })?,
         "remove" | "restore" => {
             for id in args.iter().flat_map(|s| s.split(',')) {
                 if sub == "remove" {

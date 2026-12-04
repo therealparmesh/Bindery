@@ -1,0 +1,313 @@
+use chrono::{DateTime, Datelike, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
+use regex::{Regex, RegexBuilder};
+use std::cmp::Ordering;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Comparison {
+    Equal,
+    Different,
+    Greater,
+    AtLeast,
+    Less,
+    AtMost,
+}
+impl Comparison {
+    pub(super) fn split(s: &str) -> (Self, &str) {
+        for (prefix, op) in [
+            ("!=", Self::Different),
+            (">=", Self::AtLeast),
+            ("<=", Self::AtMost),
+            ("=", Self::Equal),
+            (">", Self::Greater),
+            ("<", Self::Less),
+        ] {
+            if let Some(value) = s.strip_prefix(prefix) {
+                return (op, value);
+            }
+        }
+        (Self::Equal, s)
+    }
+    fn test(self, cmp: Option<Ordering>) -> bool {
+        use Ordering::*;
+        match self {
+            Self::Equal => cmp == Some(Equal),
+            Self::Different => cmp != Some(Equal),
+            Self::Greater => cmp == Some(Greater),
+            Self::AtLeast => matches!(cmp, Some(Greater | Equal)),
+            Self::Less => cmp == Some(Less),
+            Self::AtMost => matches!(cmp, Some(Less | Equal)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum NumberKind {
+    Integer,
+    Float,
+    Rating,
+    HalfRating,
+    CustomRating,
+}
+#[derive(Debug)]
+pub(super) struct Number {
+    op: Comparison,
+    wanted: f64,
+    kind: NumberKind,
+}
+impl Number {
+    pub(super) fn parse(s: &str, kind: NumberKind) -> Result<Self, String> {
+        let (op, s) = Comparison::split(s);
+        let (s, mult) = match s.as_bytes().last().map(u8::to_ascii_lowercase) {
+            Some(k @ (b'k' | b'm' | b'g')) => (
+                &s[..s.len() - 1],
+                1024_f64.powi(match k {
+                    b'k' => 1,
+                    b'm' => 2,
+                    _ => 3,
+                }),
+            ),
+            _ => (s, 1.),
+        };
+        let wanted = if matches!(
+            kind,
+            NumberKind::Integer | NumberKind::Rating | NumberKind::CustomRating
+        ) {
+            s.parse::<i64>().ok().map(|n| n as f64)
+        } else {
+            s.parse::<f64>().ok()
+        }
+        .ok_or_else(|| format!("Non-numeric value in query: {s}"))?
+            * mult;
+        let wanted = if kind == NumberKind::HalfRating {
+            (wanted * 2.).round_ties_even()
+        } else {
+            wanted
+        };
+        Ok(Self { op, wanted, kind })
+    }
+    pub(super) fn test(&self, value: f64) -> bool {
+        let value = match self.kind {
+            NumberKind::Rating => value.floor(),
+            NumberKind::CustomRating => (value / 2.).floor(),
+            _ => value,
+        };
+        self.op.test(value.partial_cmp(&self.wanted))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Date {
+    op: Comparison,
+    year: i32,
+    month: Option<u32>,
+    day: Option<u32>,
+}
+fn stored_date(s: &str) -> Option<NaiveDate> {
+    let iso = s.replace(' ', "T");
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+        return Some(dt.with_timezone(&Local).date_naive());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(dt.and_utc().with_timezone(&Local).date_naive());
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+pub(super) fn defined_date(s: &str) -> bool {
+    stored_date(s).is_some_and(|d| d.year() > 101)
+}
+fn shifted_month(date: NaiveDate, delta: i64) -> Option<NaiveDate> {
+    let m = Months::new(delta.unsigned_abs().try_into().ok()?);
+    if delta < 0 {
+        date.checked_add_months(m)
+    } else {
+        date.checked_sub_months(m)
+    }
+}
+fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
+    let now = Local::now().date_naive();
+    let q = input.trim_start_matches('_');
+    match q {
+        "today" => return Some((now, 3)),
+        "yesterday" => return Some((now.pred_opt()?, 3)),
+        "thismonth" => return Some((now, 2)),
+        "lastmonth" => return Some((shifted_month(now, 1)?, 2)),
+        "thisyear" => return Some((now, 1)),
+        "lastyear" => return Some((shifted_month(now, 12)?, 1)),
+        _ => (),
+    }
+    for (unit, precision) in [("daysago", 3), ("monthsago", 2), ("yearsago", 1)] {
+        if let Some(n) = q.strip_suffix(unit) {
+            let n = n.trim_end_matches('_').parse::<i64>().ok()?;
+            return Some((
+                match precision {
+                    3 => now.checked_sub_signed(TimeDelta::try_days(n)?)?,
+                    2 => shifted_month(now, n)?,
+                    _ => shifted_month(now, n.checked_mul(12)?)?,
+                },
+                precision,
+            ));
+        }
+    }
+    if q.len() == 4
+        && let Ok(year) = q.parse()
+    {
+        return Some((NaiveDate::from_ymd_opt(year, 1, 1)?, 1));
+    }
+    let standard = q.replace(['.', '/'], "-");
+    if let Some((a, b)) = standard.split_once('-') {
+        let (y, m) = if a.len() == 4 { (a, b) } else { (b, a) };
+        if y.len() == 4
+            && let (Ok(y), Ok(m)) = (y.parse(), m.parse())
+        {
+            return Some((NaiveDate::from_ymd_opt(y, m, 1)?, 2));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d",
+        "%m-%d-%Y",
+        "%d %B %Y",
+        "%d %b %Y",
+        "%B %d, %Y",
+        "%b %d, %Y",
+    ] {
+        if let Ok(d) = NaiveDate::parse_from_str(&standard, fmt) {
+            return Some((d, 3));
+        }
+    }
+    for fmt in ["%d %B %Y", "%d %b %Y"] {
+        if let Ok(date) = NaiveDate::parse_from_str(&format!("1 {q}"), fmt) {
+            return Some((date, 2));
+        }
+    }
+    DateTime::parse_from_rfc3339(input)
+        .ok()
+        .map(|v| (v.with_timezone(&Utc).with_timezone(&Local).date_naive(), 3))
+}
+impl Date {
+    pub(super) fn parse(s: &str) -> Result<Self, String> {
+        let (op, input) = Comparison::split(s);
+        let (date, n) =
+            parse_date_query(input).ok_or_else(|| format!("Date conversion error: {input}"))?;
+        Ok(Self {
+            op,
+            year: date.year(),
+            month: (n > 1).then_some(date.month()),
+            day: (n > 2).then_some(date.day()),
+        })
+    }
+    pub(super) fn test(&self, s: &str) -> bool {
+        stored_date(s).is_some_and(|date| {
+            let actual = (
+                date.year(),
+                self.month.map(|_| date.month()),
+                self.day.map(|_| date.day()),
+            );
+            self.op
+                .test(Some(actual.cmp(&(self.year, self.month, self.day))))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Mode {
+    Contains,
+    Exact,
+    Hierarchy,
+    Component,
+    Regex(Regex),
+    Accent,
+}
+#[derive(Debug, Clone)]
+pub(super) struct Text {
+    mode: Mode,
+    query: String,
+    sensitive: bool,
+    primary: bool,
+}
+fn ignored_punctuation(c: char) -> bool {
+    static IGNORED: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"[\p{P}\p{Z}\s]").expect("Unicode punctuation"));
+    if c.is_ascii() {
+        return c.is_ascii_whitespace()
+            || (c.is_ascii_punctuation()
+                && !matches!(c, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~'));
+    }
+    IGNORED.is_match(c.encode_utf8(&mut [0; 4]))
+}
+fn folded(value: &str, sensitive: bool, primary: bool, strip_punct: bool) -> String {
+    let value = if sensitive {
+        value.to_string()
+    } else {
+        value.to_lowercase()
+    };
+    if !primary {
+        return value;
+    }
+    value
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c) && (!strip_punct || !ignored_punctuation(*c)))
+        .collect()
+}
+impl Text {
+    pub(super) fn new(raw: &str, sensitive: bool, primary: bool) -> Result<Self, String> {
+        let (mode, value) = if raw.len() > 1 {
+            if let Some(s) = raw.strip_prefix('\\') {
+                (Mode::Contains, s)
+            } else if let Some(s) = raw.strip_prefix("=..") {
+                (Mode::Component, s)
+            } else if let Some(s) = raw.strip_prefix("=.") {
+                (Mode::Hierarchy, s)
+            } else if let Some(s) = raw.strip_prefix('=') {
+                (Mode::Exact, s)
+            } else if let Some(s) = raw.strip_prefix('~') {
+                let regex = RegexBuilder::new(s)
+                    .case_insensitive(!sensitive)
+                    .size_limit(2 << 20)
+                    .build()
+                    .map_err(|e| format!("Invalid regular expression: {e}"))?;
+                (Mode::Regex(regex), s)
+            } else if let Some(s) = raw.strip_prefix('^') {
+                (Mode::Accent, s)
+            } else {
+                (Mode::Contains, raw)
+            }
+        } else {
+            (Mode::Contains, raw)
+        };
+        let primary = (primary && !sensitive && matches!(mode, Mode::Contains))
+            || matches!(mode, Mode::Accent);
+        let sensitive = sensitive && !matches!(mode, Mode::Accent);
+        let query = folded(value, sensitive, primary, matches!(mode, Mode::Contains));
+        Ok(Self {
+            query,
+            mode,
+            sensitive,
+            primary,
+        })
+    }
+    pub(super) fn test(&self, value: &str) -> bool {
+        if let Mode::Regex(r) = &self.mode {
+            return r.is_match(value);
+        }
+        if value.is_empty() {
+            return false;
+        }
+        let value = folded(
+            value,
+            self.sensitive,
+            self.primary,
+            matches!(self.mode, Mode::Contains),
+        );
+        let q = &self.query;
+        match self.mode {
+            Mode::Contains | Mode::Accent => value.contains(q),
+            Mode::Exact => value == *q,
+            Mode::Component => value == format!(".{q}") || value.split('.').any(|p| p.trim() == q),
+            Mode::Hierarchy => {
+                value == *q || value.strip_prefix(q).is_some_and(|s| s.starts_with('.'))
+            }
+            Mode::Regex(_) => false,
+        }
+    }
+}

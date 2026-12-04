@@ -204,7 +204,7 @@ fn list(root: &Path, lib: &Library, a: &[V]) -> Result<V> {
     if fields.iter().any(|s| s == "template") {
         return Err("Templates are unavailable over RPC".into());
     }
-    let filter = lib.search(search.as_str().unwrap_or(""));
+    let filter = lib.search_checked(search.as_str().unwrap_or(""))?;
     let mut ids = lib
         .books
         .iter()
@@ -294,7 +294,7 @@ fn list(root: &Path, lib: &Library, a: &[V]) -> Result<V> {
 fn run(root: &Path, lib: &Library, op: &str, a: &[V]) -> Result<V> {
     match (op, a) {
         ("search", [query]) => {
-            let q = lib.search(text(query)?);
+            let q = lib.search_checked(text(query)?)?;
             Ok(V::Array(
                 lib.books
                     .iter()
@@ -564,12 +564,11 @@ fn run(root: &Path, lib: &Library, op: &str, a: &[V]) -> Result<V> {
                         .filter(|f| formats == "all" || formats.split(',').any(|s| s.trim() == f))
                         .map(V::from)
                         .collect();
+                    let mut rules = crate::plugboard::for_library(root)?;
+                    rules["extra_files_for_export"] = json!(data_files(root, &b.directory)?.iter().filter_map(V::as_str).collect::<Vec<_>>());
                     Ok(V::Array(vec![
                         meta(root, n)?,
-                        V::Map(vec![(
-                            "extra_files_for_export".into(),
-                            V::Array(data_files(root, &b.directory)?),
-                        )]),
+                        from_json(&rules)?,
                         V::Array(chosen),
                         "library".into(),
                         V::Array(vec![]),

@@ -1,4 +1,5 @@
 //! EPUB output options operate on packaged resources, retaining chapter contents and CSS.
+pub(crate) mod kindle;
 use crate::kepub::{Edits, apply, close, qualified, relative};
 use crate::metadata::{decode_xml, package_path, resolve, xml};
 use ebook_rs::{NavPoint, dom::xml_escape};
@@ -143,7 +144,8 @@ fn rewrite_xml(src: String, base: &str, paths: &Paths) -> Result<String, String>
             let v = a.value();
             let next = match a.name() {
                 "full-path" if n.tag_name().name() == "rootfile" => {
-                    paths.get(v).map(|p| p.to_owned())
+                    paths.get(v).or_else(|| resolve("", v).and_then(|key| paths.get(&key)))
+                        .map(|p| uri(p))
                 }
                 "URI" if n.tag_name().name() == "CipherReference" => renamed("", v, paths),
                 "href" | "src" | "poster" | "data" | "background" | "longdesc" => {

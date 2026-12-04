@@ -48,6 +48,7 @@ pub(crate) fn section(value: &str, t: Theme) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(cx.system_dark());
+    if let Some(edit) = &s.export_editor {return crate::export_settings::view(edit,t);}
     if let Some(batch) = &s.duplicate_review {
         return crate::duplicates::view(s, batch, t);
     }
