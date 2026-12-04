@@ -1,0 +1,31 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "calibre-port-reference",
+  "run": [
+    "python3",
+    "rust/parity/original.py"
+  ],
+  "normalizers": {
+    "case-root": "/[^[:space:]]*/missing.txt"
+  },
+  "timeout_secs": 30,
+  "recorded": [
+    "database-list-usage",
+    "device-usage",
+    "server-options",
+    "conversion-version",
+    "conversion-missing-source",
+    "read-html-metadata",
+    "markdown-stdin",
+    "markdown-file",
+    "markdown-missing",
+    "lookup-options",
+    "input-unicode",
+    "output-format",
+    "output-file",
+    "conversion-options",
+    "option-path",
+    "quoted-path",
+    "unknown-format"
+  ]
+}

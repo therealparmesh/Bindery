@@ -1,0 +1,4 @@
+bin.name = "calibre-port-reference"
+args = ["ebook-convert", "--version"]
+status.code = 0
+fs.sandbox = true

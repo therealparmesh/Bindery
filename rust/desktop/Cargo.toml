@@ -1,0 +1,27 @@
+[package]
+name = "calibre-rune"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", features = ["native-file-dialog"] }
+calibre-devices = { path = "../devices" }
+calibre-compat = { path = "../app" }
+tempfile = "3"
+serde_json = "1"
+rusqlite = { version = "0.38", features = ["bundled"] }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+
+[profile.dev]
+debug = 0

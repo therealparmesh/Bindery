@@ -1,0 +1,3 @@
+# Recorded process output is compared byte for byte, including completion spaces.
+*.stdout -text whitespace=-blank-at-eol
+*.stderr -text whitespace=-blank-at-eol

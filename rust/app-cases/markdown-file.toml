@@ -1,0 +1,5 @@
+bin.name = "calibre-port-reference"
+args = ["markdown-calibre", "-f", "out.html", "notes.md"]
+status.code = 0
+fs.sandbox = true
+fs.base = "markdown-file.in"

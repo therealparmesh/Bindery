@@ -1,0 +1,4 @@
+bin.name = "calibre-port-reference"
+args = ["markdown-calibre"]
+status.code = 0
+fs.sandbox = true

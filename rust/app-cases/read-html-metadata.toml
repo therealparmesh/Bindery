@@ -1,0 +1,5 @@
+bin.name = "calibre-port-reference"
+args = ["ebook-meta", "naïve.html"]
+status.code = 0
+fs.sandbox = true
+fs.base = "read-html-metadata.in"

@@ -1,0 +1,10 @@
+[package]
+name = "calibre-palmdoc"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "calibre-palmdoc"
+path = "src/main.rs"

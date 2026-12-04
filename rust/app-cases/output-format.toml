@@ -1,0 +1,6 @@
+bin.name = "calibre-port-reference"
+args = ["calibre-complete"]
+env.add.COMP_LINE = "ebook-convert book.html .ep"
+env.add.COMP_POINT = "27"
+status.code = 0
+fs.sandbox = true
