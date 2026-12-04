@@ -24,6 +24,8 @@ The build script uses the two locked Cargo manifests and checks both resulting P
 
 These checks ran on the Windows x64 executables under Wine. The packaged desktop paired with an independent SmartDevice client, copied its read flag into a custom library column and returned the exact newer book bytes at the client's original path. The repair settings were exercised in a visible 1100 × 720 window, including saving and clearing a disposable Google Books key.
 
+The packaged CLI imported a generated Adobe EPUB with its supplied test key, edited and exported library metadata, restored a removed book and created a cover in a Kindle file. Live edition repair saved the verified ISBN and cover while preserving the original EPUB.
+
 To repeat the wireless check on a Windows machine with Python installed for testing, run this from the source checkout. The test creates a temporary library and uses a loopback connection.
 
 ```powershell
