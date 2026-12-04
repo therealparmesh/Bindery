@@ -153,6 +153,32 @@ fn replace_children(
     }
     Ok(body)
 }
+pub(crate) fn export_cover(xml: &str, name: Option<&str>) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    let reference = name
+        .map(|n| {
+            format!(
+                r#"<reference xmlns="{OPF}" type="cover" title="Cover" href="{}"/>"#,
+                escaped(n)
+            )
+        })
+        .unwrap_or_default();
+    let mut text = xml.to_owned();
+    if let Some(guide) = root.children().find(|n| n.tag_name().name() == "guide") {
+        let replaced = replace_children(xml, guide, &reference, |n| {
+            n.tag_name().name() == "reference" && n.attribute("type") == Some("cover")
+        })?;
+        text.replace_range(guide.range(), &replaced);
+    } else if name.is_some() {
+        let end = xml[..root.range().end]
+            .rfind("</")
+            .ok_or("Invalid OPF package")?;
+        text.insert_str(end, &format!(r#"<guide xmlns="{OPF}">{reference}</guide>"#));
+    }
+    Ok(text)
+}
+
 pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
     let info = read_metadata(db, id)?;
     let path = crate::journal::path_inside(dir, Path::new("metadata.opf"))?;

@@ -1,6 +1,7 @@
 //! Catalogue writes use the calibre on-disk schema and a recoverable book-directory swap.
 #![forbid(unsafe_code)]
 pub mod data_files;
+pub mod export;
 pub mod automerge;
 pub mod kepub_preferences;
 pub mod check;
@@ -108,10 +109,14 @@ pub fn create(root: &Path) -> Result<()> {
 }
 
 pub fn metadata(root: &Path, id: i64) -> Result<serde_json::Value> {
+    metadata_with_definitions(root, id, false)
+}
+
+fn metadata_with_definitions(root: &Path, id: i64, definitions: bool) -> Result<serde_json::Value> {
     journal::recover(root)?;
     let mut db = crate::connect_read(root)?;
     let tx = db.transaction()?;
-    let result = read_metadata(&tx, id)?;
+    let result = read_metadata_fields(&tx, id, definitions)?;
     tx.commit()?;
     Ok(result)
 }
@@ -130,6 +135,10 @@ pub fn metadata_for_books(
     Ok(result)
 }
 pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Value> {
+    read_metadata_fields(db, id, false)
+}
+
+fn read_metadata_fields(db: &Connection, id: i64, definitions: bool) -> Result<serde_json::Value> {
     let mut data=db.query_row("SELECT b.title,b.uuid,b.path,b.author_sort,b.sort,b.series_index,b.timestamp,b.pubdate,b.last_modified,b.has_cover,coalesce(s.name,''),coalesce(p.name,''),coalesce(c.text,''),coalesce(r.rating,0) FROM books b LEFT JOIN books_series_link bs ON b.id=bs.book LEFT JOIN series s ON s.id=bs.series LEFT JOIN books_publishers_link bp ON bp.book=b.id LEFT JOIN publishers p ON p.id=bp.publisher LEFT JOIN comments c ON c.book=b.id LEFT JOIN books_ratings_link br ON br.book=b.id LEFT JOIN ratings r ON r.id=br.rating WHERE b.id=?", [id], |r|Ok(serde_json::json!({
         "id":id,"title":r.get::<_,String>(0)?,"uuid":r.get::<_,Option<String>>(1)?,"path":r.get::<_,String>(2)?,"author_sort":r.get::<_,Option<String>>(3)?,"title_sort":r.get::<_,Option<String>>(4)?,"series_index":r.get::<_,f64>(5)?,
         "timestamp":r.get::<_,Option<String>>(6)?,"pubdate":r.get::<_,Option<String>>(7)?,"last_modified":r.get::<_,Option<String>>(8)?,"has_cover":r.get::<_,bool>(9)?,"series":r.get::<_,String>(10)?,"publisher":r.get::<_,String>(11)?,"comments":r.get::<_,String>(12)?,"rating":f64::from(r.get::<_,i32>(13)?)/2.
@@ -173,7 +182,19 @@ pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Valu
         .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?,
     )?;
     for col in custom::columns(db)? {
-        data[&col.key] = col.read(db, id)?.0;
+        let (value, index) = col.read(db, id)?;
+        if definitions {
+            let mut definition = col.opf(value.clone(), index.clone());
+            if let Some(fields) = definition.as_object_mut() {
+                let multiple = fields.remove("is_multiple2").unwrap_or_default();
+                fields.insert("is_multiple".into(), multiple);
+            }
+            data["user_metadata"][&col.key] = definition;
+        }
+        if col.kind == "series" {
+            data[format!("{}_index", col.key)] = index;
+        }
+        data[&col.key] = value;
     }
     Ok(data)
 }

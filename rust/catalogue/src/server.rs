@@ -463,6 +463,14 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             return response(req, 404, "Book not found".into(), "text/plain");
         };
         let ext = format.to_ascii_uppercase();
+        if ext == "OPF" {
+            return response(
+                req,
+                200,
+                String::from_utf8(crate::backup_opf(root, book.id)?)?,
+                "application/oebps-package+xml; charset=UTF-8",
+            );
+        }
         let path = if ext == "COVER" || ext == "THUMB" {
             book.cover(root)
         } else {

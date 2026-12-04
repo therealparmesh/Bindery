@@ -134,13 +134,20 @@ fn field(k: &str, v: &V) -> Result<String> {
     })
 }
 fn meta(root: &Path, id: i64) -> Result<V> {
-    let m = crate::metadata(root, id)?;
+    let m = crate::metadata_with_definitions(root, id, true)?;
     let mut map = Vec::new();
     for (k, v) in m.as_object().ok_or("Missing metadata")? {
-        if matches!(
-            k.as_str(),
-            "path" | "has_cover" | "cover" | "id" | "formats"
-        ) {
+        if k.starts_with('#')
+            || matches!(
+                k.as_str(),
+                "path" | "has_cover" | "cover" | "id" | "formats"
+            )
+        {
+            continue;
+        }
+        if matches!(k.as_str(), "series" | "series_index")
+            && m["series"].as_str().unwrap_or_default().is_empty()
+        {
             continue;
         }
         let mut value = from_json(v)?;

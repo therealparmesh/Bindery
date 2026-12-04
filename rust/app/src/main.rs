@@ -2,6 +2,7 @@
 mod completion;
 mod device;
 mod data_files;
+mod disk_export;
 mod ebooks;
 mod list;
 mod remote;
@@ -84,6 +85,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
     if flag(&mut args, &["--help", "-h"]) {
         let help = match sub.as_str() {
             "list" => Some(include_str!("help/list.txt")),
+            "export" => Some(disk_export::HELP),
             "add_format" => Some(include_str!("help/add_format.txt")),
             "remove_format" => Some(concat!("Usage: ", include_str!("help/remove_format.txt"))),
             "data_files" => Some(include_str!("help/data_files.txt")),
@@ -474,68 +476,17 @@ fn db(mut args: Vec<String>) -> Result<()> {
             serde_json::to_string(&calibre_catalogue::removed(&root)?)?
         ),
         "export" => {
-            let update = !flag(&mut args, &["--dont-update-metadata"]);
-            let export_cover = !flag(&mut args, &["--dont-save-cover"]);
-            let export_opf = !flag(&mut args, &["--dont-write-opf"]);
-            let export_data = !flag(&mut args, &["--dont-save-extra-files"]);
-            let all = flag(&mut args, &["--all"]);
-            let selected = pop_value(&mut args, &["--formats"])?.unwrap_or_else(|| "all".into());
-            let out = PathBuf::from(
-                pop_value(&mut args, &["--to-dir"])?.ok_or("Specify --to-dir FOLDER")?,
-            );
-            fs::create_dir_all(&out)?;
-            if out.canonicalize()?.starts_with(root.canonicalize()?) {
-                return Err("Choose an export directory outside the library".into());
-            }
-            let ids = args
-                .iter()
-                .flat_map(|s| s.split(','))
-                .map(str::parse::<i64>)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for b in Library::open(&root)?
-                .books
-                .iter()
-                .filter(|b| all || ids.is_empty() || ids.contains(&b.id))
-            {
-                let dir = out.join(b.id.to_string());
-                fs::create_dir_all(&dir)?;
-                if !dir.canonicalize()?.starts_with(out.canonicalize()?) {
-                    return Err("Invalid export destination".into());
-                }
-                let staged = tempfile::tempdir_in(&dir)?;
-                for f in &b.formats {
-                    if !selected.eq_ignore_ascii_case("all")
-                        && !selected
-                            .split(',')
-                            .any(|v| v.trim().eq_ignore_ascii_case(&f.name))
-                    {
-                        continue;
-                    }
-                    let path = b.file(&root, f)?;
-                    let dst = staged
-                        .path()
-                        .join(path.file_name().ok_or("Invalid format path")?);
-                    fs::copy(&path, &dst)?;
-                    if update && calibre_catalogue::conversion::can_embed(&dst) {
-                        calibre_catalogue::conversion::embed(&root, b.id, &dst)?;
-                    }
-                }
-                if export_opf {
-                    fs::write(
-                        staged.path().join("metadata.opf"),
-                        calibre_catalogue::backup_opf(&root, b.id)?,
-                    )?;
-                }
-                if export_cover && let Some(c) = b.cover(&root) {
-                    fs::copy(c, staged.path().join("cover.jpg"))?;
-                }
-                if export_data {
-                    calibre_catalogue::data_files::BookData::open(&root, b.id)?.export(&dir)?;
-                }
-                for entry in fs::read_dir(staged.path())? {
-                    let entry = entry?;
-                    fs::rename(entry.path(), dir.join(entry.file_name()))?;
-                }
+            let export = disk_export::Command::parse(args)?;
+            let library = Library::open(&root)?;
+            let ids = export.ids(library.books.iter().map(|b| b.id))?;
+            for (index, id) in ids.iter().enumerate() {
+                let book = library
+                    .books
+                    .iter()
+                    .find(|b| b.id == *id)
+                    .ok_or_else(|| format!("Unknown book {id}"))?;
+                export.options.save_book(&root, book, &export.out)?;
+                export.progress(index + 1, ids.len());
             }
         }
         _ => return Err(format!("Unknown database command {sub}").into()),

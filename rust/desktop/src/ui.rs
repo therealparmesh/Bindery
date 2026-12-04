@@ -455,6 +455,13 @@ fn details(s: &State, t: Theme) -> El {
         !s.busy,
         |s, _| s.edit(),
     ));
+    panel = panel.child(button(
+        "save-to-disk",
+        "Save to disk…",
+        t,
+        !s.busy,
+        |s, tx| s.save_to_disk(tx),
+    ));
     if !book.formats.is_empty() {
         panel = panel.child(button(
             "export-copy",

@@ -33,3 +33,5 @@ py -3 rust/devices/tests/packaged_wireless_sync.py rust/dist/Standalone/Windows/
 ```
 
 The Windows mounted-device resolver passed eight stock calibre 9.20 volume and USB ancestry examples. The Windows device-send code also matched the stock driver in 16 metadata and cover cases, including EPUB, Kindle and DOCX copies, with the source library files preserved. Testing on a Windows PC with physical USB readers remains open.
+
+When extracting an EPUB or KEPUB over an existing folder, Rune asks Windows to recycle the previous folder as one item. If the Recycle Bin is unavailable, it retains the prior contents beside the output and prints their location. The fresh extraction contains only the book files.

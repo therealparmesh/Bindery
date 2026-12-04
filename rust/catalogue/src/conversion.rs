@@ -15,6 +15,28 @@ pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
 }
 
 fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> {
+    let cover = if m["has_cover"] == true {
+        Some(fs::read(crate::journal::path_inside(
+            dir,
+            Path::new("cover.jpg"),
+        )?)?)
+    } else {
+        None
+    };
+    edit_metadata(m, path, cover.as_deref(), true)
+}
+
+/// The Save to disk writer preserves embedded artwork when no new cover is supplied.
+pub fn embed_export(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Result<()> {
+    edit_metadata(m, path, cover, false)
+}
+
+fn edit_metadata(
+    m: &serde_json::Value,
+    path: &Path,
+    cover: Option<&[u8]>,
+    clear: bool,
+) -> Result<()> {
     let docx = path
         .extension()
         .is_some_and(|v| v.eq_ignore_ascii_case("docx"));
@@ -71,18 +93,10 @@ fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> 
         .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
         .collect::<Vec<_>>();
     fields.insert("identifiers".into(), ids.join(", "));
-    let cover = if m["has_cover"] == true {
-        Some(fs::read(crate::journal::path_inside(
-            dir,
-            Path::new("cover.jpg"),
-        )?)?)
+    let change_cover = if kindle || docx || !clear {
+        cover.map(Some)
     } else {
-        None
-    };
-    let change_cover = if kindle || docx {
-        cover.as_deref().map(Some)
-    } else {
-        Some(cover.as_deref())
+        Some(cover)
     };
     calibre_formats::edit_library_metadata(
         path,

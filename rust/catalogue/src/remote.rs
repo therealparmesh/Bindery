@@ -31,7 +31,6 @@ pub(crate) fn book(root: &Path, id: i64, library: &str, prefix: &str) -> Result<
         m["cover"] = format!("{prefix}/get/cover/{id}/{library}").into();
         m["thumbnail"] = format!("{prefix}/get/thumb/{id}/{library}").into();
     }
-    m["rating"] = (m["rating"].as_f64().unwrap_or(0.) * 2.).into();
     Ok(m)
 }
 fn bytes(req: &mut Request, limit: u64) -> Result<Vec<u8>> {

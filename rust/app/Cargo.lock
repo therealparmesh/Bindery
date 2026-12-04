@@ -442,6 +442,7 @@ dependencies = [
  "sevenz-rust2",
  "tempfile",
  "textile-punctuation",
+ "trash",
  "unicode-segmentation",
  "zip",
 ]

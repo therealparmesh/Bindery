@@ -32,3 +32,6 @@ percent-encoding = "2"
 roxmltree = "0.21"
 tempfile = "3"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dependencies]
+trash = { version = "5.4.0", default-features = false, features = ["coinit_apartmentthreaded"] }

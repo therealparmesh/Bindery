@@ -20,6 +20,11 @@ fn canonical_destination(path: &Path) -> Result<PathBuf, String> {
     let mut current = PathBuf::new();
     for component in parent.components() {
         current.push(component);
+        // The drive or UNC share is the user's selected filesystem root. Mapped
+        // drives can be reported as links even though the path contains no link.
+        if !matches!(component, Component::Normal(_)) {
+            continue;
+        }
         if let Ok(meta) = fs::symlink_metadata(&current)
             && meta.is_symlink()
         {
@@ -102,7 +107,10 @@ pub fn extract_book(archive: &Path, directory: &Path, input: &Path) -> Result<()
         let mut out = File::create_new(&file).map_err(|e| e.to_string())?;
         io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
     }
-    let backup = tempdir_in(parent).map_err(|e| e.to_string())?;
+    let backup = tempfile::Builder::new()
+        .prefix(".calibre-extract-previous-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
     let previous = backup.path().join("previous");
     let existing = dest.exists();
     if existing {
@@ -117,6 +125,21 @@ pub fn extract_book(archive: &Path, directory: &Path, input: &Path) -> Result<()
             ));
         }
         return Err(err.to_string());
+    }
+    #[cfg(windows)]
+    if existing {
+        // Recycle the directory as one item. Recursive deletion on mapped drives
+        // can follow host-side links that the Windows filesystem API hides.
+        let recovery = backup.keep();
+        match trash::delete(&previous) {
+            Ok(()) => {
+                let _ = fs::remove_dir(&recovery);
+            }
+            Err(err) => eprintln!(
+                "Extracted the book. Previous contents retained at {} because the Recycle Bin was unavailable: {err}",
+                previous.display()
+            ),
+        }
     }
     Ok(())
 }

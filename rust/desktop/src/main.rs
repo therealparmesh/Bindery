@@ -370,6 +370,33 @@ impl State {
             },
         );
     }
+    fn save_to_disk(&mut self, tx: &mut Tx) {
+        let (Some(root), Some(book)) = (self.root(), self.book().cloned()) else {
+            return;
+        };
+        tx.open_folder(
+            dialog("Choose a folder for this book and its companion files"),
+            move |s: &mut State, answer, _| {
+                if let Some(out) = s.picked(answer) {
+                    s.run("Saving book…", move || {
+                        let options = calibre_catalogue::export::Options {
+                            asciiize: false,
+                            ..Default::default()
+                        };
+                        options
+                            .save_book(&root, &book, &out)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Update::Notice(format!(
+                            "Saved {} to {}",
+                            book.title,
+                            out.display()
+                        )))
+                    });
+                }
+            },
+        );
+    }
+
     fn export_copy(&mut self, tx: &mut Tx) {
         let (Some(root), Some(id), Some(src)) =
             (self.root(), self.book().map(|b| b.id), self.selected_path())

@@ -137,7 +137,7 @@ print(checker.extra_formats[0][1]); db.close()
         assert remote('search', 'tag:=river').strip() == '1'
         result = json.loads(remote('list', '--for-machine', '--fields', 'id,tags'))
         assert result == [{'id': 1, 'tags': ['River', 'Sea']}], result
-        remote('export', '1', '--to-dir', temp / 'remote-export')
+        remote('export', '1', '--dont-update-metadata', '--to-dir', temp / 'remote-export')
         assert next((temp / 'remote-export').rglob('*.epub')).read_bytes() == epub.read_bytes()
         remote('remove', '1')
         assert json.loads(remote('list', '--for-machine')) == []

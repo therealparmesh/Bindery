@@ -1,11 +1,12 @@
 //! Talk to the Content server's documented JSON library endpoints.
+mod export;
 use super::{Result, display, flag, pop_value, source};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use digest_auth::{AuthContext, HttpMethod, WwwAuthenticateHeader};
 use serde_json::{Value, json};
 use std::{cell::RefCell, io::Read};
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 use url::Url;
@@ -123,14 +124,7 @@ impl Remote {
         command: &str,
         args: Vec<rmpv::Value>,
     ) -> Result<rmpv::Value> {
-        const MIME: &str = "application/x-msgpack";
-        let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Array(args))?;
-        let mut response = self
-            .post(self.command_url(command)?)?
-            .header("Content-Type", MIME)
-            .header("Accept", MIME)
-            .send(&bytes[..])?;
+        let mut response = self.binary_request(command, args)?;
         let bytes = response
             .body_mut()
             .with_config()
@@ -142,6 +136,21 @@ impl Remote {
         }
         Ok(envelope["result"].clone())
     }
+    fn binary_request(
+        &self,
+        command: &str,
+        args: Vec<rmpv::Value>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        const MIME: &str = "application/x-msgpack";
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Array(args))?;
+        Ok(self
+            .post(self.command_url(command)?)?
+            .header("Content-Type", MIME)
+            .header("Accept", MIME)
+            .send(&bytes[..])?)
+    }
+
     fn export_data_files(&self, dir: &Path, id: i64, selected: &str) -> Result<()> {
         use rmpv::Value as V;
         let setup =
@@ -221,18 +230,7 @@ impl Remote {
             .body_mut()
             .read_json()?)
     }
-    fn save_format(&self, dir: &Path, id: i64, fmt: &str) -> Result<()> {
-        if !fmt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || fmt.is_empty() {
-            return Err("Invalid format returned by server".into());
-        }
-        let mut res = self
-            .get(self.endpoint(&["get", fmt, &id.to_string()])?)?
-            .call()?;
-        let mut out = tempfile::NamedTempFile::new_in(dir)?;
-        io::copy(&mut res.body_mut().as_reader(), out.as_file_mut())?;
-        out.persist(dir.join(format!("{id}.{}", fmt.to_lowercase())))?;
-        Ok(())
-    }
+
 }
 pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
     let mut base = Url::parse(server)?;
@@ -433,41 +431,11 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
             }
         }
         "export" => {
-            let export_data = !flag(&mut args, &["--dont-save-extra-files"]);
-            let selected = pop_value(&mut args, &["--formats"])?.unwrap_or_else(|| "all".into());
-            let all = flag(&mut args, &["--all"]);
-            let out = PathBuf::from(
-                pop_value(&mut args, &["--to-dir"])?.ok_or("Specify --to-dir FOLDER")?,
-            );
-            let ids = if all || args.is_empty() {
-                remote.ids("", usize::MAX)?
-            } else {
-                args.iter()
-                    .flat_map(|v| v.split(','))
-                    .map(str::parse)
-                    .collect::<std::result::Result<Vec<i64>, _>>()?
-            };
-            fs::create_dir_all(&out)?;
-            for id in ids {
-                let m = remote.book(id)?;
-                let dir = out.join(id.to_string());
-                fs::create_dir_all(&dir)?;
-                if !dir.canonicalize()?.starts_with(out.canonicalize()?) {
-                    return Err("Invalid export directory".into());
-                }
-                for f in m["formats"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    if selected.eq_ignore_ascii_case("all") || selected.split(',').any(|s| s.trim().eq_ignore_ascii_case(f)) {
-                        remote.save_format(&dir, id, f)?;
-                    }
-                }
-                if export_data {
-                    remote.export_data_files(&dir, id, &selected)?;
-                }
+            let export = crate::disk_export::Command::parse(args)?;
+            let ids = export.ids(remote.ids("", usize::MAX)?)?;
+            for (index, id) in ids.iter().enumerate() {
+                remote.export_book(&export, *id)?;
+                export.progress(index + 1, ids.len());
             }
         }
         "trash" => crate::trash::run(args, |action, ids, formats| {
