@@ -399,7 +399,7 @@ fn details(s: &State, t: Theme) -> El {
                     ));
                 }
             }
-            panel = panel.child(choices);
+            panel = panel.child(choices).child(crate::kepub_settings::view(s,t));
         }
     } else {
         panel = panel.child(muted("No ebook formats attached.", t));

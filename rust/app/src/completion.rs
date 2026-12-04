@@ -62,6 +62,19 @@ pub fn run() -> Option<()> {
                     .map(|s| format!("{s} ")),
             );
             let out = words[2].to_ascii_lowercase();
+            if out.ends_with(".kepub") || out.ends_with(".kepub.epub") {
+                let values = if words[n - 2] == "--kepub-max-image-size" {
+                    &["none", "profile"][..]
+                } else {
+                    super::ebooks::KEPUB_OPTIONS
+                };
+                options.extend(
+                    values
+                        .iter()
+                        .filter(|s| s.starts_with(prefix))
+                        .map(|s| format!("{s} ")),
+                );
+            }
             if out.ends_with(".docx") {
                 let values: &[&str] = if words[n - 2] == "--docx-notes" {
                     &["footnotes", "endnotes", "links"]

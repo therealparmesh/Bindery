@@ -13,6 +13,90 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+#[derive(Clone, Debug)]
+pub struct KepubOptions {
+    pub prefer_justification: bool,
+    pub affect_hyphenation: bool,
+    pub disable_hyphenation: bool,
+    pub min_chars: i32,
+    pub min_chars_before: i32,
+    pub min_chars_after: i32,
+    pub limit_lines: i32,
+    pub extra_css: String,
+    pub max_image_size: crate::ImageSize,
+}
+impl Default for KepubOptions {
+    fn default() -> Self {
+        Self {
+            prefer_justification: false,
+            affect_hyphenation: false,
+            disable_hyphenation: false,
+            min_chars: 6,
+            min_chars_before: 3,
+            min_chars_after: 3,
+            limit_lines: 2,
+            extra_css: String::new(),
+            max_image_size: crate::ImageSize::None,
+        }
+    }
+}
+impl KepubOptions {
+    fn stylesheet(&self) -> String {
+        let hyphens = if !self.affect_hyphenation {
+            String::new()
+        } else if self.disable_hyphenation {
+            "* { -webkit-hyphens: none !important; hyphens: none !important; }".into()
+        } else if self.min_chars > 0 {
+            let (n, b, a, l) = (
+                self.min_chars,
+                self.min_chars_before,
+                self.min_chars_after,
+                self.limit_lines,
+            );
+            format!(
+                "* {{ -webkit-hyphens: auto; -webkit-hyphenate-limit-after: {a}; -webkit-hyphenate-limit-before: {b}; -webkit-hyphenate-limit-chars: {n} {b} {a}; -webkit-hyphenate-limit-lines: {l}; hyphens: auto; hyphenate-limit-chars: {n} {b} {a}; hyphenate-limit-lines: {l}; hyphenate-limit-last: page; }}\nh1, h2, h3, h4, h5, h6, td {{ -webkit-hyphens: none !important; hyphens: none !important; }}"
+            )
+        } else {
+            String::new()
+        };
+        [hyphens.trim(), self.extra_css.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
+/// Add Kobo resources directly to an existing EPUB for transfer to a reader.
+pub fn kepubify_epub(source: &Path, destination: &Path, opts: &KepubOptions) -> Result<(), String> {
+    crate::metadata::check_epub_content(source)?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut output = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    write(source, output.as_file_mut(), opts)?;
+    output.as_file_mut().flush().map_err(|e| e.to_string())?;
+    output.persist(destination).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// ebook-convert writes an EPUB 3 package before adding Kobo's device markup.
+pub fn convert_kepub(source: &Path, destination: &Path, opts: &KepubOptions) -> Result<(), String> {
+    let work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let epub = work.path().join("intermediate.epub");
+    crate::convert_epub(
+        source,
+        &epub,
+        &crate::EpubOptions {
+            version: crate::EpubVersion::Three,
+            max_image_size: opts.max_image_size,
+            ..Default::default()
+        },
+    )?;
+    kepubify_epub(&epub, destination, opts)
+}
+
 const SCRIPT: &[u8] = include_bytes!("../../../resources/templates/kobo.js");
 pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
@@ -45,7 +129,8 @@ pub(crate) fn relative(base: &str, target: &str) -> String {
     let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     "../".repeat(from.len() - shared) + &to[shared..].join("/")
 }
-fn document(source: String, js: &str) -> Result<String, String> {
+fn document(source: String, js: &str, opts: &KepubOptions) -> Result<String, String> {
+    let source = crate::kepub_input::clean_document(&source)?;
     let doc = Document::parse_with_options(
         &source,
         ParsingOptions {
@@ -57,18 +142,29 @@ fn document(source: String, js: &str) -> Result<String, String> {
     let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") else {
         return Ok(source);
     };
-    if doc.descendants().any(|n| {
-        n.attribute("id") == Some("book-inner")
-            && n.parent().and_then(|p| p.attribute("id")) == Some("book-columns")
-    }) {
-        return Ok(source);
-    }
     let (Some(first), Some(last)) = (body.first_child(), body.last_child()) else {
         return Ok(source);
     };
     let div = qualified(body, "div");
     let span = qualified(body, "span");
     let mut edits = Vec::new();
+    if !opts.extra_css.trim().is_empty() {
+        for node in doc.descendants().filter(|n| {
+            n.tag_name().name() == "style" && n.attribute("type").is_none_or(|t| t == "text/css")
+        }) {
+            if let (Some(first), Some(last)) = (node.first_child(), node.last_child()) {
+                let css: String = node
+                    .children()
+                    .filter(|c| c.is_text())
+                    .filter_map(|c| c.text())
+                    .collect();
+                let output = crate::kobo_css_overrides(&css, &opts.extra_css, true);
+                if css != output {
+                    edits.push((first.range().start..last.range().end, xml_escape(&output)));
+                }
+            }
+        }
+    }
     insert(
         &mut edits,
         first.range().start,
@@ -78,8 +174,17 @@ fn document(source: String, js: &str) -> Result<String, String> {
     if let Some(head) = doc.descendants().find(|n| n.tag_name().name() == "head") {
         let style = qualified(head, "style");
         let script = qualified(head, "script");
+        let extra = opts.stylesheet();
+        let extra = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<{style} type="text/css" id="kepubify-extra-css">{}</{style}>"#,
+                xml_escape(&extra)
+            )
+        };
         let markup = format!(
-            r#"<{style} type="text/css" id="kobostylehacks">div#book-inner {{ margin-top: 0; margin-bottom: 0; }}</{style}><{style} type="text/css" id="koboSpanStyle">.koboSpan {{ -webkit-text-combine: inherit; }}</{style}><{script} type="text/javascript" src="{}"></{script}>"#,
+            r#"<{style} type="text/css" id="kobostylehacks">div#book-inner {{ margin-top: 0; margin-bottom: 0; }}</{style}><{style} type="text/css" id="koboSpanStyle">.koboSpan {{ -webkit-text-combine: inherit; }}</{style}>{extra}<{script} type="text/javascript" src="{}"></{script}>"#,
             xml_escape(js)
         );
         if let Ok(at) = close(&source, head) {
@@ -114,7 +219,7 @@ fn document(source: String, js: &str) -> Result<String, String> {
                             r#"<{span} class="koboSpan" id="kobo.{para}.{seg}">{inner}</{span}>"#
                         ),
                     ));
-                    next = true;
+                    next = false;
                     continue;
                 }
                 _ => {}
@@ -133,12 +238,25 @@ fn document(source: String, js: &str) -> Result<String, String> {
                 next = false;
             }
             let mut markup = String::new();
+            let mut value = value;
+            let blank = value.trim().is_empty();
+            if opts.prefer_justification && !blank {
+                let trimmed = value.trim_start();
+                markup.push_str(&xml_escape(&value[..value.len() - trimmed.len()]));
+                value = trimmed;
+            }
             for sentence in value.split_sentence_bounds() {
                 seg += 1;
+                let inside = if opts.prefer_justification && !blank {
+                    sentence.trim_end()
+                } else {
+                    sentence
+                };
                 markup.push_str(&format!(
                     r#"<{span} class="koboSpan" id="kobo.{para}.{seg}">{}</{span}>"#,
-                    xml_escape(sentence)
+                    xml_escape(inside)
                 ));
+                markup.push_str(&xml_escape(&sentence[inside.len()..]));
             }
             edits.push((n.range(), markup));
         }
@@ -146,7 +264,7 @@ fn document(source: String, js: &str) -> Result<String, String> {
     Ok(apply(source, edits))
 }
 
-pub fn write(source: &Path, output: &mut File) -> Result<(), String> {
+fn write(source: &Path, output: &mut File, opts: &KepubOptions) -> Result<(), String> {
     let mut zip = ZipArchive::new(File::open(source).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if zip.index_for_name("META-INF/signatures.xml").is_some() {
@@ -172,15 +290,33 @@ pub fn write(source: &Path, output: &mut File) -> Result<(), String> {
         })
         .filter_map(|n| n.attribute("href").and_then(|h| resolve(&package, h)))
         .collect();
+    let styles: Vec<_> = items
+        .clone()
+        .filter(|n| n.attribute("media-type") == Some("text/css"))
+        .filter_map(|n| n.attribute("href").and_then(|h| resolve(&package, h)))
+        .collect();
     let existing = items
         .clone()
         .filter_map(|n| n.attribute("href"))
         .filter_map(|h| resolve(&package, h))
         .find(|p| p.rsplit('/').next() == Some("kobo.js"));
     let mut changed = BTreeMap::new();
+    if !opts.extra_css.trim().is_empty() {
+        for name in styles {
+            let raw = crate::metadata::entry(&mut zip, &name, 16 * 1024 * 1024)?;
+            let css = std::str::from_utf8(&raw).map_err(|e| e.to_string())?;
+            let updated = crate::kobo_css_overrides(css, &opts.extra_css, true);
+            if updated != css {
+                changed.insert(name, updated.into_bytes());
+            }
+        }
+    }
     let mut new_script = None;
     let script = match existing {
-        Some(p) => p,
+        Some(p) => {
+            changed.insert(p.clone(), SCRIPT.to_vec());
+            p
+        }
         None => {
             let names: BTreeSet<_> = items.filter_map(|n| n.attribute("id")).collect();
             let id = (0..)
@@ -205,10 +341,18 @@ pub fn write(source: &Path, output: &mut File) -> Result<(), String> {
             path
         }
     };
+    let rewritten = match changed.remove(&package) {
+        Some(bytes) => crate::metadata::decode_xml(&bytes, &package)?.0,
+        None => opf,
+    };
+    let mut additions = BTreeMap::new();
+    let rewritten =
+        crate::kepub_frontmatter::prepare(&mut zip, &package, &rewritten, &script, &mut additions)?;
+    changed.insert(package.clone(), encoding.encode(&rewritten));
     for chapter in chapters {
         let (html, encoding) = xml_source(&mut zip, &chapter)?;
-        let converted =
-            document(html, &relative(&chapter, &script)).map_err(|e| format!("{chapter}: {e}"))?;
+        let converted = document(html, &relative(&chapter, &script), opts)
+            .map_err(|e| format!("{chapter}: {e}"))?;
         changed.insert(chapter, encoding.encode(&converted));
     }
     let mut out = ZipWriter::new(output);
@@ -224,6 +368,11 @@ pub fn write(source: &Path, output: &mut File) -> Result<(), String> {
         } else {
             out.raw_copy_file(member).map_err(|e| e.to_string())?;
         }
+    }
+    for (path, data) in additions {
+        out.start_file(path, SimpleFileOptions::default())
+            .map_err(|e| e.to_string())?;
+        out.write_all(&data).map_err(|e| e.to_string())?;
     }
     if let Some(path) = new_script {
         out.start_file(path, SimpleFileOptions::default())

@@ -871,7 +871,10 @@ pub fn convert_epub(source: &Path, destination: &Path, opts: &EpubOptions) -> Re
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut output = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    if matches!(crate::format(source)?.as_str(), "epub" | "kepub") {
+    if crate::format(source)? == "kepub" {
+        let clean=crate::kepub_input::cleaned(source)?;
+        transform(clean.path(),output.as_file_mut(),opts)?;
+    } else if crate::format(source)? == "epub" {
         transform(source, output.as_file_mut(), opts)?;
     } else {
         let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;

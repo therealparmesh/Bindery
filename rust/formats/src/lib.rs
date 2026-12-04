@@ -19,6 +19,12 @@ mod epub_options;
 pub use epub_options::{EpubOptions, EpubVersion, ImageSize, convert_epub};
 mod haodoo;
 mod kepub;
+mod kepub_frontmatter;
+mod kobo_css;
+pub use kobo_css::kobo_css_overrides;
+mod kepub_input;
+pub use kepub::{KepubOptions,convert_kepub,kepubify_epub};
+pub use metadata::epub_has_encrypted_content;
 pub mod kfx_metadata;
 mod kindle_metadata;
 pub use kindle_metadata::page_text::mobi_page_text;
@@ -109,6 +115,7 @@ fn open_book(path: &Path, format: &str) -> Result<Book, String> {
         "lrf" => return lrf_input::read(&fs::read(path).map_err(|e| e.to_string())?),
         "snb" => return snb::decode(&fs::read(path).map_err(|e| e.to_string())?),
         "docx" | "docm" => return word::input::open(path),
+        "kepub" => return open_book(kepub_input::cleaned(path)?.path(), "epub"),
         "opf" => return open_opf(path),
         _ => Book::from_file(path),
     };
@@ -174,6 +181,10 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     if !INPUT_FORMATS.contains(&input.as_str()) {
         return Err(format!("Unsupported input format: {input}"));
     }
+    if input == "kepub" && output != "kepub" {
+        let clean=kepub_input::cleaned(source)?;
+        return convert(clean.path(),destination);
+    }
     if input != output && matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
     }
@@ -197,8 +208,8 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             tmp.as_file_mut(),
         )
         .map_err(|e| e.to_string())?;
-    } else if input == "epub" && output == "kepub" {
-        kepub::write(source, tmp.as_file_mut())?;
+    } else if output == "kepub" {
+        return convert_kepub(source,destination,&KepubOptions::default());
     } else if let (Some(src), Some(dst)) = (kindle_format(&input), kindle_format(&output))
         && matches!(output.as_str(), "epub" | "azw3")
     {

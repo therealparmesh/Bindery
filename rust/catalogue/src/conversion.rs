@@ -97,7 +97,15 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     let meta = tmp.path().join("book.epub");
     calibre_formats::convert(source, &meta)?;
     embed(root, id, &meta)?;
-    calibre_formats::convert(&meta, dest)?;
+    if dest.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+        let name = s.to_ascii_lowercase();
+        name.ends_with(".kepub") || name.ends_with(".kepub.epub")
+    }) {
+        let options = crate::kepub_preferences::Defaults::load()?.options()?;
+        calibre_formats::convert_kepub(&meta, dest, &options)?;
+    } else {
+        calibre_formats::convert(&meta, dest)?;
+    }
     Ok(())
 }
 

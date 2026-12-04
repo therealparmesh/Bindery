@@ -231,6 +231,7 @@ dependencies = [
  "calibre-palmdoc",
  "chrono",
  "cosmic-text",
+ "cssparser",
  "djvu-bzz",
  "ebook-rs",
  "encoding_rs",

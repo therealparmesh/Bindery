@@ -69,6 +69,47 @@ impl Changes {
         Ok(())
     }
 }
+pub const KEPUB_OPTIONS: &[&str] = &[
+    "--kepub-prefer-justification",
+    "--kepub-affect-hyphenation",
+    "--kepub-disable-hyphenation",
+    "--kepub-hyphenation-min-chars",
+    "--kepub-hyphenation-min-chars-before",
+    "--kepub-hyphenation-min-chars-after",
+    "--kepub-hyphenation-limit-lines",
+    "--kepub-max-image-size",
+];
+fn kepub_options(args: &mut Vec<String>) -> Result<calibre_formats::KepubOptions> {
+    let mut opts = calibre_formats::KepubOptions {
+        prefer_justification: flag(args, &["--kepub-prefer-justification"]),
+        affect_hyphenation: flag(args, &["--kepub-affect-hyphenation"]),
+        disable_hyphenation: flag(args, &["--kepub-disable-hyphenation"]),
+        ..Default::default()
+    };
+    for (flag, value) in [
+        ("--kepub-hyphenation-min-chars", &mut opts.min_chars),
+        (
+            "--kepub-hyphenation-min-chars-before",
+            &mut opts.min_chars_before,
+        ),
+        (
+            "--kepub-hyphenation-min-chars-after",
+            &mut opts.min_chars_after,
+        ),
+        ("--kepub-hyphenation-limit-lines", &mut opts.limit_lines),
+    ] {
+        if let Some(s) = pop_value(args, &[flag])? {
+            *value = s
+                .parse()
+                .map_err(|_| format!("{flag} requires an integer"))?;
+        }
+    }
+    if let Some(s) = pop_value(args, &["--kepub-max-image-size"])? {
+        opts.max_image_size = s.parse()?;
+    }
+    Ok(opts)
+}
+
 pub const EPUB_OPTIONS: &[&str] = &[
     "--epub-flatten",
     "--epub-inline-toc",
@@ -123,8 +164,9 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     }
     if flag(&mut args, &["--help", "-h"]) {
         println!(
-            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nDOCX option: --docx-notes footnotes|endnotes|links\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
-            calibre_formats::OUTPUT_FORMATS.join(", ")
+            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nDOCX option: --docx-notes footnotes|endnotes|links\nKEPUB options: {}\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
+            calibre_formats::OUTPUT_FORMATS.join(", "),
+            KEPUB_OPTIONS.join(", ")
         );
         return Ok(());
     }
@@ -140,6 +182,8 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
             }
         })
         .collect();
+    let explicit_kepub = args.iter().any(|arg| KEPUB_OPTIONS.contains(&arg.as_str()));
+    let kobo_opts = kepub_options(&mut args)?;
     let explicit_epub = args.iter().any(|arg| EPUB_OPTIONS.contains(&arg.as_str()));
     let explicit_text = args.iter().any(|s| TEXT_OPTIONS.contains(&s.as_str()));
     let word_mode = match pop_value(&mut args, &["--docx-notes"])?.as_deref() {
@@ -172,6 +216,13 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
         let n = n.to_ascii_lowercase();
         n.ends_with(".epub") && !n.ends_with(".kepub.epub")
     });
+    let is_kepub = out.file_name().and_then(|p| p.to_str()).is_some_and(|p| {
+        let n = p.to_ascii_lowercase();
+        n.ends_with(".kepub") || n.ends_with(".kepub.epub")
+    });
+    if explicit_kepub && !is_kepub {
+        return Err("KEPUB options require KEPUB output".into());
+    }
     if explicit_epub && !is_epub {
         return Err("EPUB output options require EPUB output".into());
     }
@@ -190,7 +241,17 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
         return Err("DOCX note options require DOCX output".into());
     }
     let write = |input: &Path| {
-        if is_epub {
+        if is_kepub {
+            calibre_formats::convert_kepub(input, &out, &kobo_opts)
+        } else if is_epub
+            && !explicit_epub
+            && input.file_name().and_then(|n| n.to_str()).is_some_and(|v| {
+                let n = v.to_ascii_lowercase();
+                n.ends_with(".kepub") || n.ends_with(".kepub.epub")
+            })
+        {
+            calibre_formats::convert(input, &out)
+        } else if is_epub {
             calibre_formats::convert_epub(input, &out, &options)
         } else if let Some(mode) = word_mode {
             calibre_formats::convert_docx(input, &out, mode)

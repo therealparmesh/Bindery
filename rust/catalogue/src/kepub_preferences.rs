@@ -1,0 +1,155 @@
+//! Read and write calibre's saved KEPUB conversion defaults.
+use crate::{Result, preferences::config_dir};
+use calibre_formats::KepubOptions;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::Path,
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Defaults {
+    pub kepub_prefer_justification: bool,
+    pub kepub_affect_hyphenation: bool,
+    pub kepub_disable_hyphenation: bool,
+    pub kepub_hyphenation_min_chars: i32,
+    pub kepub_hyphenation_min_chars_before: i32,
+    pub kepub_hyphenation_min_chars_after: i32,
+    pub kepub_hyphenation_limit_lines: i32,
+    pub kepub_max_image_size: String,
+}
+impl Default for Defaults {
+    fn default() -> Self {
+        let k = KepubOptions::default();
+        Self {
+            kepub_prefer_justification: k.prefer_justification,
+            kepub_affect_hyphenation: k.affect_hyphenation,
+            kepub_disable_hyphenation: k.disable_hyphenation,
+            kepub_hyphenation_min_chars: k.min_chars,
+            kepub_hyphenation_min_chars_before: k.min_chars_before,
+            kepub_hyphenation_min_chars_after: k.min_chars_after,
+            kepub_hyphenation_limit_lines: k.limit_lines,
+            kepub_max_image_size: "none".into(),
+        }
+    }
+}
+impl Defaults {
+    pub fn options(&self) -> Result<KepubOptions> {
+        Ok(KepubOptions {
+            prefer_justification: self.kepub_prefer_justification,
+            affect_hyphenation: self.kepub_affect_hyphenation,
+            disable_hyphenation: self.kepub_disable_hyphenation,
+            min_chars: self.kepub_hyphenation_min_chars,
+            min_chars_before: self.kepub_hyphenation_min_chars_before,
+            min_chars_after: self.kepub_hyphenation_min_chars_after,
+            limit_lines: self.kepub_hyphenation_limit_lines,
+            max_image_size: self.kepub_max_image_size.parse()?,
+            ..Default::default()
+        })
+    }
+    pub fn load() -> Result<Self> {
+        let Some(dir) = config_dir() else {
+            return Ok(Self::default());
+        };
+        let contents = contents(&dir.join("conversion/kepub_output.py"))?;
+        Ok(parse(&contents)
+            .and_then(|v| Ok(serde_json::from_value(Value::Object(v))?))
+            .unwrap_or_default())
+    }
+    pub fn save(&self) -> Result<()> {
+        self.options()?;
+        let dir = config_dir()
+            .ok_or("Missing calibre settings directory")?
+            .join("conversion");
+        fs::create_dir_all(&dir)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(".rune-kepub.lock"))?;
+        lock.lock()?;
+        let dest = dir.join("kepub_output.py");
+        let mut existing = parse(&contents(&dest)?)?;
+        if let Value::Object(v) = serde_json::to_value(self)? {
+            existing.extend(v);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(b"json:")?;
+        serde_json::to_writer_pretty(file.as_file_mut(), &existing)?;
+        file.as_file_mut().sync_all()?;
+        file.persist(dest)?;
+        Ok(())
+    }
+}
+fn contents(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(data) => Ok(data),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn parse(data: &[u8]) -> Result<Map<String, Value>> {
+    if data.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Map::new());
+    }
+    if let Some(json) = data.strip_prefix(b"json:") {
+        return Ok(serde_json::from_slice(json)?);
+    }
+    let raw = std::str::from_utf8(data)?;
+    let literal = match raw.trim().parse::<py_literal::Value>() {
+        Ok(v) => v,
+        // Historical GuiRecommendations wrote one repr-escaped key/value per line.
+        Err(_) if !raw.contains("'''") && !raw.contains("\"\"\"") => {
+            raw.lines().collect::<Vec<_>>().join(" ").trim().parse()?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match json_value(literal)? {
+        Value::Object(map) => Ok(map),
+        _ => Err("Expected a dictionary of conversion settings".into()),
+    }
+}
+
+fn json_value(literal: py_literal::Value) -> Result<Value> {
+    use py_literal::Value as Py;
+    Ok(match literal {
+        Py::String(v) => Value::String(v),
+        Py::Boolean(v) => Value::Bool(v),
+        Py::None => Value::Null,
+        Py::Integer(v) => {
+            let n: serde_json::Number = v.to_string().parse()?;
+            if n.is_f64() {
+                return Err(
+                    "Integer in saved conversion settings exceeds JSON integer precision".into(),
+                );
+            }
+            Value::Number(n)
+        }
+        Py::Float(v) => Value::Number(
+            serde_json::Number::from_f64(v).ok_or("Invalid number in conversion settings")?,
+        ),
+        Py::List(v) | Py::Tuple(v) => {
+            Value::Array(v.into_iter().map(json_value).collect::<Result<_>>()?)
+        }
+        Py::Dict(v) => {
+            let mut map = Map::new();
+            for (key, value) in v {
+                let Py::String(key) = key else {
+                    return Err("Expected a conversion setting name".into());
+                };
+                map.insert(key, json_value(value)?);
+            }
+            Value::Object(map)
+        }
+        _ => {
+            return Err(
+                "Cannot preserve an unsupported value in the saved conversion settings".into(),
+            );
+        }
+    })
+}

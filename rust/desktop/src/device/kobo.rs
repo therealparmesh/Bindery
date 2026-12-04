@@ -1,3 +1,4 @@
+pub(super) mod epub;
 use super::{Mounted, State, Update, dialog};
 use crate::ui::{button, muted};
 use calibre_devices::{
@@ -219,6 +220,9 @@ pub(super) fn view(s: &State, t: Theme) -> Option<El> {
     let mut panel = col()
         .gap(5.)
         .child(cover_settings(s, t, model.profile.config == "KOBO"));
+    if model.profile.config == "KOBOTOUCH" {
+        panel = panel.child(epub::view(s, t, model));
+    }
     if let Some(shelf) = shelves(s, t) {
         panel = panel.child(shelf);
     }
@@ -390,6 +394,37 @@ mod tests {
                     assert_eq!(v[key], true, "{key}");
                 }
                 assert_eq!(v["letterbox_fs_covers_color"], "#123abc");
+                click(&mut rt, "kobo-epub-settings");
+                click(&mut rt, "kobo-format-order");
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Command('a'),
+                    mods: rune::Mods {
+                        cmd: true,
+                        ..Default::default()
+                    },
+                });
+                rt.paste("epub, kepub, pdf".to_string());
+                click(&mut rt, "kobo-set-hyphenation");
+                click(&mut rt, "kobo-disable-hyphenation");
+                click(&mut rt, "kobo-modify-css");
+                click(&mut rt, "kobo-update-size");
+                click(&mut rt, "kobo-kepubify");
+                click(&mut rt, "kobo-save-epub-settings");
+                assert!(rt.state.devices.kobo_epub.is_none());
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(
+                    saved["format_map"],
+                    serde_json::json!(["epub", "kepub", "pdf"])
+                );
+                assert_eq!(saved["kepubify"], false);
+                assert_eq!(saved["modify_css"], true);
+                assert_eq!(saved["affect_hyphenation"], true);
+                assert_eq!(saved["disable_hyphenation"], true);
+                assert_eq!(saved["override_kobo_replace_existing"], false);
+                assert_eq!(saved["hyphenation_min_chars"], 6);
+                assert_eq!(saved["save_template"], "Books/{title}");
+                assert_eq!(saved["letterbox_fs_covers_color"], "#123abc");
             }
         }
     }

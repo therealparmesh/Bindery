@@ -8,6 +8,7 @@ mod bookstores;
 mod cover;
 mod device;
 mod duplicates;
+mod kepub_settings;
 mod library;
 mod mail;
 mod metadata;
@@ -57,6 +58,7 @@ struct State {
     confirming_removal: bool,
     format: usize,
     conversion_visible: bool,
+    kepub_editor: Option<kepub_settings::Editor>,
     query: TextEdit,
     order: usize,
     editor: Option<metadata::Editor>,
@@ -86,6 +88,7 @@ impl Default for State {
             confirming_removal: false,
             format: 0,
             conversion_visible: false,
+            kepub_editor: None,
             query: TextEdit::new(""),
             order: 0,
             editor: None,
@@ -148,6 +151,7 @@ impl State {
         self.confirming_removal = false;
         self.load_cover();
         self.format = 0;
+        self.kepub_editor=None;
         self.conversion_visible = false;
         self.editor = None;
     }
@@ -378,6 +382,7 @@ impl State {
         else {
             return;
         };
+        self.kepub_editor=None;
         self.conversion_visible = false;
         self.run("Converting for the library…", move || {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;

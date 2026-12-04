@@ -211,6 +211,9 @@ def replay():
         inputs.write_text(''.join(json.dumps({'name': n, 'args': [n]}) + '\n' for n in CASES))
         cli = [sys.executable, str(Path(__file__).resolve())]
         subprocess.run([tool, 'app', 'record', root, '--name', 'word-notes', '--inputs', inputs, '--no-traps', '--', *cli, 'stock'], check=True)
+        for case in CASES:
+            observation = root / 'rust/app-cases' / (case + '.stdout')
+            assert json.loads(observation.read_text()), f'Missing stock observation for {case}'
         subprocess.run([tool, 'app', 'replay', root, '--build', shlex.join([*cli, 'native'])], check=True)
         stock_debug = Path(os.environ['CALIBRE_BIN_DIR']) / ('calibre-debug.exe' if os.name == 'nt' else 'calibre-debug')
         subprocess.run([stock_debug, '-e', Path(__file__).resolve(), '--', 'upstream'], check=True)

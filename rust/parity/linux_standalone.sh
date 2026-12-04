@@ -78,6 +78,8 @@ ebook-device --mount "$work/reader" cp dev:/received.epub "$work/from-reader.epu
 cmp "$work/book.epub" "$work/from-reader.epub"
 ebook-device --mount "$work/reader" --card-a "$work/card" cp "$work/book.epub" dev:carda:/reader.epub
 cmp "$work/book.epub" "$work/card/reader.epub"
+ebook-convert "$work/book.epub" "$work/reader.kepub"
+calibredb add_format 1 "$work/reader.kepub" --with-library "$work/library"
 calibre-server --userdb "$work/users.sqlite" --manage-users -- add --readonly reader fixture-pass
 calibre-server --enable-auth --auth-mode digest --userdb "$work/users.sqlite" --listen-on 127.0.0.1 --port 47283 "$work/library" >"$work/server.log" 2>&1 &
 server_pid=$!
@@ -86,6 +88,13 @@ for wait in $(seq 1 100); do
     sleep .1
 done
 grep -q '<feed' "$work/feed"
+grep -q '/get/EPUB/' "$work/feed"
+if grep -q '/get/KEPUB/' "$work/feed"; then echo 'Unexpected OPDS acquisition type for KEPUB' >&2; exit 1; fi
+curl --digest -u reader:fixture-pass -fsS -A 'Kobo Touch' -D "$work/kobo-headers" http://127.0.0.1:47283/get/kepub/1 >"$work/download.kepub"
+grep -qi 'Content-Type: application/octet-stream' "$work/kobo-headers"
+grep -qi 'Content-Disposition: attachment;.*kepub.epub"' "$work/kobo-headers"
+cmp "$work/reader.kepub" "$work/download.kepub"
+echo 'Verified the KEPUB and EPUB catalogue slots, stock OPDS acquisition and Kobo Touch download.'
 test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:47283/ajax/library-info)" = 401
 calibredb search tags:linux-check --with-library http://127.0.0.1:47283 --username reader --password fixture-pass | grep -qw 1
 curl --digest -u reader:fixture-pass -fsS http://127.0.0.1:47283/get/EPUB/1 -o "$work/received.epub"

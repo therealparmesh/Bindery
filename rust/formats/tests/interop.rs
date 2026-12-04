@@ -268,6 +268,10 @@ fn kobo_conversion_keeps_original_package_resources_and_sentence_positions() {
     let mut new = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
     for i in 0..old.len() {
         let mut entry = old.by_index(i).unwrap();
+        // ZIP directories are implicit in EPUB 3 output. Compare each resource.
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().unwrap().into_owned();
         let mut result = new.by_name(&name).unwrap();
         let mut bytes = vec![];

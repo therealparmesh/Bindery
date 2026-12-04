@@ -43,7 +43,7 @@ pub(crate) fn main_volume(mounts: &[std::path::PathBuf]) -> Option<std::path::Pa
     candidates.next().is_none().then(|| first.clone())
 }
 
-fn version_info(main: &Path) -> String {
+pub(super) fn version_info(main: &Path) -> String {
     let path = main.join(".kobo/version");
     if path
         .symlink_metadata()
@@ -71,7 +71,7 @@ pub(crate) fn is_tolino(product: u16, main: Option<&Path>) -> bool {
         })
 }
 
-fn screen(product: u16, model: &str) -> (Size, bool) {
+pub(super) fn screen(product: u16, model: &str) -> (Size, bool) {
     // The original 2024 product ID is shared by six readers. Nickel's final
     // version-file field distinguishes their screen and cache conventions.
     let id = model.get(model.len().saturating_sub(3)..).unwrap_or("");
@@ -92,7 +92,7 @@ fn screen(product: u16, model: &str) -> (Size, bool) {
     }
 }
 
-fn touch_images(screen: Size, tolino: bool, db: i64) -> Vec<(&'static str, Size)> {
+pub(super) fn touch_images(screen: Size, tolino: bool, db: i64) -> Vec<(&'static str, Size)> {
     if !(0..=300).contains(&db) {
         return vec![];
     }
@@ -113,7 +113,7 @@ fn touch_images(screen: Size, tolino: bool, db: i64) -> Vec<(&'static str, Size)
     images
 }
 
-fn image_id(content: &str, tolino: bool, db: i64) -> String {
+pub(super) fn image_id(content: &str, tolino: bool, db: i64) -> String {
     let s = content.replace(['/', ':', ' '], "_");
     if tolino && db > 207 {
         return s;

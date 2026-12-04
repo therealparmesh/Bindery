@@ -6,6 +6,7 @@ mod device_db;
 pub mod folder;
 mod kindle;
 pub mod kobo_covers;
+pub mod kobo_send;
 pub mod kobo_shelves;
 mod model_removal;
 #[cfg(any(target_os = "linux", all(test, unix)))]

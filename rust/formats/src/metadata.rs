@@ -28,7 +28,7 @@ pub(crate) const DC: &str = "http://purl.org/dc/elements/1.1/";
 pub(crate) const OPF: &str = "http://www.idpf.org/2007/opf";
 const XML_LIMIT: u64 = 16 * 1024 * 1024;
 
-fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let file = z.by_name(name).map_err(|e| format!("{name}: {e}"))?;
     if file.size() > limit {
         return Err(format!("Book resource exceeds the size limit: {name}"));
@@ -332,10 +332,54 @@ fn find_cover_resource(
 }
 
 pub(crate) fn check_epub_content(path: &Path) -> Result<(), String> {
+    if epub_has_encrypted_content(path)? {
+        return Err("This EPUB has encrypted content and cannot be converted.".into());
+    }
+    Ok(())
+}
+
+/// Detect protected content without interpreting or changing the encrypted payloads.
+pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut z = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if z.by_name("rights.xml").is_ok_and(|f| f.size() > 0) {
+        let opf = package_path(&mut z)?;
+        let package = xml(&mut z, &opf)?;
+        let doc = Document::parse(&package).map_err(|e| e.to_string())?;
+        for spine in doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "itemref")
+        {
+            let Some(item) = doc.descendants().find(|n| {
+                n.tag_name().name() == "item" && n.attribute("id") == spine.attribute("idref")
+            }) else {
+                continue;
+            };
+            if !matches!(
+                item.attribute("media-type"),
+                Some("application/xhtml+xml" | "text/html")
+            ) {
+                continue;
+            }
+            if let Some(name) = item.attribute("href").and_then(|h| resolve(&opf, h)) {
+                let mut prefix = Vec::new();
+                z.by_name(&name)
+                    .map_err(|e| e.to_string())?
+                    .take(8192)
+                    .read_to_end(&mut prefix)
+                    .map_err(|e| e.to_string())?;
+                if ![b"<?xml".as_slice(), b"<html", b"koboSpan"]
+                    .iter()
+                    .any(|s| prefix.windows(s.len()).any(|w| w == *s))
+                {
+                    return Ok(true);
+                }
+            }
+            break;
+        }
+    }
     if z.index_for_name("META-INF/encryption.xml").is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let source = xml(&mut z, "META-INF/encryption.xml")?;
     let doc = Document::parse(&source).map_err(|e| e.to_string())?;
@@ -351,10 +395,10 @@ pub(crate) fn check_epub_content(path: &Path) -> Result<(), String> {
             algorithm,
             Some("http://ns.adobe.com/pdf/enc#RC" | "http://www.idpf.org/2008/embedding")
         ) {
-            return Err("This EPUB has encrypted content and cannot be converted.".into());
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn package_path(archive: &mut ZipArchive<File>) -> Result<String, String> {

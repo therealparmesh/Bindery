@@ -69,7 +69,8 @@ fn entry(book: &Book, library: &str) -> String {
     for t in &book.tags {
         x += &format!("<category term=\"{}\"/>", xml(t))
     }
-    for f in &book.formats {
+    // Stock OPDS has no registered acquisition MIME type for KEPUB.
+    for f in book.formats.iter().filter(|f| f.name != "KEPUB") {
         x += &format!(
             "<link rel=\"http://opds-spec.org/acquisition\" type=\"{}\" href=\"/get/{}/{}?library_id={library}\"/>",
             mime(&f.name),
@@ -96,32 +97,110 @@ fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
     };
     (start <= end).then_some((start, end))
 }
-fn send_file(req: Request, mut file: File, kind: &str) -> Result<()> {
-    let size = file.metadata()?.len();
-    let accepts = Header::from_bytes("Accept-Ranges", "bytes").unwrap();
-    if let Some(requested) = req.headers().iter().find(|h| h.field.equiv("Range")) {
-        let Some((start, end)) = byte_range(requested.value.as_str(), size) else {
-            let h = Header::from_bytes("Content-Range", format!("bytes */{size}")).unwrap();
-            req.respond(Response::empty(416).with_header(h))?;
-            return Ok(());
-        };
-        file.seek(SeekFrom::Start(start))?;
-        let count = end - start + 1;
-        let h = Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{size}")).unwrap();
-        req.respond(Response::new(
-            206.into(),
-            vec![header(kind), accepts, h],
-            file.take(count),
-            Some(usize::try_from(count)?),
-            None,
-        ))?;
-    } else {
-        req.respond(
-            Response::from_file(file)
-                .with_header(header(kind))
-                .with_header(accepts),
-        )?;
+/// The stock content server gives Kobo Touch browsers a compound download
+/// name for a KEPUB attachment. Its library format and media type stay the same.
+fn book_disposition(book: &Book, ext: &str, req: &Request, url: &Url) -> Header {
+    let short = |v: &str| {
+        let value = if v.is_empty() { "Unknown" } else { v };
+        value.chars().take(30).collect::<String>()
+    };
+    let name = format!(
+        "{} - {}_{}.{}",
+        short(&book.title),
+        short(&book.authors.join(" & ")),
+        book.id,
+        ext.to_ascii_lowercase()
+    );
+    let clean = |v: &str| {
+        let mut s = v
+            .chars()
+            .map(|c| {
+                if c < ' ' || r#"\|?*<":>+/"#.contains(c) {
+                    '_'
+                } else if c.is_whitespace() {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .replace("..", "_");
+        if s.starts_with('.') {
+            s.replace_range(..1, "_");
+        }
+        s
+    };
+    let mut ascii = clean(&deunicode::deunicode(&name));
+    let mut encoded = String::new();
+    for byte in clean(&name).bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(&mut encoded, "%{byte:02X}").expect("writing to String");
+        }
     }
+    let kobo = ext == "KEPUB"
+        && req
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("User-Agent") && h.value.as_str().contains("Kobo Touch"));
+    if kobo {
+        ascii = ascii.replace('!', "_") + ".epub";
+        encoded.push_str(".epub");
+    }
+    let disposition = url
+        .query_pairs()
+        .find(|(k, _)| k == "content_disposition")
+        .map(|(_, v)| {
+            v.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || "./-".contains(c) {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| "attachment".to_owned());
+    Header::from_bytes(
+        "Content-Disposition",
+        format!("{disposition}; filename=\"{ascii}\"; filename*=utf-8''{encoded}"),
+    )
+    .expect("ASCII filename")
+}
+
+fn send_file(req: Request, mut file: File, kind: &str, disposition: Option<Header>) -> Result<()> {
+    let size = file.metadata()?.len();
+    let mut headers = vec![
+        header(kind),
+        Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+    ];
+    headers.extend(disposition);
+    let (status, length) =
+        if let Some(requested) = req.headers().iter().find(|h| h.field.equiv("Range")) {
+            let Some((start, end)) = byte_range(requested.value.as_str(), size) else {
+                let h = Header::from_bytes("Content-Range", format!("bytes */{size}")).unwrap();
+                req.respond(Response::empty(416).with_header(h))?;
+                return Ok(());
+            };
+            file.seek(SeekFrom::Start(start))?;
+            headers.push(
+                Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{size}")).unwrap(),
+            );
+            (206, end - start + 1)
+        } else {
+            (200, size)
+        };
+    req.respond(Response::new(
+        status.into(),
+        headers,
+        file.take(length),
+        Some(usize::try_from(length)?),
+        None,
+    ))?;
     Ok(())
 }
 pub fn tls_config(cert: &Path, key: &Path) -> Result<tiny_http::SslConfig> {
@@ -378,7 +457,9 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             } else {
                 mime(&ext)
             };
-            return send_file(req, file, kind);
+            let disposition = (!matches!(ext.as_str(), "COVER" | "THUMB"))
+                .then(|| book_disposition(book, &ext, &req, &url));
+            return send_file(req, file, kind, disposition);
         }
         return response(req, 404, "Format unavailable".into(), "text/plain");
     }
@@ -441,11 +522,17 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             "application/opensearchdescription+xml",
         );
     }
-    let query = url
-        .query_pairs()
-        .find(|(k, _)| k == "q" || k == "query")
-        .map(|(_, v)| v.to_lowercase())
-        .unwrap_or_default();
+    let opds_search = matches!(parts.as_slice(), ["opds", "search"] | ["opds", "search", _]);
+    let query = if let ["opds", "search", terms] = parts.as_slice() {
+        percent_encoding::percent_decode_str(&terms.replace('+', " "))
+            .decode_utf8_lossy()
+            .to_lowercase()
+    } else {
+        url.query_pairs()
+            .find(|(k, _)| k == "q" || k == "query")
+            .map(|(_, v)| v.to_lowercase())
+            .unwrap_or_default()
+    };
     let offset = url
         .query_pairs()
         .find(|(k, _)| k == "offset")
@@ -463,7 +550,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
         .append_pair("offset", &offset.saturating_add(50).to_string());
     let next = xml(&format!("{}?{}", next.path(), next.query().unwrap_or("")));
     let more = offset.saturating_add(50) < books.len();
-    if parts == ["opds"] || parts == ["opds", "search"] {
+    if parts == ["opds"] || opds_search {
         let modified = lib
             .books
             .iter()

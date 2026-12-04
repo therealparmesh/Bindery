@@ -346,6 +346,8 @@ fn write_cover(db: &Connection, id: i64, next: &Path, cover: Option<&[u8]>) -> R
     )?;
     Ok(())
 }
+/// Library Add, Add Format and duplicate matching use the final suffix, even
+/// for Kobo's on-device `.kepub.epub` naming convention (an EPUB library slot).
 pub(super) fn extension(src: &Path) -> Result<String> {
     let ext = src
         .extension()

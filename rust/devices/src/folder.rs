@@ -891,37 +891,33 @@ pub fn send_mounted(
     let library_cover = book.file.with_file_name("cover.jpg");
     let prepared = book.prepared()?;
     let mut name = profile.book_name(&book, &settings)?;
-    let convert_kepub = profile.config == "KOBOTOUCH"
-        && book.format == "epub"
-        && settings["kepubify"].as_bool().unwrap_or(true)
-        && !crate::kobo_covers::is_tolino(
-            profile.usb_product,
-            if storage == Storage::Main {
-                Some(&root)
-            } else {
-                profile.main_storage.as_deref()
-            },
-        );
-    let converted = if convert_kepub {
+    let converted = if profile.config == "KOBOTOUCH" {
         if settings["template_for_kepubify"]
             .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_some_and(|s| s.contains('#'))
         {
-            return Err(io::Error::other(
-                "The conditional Kobo conversion template requires a format decision. Send a library KEPUB or turn off the conditional template.",
-            ));
+            book.metadata["user_metadata"] = Value::Object(
+                calibre_catalogue::custom::device_fields(&library, Some(id))
+                    .map_err(io::Error::other)?,
+            );
         }
-        let temp = tempfile::tempdir()?;
-        let output = temp.path().join("send.kepub");
-        calibre_formats::convert(&prepared.path, &output).map_err(io::Error::other)?;
-        name.truncate(name.len() - ".epub".len());
-        name.push_str(".kepub.epub");
-        book.file = output;
-        book.metadata["size"] = json!(book.file.metadata()?.len());
-        Some(temp)
+        let main = if storage == Storage::Main {
+            Some(root.as_path())
+        } else {
+            profile.main_storage.as_deref()
+        };
+        crate::kobo_send::prepare(main, profile.usb_product, &settings, &book, &prepared.path)?
     } else {
         None
     };
+    if let Some(copy) = &converted {
+        if copy.kepub {
+            name.truncate(name.len() - ".epub".len());
+            name.push_str(".kepub.epub");
+        }
+        book.file = copy.file();
+        book.metadata["size"] = json!(book.file.metadata()?.len());
+    }
     let choices = profile.dirs(storage);
     let directory = choices
         .iter()
@@ -1058,6 +1054,16 @@ pub fn send_mounted(
     if profile.kobo() {
         // Stock treats a cover-cache failure as optional after delivering the book.
         let _ = crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings);
+    }
+    if profile.config == "KOBOTOUCH" {
+        let _ = crate::kobo_send::after_send(
+            &root,
+            rel,
+            &profile,
+            storage,
+            book.metadata["size"].as_u64().unwrap_or_default(),
+            &settings,
+        );
     }
     drop(converted);
     Ok(record)

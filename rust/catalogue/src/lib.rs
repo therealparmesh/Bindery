@@ -1,6 +1,7 @@
 //! Catalogue writes use the calibre on-disk schema and a recoverable book-directory swap.
 #![forbid(unsafe_code)]
 pub mod automerge;
+pub mod kepub_preferences;
 pub mod check;
 pub mod trash;
 pub mod conversion;
