@@ -101,6 +101,77 @@ fn unique_id(doc: &Document<'_>, prefix: &str) -> String {
         .find(|s| !used.contains(s.as_str()))
         .unwrap()
 }
+fn write_epub3_authors(
+    metadata: Node<'_, '_>,
+    fields: &BTreeMap<String, String>,
+    edits: &mut Edits,
+    added: &mut String,
+) {
+    use crate::metadata::{epub3_author_role, epub3_creator_has_role, opf_metadata};
+    let names = fields
+        .get("authors")
+        .map(|s| split_authors(s))
+        .unwrap_or_else(|| opf_metadata(metadata).authors);
+    let sorts = fields
+        .get("author_sort")
+        .map(|s| split_authors(s))
+        .unwrap_or_default();
+    // Restore the reserved MARC binding before emitting marc:relators, as
+    // calibre does even if the publisher declared a different namespace.
+    if let Some(prefix) = metadata.document().root_element().attribute_node("prefix") {
+        static MARC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(^|\s)marc: \s*\S+").expect("MARC prefix declaration")
+        });
+        if MARC.is_match(prefix.value()) {
+            let remaining = MARC.replace_all(prefix.value(), "");
+            if remaining.trim().is_empty() {
+                edits.push((prefix.range(), String::new()));
+            } else {
+                edits.push((prefix.range_value(), xml_escape(remaining.trim())));
+            }
+        }
+    }
+    // Stock replaces authors and unroled creators first. It replaces editors only
+    // when they were the book's sole source of authorship.
+    for role in ["aut", "edt"] {
+        let creators: Vec<_> = metadata
+            .children()
+            .filter(|n| {
+                n.has_tag_name((DC, "creator"))
+                    && n.attribute((OPF, "role"))
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|s| s.eq_ignore_ascii_case(role))
+                    && (!epub3_creator_has_role(metadata, *n)
+                        || epub3_author_role(metadata, *n, role))
+            })
+            .collect();
+        if !creators.is_empty() {
+            for n in creators {
+                remove(edits, n, metadata);
+            }
+            break;
+        }
+    }
+    let used: BTreeSet<_> = metadata
+        .document()
+        .descendants()
+        .filter_map(|n| n.attribute("id"))
+        .collect();
+    let mut ids = (1..)
+        .map(|i| format!("rune-author-{i}"))
+        .filter(|s| !used.contains(s.as_str()));
+    for (i, name) in names.iter().enumerate() {
+        let id = ids.next().unwrap();
+        added.push_str(&write_dc("creator", name, &format!(" id=\"{id}\"")));
+        added.push_str(&format!(r##"<meta xmlns="{OPF}" refines="#{id}" property="role" scheme="marc:relators">aut</meta>"##));
+        if let Some(sort) = sorts.get(i) {
+            added.push_str(&format!(
+                r##"<meta xmlns="{OPF}" refines="#{id}" property="file-as">{}</meta>"##,
+                xml_escape(sort)
+            ));
+        }
+    }
+}
 fn modify_fields(
     doc: &Document<'_>,
     src: &str,
@@ -109,10 +180,21 @@ fn modify_fields(
     edits: &mut Edits,
 ) -> Result<(), String> {
     let mut added = String::new();
+    let epub3_authors = doc
+        .root_element()
+        .attribute("version")
+        .is_some_and(|v| v.split('.').next() == Some("3"))
+        && (fields.contains_key("authors") || fields.contains_key("author_sort"));
+    if epub3_authors {
+        write_epub3_authors(metadata, fields, edits, &mut added);
+    }
     let named = |n: Node<'_, '_>, key: &str| {
         n.tag_name().name() == "meta" && n.attribute("name") == Some(key)
     };
     for (key, value) in fields {
+        if epub3_authors && matches!(key.as_str(), "authors" | "author_sort") {
+            continue;
+        }
         let value = value.trim();
         let dc = match key.as_str() {
             "title" | "publisher" => Some(key.as_str()),

@@ -38,6 +38,14 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub fn title_sort(title: &str) -> String {
     title_order::TitleOrder::load().sort(title)
 }
+pub fn default_author_sort(authors: &[String]) -> String {
+    let rules = author_order::AuthorOrder::load();
+    authors
+        .iter()
+        .map(|name| rules.sort(name))
+        .collect::<Vec<_>>()
+        .join(" & ")
+}
 fn configure(db: &Connection) -> Result<()> {
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;

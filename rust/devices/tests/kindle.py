@@ -141,7 +141,9 @@ for j in (2,3):
             target=Path(*json.loads((root/f'kfx-path-{j}.json').read_text()))
             assert (mtp/target).read_bytes()==(root/f'fixture-{j}.kfx').read_bytes()
             target_books.add(target)
-        assert {p.relative_to(mtp) for p in mtp.rglob('*') if p.is_file()}==sidecars|target_books
+        reader_cache=Path('metadata.calibre')
+        assert {b['lpath'] for b in json.loads((mtp/reader_cache).read_text())}=={str(p).replace(os.sep,'/').lower() for p in target_books}
+        assert {p.relative_to(mtp) for p in mtp.rglob('*') if p.is_file()}==sidecars|target_books|{reader_cache}
         for path in sidecars:
             actual=(mtp/path).read_bytes();expected=(golden/path).read_bytes()
             if path.suffix=='.apnx': assert parse(actual)==parse(expected)
@@ -189,7 +191,8 @@ for label,v,p,folders in [('nook',0x2080,1,['NOOK/My Files','NOOK/My Books']),('
         subprocess.run(['cargo','test','--quiet','--manifest-path',crate/'Cargo.toml','--lib','virtual_mtp_stock_remove_and_routes','--','--ignored'],env=dict(env,CALIBRE_MTP_KINDLE_FIXTURE=str(root)),check=True)
         remaining={p.relative_to(golden) for p in golden.rglob('*') if p.is_file()}
         assert len(remaining)==7
-        assert {p.relative_to(mtp) for p in mtp.rglob('*') if p.is_file()}==remaining|(target_books-{dest.relative_to(mtp)})
+        assert {p.relative_to(mtp) for p in mtp.rglob('*') if p.is_file()}==remaining|(target_books-{dest.relative_to(mtp)})|{reader_cache}
+        assert {b['lpath'] for b in json.loads((mtp/reader_cache).read_text())}=={str(p).replace(os.sep,'/').lower() for p in target_books-{dest.relative_to(mtp)}}
         print('MTP removal matched the stock Kindle cover cleanup, retaining the separate page-map folder and unrelated books. NOOK, Supernote and generic MTP format orders and file placement matched their stock drivers.')
         print('MTP Kindle matched stock preferred formats, destination path, MOBI and two KFX cover identities/sizes, backups, SHA-1 indices and MOBI APNX pages after two sends, download and reconnect.')
         print('Kindle matched stock MOBI thumbnail name, APNX headers and every page position. Cached cover restored, collections resolved, and .sdr assets excluded.')

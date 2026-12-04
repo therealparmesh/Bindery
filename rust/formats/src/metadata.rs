@@ -174,6 +174,169 @@ pub(crate) fn refined<'a>(
         .map(value)
 }
 
+fn refinement_target<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    if !node.has_tag_name((OPF, "meta")) {
+        return None;
+    }
+    node.attribute("refines")?
+        .strip_prefix('#')
+        .filter(|id| !id.is_empty())
+}
+
+fn property_text<'a>(node: Node<'a, '_>, property: &str) -> Option<&'a str> {
+    if node.attribute("property") != Some(property) {
+        return None;
+    }
+    node.text().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn marc_role(refinement: Node<'_, '_>, role: &str, writing: bool) -> bool {
+    if !property_text(refinement, "role").is_some_and(|value| value.eq_ignore_ascii_case(role)) {
+        return false;
+    }
+    let Some((prefix, value)) = refinement
+        .attribute("scheme")
+        .and_then(|s| s.split_once(':'))
+        .filter(|(p, v)| !p.is_empty() && !v.is_empty())
+    else {
+        return true;
+    };
+    // Like calibre, an unresolved scheme does not disqualify a role. Resolved
+    // schemes must identify MARC relators, including explicitly declared aliases.
+    const MARC: &str = "http://id.loc.gov/vocabulary/";
+    static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\S+): \s*(\S+)").expect("EPUB prefix declaration")
+    });
+    // set_authors restores the reserved MARC prefix before testing existing creators.
+    if writing && prefix == "marc" {
+        return value == "relators";
+    }
+    let package = refinement.document().root_element();
+    let declared = package.attribute("prefix").and_then(|s| {
+        PREFIX
+            .captures_iter(s)
+            .filter(|m| m.get(1).is_some_and(|k| k.as_str() == prefix))
+            .filter_map(|m| m.get(2).map(|v| v.as_str()))
+            .last()
+    });
+    let is_marc = match declared {
+        Some(ns) => ns == MARC,
+        None if prefix == "marc" => true,
+        None if matches!(
+            prefix,
+            "dcterms" | "epubsc" | "media" | "onix" | "rendition" | "schema" | "xsd"
+        ) =>
+        {
+            false
+        }
+        None => return true,
+    };
+    is_marc && value == "relators"
+}
+
+pub(crate) fn epub3_author_role(metadata: Node<'_, '_>, creator: Node<'_, '_>, role: &str) -> bool {
+    creator.attribute("id").is_some_and(|id| {
+        metadata
+            .children()
+            .any(|n| refinement_target(n) == Some(id) && marc_role(n, role, true))
+    })
+}
+
+pub(crate) fn epub3_creator_has_role(metadata: Node<'_, '_>, creator: Node<'_, '_>) -> bool {
+    creator.attribute("id").is_some_and(|id| {
+        metadata
+            .children()
+            .any(|n| refinement_target(n) == Some(id) && property_text(n, "role").is_some())
+    })
+}
+
+fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct Author {
+        name: String,
+        sort: Option<String>,
+        sequence: i64,
+    }
+    let mut by_id = BTreeMap::<&str, Vec<Node>>::new();
+    for n in metadata.children() {
+        if let Some(id) = refinement_target(n) {
+            by_id.entry(id).or_default().push(n);
+        }
+    }
+    let mut authors = Vec::new();
+    let mut unroled = Vec::new();
+    let mut editors = Vec::new();
+    let mut editor_positions = BTreeMap::new();
+    let normalized = |v: &str| v.split_whitespace().collect::<Vec<_>>().join(" ");
+    for n in metadata
+        .children()
+        .filter(|n| n.has_tag_name((DC, "creator")))
+    {
+        let Some(name) = n.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let props = n
+            .attribute("id")
+            .and_then(|id| by_id.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let first = |p: &str| props.iter().find_map(|&m| property_text(m, p));
+        let row = Author {
+            name: normalized(name),
+            sort: first("file-as")
+                .or_else(|| n.attribute((OPF, "file-as")))
+                .map(normalized)
+                .filter(|s| !s.is_empty()),
+            sequence: first("display-seq")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        };
+        if first("role").is_some() {
+            if props.iter().any(|&m| marc_role(m, "aut", false)) {
+                authors.push(row);
+            } else if props.iter().any(|&m| marc_role(m, "edt", false)) {
+                // calibre replaces a repeated editor by name, retaining the insertion order.
+                if let Some(&index) = editor_positions.get(&row.name) {
+                    editors[index] = row;
+                } else {
+                    editor_positions.insert(row.name.clone(), editors.len());
+                    editors.push(row);
+                }
+            }
+        } else if let Some(role) = n.attribute((OPF, "role")).filter(|s| !s.is_empty()) {
+            if role.eq_ignore_ascii_case("aut") {
+                authors.push(row);
+            }
+        } else {
+            unroled.push(row);
+        }
+    }
+    let mut chosen = if !authors.is_empty() {
+        authors
+    } else if !unroled.is_empty() {
+        unroled
+    } else {
+        editors
+    };
+    let mut seen = std::collections::HashSet::new();
+    chosen.retain(|v| seen.insert(v.clone()));
+    chosen.sort_by_key(|v| v.sequence);
+    let sorts: Vec<_> = chosen
+        .iter()
+        .filter_map(|v| v.sort.as_ref())
+        .map(|s| s.replace('&', "&&"))
+        .collect();
+    book.author_sort = Some(if sorts.is_empty() {
+        "Unknown".into()
+    } else {
+        sorts.join(" & ")
+    });
+    book.authors = chosen.into_iter().map(|v| v.name).collect();
+    if book.authors.is_empty() {
+        book.authors.push("Unknown".into());
+    }
+}
+
 fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
     let urn = val
         .get(..4)
@@ -205,7 +368,13 @@ pub(crate) fn language(code: &str) -> String {
         .unwrap_or_else(|| code.to_owned())
 }
 
-fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
+pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
+    let epub3 = node
+        .document()
+        .root_element()
+        .attribute("version")
+        .and_then(|v| v.split('.').next()?.trim().parse::<i32>().ok())
+        .is_some_and(|major| major >= 3);
     let mut m = BookMetadata::default();
     for n in node.descendants().filter(|n| {
         n.is_element()
@@ -225,7 +394,8 @@ fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                     }
                 }
                 "creator"
-                    if attr(n, "role").is_none_or(|r| r == "aut")
+                    if !epub3
+                        && attr(n, "role").is_none_or(|r| r == "aut")
                         && refined(node, n, "role").is_none_or(|r| r == "aut") =>
                 {
                     if m.author_sort.is_none() {
@@ -272,6 +442,9 @@ fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 _ => {}
             }
         }
+    }
+    if epub3 {
+        epub3_authors(node, &mut m);
     }
     m
 }
@@ -584,7 +757,9 @@ pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
 
 pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     let ext = super::format(path)?;
-    if ext == "kfx" {return crate::kfx_metadata::library_metadata(path);}
+    if ext == "kfx" {
+        return crate::kfx_metadata::library_metadata(path);
+    }
     if ext == "opf" {
         return read_opf_metadata(path);
     }

@@ -310,12 +310,19 @@ pub fn metadata(mut args: Vec<String>) -> Result<()> {
         return Err("Expected one book file and supported metadata options".into());
     }
     let path = Path::new(&args[0]);
-    let kindle = path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-        matches!(
-            s.to_ascii_lowercase().as_str(),
-            "mobi" | "prc" | "pobi" | "azw" | "azw3"
-        )
-    });
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(extension.as_str(), "epub" | "kepub" | "htmlz" | "txtz")
+        && let Some(value) = changes.fields.get("authors")
+        && !changes.fields.contains_key("author_sort")
+    {
+        let sort = calibre_catalogue::default_author_sort(&calibre_formats::split_authors(value));
+        changes.fields.insert("author_sort".into(), sort);
+    }
+    let kindle = matches!(extension.as_str(), "mobi" | "prc" | "pobi" | "azw" | "azw3");
     if let Some(file) = from_opf {
         let (mut fields, cover) =
             calibre_catalogue::Import::from(calibre_formats::read_opf_metadata(Path::new(&file))?)

@@ -52,7 +52,7 @@ def compare(root, executable, bins):
     )
     for name, color in [('before', 'blue'), ('after', 'red')]:
         Image.new('RGB', (160, 240), color).save(root / (name + '.jpg'), 'JPEG')
-    for ext in ('epub', 'mobi', 'azw3', 'htmlz', 'txtz', 'docx', 'pdf'):
+    for ext in ('epub', 'kepub', 'mobi', 'azw3', 'htmlz', 'txtz', 'docx'):
         subprocess.run(
             [
                 bins / 'ebook-convert',
@@ -68,11 +68,12 @@ def compare(root, executable, bins):
             stdout=subprocess.DEVNULL,
             check=True,
         )
-    shutil.copyfile(source / 'book.epub', source / 'book.kepub')
     for ext in ('azw', 'prc', 'pobi', 'azw4'):
         shutil.copyfile(source / 'book.mobi', source / ('book.' + ext))
     # Print Replica content is a MOBI envelope around a section table and PDF.
-    pdf = (source / 'book.pdf').read_bytes()
+    pdf_buffer = BytesIO()
+    Image.new('RGB', (160, 240), 'white').save(pdf_buffer, 'PDF')
+    pdf = pdf_buffer.getvalue()
     replica = b'%MOP' + struct.pack('>IIII', 1, 1, 20, len(pdf)) + pdf
     replace_record(source / 'book.azw4', 1, replica)
     shutil.copyfile(source / 'book.mobi', source / 'protected.mobi')
@@ -113,7 +114,7 @@ def compare(root, executable, bins):
     if owned:
         shutil.copyfile(owned, source / 'owned.azw3')
         cases.append('owned.azw3')
-    for ext in ('epub', 'mobi', 'azw3'):
+    for ext in ('epub', 'kepub', 'mobi', 'azw3', 'htmlz', 'txtz', 'docx'):
         name = 'plugboard.' + ext
         shutil.copyfile(source / ('book.' + ext), source / name)
         cases.append(name)
