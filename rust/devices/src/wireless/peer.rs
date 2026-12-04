@@ -17,6 +17,7 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 pub(super) struct Peer {
     input: BufReader<TcpStream>,
+    pub(super) sync: super::sync::Sync,
     pub name: String,
     pub formats: Vec<String>,
     ack: bool,
@@ -35,6 +36,7 @@ impl Peer {
         stream.set_write_timeout(Some(Duration::from_secs(45)))?;
         let mut peer = Self {
             input: BufReader::new(stream),
+            sync: Default::default(),
             name: String::new(),
             formats: vec![],
             ack: false,
@@ -89,6 +91,7 @@ impl Peer {
             .unwrap_or(160);
         peer.cover_width = info["coverWidth"].as_f64().map(|v| v as u32);
         peer.uuid_filenames = info["useUuidFileNames"] == true;
+        peer.sync.configure(library, &info);
         peer.ack = info["canSendOkToSendbook"] == true;
         peer.use_cache = info["canUseCachedMetadata"] == true;
         peer.formats = info["acceptedExtensions"]
@@ -194,7 +197,7 @@ impl Peer {
         }
         Ok(body)
     }
-    fn call(&mut self, code: u8, body: Value) -> io::Result<Value> {
+    pub(super) fn call(&mut self, code: u8, body: Value) -> io::Result<Value> {
         self.write(code, body)?;
         self.receive()
     }
@@ -204,7 +207,7 @@ impl Peer {
     }
     pub fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
         cache.select(&self.device_id, &self.library);
-        let count=self.call(6,json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":false,"canSupportBookFormatSync":false}))?["count"].as_u64().ok_or_else(||io::Error::other("Reader omitted book count"))?;
+        let count=self.call(6,json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}))?["count"].as_u64().ok_or_else(||io::Error::other("Reader omitted book count"))?;
         if count > 1_000_000 {
             return Err(io::Error::other("Reader reported too many books"));
         }
@@ -242,7 +245,16 @@ impl Peer {
                         && index["last_modified"].as_str().is_some_and(|s| s != "None")
                         && book["last_modified"] == index["last_modified"]
                 }) {
-                    metadata.push(book.clone());
+                    let mut book = book.clone();
+                    for key in [
+                        "_sync_type_",
+                        "_is_read_",
+                        "_last_read_date_",
+                        "_format_mtime_",
+                    ] {
+                        book[key] = index[key].clone();
+                    }
+                    metadata.push(book);
                 } else {
                     missing.push(
                         index
@@ -264,6 +276,7 @@ impl Peer {
                 metadata.push(self.receive()?);
             }
         }
+        self.synchronize(&mut metadata)?;
         let books = metadata
             .iter()
             .map(DeviceBook::from_metadata)
@@ -277,7 +290,7 @@ impl Peer {
         let _ = cache.persist();
         Ok(books)
     }
-    fn metadata(&self, book: &TransferBook) -> Value {
+    pub(super) fn metadata(&self, book: &TransferBook) -> Value {
         let mut metadata = book.metadata.clone();
         if let Ok(Some(cover)) =
             crate::covers::thumbnail(&book.file, self.cover_width, self.cover_height, 75)
@@ -319,16 +332,16 @@ impl Peer {
         }
         Ok(updates.len())
     }
-    fn send_metadata(&mut self, books: &[Value]) -> io::Result<()> {
+    pub(super) fn send_metadata(&mut self, books: &[Value]) -> io::Result<()> {
         let count = books.len();
         self.write(
             7,
-            json!({"count":count,"collections":{},"willStreamMetadata":true,"supportsSync":false}),
+            json!({"count":count,"collections":{},"willStreamMetadata":true,"supportsSync":self.sync.read()}),
         )?;
         for (i, item) in books.iter().enumerate() {
             self.write(
                 16,
-                json!({"index":i,"count":count,"data":item,"supportsSync":false}),
+                json!({"index":i,"count":count,"data":item,"supportsSync":self.sync.read()}),
             )?;
         }
         self.keepalive()
@@ -348,7 +361,7 @@ impl Peer {
             .next()
             .filter(|_| existing.next().is_none())
             .map(|(p, _)| p.to_owned());
-        let mut path = if let Some(previous) = prior
+        let path = if let Some(previous) = prior
             && settings["extra_customization"][12]
                 .as_bool()
                 .unwrap_or(true)
@@ -372,10 +385,17 @@ impl Peer {
                 settings["use_subdirs"].as_bool().unwrap_or(true),
             )?
         };
+        self.upload_to(&book, path)
+            .map(|m| m["lpath"].as_str().unwrap_or_default().to_owned())
+    }
+    pub(super) fn upload_to(&mut self, book: &TransferBook, mut path: String) -> io::Result<Value> {
         let prepared = book.prepared()?;
         let mut file = File::open(&prepared.path)?;
         let len = file.metadata()?.len();
-        let mut metadata = self.metadata(&book);
+        let mut metadata = self.metadata(book);
+        if self.sync.formats() {
+            metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
+        }
         metadata["lpath"] = json!(path);
         metadata["size"] = json!(len);
         self.write(8,json!({"lpath":path,"length":len,"metadata":metadata,"thisBook":0,"totalBooks":1,"willStreamBooks":true,"willStreamBinary":true,"wantsSendOkToSendbook":self.ack,"canSupportLpathChanges":true}))?;
@@ -392,8 +412,8 @@ impl Peer {
             ));
         }
         metadata["lpath"] = json!(path);
-        self.send_metadata(&[metadata])?;
-        Ok(path)
+        self.send_metadata(std::slice::from_ref(&metadata))?;
+        Ok(metadata)
     }
     pub fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {
         let parent = output

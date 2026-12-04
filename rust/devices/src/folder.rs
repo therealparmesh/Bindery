@@ -41,15 +41,24 @@ impl TransferBook {
             path: self.file.clone(),
             _temporary: None,
         };
-        if !matches!(self.format.as_str(), "epub" | "kepub") {
+        // POBI uses the same container as MOBI but stock registers no device
+        // metadata writer for that extension.
+        if self.format == "pobi"
+            || !calibre_formats::WRITABLE_METADATA.contains(&self.format.as_str())
+        {
             return Ok(original());
         }
-        let dir = tempfile::tempdir()?;
+        let Ok(dir) = tempfile::tempdir() else {
+            return Ok(original());
+        };
         let path = dir.path().join(format!("book.{}", self.format));
-        fs::copy(&self.file, &path)?;
+        if fs::copy(&self.file, &path).is_err() {
+            return Ok(original());
+        }
         let mut fields = BTreeMap::new();
         for key in [
             "title",
+            "uuid",
             "publisher",
             "comments",
             "pubdate",
@@ -78,6 +87,13 @@ impl TransferBook {
                     key.into(),
                     v.iter()
                         .filter_map(Value::as_str)
+                        .map(|s| {
+                            if key == "authors" {
+                                s.replace('&', "&&")
+                            } else {
+                                s.to_owned()
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join(delimiter),
                 );
@@ -92,23 +108,39 @@ impl TransferBook {
                     .join(","),
             );
         }
+        // Stock DOCX writes document properties only. For other formats the
+        // absence of library artwork leaves the artwork in the ebook intact.
         let cover = self.file.with_file_name("cover.jpg");
         let cover = if cover
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_file())
         {
-            Some(fs::read(cover)?)
+            fs::read(cover).ok()
         } else {
             None
         };
-        match calibre_formats::edit_epub(&path, &fields, Some(cover.as_deref())) {
-            Ok(()) => Ok(PreparedBook {
-                path,
-                _temporary: Some(dir),
-            }),
-            Err(err) if err.contains("digital signatures") => Ok(original()),
-            Err(err) => Err(io::Error::other(err)),
+        // A device send is best effort: when a writer rejects an encrypted,
+        // signed, malformed or unsupported book, transfer the original bytes.
+        // The candidate copy is private and is discarded even if a writer
+        // partially changes it before returning an error.
+        let target = calibre_formats::MetadataTarget::Device;
+        let written = if let Some(cover) = cover.as_deref() {
+            calibre_formats::edit_library_metadata(&path, fields.clone(), Some(Some(cover)), target)
+                .or_else(|_| {
+                    // A bad cover need not prevent writing valid book properties.
+                    fs::copy(&self.file, &path).map_err(|e| e.to_string())?;
+                    calibre_formats::edit_library_metadata(&path, fields, None, target)
+                })
+        } else {
+            calibre_formats::edit_library_metadata(&path, fields, None, target)
+        };
+        if written.is_err() {
+            return Ok(original());
         }
+        Ok(PreparedBook {
+            path,
+            _temporary: Some(dir),
+        })
     }
 
     pub fn from_library(root: &Path, id: i64, accepted: &[String]) -> io::Result<Self> {
@@ -185,14 +217,12 @@ impl TransferBook {
                 |r| r.get(0),
             )
             .map_err(db_error)?;
-        let rel = Path::new(&directory).join(format!("{stem}.{format}"));
-        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-            return Err(io::Error::other("Invalid library book path"));
-        }
-        let file = root.join(rel).canonicalize()?;
-        if !file.starts_with(&root) {
-            return Err(io::Error::other("Book file is outside the library"));
-        }
+        let file = calibre_catalogue::library::format_file(
+            &root,
+            Path::new(&directory),
+            m["title"].as_str().unwrap_or("Unknown"),
+            &calibre_catalogue::library::Format { name: format.clone(), stem },
+        )?;
         m["size"] = json!(file.metadata()?.len());
         m["mime"] = json!(
             mime_guess::from_path(&file)
@@ -916,6 +946,7 @@ pub fn send_mounted(
             profile.usb_product,
             rel,
             &book,
+            payload,
             &settings,
         )?;
     }

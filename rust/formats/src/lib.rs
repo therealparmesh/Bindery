@@ -232,6 +232,80 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats with a native embedded metadata writer. Some device drivers (notably
+/// POBI) intentionally pass formats through when stock has no registered writer.
+pub const WRITABLE_METADATA: &[&str] = &[
+    "epub", "kepub", "mobi", "prc", "pobi", "azw", "azw3", "azw4", "docx", "txtz", "htmlz",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MetadataTarget {
+    Library,
+    Device,
+}
+
+/// Restrict a full catalogue snapshot to the metadata the target can represent.
+/// Explicit edits still report unsupported fields through `edit_metadata`.
+pub fn edit_library_metadata(
+    path: &Path,
+    mut fields: std::collections::BTreeMap<String, String>,
+    cover: Option<Option<&[u8]>>,
+    target: MetadataTarget,
+) -> Result<(), String> {
+    let ext = format(path)?;
+    let for_device = target == MetadataTarget::Device;
+    if matches!(
+        ext.as_str(),
+        "azw" | "azw3" | "azw4" | "mobi" | "prc" | "pobi"
+    ) {
+        fields.retain(|key, value| {
+            if for_device && value.trim().is_empty() {
+                return false;
+            }
+            (for_device && key == "uuid")
+                || matches!(
+                    key.as_str(),
+                    "title"
+                        | "authors"
+                        | "publisher"
+                        | "comments"
+                        | "tags"
+                        | "pubdate"
+                        | "languages"
+                        | "identifiers"
+                )
+        });
+        if let Some(ids) = fields.get_mut("identifiers") {
+            *ids = ids
+                .split(',')
+                .filter(|pair| {
+                    pair.split_once(':').is_some_and(|(key, _)| {
+                        key.trim() == "isbn"
+                            || (!for_device
+                                && matches!(key.trim(), "mobi-asin" | "asin" | "amazon"))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        return kindle_metadata::edit(path, &fields, cover, for_device);
+    } else if ext == "docx" {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "title" | "authors" | "comments" | "publisher" | "tags" | "languages"
+            )
+        });
+        if for_device {
+            return docx_metadata::edit(path, &fields, None);
+        }
+    }
+    if for_device {
+        fields.remove("uuid");
+    }
+    edit_metadata(path, &fields, cover)
+}
+
 /// Select a record-preserving embedded metadata editor for the original file.
 pub fn edit_metadata(
     path: &Path,
@@ -241,7 +315,9 @@ pub fn edit_metadata(
     match format(path)?.as_str() {
         "epub" | "kepub" | "htmlz" | "txtz" => edit_epub(path, fields, cover),
         "docx" => docx_metadata::edit(path, fields, cover),
-        "mobi" | "prc" | "pobi" | "azw" | "azw3" => kindle_metadata::edit(path, fields, cover),
+        "mobi" | "prc" | "pobi" | "azw" | "azw3" | "azw4" => {
+            kindle_metadata::edit(path, fields, cover, false)
+        }
         ext => Err(format!(
             "Embedded metadata editing is unavailable for {ext}"
         )),

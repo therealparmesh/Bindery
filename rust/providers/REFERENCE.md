@@ -61,3 +61,5 @@ export CALIBRE_RUNE_BUILTINS_ONLY=1 CALIBRE_IGNORE_CUSTOM_PLUGINS=1 CALIBRE_NO_L
 ```
 
 The release uses built-in provider source. Stored third-party code and downloaded Python replacements are excluded from provider selection.
+
+On December 4 the standalone Mac application also retrieved a 1387 × 2000 JPEG cover together with the title, author, date and ISBN from that NOOK product page. A separate anonymous availability check against the official Google Books v1 volumes API returned HTTP 429 with reason `rateLimitExceeded` and no retry deadline. No personal API key was used for that check. Amazon metadata and high-resolution cover compatibility were checked against recorded requests and responses. [Google Books API](https://developers.google.com/books/docs/v1/using)

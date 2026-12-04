@@ -298,6 +298,7 @@ dependencies = [
  "base64 0.22.1",
  "calibre-formats",
  "calibre-protected",
+ "chrono",
  "deunicode",
  "digest_auth",
  "image",

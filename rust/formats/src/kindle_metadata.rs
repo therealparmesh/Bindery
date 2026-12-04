@@ -291,8 +291,32 @@ impl Header {
             .splice(pos..pos, values.into_iter().map(|v| (code, v)));
     }
     fn render(mut self, fields: &Fields) -> Result<Vec<u8>, String> {
+        // The protected payload is independent of the visible MOBI metadata.
+        // A DRM table in record zero must move with the bytes it describes.
+        let mut drm_offset = None;
         if self.raw.get(12..14) != Some(&[0, 0]) {
-            return Err("Embedded editing requires an unencrypted Kindle book.".into());
+            if read32(&self.raw, 128)? & 0x40 == 0 {
+                return Err("Cannot safely update protected Kindle metadata without EXTH.".into());
+            }
+            let count = read32(&self.raw, 0xac)? as usize;
+            if count != 0 {
+                let start = read32(&self.raw, 0xa8)? as usize;
+                let size = count
+                    .checked_mul(48)
+                    .ok_or("Invalid Kindle DRM table size")?;
+                let end = start
+                    .checked_add(size)
+                    .ok_or("Invalid Kindle DRM table range")?;
+                if end > self.raw.len()
+                    || !(start >= self.title.end
+                        || (start >= self.exth_end && end <= self.title.start))
+                {
+                    return Err(
+                        "Cannot safely relocate the protected Kindle metadata table.".into(),
+                    );
+                }
+                drm_offset = Some(start);
+            }
         }
         if let Some(langs) = fields.get("languages") {
             let value = locale(langs.split(',').next().unwrap_or_default().trim());
@@ -309,6 +333,7 @@ impl Header {
                     (503, vec![value.clone()])
                 }
                 "authors" => (100, crate::split_authors(value)),
+                "uuid" => (112, vec![format!("calibre:{value}")]),
                 "publisher" => (101, vec![value.clone()]),
                 "comments" => (103, vec![value.clone()]),
                 "isbn" => (104, vec![value.clone()]),
@@ -392,13 +417,22 @@ impl Header {
         result.extend(ext);
         // Retain unrecognized bytes between the EXTH block and the full title.
         let gap = &self.raw[self.exth_end..self.title.start];
-        if gap.iter().any(|b| *b != 0) {
+        let new_gap_start = result.len();
+        if drm_offset.is_some_and(|p| p < self.title.start) || gap.iter().any(|b| *b != 0) {
             result.extend(gap);
         }
         let offset = result.len();
         put32(&mut result, 84, offset)?;
         put32(&mut result, 88, title.len())?;
         result.extend(title);
+        if let Some(old) = drm_offset {
+            let new = if old >= self.title.end {
+                result.len() + (old - self.title.end)
+            } else {
+                new_gap_start + (old - self.exth_end)
+            };
+            put32(&mut result, 0xa8, new)?;
+        }
         result.extend(&self.raw[self.title.end..]);
         Ok(result)
     }
@@ -489,7 +523,12 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
         ..Default::default()
     })
 }
-pub fn edit(path: &Path, fields: &Fields, cover: Option<Option<&[u8]>>) -> Result<(), String> {
+pub fn edit(
+    path: &Path,
+    fields: &Fields,
+    mut cover: Option<Option<&[u8]>>,
+    device_send: bool,
+) -> Result<(), String> {
     let mut db = Database::open(path)?;
     let primary = Header::parse(db.record(0, 16 << 20)?)?;
     let mut image_base = read32(&primary.raw, 108)? as usize;
@@ -501,6 +540,18 @@ pub fn edit(path: &Path, fields: &Fields, cover: Option<Option<&[u8]>>) -> Resul
             return Err("Invalid joint Kindle header boundary".into());
         }
         headers.push((index, Header::parse(db.record(index, 16 << 20)?)?));
+    }
+    // Stock's send-time writer replaces existing jackets, and leaves a book
+    // without a designated cover alone. Explicit edits may add a jacket.
+    if device_send && cover.is_some() {
+        let slot = headers[0].1.index(201).map(|offset| image_base + offset);
+        if let Some(slot) = slot {
+            if picture(&mut db, slot)?.is_none() {
+                cover = None;
+            }
+        } else {
+            cover = None;
+        }
     }
     if let Some(replacement) = cover {
         if let Some(bytes) = replacement {

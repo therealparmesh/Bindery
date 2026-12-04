@@ -35,4 +35,4 @@ sh rust/protected/tests/replay.sh
 "$PROOF_PYTHON" rust/protected/tests/library.py
 ```
 
-Set `CALIBRE_IMPORT_DESKTOP` to the built Rune executable to include the scripted desktop import.
+Set `CALIBRE_IMPORT_DESKTOP` to a debug Rune executable to include the scripted desktop import. Release builds expose the native window.

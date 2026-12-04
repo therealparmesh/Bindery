@@ -12,6 +12,7 @@ pub mod preferences;
 pub mod recovery;
 mod remote;
 pub mod saved;
+pub mod wireless_sync;
 pub mod search;
 pub mod server;
 pub use metadata::{

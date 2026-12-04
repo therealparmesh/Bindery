@@ -277,6 +277,7 @@ pub(crate) fn upload(
     product: u16,
     rel: &Path,
     book: &TransferBook,
+    payload: &Path,
     settings: &Value,
 ) -> io::Result<()> {
     if !matches!(
@@ -285,7 +286,7 @@ pub(crate) fn upload(
     ) {
         return Ok(());
     }
-    let mobi = Mobi::read(&book.file)?;
+    let mobi = Mobi::read(payload)?;
     if model == "KINDLE2"
         && let Some(name) = cover_for(book, mobi.as_ref())?
         && let Some(dir) = subdir(root, Path::new("system/thumbnails"), false)?

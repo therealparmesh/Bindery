@@ -1,0 +1,16 @@
+[package]
+name = "calibre-mac-mounts"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[lib]
+path = "../macos.rs"
+
+[dependencies]
+core-foundation = "0.10"
+io-kit-sys = "0.5"
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"

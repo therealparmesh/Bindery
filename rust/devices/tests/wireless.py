@@ -54,6 +54,9 @@ class Reader:
         self.use_cache = False
         self.cache_paths = True
         self.cache_requests = []
+        self.capabilities = {}
+        self.inventory_requests = []
+        self.messages = []
         self.disconnect_during_download = False
 
     def connect(self, address, password):
@@ -81,10 +84,13 @@ class Reader:
                                             canDeleteMultipleBooks=True, canSendOkToSendbook=self.ack, useUuidFileNames=self.uuid_names, coverHeight=20, coverWidth=10,
                                             canAcceptLibraryInfo=True, canUseCachedMetadata=self.use_cache, cacheUsesLpaths=self.cache_paths, acceptedExtensions=['epub', 'txt'],
                                             passwordHash=hashlib.sha1((password + challenge).encode()).hexdigest() if password else '',
-                                            deviceName='Fixture Reader', appName='Loopback reader'))
+                                            deviceName='Fixture Reader', appName='Loopback reader', **self.capabilities))
                     elif opcode == 17:
-                        assert data['messageKind'] == 1
-                        self.password_errors += 1
+                        if data['messageKind'] == 1:
+                            self.password_errors += 1
+                        else:
+                            assert data['messageKind'] == 3
+                            self.messages.append(data['message'])
                         packet(stream, {})
                     elif opcode == 3:
                         packet(stream, dict(device_info=self.info, device_version='1', version='1'))
@@ -98,12 +104,13 @@ class Reader:
                         key = 'free_space_on_device' if opcode == 5 else 'total_space_on_device'
                         packet(stream, {key: 1024 ** 3})
                     elif opcode == 6:
+                        self.inventory_requests.append(data.copy())
                         packet(stream, {'count': len(self.store)})
                         for metadata, _ in self.store.values():
                             if data['willUseCachedMetadata']:
                                 key = {'lpath':metadata['lpath']} if self.cache_paths else {'extension':Path(metadata['lpath']).suffix}
                                 packet(stream, dict(uuid=metadata['uuid'], priKey=metadata['lpath'], **key,
-                                                    last_modified=metadata['last_modified']))
+                                                    last_modified=metadata['last_modified'], **{k: v for k, v in metadata.items() if k in ('_format_mtime_', '_sync_type_', '_is_read_', '_last_read_date_')}))
                             else:
                                 packet(stream, metadata)
                     elif opcode == 8:
@@ -129,6 +136,11 @@ class Reader:
                         assert data['willStreamMetadata']
                     elif opcode == 16:
                         item = data['data']
+                        for pref, attr in (('isReadSyncCol', '_is_read_'), ('isReadDateSyncCol', '_last_read_date_')):
+                            key = self.capabilities.get(pref)
+                            if key and key in item.get('user_metadata', {}):
+                                value = item['user_metadata'][key]['#value#']
+                                item[attr] = None if value == 'None' else value
                         self.store[item['lpath']][0] = item
                         self.metadata_updates += 1
                     elif opcode == 13:

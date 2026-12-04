@@ -147,6 +147,8 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
             driver.bcd = bcd.into();
         }
     }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let mounted = std::cell::OnceCell::new();
     Ok(nusb::list_devices()
         .wait()
         .map_err(io::Error::other)?
@@ -180,7 +182,15 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                 ),
                 #[cfg(target_os = "linux")]
                 mounts: mounts::mounted(d.sysfs_path()),
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
+                mounts: mounted
+                    .get_or_init(|| calibre_mac_mounts::Mounts::scan().unwrap_or_default())
+                    .for_device(d.registry_entry_id()),
+                #[cfg(target_os = "windows")]
+                mounts: mounted
+                    .get_or_init(calibre_win_mounts::Mounts::scan)
+                    .for_device(d.instance_id()),
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 mounts: vec![],
                 candidates,
             })

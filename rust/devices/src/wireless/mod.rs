@@ -3,6 +3,7 @@
 mod cache;
 mod peer;
 pub mod preferences;
+mod sync;
 use crate::{DeviceBook, TransferBook};
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use peer::Peer;
@@ -23,6 +24,7 @@ use std::{
 pub struct LibraryIdentity {
     pub name: String,
     pub uuid: String,
+    pub root: Option<PathBuf>,
     pub custom_fields: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -41,6 +43,11 @@ pub enum Event {
         books: Vec<DeviceBook>,
     },
     Books(Vec<DeviceBook>),
+    Synchronized {
+        changed: bool,
+        marks: Option<Vec<i64>>,
+        future: Vec<String>,
+    },
     Disconnected(String),
 }
 
@@ -258,6 +265,10 @@ impl Wireless {
                                     formats: p.formats.clone(),
                                     books,
                                 });
+                                let mut p = p;
+                                if let Some(event) = p.sync.event.take() {
+                                    report(event);
+                                }
                                 peer = Some(p);
                                 heartbeat = Instant::now();
                             }
@@ -308,6 +319,9 @@ impl Wireless {
                                 Ok(())
                             }
                         };
+                        if let Some(event) = p.sync.event.take() {
+                            report(event);
+                        }
                         if result.is_err() || eject {
                             if let Some(stream) = socket.lock().unwrap().take() {
                                 let _ = stream.shutdown(Shutdown::Both);

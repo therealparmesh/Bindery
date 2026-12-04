@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+calibre-catalogue = { path = "../catalogue" }
 calibre-formats = {path="../formats"}
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,5 +30,11 @@ bytes = "1"
 base64 = "0.22"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+calibre-mac-mounts = { path = "src/mounts/mac" }
+
 [dev-dependencies]
 mtp-rs = {version="=0.41.0", features=["virtual-device"]}
+
+[target.'cfg(windows)'.dependencies]
+calibre-win-mounts = { path = "src/mounts/win32" }

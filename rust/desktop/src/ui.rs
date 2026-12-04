@@ -221,6 +221,11 @@ fn catalogue(s: &State, t: Theme) -> El {
             .hover(t.hover)
             .child(heading(&book.title, 14., t).truncate())
             .child(muted(book.authors.join(" & "), t).truncate());
+        let item = if s.devices.sync_marks.contains(&id) {
+            item.child(muted("Reading status updated", t))
+        } else {
+            item
+        };
         list = list.child(item.on_press(move |s: &mut State| {
             if !s.busy {
                 s.select(Some(id))

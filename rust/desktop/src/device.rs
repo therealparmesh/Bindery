@@ -46,6 +46,7 @@ pub(crate) struct Devices {
     password: TextEdit,
     port: TextEdit,
     bind: TextEdit,
+    pub(crate) sync_marks: std::collections::BTreeSet<i64>,
     status: String,
     mtp: mtp::Panel,
     xteink: xteink::Panel,
@@ -76,6 +77,7 @@ impl Default for Devices {
             password: TextEdit::new("").secure(),
             port: TextEdit::new("9090"),
             bind: TextEdit::new("0.0.0.0"),
+            sync_marks: Default::default(),
             status: String::new(),
             mtp: Default::default(),
             xteink: Default::default(),
@@ -87,6 +89,7 @@ impl Default for Devices {
 impl Devices {
     pub(crate) fn disconnect(&mut self) {
         self.wireless.take();
+        self.sync_marks.clear();
         self.reader = None;
         self.remote.clear();
         self.selected = None;
@@ -184,6 +187,24 @@ impl State {
                     self.devices.selected = None;
                     self.devices.remote = books;
                 }
+                Event::Synchronized {
+                    changed,
+                    marks,
+                    future,
+                } => {
+                    if let Some(marks) = marks {
+                        self.devices.sync_marks = marks.into_iter().collect();
+                    }
+                    if changed {
+                        self.refresh();
+                    }
+                    if !future.is_empty() {
+                        self.devices.status = format!(
+                            "These library files have dates in the future and could not be sent: {}",
+                            future.join(", ")
+                        );
+                    }
+                }
                 Event::Disconnected(reason) => {
                     self.devices.reader = None;
                     self.devices.remote.clear();
@@ -219,6 +240,7 @@ impl State {
                 .to_string_lossy()
                 .into(),
             uuid: folder::library_uuid(&root).map_err(|e| e.to_string())?,
+            root: Some(root.clone()),
             custom_fields: calibre_catalogue::custom::device_fields(&root, None)
                 .map_err(|e| e.to_string())?,
         };

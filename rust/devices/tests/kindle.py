@@ -107,7 +107,13 @@ for j in (2,3):
         assert thumb,output
         [book]=json.loads(subprocess.check_output([exe,'KINDLE2',r,library],env=env))
         target=r/book['path']
-        assert target.read_bytes()==mobi.read_bytes()
+        # The GUI updates public metadata and cover records in the outgoing copy.
+        # Its Palm text records and the library's original remain byte-identical.
+        from send_metadata import records
+        before, after = records(mobi), records(target)
+        count = struct.unpack_from('>H', before[0], 8)[0]
+        assert target.read_bytes() != mobi.read_bytes() and before[1:count+1] == after[1:count+1]
+        assert next(library.rglob('*.mobi')).read_bytes() == mobi.read_bytes()
         applied=target.with_suffix('.sdr')/(target.stem+'.apnx')
         def parse(data):
             magic,off,length=struct.unpack('>III',data[:12]);assert magic==65537 and off==12+length
@@ -125,7 +131,7 @@ for j in (2,3):
         subprocess.run(['cargo','test','--quiet','--manifest-path',crate/'Cargo.toml','--lib','virtual_kindle_transfers_stock_books_and_sidecars','--','--ignored'],env=dict(env,CALIBRE_MTP_KINDLE_FIXTURE=str(root)),check=True)
         mtp=root/'mtp'
         dest=mtp.joinpath(*json.loads((root/'mtp-path.json').read_text()))
-        assert dest.read_bytes()==(root/'mtp-downloaded.mobi').read_bytes()==mobi.read_bytes()
+        assert dest.read_bytes()==(root/'mtp-downloaded.mobi').read_bytes()==target.read_bytes()
         golden=root/'mtp-oracle'
         sidecars={p.relative_to(golden) for p in golden.rglob('*') if p.is_file()}
         assert len(sidecars)==10

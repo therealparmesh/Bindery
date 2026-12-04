@@ -39,39 +39,48 @@ impl Book {
     }
 
     pub fn file(&self, root: &Path, format: &Format) -> io::Result<PathBuf> {
-        let ext = format.name.to_lowercase();
-        let file = format!("{}.{ext}", format.stem);
-        if !self
-            .directory
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-            || Path::new(&file).file_name() != Some(file.as_ref())
-            || ext.contains(['/', '\\'])
-        {
-            return Err(io::Error::other("Invalid format path in catalogue"));
-        }
-        let dir = crate::journal::path_inside(root, &self.directory).map_err(io::Error::other)?;
-        let path = crate::journal::path_inside(&dir, Path::new(&file)).map_err(io::Error::other)?;
-        if path.is_file() {
-            return Ok(path);
-        }
-        // Some synced libraries have a different basename. Match calibre's read-only lookup.
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !name.starts_with("._")
-                && name.ends_with(&format!(".{ext}"))
-                && entry.file_type()?.is_file()
-            {
-                return Ok(entry.path());
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("Missing {} file for {}", format.name, self.title),
-        ))
+        format_file(root, &self.directory, &self.title, format)
     }
+}
+
+/// Resolve the registered file or the existing calibre-format fallback within the book folder.
+pub fn format_file(
+    root: &Path,
+    directory: &Path,
+    title: &str,
+    format: &Format,
+) -> io::Result<PathBuf> {
+    let ext = format.name.to_lowercase();
+    let file = format!("{}.{ext}", format.stem);
+    if !directory
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        || Path::new(&file).file_name() != Some(file.as_ref())
+        || ext.contains(['/', '\\'])
+    {
+        return Err(io::Error::other("Invalid format path in catalogue"));
+    }
+    let dir = crate::journal::path_inside(root, directory).map_err(io::Error::other)?;
+    let path = crate::journal::path_inside(&dir, Path::new(&file)).map_err(io::Error::other)?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    // Some synced libraries have a different basename. Match calibre's read-only lookup.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("._")
+            && name.ends_with(&format!(".{ext}"))
+            && entry.file_type()?.is_file()
+        {
+            return Ok(entry.path());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("Missing {} file for {}", format.name, title),
+    ))
 }
 
 #[derive(Debug)]

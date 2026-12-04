@@ -309,6 +309,7 @@ dependencies = [
  "base64 0.22.1",
  "calibre-formats",
  "calibre-protected",
+ "chrono",
  "deunicode",
  "digest_auth",
  "image",
@@ -358,7 +359,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "calibre-catalogue",
  "calibre-formats",
+ "calibre-mac-mounts",
+ "calibre-win-mounts",
  "chrono",
  "deunicode",
  "futures-lite",
@@ -407,6 +411,15 @@ dependencies = [
  "textile-punctuation",
  "unicode-segmentation",
  "zip",
+]
+
+[[package]]
+name = "calibre-mac-mounts"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "io-kit-sys",
+ "libc",
 ]
 
 [[package]]
@@ -487,6 +500,13 @@ dependencies = [
  "sha2 0.10.9",
  "unicode-normalization",
  "zip",
+]
+
+[[package]]
+name = "calibre-win-mounts"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

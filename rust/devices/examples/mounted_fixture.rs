@@ -17,6 +17,15 @@ fn main() -> io::Result<()> {
         folder::remove_mounted(root, None, Storage::Main, &book)?;
         return Ok(());
     }
+    if args[1] == "Folder" {
+        let id = env::var("FIXTURE_BOOK_ID")
+            .unwrap()
+            .parse()
+            .map_err(io::Error::other)?;
+        let book = folder::send_to_folder(root, Path::new(&args[3]), id)?;
+        println!("{}", serde_json::to_string(&[book])?);
+        return Ok(());
+    }
     let mut profile = drivers()
         .into_iter()
         .filter_map(|d| d.profile)

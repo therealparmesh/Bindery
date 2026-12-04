@@ -18,6 +18,22 @@ fn emit(value: Value) {
 fn main() -> io::Result<()> {
     let root = std::env::args_os().nth(1).unwrap();
     let root = Path::new(&root);
+    let bound = std::env::args_os().nth(3).map(std::path::PathBuf::from);
+    let library = if let Some(path) = bound {
+        LibraryIdentity {
+            name: "Fixture library".into(),
+            uuid: calibre_devices::folder::library_uuid(&path)?,
+            custom_fields: calibre_catalogue::custom::device_fields(&path, None)
+                .map_err(io::Error::other)?,
+            root: Some(path),
+        }
+    } else {
+        LibraryIdentity {
+            name: "Fixture library".into(),
+            uuid: "b5b717e2-ddf4-4049-be28-d1fd69987ee0".into(),
+            ..Default::default()
+        }
+    };
     let service = Wireless::start(
         Options {
             port: 0,
@@ -25,11 +41,7 @@ fn main() -> io::Result<()> {
             password: std::env::args()
                 .nth(2)
                 .unwrap_or_else(|| "wire-test".into()),
-            library: LibraryIdentity {
-                name: "Fixture library".into(),
-                uuid: "b5b717e2-ddf4-4049-be28-d1fd69987ee0".into(),
-                ..Default::default()
-            },
+            library,
         },
         Arc::new(|| {}),
     )?;
@@ -54,6 +66,11 @@ fn main() -> io::Result<()> {
                             books,
                             formats,
                         } => json!({"connected":name,"books":books,"formats":formats}),
+                        Event::Synchronized {
+                            changed,
+                            marks,
+                            future,
+                        } => json!({"changed":changed,"marks":marks,"future":future}),
                         Event::Books(books) => json!({"books":books}),
                         Event::Disconnected(reason) => json!({"disconnected":reason}),
                     },

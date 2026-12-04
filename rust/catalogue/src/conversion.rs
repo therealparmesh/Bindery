@@ -2,9 +2,7 @@
 use crate::{Result, metadata};
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub const WRITABLE: &[&str] = &[
-    "epub", "kepub", "mobi", "prc", "pobi", "azw", "azw3", "docx", "txtz", "htmlz",
-];
+pub use calibre_formats::WRITABLE_METADATA as WRITABLE;
 pub fn can_embed(path: &Path) -> bool {
     path.extension()
         .and_then(|v| v.to_str())
@@ -70,7 +68,6 @@ fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> 
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(k, _)| !kindle || matches!(k.as_str(), "isbn" | "mobi-asin" | "asin" | "amazon"))
         .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
         .collect::<Vec<_>>();
     fields.insert("identifiers".into(), ids.join(", "));
@@ -82,35 +79,17 @@ fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> 
     } else {
         None
     };
-    if kindle {
-        fields.retain(|key: &String, _| {
-            matches!(
-                key.as_str(),
-                "title"
-                    | "authors"
-                    | "publisher"
-                    | "comments"
-                    | "tags"
-                    | "pubdate"
-                    | "languages"
-                    | "identifiers"
-            )
-        });
-    }
-    if docx {
-        fields.retain(|k, _| {
-            matches!(
-                k.as_str(),
-                "title" | "authors" | "comments" | "publisher" | "tags" | "languages"
-            )
-        });
-    }
     let change_cover = if kindle || docx {
         cover.as_deref().map(Some)
     } else {
         Some(cover.as_deref())
     };
-    calibre_formats::edit_metadata(path, &fields, change_cover)?;
+    calibre_formats::edit_library_metadata(
+        path,
+        fields,
+        change_cover,
+        calibre_formats::MetadataTarget::Library,
+    )?;
     Ok(())
 }
 pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {

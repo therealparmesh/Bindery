@@ -23,12 +23,15 @@ for binary in "$pkg/calibre-rune" "$pkg/calibre-cli"; do
     dependencies=$(ldd -r "$binary")
     if echo "$dependencies" | grep -Eqi 'not found|undefined symbol|libpython|libQt|libcalibre'; then echo "$dependencies" >&2; exit 1; fi
 done
+calibre-cli --list-tools >"$work/tools"
 for tool in ebook-convert calibre-import calibre-repair fetch-ebook-metadata; do
-    calibre-cli --list-tools | grep -qx "$tool"
+    grep -qx "$tool" "$work/tools"
     test -x "$pkg/$tool"
 done
-calibre-import --help | grep -q 'kobo-list'
-calibre-repair --help | grep -q 'calibre-repair --with-library'
+calibre-import --help >"$work/import-help"
+grep -q 'kobo-list' "$work/import-help"
+calibre-repair --help >"$work/repair-help"
+grep -q 'calibre-repair --with-library' "$work/repair-help"
 fetch-ebook-metadata --help >"$work/cover-help"
 grep -q 'Kindle hi-res covers' "$work/cover-help"
 fetch-ebook-metadata --version | grep -q '9.20'
