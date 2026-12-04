@@ -116,6 +116,8 @@ def exercise(mode, name, native=None):
     from calibre.devices.smart_device_app.driver import SMART_DEVICE_APP
     from calibre.ebooks.metadata.book.base import Metadata
 
+    if not __debug__:
+        raise RuntimeError("Stock comparison requires active assertions")
     scenario = CASES[name]
     device = dict(DEFAULT_DEVICE, **scenario.get('device', {}))
     if scenario.get('update'):
@@ -221,7 +223,15 @@ def invoke(mode, name):
             'calibre-debug.exe' if os.name == 'nt' else 'calibre-debug'
         )
         r = subprocess.run(
-            [stock, '-e', Path(__file__).resolve(), '--', 'execute', mode, name],
+            [
+                stock,
+                '-c',
+                "import sys; p=sys.argv.pop(1); sys.argv[0]=p; exec(compile(open(p,'rb').read(),p,'exec',optimize=0),dict(__name__='__main__',__file__=p))",
+                Path(__file__).resolve(),
+                'execute',
+                mode,
+                name,
+            ],
             env=env,
             text=True,
             capture_output=True,

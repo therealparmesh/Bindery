@@ -21,6 +21,7 @@ pub struct Tools {
     confirm: Option<(Vec<i64>, String, String)>,
     tab: Tab,
     removed: Vec<i64>,
+    removed_formats: Vec<(i64, String)>,
     search_name: TextEdit,
     search_query: TextEdit,
     recover_folder: Option<std::path::PathBuf>,
@@ -46,6 +47,7 @@ impl Default for Tools {
             confirm: None,
             tab: Tab::Library,
             removed: vec![],
+            removed_formats: vec![],
             search_name: TextEdit::new(""),
             search_query: TextEdit::new(""),
             recover_folder: None,
@@ -64,6 +66,10 @@ impl State {
     }
     pub(crate) fn refresh_trash(&mut self) {
         if let Some(root) = self.root() {
+            match calibre_catalogue::removed_formats(&root) {
+                Ok(formats) => self.tools.removed_formats = formats,
+                Err(e) => self.message = e.to_string(),
+            }
             match calibre_catalogue::removed(&root) {
                 Ok(ids) => self.tools.removed = ids,
                 Err(e) => self.message = e.to_string(),
@@ -333,6 +339,22 @@ pub fn view(s: &State, t: Theme) -> El {
                     }
                 },
             ));
+            for (id, fmt) in &s.tools.removed_formats {
+                let id = *id;
+                let fmt = fmt.clone();
+                panel = panel.child(button(
+                    &format!("restore-format-{id}-{fmt}"), &format!("Restore {fmt} for book {id}"), t, ready,
+                    move |s, _| {
+                        if let Some(root) = s.root() {
+                            let fmt=fmt.clone();
+                            s.run("Restoring format…",move || {
+                                calibre_catalogue::restore_format(&root,id,&fmt).map_err(|e|e.to_string())?;
+                                Ok(Update::Catalogue(crate::Library::open(&root)?,format!("Restored {fmt} for book {id}")))
+                            })
+                        }
+                    },
+                ));
+            }
             for &id in &s.tools.removed {
                 panel = panel.child(button(
                     &format!("restore-{id}"),

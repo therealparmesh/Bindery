@@ -347,6 +347,17 @@ fn run(root: &Path, lib: &Library, op: &str, a: &[V]) -> Result<V> {
             crate::saved::update(root, text(name)?, Some(q))?;
             Ok(V::Nil)
         }
+        ("trash", [action]) if matches!(action.as_str(), Some("list" | "empty")) => {
+            from_json(&crate::trash::execute(root, text(action)?, &Default::default(), false)?)
+        }
+        ("trash", [action, values, formats]) if matches!(action.as_str(), Some("restore" | "delete")) => {
+            let ids = seq(values)?.iter().map(id).collect::<Result<_>>()?;
+            from_json(&crate::trash::execute(root,text(action)?,&ids,formats.as_bool().ok_or("Invalid trash category")?)?)
+        }
+        ("remove_format", [i, fmt]) => {
+            crate::remove_format(root, id(i)?, text(fmt)?)?;
+            Ok(V::Nil)
+        }
         ("add_format", [i, source, fmt, replace]) => {
             let n = id(i)?;
             let ext = linksafe(text(fmt)?)?;

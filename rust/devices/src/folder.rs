@@ -221,7 +221,10 @@ impl TransferBook {
             &root,
             Path::new(&directory),
             m["title"].as_str().unwrap_or("Unknown"),
-            &calibre_catalogue::library::Format { name: format.clone(), stem },
+            &calibre_catalogue::library::Format {
+                name: format.clone(),
+                stem,
+            },
         )?;
         m["size"] = json!(file.metadata()?.len());
         m["mime"] = json!(
@@ -622,7 +625,16 @@ pub fn mounted_books(
                 continue;
             }
             books.push(cached.get(&rel).cloned().unwrap_or_else(|| {
-                if let Ok(metadata) = calibre_formats::read_metadata(&path)
+                let metadata = if crate::kindle::newer(&profile.config)
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
+                {
+                    Ok(calibre_formats::kfx_metadata::on_reader(&path, &root))
+                } else {
+                    calibre_formats::read_metadata(&path)
+                };
+                if let Ok(metadata) = metadata
                     && !metadata.title.is_empty()
                 {
                     return DeviceBook {
@@ -657,6 +669,18 @@ pub fn open_mounted(
     profile: &Profile,
     storage: Storage,
 ) -> io::Result<Vec<DeviceBook>> {
+    open_mounted_for_library(root, profile, storage, None)
+}
+
+pub fn open_mounted_for_library(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+    library: Option<&Path>,
+) -> io::Result<Vec<DeviceBook>> {
+    if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+        crate::sony::reconnect(&check_root(root)?, profile, storage, library)?;
+    }
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
         crate::kindle::restore(&check_root(root)?)?;
     }
@@ -864,12 +888,20 @@ pub fn send_mounted(
         TransferBook::from_library(&library, id, &formats)?
     };
     let profile = profile.configured(&settings);
+    let library_cover = book.file.with_file_name("cover.jpg");
     let prepared = book.prepared()?;
     let mut name = profile.book_name(&book, &settings)?;
     let convert_kepub = profile.config == "KOBOTOUCH"
         && book.format == "epub"
         && settings["kepubify"].as_bool().unwrap_or(true)
-        && !matches!(profile.usb_product, 0x5237..=0x5239);
+        && !crate::kobo_covers::is_tolino(
+            profile.usb_product,
+            if storage == Storage::Main {
+                Some(&root)
+            } else {
+                profile.main_storage.as_deref()
+            },
+        );
     let converted = if convert_kepub {
         if settings["template_for_kepubify"]
             .as_str()
@@ -938,7 +970,24 @@ pub fn send_mounted(
     file.as_file().sync_all()?;
     book.metadata["lpath"] = json!(name);
     let record = DeviceBook::from_metadata(&book.metadata)?;
-    records.retain(|v| v["lpath"] != name);
+    let sony_plan = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+        book.metadata["user_metadata"] = Value::Object(
+            calibre_catalogue::custom::device_fields(&library, Some(id))
+                .map_err(io::Error::other)?,
+        );
+        Some(crate::sony::plan(
+            &root,
+            &profile,
+            storage,
+            &settings,
+            Some(&library),
+            &mut records,
+            Some(&book.metadata),
+        )?)
+    } else {
+        records.retain(|v| v["lpath"] != name);
+        None
+    };
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
         crate::kindle::upload(
             &root,
@@ -964,13 +1013,15 @@ pub fn send_mounted(
             fields.remove(key);
         }
     }
-    records.push(book.metadata.clone());
+    if sony_plan.is_none() {
+        records.push(book.metadata.clone());
+    }
     let mut cache = NamedTempFile::new_in(&root)?;
     serde_json::to_writer_pretty(&mut cache, &records)?;
     cache.flush()?;
     cache.as_file().sync_all()?;
     let target = root.join(rel);
-    if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+    if let Some(plan) = &sony_plan {
         let previous = if target.exists() {
             let backup = NamedTempFile::new_in(&dest)?;
             fs::copy(&target, backup.path())?;
@@ -980,7 +1031,7 @@ pub fn send_mounted(
         };
         file.persist(&target)?;
         let index = if profile.config == "PRST1" {
-            crate::sony::t1(&root, rel, storage, &book, &settings)
+            crate::sony::t1(&root, rel, storage, &book, &settings, plan)
         } else {
             crate::sony::xml_send(
                 &root,
@@ -989,6 +1040,7 @@ pub fn send_mounted(
                 storage,
                 &book,
                 &settings,
+                plan,
             )
         };
         if let Err(e) = index {
@@ -1003,6 +1055,10 @@ pub fn send_mounted(
         file.persist(&target)?;
     }
     cache.persist(root.join(&profile.cache))?;
+    if profile.kobo() {
+        // Stock treats a cover-cache failure as optional after delivering the book.
+        let _ = crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings);
+    }
     drop(converted);
     Ok(record)
 }

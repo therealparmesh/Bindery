@@ -278,6 +278,13 @@ def main():
                     *cred,
                 )
                 assert empty_id.isdigit()
+                run(odb, "remove_format", n, "TXT", "--with-library", target, *cred)
+                assert (a / ".caltrash" / "f" / n / "txt").read_bytes() == f.read_bytes()
+                run(odb, "remove_format", n, "TXT", "--with-library", target, *cred)
+                expired = json.loads(run(odb, "trash", "list", "--for-machine", "--with-library", target, *cred))
+                assert any(e["id"] == int(n) and e["formats"] == ["TXT"] for e in expired["formats"])
+                run(odb, "trash", "restore", n, "--formats", "--with-library", target, *cred)
+                assert any(p.read_bytes() == f.read_bytes() for p in (a/stored).glob("*.txt"))
                 run(odb, "remove", empty_id, "--with-library", target, *cred)
                 run(odb, "remove", n, "--with-library", target, *cred)
                 run(
@@ -453,9 +460,15 @@ def main():
                 url + "#Shelf_A",
                 *cred,
             )
-            print(
-                "Native client → stock Digest server: list and edit checked independently"
-            )
+            run(ndb, "remove_format", "2", "txt", "--with-library", url + "#Shelf_A", *cred)
+            assert (a / ".caltrash/f/2/txt").read_bytes() == b"Second text."
+            report = json.loads(run(ndb, "trash", "list", "--for-machine", "--with-library", url+"#Shelf_A", *cred))
+            assert any(e["id"] == 2 and e["formats"] == ["TXT"] for e in report["formats"])
+            run(ndb, "trash", "restore", "--formats", "2", "--with-library", url+"#Shelf_A", *cred)
+        with sqlite3.connect(a / "metadata.db") as db:
+            folder, base = db.execute("SELECT books.path,data.name FROM books JOIN data ON data.book=books.id WHERE books.id=2 AND data.format='TXT'").fetchone()
+        assert (a / folder / (base + ".txt")).read_bytes() == b"Second text."
+        print("Native client → stock Digest server: list, edit and reversible format removal checked independently")
 
 
 if __name__ == "__main__":

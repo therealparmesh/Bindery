@@ -125,6 +125,6 @@ assert pages['encrypted-marker-accurate']==pages['encrypted-marker-fast']
 assert pages['huff-accurate']==pages['plain-accurate'] and pages['huff-pagebreak']==pages['plain-pagebreak']
 db.close()
 """
-        subprocess.run([original/'calibre-debug','-c',oracle,'--',root],env=env,check=True)
+        subprocess.run([original/'calibre-debug','-c',f"exec(compile({oracle!r}, 'stock-apnx-check', 'exec', optimize=0))",'--',root],env=env,check=True)
         print(f'{len(cases)*2} APNX files matched calibre 9.20 byte-for-byte on mounted and virtual MTP Kindles, including all page offsets. Stock-generated MOBI6, KF8, combo and uncompressed books plus HUFF/CDIC, no-break and protected-header variants exercised all methods and both custom-column overrides.')
 if __name__=='__main__':main()

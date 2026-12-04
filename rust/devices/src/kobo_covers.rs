@@ -1,0 +1,521 @@
+//! Firmware cover cache written alongside Kobo and tolino sideloads.
+use crate::folder::{Profile, Storage};
+use crate::kindle::{subdir, write_at};
+use image::{
+    DynamicImage, GrayImage, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder, imageops,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+use std::{
+    error::Error,
+    fs,
+    io::Cursor,
+    path::{Component, Path},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+type Size = (u32, u32);
+const FULL: &str = " - N3_FULL.parsed";
+const LEGACY: &[(&str, Size)] = &[
+    (" - iPhoneThumbnail.parsed", (103, 150)),
+    (" - bbMediumGridList.parsed", (93, 135)),
+    (" - NickelBookCover.parsed", (500, 725)),
+    (" - N3_LIBRARY_FULL.parsed", (355, 530)),
+    (" - N3_LIBRARY_GRID.parsed", (149, 233)),
+    (" - N3_LIBRARY_LIST.parsed", (60, 90)),
+    (FULL, (600, 800)),
+    (" - N3_SOCIAL_CURRENTREAD.parsed", (120, 186)),
+];
+
+/// Only associate volumes already tied to one USB descriptor by the OS.
+/// A second firmware database is ambiguous and leaves manual selection available.
+pub(crate) fn main_volume(mounts: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let mut candidates = mounts.iter().filter(|root| {
+        root.join(".kobo")
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_dir())
+            && root
+                .join(".kobo/KoboReader.sqlite")
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file())
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then(|| first.clone())
+}
+
+fn version_info(main: &Path) -> String {
+    let path = main.join(".kobo/version");
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+        && main
+            .join(".kobo")
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_dir())
+    {
+        fs::read_to_string(path).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn is_tolino(product: u16, main: Option<&Path>) -> bool {
+    if matches!(product, 0x5237..=0x5239) {
+        return true;
+    }
+    product == 0x4237
+        && main.is_some_and(|p| {
+            let version = version_info(p);
+            let model = version.trim().rsplit(',').next().unwrap_or("");
+            screen(product, model).1
+        })
+}
+
+fn screen(product: u16, model: &str) -> (Size, bool) {
+    // The original 2024 product ID is shared by six readers. Nickel's final
+    // version-file field distinguishes their screen and cache conventions.
+    let id = model.get(model.len().saturating_sub(3)..).unwrap_or("");
+    match (product, id) {
+        (0x5238 | 0x5239, _) | (_, "691" | "693") => ((1072, 1448), true),
+        (0x5237, _) | (_, "690") => ((1264, 1680), true),
+        (0x4228 | 0x4235 | 0x4236 | 0x4223 | 0x4238 | 0x4239, _) | (_, "391" | "393") => {
+            ((1072, 1448), false)
+        }
+        (0x4232 | 0x4234, _) | (_, "390") => ((1264, 1680), false),
+        (0x4203, _) => ((758, 1014), false),
+        (0x4226 | 0x4173 | 0x4230, _) => ((758, 1024), false),
+        (0x4193 | 0x4227, _) => ((1080, 1440), false),
+        (0x4213, _) => ((1080, 1429), false),
+        (0x4225 | 0x4233, _) => ((1404, 1872), false),
+        (0x4229 | 0x4231, _) => ((1440, 1920), false),
+        _ => ((600, 800), false),
+    }
+}
+
+fn touch_images(screen: Size, tolino: bool, db: i64) -> Vec<(&'static str, Size)> {
+    if !(0..=300).contains(&db) {
+        return vec![];
+    }
+    if tolino {
+        return vec![("", screen)];
+    }
+    let mut images = vec![
+        (" - N3_LIBRARY_FULL.parsed", (355, 530)),
+        (" - N3_LIBRARY_GRID.parsed", (149, 223)),
+        (FULL, screen),
+    ];
+    if db <= 53 {
+        images.push((" - N3_LIBRARY_LIST.parsed", (60, 90)));
+    }
+    if (82..=100).contains(&db) {
+        images.push((" - AndroidBookLoadTablet_Aspect.parsed", (355, 530)));
+    }
+    images
+}
+
+fn image_id(content: &str, tolino: bool, db: i64) -> String {
+    let s = content.replace(['/', ':', ' '], "_");
+    if tolino && db > 207 {
+        return s;
+    }
+    if tolino
+        && db >= 191
+        && let Some((stem, ext)) = s.rsplit_once('.')
+    {
+        return format!("{}.{ext}", stem.replace('.', "_"));
+    }
+    s.replace('.', "_")
+}
+
+pub(crate) fn image_hash(name: &str) -> u32 {
+    name.bytes().fold(0u32, |acc, b| {
+        let h = (acc << 4).wrapping_add(u32::from(b));
+        (h ^ ((h & 0xf0000000) >> 23)) & 0x0fffffff
+    })
+}
+
+fn gray(p: Rgb<u8>) -> u8 {
+    ((11 * u32::from(p[0]) + 16 * u32::from(p[1]) + 5 * u32::from(p[2])) / 32) as u8
+}
+
+fn dither(x: u32, y: u32, v: u8) -> u8 {
+    // Nickel-compatible ordered 8x8 map, with the 16 values produced by
+    // calibre's imageops/ordered_dither.cpp. Coordinates are on the final canvas.
+    const MATRIX: [u8; 64] = [
+        1, 49, 13, 61, 4, 52, 16, 64, 33, 17, 45, 29, 36, 20, 48, 32, 9, 57, 5, 53, 12, 60, 8, 56,
+        41, 25, 37, 21, 44, 28, 40, 24, 3, 51, 15, 63, 2, 50, 14, 62, 35, 19, 47, 31, 34, 18, 46,
+        30, 11, 59, 7, 55, 10, 58, 6, 54, 43, 27, 39, 23, 42, 26, 38, 22,
+    ];
+    let n = u32::from(v) * 961 + 128;
+    let t = ((n >> 8) + n) >> 8;
+    let threshold = MATRIX[((x % 8) + 8 * (y % 8)) as usize];
+    (((t / 64 + u32::from(t % 64 >= u32::from(threshold))) * 17).min(255)) as u8
+}
+
+/// Native editor for the original Kobo and KoboTouch driver configuration files.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub upload_covers: bool,
+    pub upload_grayscale: bool,
+    pub keep_cover_aspect: bool,
+    pub dithered_covers: bool,
+    pub letterbox_fs_covers: bool,
+    pub letterbox_fs_covers_color: String,
+    pub png_covers: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            upload_covers: false,
+            upload_grayscale: false,
+            keep_cover_aspect: false,
+            dithered_covers: false,
+            letterbox_fs_covers: false,
+            letterbox_fs_covers_color: "#000000".into(),
+            png_covers: false,
+        }
+    }
+}
+impl Preferences {
+    fn from_config(config: &Value, legacy: bool) -> Self {
+        if legacy {
+            Self {
+                upload_covers: config["extra_customization"][1].as_bool().unwrap_or(true),
+                upload_grayscale: config["extra_customization"][2].as_bool().unwrap_or(true),
+                ..Self::default()
+            }
+        } else {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        }
+    }
+    fn filename(legacy: bool) -> &'static str {
+        if legacy {
+            "device_drivers_KOBO.py.json"
+        } else {
+            "device_drivers_KOBOTOUCH.py.json"
+        }
+    }
+    pub fn load(legacy: bool) -> std::io::Result<Self> {
+        Ok(Self::from_config(
+            &crate::folder::config_file(Self::filename(legacy))?,
+            legacy,
+        ))
+    }
+    pub fn save(&self, legacy: bool) -> std::io::Result<()> {
+        use std::io::Error;
+        let name = Self::filename(legacy);
+        let dir = crate::folder::config_dir()
+            .ok_or_else(|| Error::other("No calibre settings directory"))?;
+        let mut settings = crate::folder::config_file(name)?;
+        self.update(&mut settings, legacy)?;
+        crate::folder::save_json(&dir.join(name), &settings)
+    }
+    fn update(&self, settings: &mut Value, legacy: bool) -> std::io::Result<()> {
+        use std::io::Error;
+        if settings.is_null() {
+            *settings = serde_json::json!({});
+        }
+        let object = settings
+            .as_object_mut()
+            .ok_or_else(|| Error::other("Invalid Kobo driver settings"))?;
+        if legacy {
+            let options = object
+                .entry("extra_customization")
+                .or_insert_with(|| serde_json::json!([]));
+            let arr = options
+                .as_array_mut()
+                .ok_or_else(|| Error::other("Invalid original Kobo options"))?;
+            for default in serde_json::json!(["tags", true, true, true, false, false, false])
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(arr.len())
+            {
+                arr.push(default.clone());
+            }
+            arr[1] = self.upload_covers.into();
+            arr[2] = self.upload_grayscale.into();
+        } else {
+            let c = &self.letterbox_fs_covers_color;
+            if c.len() != 7 || !c.starts_with('#') || !c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(Error::other("Enter a letterbox color such as #000000"));
+            }
+            let Value::Object(fields) = serde_json::to_value(self)? else {
+                unreachable!()
+            };
+            object.extend(fields);
+        }
+        Ok(())
+    }
+}
+
+struct Options {
+    gray: bool,
+    dither: bool,
+    aspect: bool,
+    letterbox: bool,
+    background: Rgb<u8>,
+    png: bool,
+}
+
+impl Options {
+    fn new(config: &Preferences) -> Self {
+        let gray = config.upload_grayscale;
+        let color = &config.letterbox_fs_covers_color;
+        let n = color
+            .strip_prefix('#')
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .unwrap_or(0);
+        Self {
+            gray,
+            dither: gray && config.dithered_covers,
+            aspect: config.keep_cover_aspect,
+            letterbox: config.letterbox_fs_covers,
+            background: Rgb([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
+            png: gray && config.png_covers,
+        }
+    }
+    fn render(&self, img: &RgbImage, bounds: Size, full: bool) -> Result<Vec<u8>> {
+        let (mut w, mut h) = bounds;
+        if self.aspect {
+            let ar = f64::from(img.width()) / f64::from(img.height());
+            let scaled = (f64::from(h) * ar).round_ties_even() as u32;
+            if (full && scaled <= w) || (!full && scaled >= w) {
+                w = scaled;
+            } else {
+                h = (f64::from(w) / ar).round_ties_even() as u32;
+            }
+        }
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
+            return Err("Unsupported Kobo cover aspect ratio".into());
+        }
+        let mut picture = imageops::resize(img, w, h, imageops::FilterType::Triangle);
+        if full && self.aspect && self.letterbox && (w, h) != bounds {
+            let mut canvas = RgbImage::from_pixel(bounds.0, bounds.1, self.background);
+            imageops::replace(
+                &mut canvas,
+                &picture,
+                i64::from((bounds.0 - w) / 2),
+                i64::from((bounds.1 - h) / 2),
+            );
+            picture = canvas;
+        }
+        let output = if self.gray {
+            DynamicImage::ImageLuma8(GrayImage::from_fn(
+                picture.width(),
+                picture.height(),
+                |x, y| {
+                    let value = gray(*picture.get_pixel(x, y));
+                    image::Luma([if self.dither {
+                        dither(x, y, value)
+                    } else {
+                        value
+                    }])
+                },
+            ))
+        } else {
+            DynamicImage::ImageRgb8(picture)
+        };
+        let mut bytes = Cursor::new(Vec::new());
+        if self.png {
+            output.write_to(&mut bytes, ImageFormat::Png)?;
+        } else {
+            JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&output)?;
+        }
+        Ok(bytes.into_inner())
+    }
+}
+
+pub(crate) fn write(
+    root: &Path,
+    rel: &Path,
+    profile: &Profile,
+    slot: Storage,
+    cover: &Path,
+    config: &Value,
+) -> Result<()> {
+    let legacy = profile.config == "KOBO";
+    let prefs = Preferences::from_config(config, legacy);
+    if !prefs.upload_covers
+        || !cover
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_file())
+    {
+        return Ok(());
+    }
+    let main = if slot == Storage::Main {
+        root
+    } else if let Some(main) = &profile.main_storage {
+        main
+    } else {
+        return Ok(());
+    };
+    let main = main.canonicalize()?;
+    let Some(firmware_dir) = subdir(&main, Path::new(".kobo"), false)? else {
+        return Ok(());
+    };
+    let db_path = firmware_dir.join("KoboReader.sqlite");
+    if !db_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+    {
+        return Ok(());
+    }
+    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db_version: i64 =
+        db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
+    let version = version_info(&main);
+    let parts: Vec<_> = version.trim().split(',').collect();
+    let fw_str = parts.get(2).copied().unwrap_or("");
+    let fw = fw_str
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap_or_default();
+    let (screen, tolino) = screen(profile.usb_product, parts.last().copied().unwrap_or(""));
+    let tree = !legacy && !tolino && fw.as_slice() >= &[2, 9, 0][..];
+    let card = slot != Storage::Main;
+    if !legacy && card && (db_version < 77 || fw.as_slice() < &[2, 4, 1][..]) {
+        return Ok(());
+    }
+    let relative = rel.to_string_lossy().replace('\\', "/");
+    let raw = legacy
+        && matches!(fw_str, "1.0" | "1.4" | "1.7.4")
+        && matches!(
+            rel.extension().and_then(|s| s.to_str()),
+            Some("rtf" | "txt" | "htm" | "html")
+        );
+    let id = format!(
+        "{}{}{}",
+        if raw { "" } else { "file://" },
+        if card { "/mnt/sd/" } else { "/mnt/onboard/" },
+        relative
+    );
+    let row: Option<Option<String>> = db
+        .query_row(
+            "SELECT ImageId FROM content WHERE BookID IS NULL AND ContentID=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let image = match row {
+        Some(Some(id)) => id,
+        None if !legacy => image_id(&id, tolino, db_version),
+        _ => return Ok(()),
+    };
+    if image.contains(['/', '\\'])
+        || !matches!(
+            Path::new(&image)
+                .components()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [Component::Normal(_)]
+        )
+    {
+        return Ok(());
+    }
+    let (cache_root, dir) = if !legacy && card {
+        (
+            root,
+            if tree {
+                "koboExtStorage/images-cache"
+            } else {
+                "koboExtStorage/images"
+            },
+        )
+    } else {
+        (
+            main.as_path(),
+            if !legacy && (tree || tolino) {
+                ".kobo-images"
+            } else {
+                ".kobo/images"
+            },
+        )
+    };
+    let mut dir = Path::new(dir).to_owned();
+    if tree {
+        let hash = image_hash(&image);
+        dir.push((hash & 255).to_string());
+        dir.push(((hash >> 8) & 255).to_string());
+    }
+    let Some(dir) = subdir(cache_root, &dir, !legacy)? else {
+        return Ok(());
+    };
+    let images = if legacy {
+        LEGACY.to_vec()
+    } else {
+        touch_images(screen, tolino, db_version)
+    };
+    let options = Options::new(&prefs);
+    let mut picture = None;
+    for (suffix, size) in images {
+        let path = dir.join(format!("{image}{suffix}"));
+        match path.symlink_metadata() {
+            Ok(m) if !m.file_type().is_file() => continue,
+            Err(_) if legacy => continue,
+            _ => (),
+        }
+        if picture.is_none() {
+            picture = Some(
+                image::ImageReader::open(cover)?
+                    .with_guessed_format()?
+                    .decode()?
+                    .to_rgb8(),
+            );
+        }
+        write_at(
+            &path,
+            &options.render(
+                picture.as_ref().unwrap(),
+                size,
+                suffix == FULL || suffix.is_empty(),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_round_trip_preserves_unrelated_driver_settings() {
+        use serde_json::json;
+        for legacy in [false, true] {
+            let mut settings = json!({"save_template":"Existing template","extra_customization":["tags",true,true,false,false,true,false,"custom"]});
+            let mut p = Preferences::from_config(&settings, legacy);
+            assert_eq!(p.upload_covers, legacy);
+            p.upload_covers = true;
+            p.upload_grayscale = false;
+            p.keep_cover_aspect = true;
+            p.letterbox_fs_covers_color = "#3f2233".into();
+            p.update(&mut settings, legacy).unwrap();
+            let loaded = Preferences::from_config(&settings, legacy);
+            assert!(loaded.upload_covers);
+            assert!(!loaded.upload_grayscale);
+            assert_eq!(settings["save_template"], "Existing template");
+            assert_eq!(settings["extra_customization"][7], "custom");
+            if !legacy {
+                assert!(loaded.keep_cover_aspect);
+                assert_eq!(loaded.letterbox_fs_covers_color, "#3f2233");
+                assert_eq!(settings["extra_customization"][2], true);
+            }
+        }
+    }
+    #[test]
+    fn card_uses_only_the_unique_main_on_its_own_usb_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["Card", "Main", "Other"].map(|s| tmp.path().join(s)).into();
+        for root in &roots {
+            std::fs::create_dir_all(root.join(".kobo")).unwrap();
+        }
+        assert_eq!(main_volume(&roots), None);
+        std::fs::write(roots[1].join(".kobo/KoboReader.sqlite"), []).unwrap();
+        assert_eq!(main_volume(&roots), Some(roots[1].clone()));
+        std::fs::write(roots[2].join(".kobo/KoboReader.sqlite"), []).unwrap();
+        assert_eq!(main_volume(&roots), None);
+    }
+}

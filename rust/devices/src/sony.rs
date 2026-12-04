@@ -20,35 +20,14 @@ const CARD_TEMPLATE: &str = r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><
 const EXT_TEMPLATE: &str =
     r#"<cacheExt xmlns="http://www.sony.com/xmlns/product/prs/device/1"></cacheExt>"#;
 
-fn names(book: &TransferBook, settings: &Value) -> Vec<String> {
-    let mut result = Vec::new();
-    for field in settings["extra_customization"][0]
-        .as_str()
-        .unwrap_or("series, tags")
-        .split(',')
-        .map(str::trim)
-    {
-        match &book.metadata[field] {
-            Value::Array(list) => {
-                result.extend(list.iter().filter_map(Value::as_str).map(str::to_owned))
-            }
-            Value::String(s) if !s.is_empty() => result.push(s.clone()),
-            _ => (),
-        }
-    }
-    result.sort();
-    result.dedup();
-    result
-}
-
-fn author(book: &TransferBook, settings: &Value, t1: bool) -> String {
+mod collections;
+mod index;
+pub(crate) use collections::{Plan, plan};
+fn author(metadata: &Value, settings: &Value, t1: bool) -> String {
     if settings["use_author_sort"].as_bool() == Some(true) {
-        return book.metadata["author_sort"]
-            .as_str()
-            .unwrap_or("Unknown")
-            .into();
+        return metadata["author_sort"].as_str().unwrap_or("Unknown").into();
     }
-    let list = book.metadata["authors"]
+    let list = metadata["authors"]
         .as_array()
         .into_iter()
         .flatten()
@@ -66,6 +45,7 @@ pub(crate) fn t1(
     storage: Storage,
     book: &TransferBook,
     settings: &Value,
+    plan: &Plan,
 ) -> io::Result<()> {
     let store = if storage == Storage::Main { 0i64 } else { 1 };
     let file = root.join("Sony_Reader/database/books.db").canonicalize()?;
@@ -81,8 +61,9 @@ pub(crate) fn t1(
         .map_err(io::Error::other)?;
     let lpath = rel.to_string_lossy().replace('\\', "/");
     let title = book.metadata["title"].as_str().unwrap_or("Unknown");
-    let author = author(book, settings, true);
-    let now = chrono::Utc::now().timestamp_millis();
+    let author = author(&book.metadata, settings, true);
+    let now = chrono::DateTime::<chrono::Utc>::from(root.join(rel).metadata()?.modified()?)
+        .timestamp_millis();
     let size = book.metadata["size"].as_i64().unwrap_or(0);
     let existing = tx
         .query_row("SELECT _id FROM books WHERE file_path=?", [&lpath], |r| {
@@ -113,32 +94,7 @@ pub(crate) fn t1(
         tx.execute("INSERT INTO books (_id,title,author,source_id,added_date,modified_date,file_path,file_name,file_size,mime_type,corrupted,prevent_delete) VALUES(?,?,?,?,?,?,?,?,?,?,0,0)",params![id,title,author,store,now,now,lpath,rel.file_name().unwrap().to_string_lossy(),size,book.metadata["mime"].as_str()]).map_err(io::Error::other)?;
         id
     };
-    for name in names(book, settings) {
-        let group = tx
-            .query_row("SELECT _id FROM collection WHERE title=?", [&name], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()
-            .map_err(io::Error::other)?;
-        let group = if let Some(g) = group {
-            g
-        } else {
-            let g: i64 = tx
-                .query_row(
-                    "SELECT max(coalesce(max(_id),0)+1,?) FROM collection",
-                    [first_id],
-                    |r| r.get(0),
-                )
-                .map_err(io::Error::other)?;
-            tx.execute(
-                "INSERT INTO collection(_id,title,source_id) VALUES(?,?,?)",
-                params![g, name, store],
-            )
-            .map_err(io::Error::other)?;
-            g
-        };
-        tx.execute("INSERT INTO collections(collection_id,content_id,added_order) SELECT ?1,?2,coalesce((SELECT max(added_order)+1 FROM collections WHERE collection_id=?1),0) WHERE NOT EXISTS(SELECT 1 FROM collections WHERE collection_id=?1 AND content_id=?2)",params![group,id]).map_err(io::Error::other)?;
-    }
+    index::sql(&tx, plan, store).map_err(io::Error::other)?;
     let opts = &settings["extra_customization"];
     if opts[1].as_bool().unwrap_or(true)
         && (existing.is_none() || opts[2].as_bool().unwrap_or(false))
@@ -162,7 +118,12 @@ pub(crate) fn t1(
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
+    s.chars()
+        .filter(|&c| {
+            matches!(c, '\t' | '\n' | '\r') || c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'
+        })
+        .collect::<String>()
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -198,12 +159,25 @@ fn source(root: &Path, storage: Storage) -> io::Result<(PathBuf, String)> {
         Err(e) => Err(e),
     }
 }
+fn is_firmware_node(n: Node<'_, '_>) -> bool {
+    n.is_element()
+        && matches!(
+            n.tag_name().namespace(),
+            None | Some(
+                "http://www.kinoma.com/FskCache/1"
+                    | "http://www.sony.com/xmlns/product/prs/device/1"
+            )
+        )
+}
+fn firmware_named(n: &Node<'_, '_>, name: &str) -> bool {
+    is_firmware_node(*n) && n.tag_name().name() == name
+}
 fn records<'a>(doc: &'a Document<'a>, storage: Storage) -> io::Result<Node<'a, 'a>> {
     if storage != Storage::Main {
         return Ok(doc.root_element());
     }
     doc.descendants()
-        .find(|n| n.is_element() && n.tag_name().name() == "records")
+        .find(|n| firmware_named(n, "records"))
         .ok_or_else(|| io::Error::other("Sony media.xml lacks records"))
 }
 pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceBook>> {
@@ -211,18 +185,15 @@ pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceB
     let doc = Document::parse(&raw).map_err(io::Error::other)?;
     let records = records(&doc, storage)?;
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for playlist in records
-        .children()
-        .filter(|n| n.tag_name().name() == "playlist")
-    {
-        for item in playlist.children().filter(|n| n.is_element()) {
+    for playlist in records.children().filter(|n| firmware_named(n, "playlist")) {
+        for item in playlist.children().filter(|n| firmware_named(n, "item")) {
             if let (Some(id), Some(name)) = (item.attribute("id"), playlist.attribute("title")) {
                 groups.entry(id.into()).or_default().push(name.into());
             }
         }
     }
     let mut books = Vec::new();
-    for text in records.children().filter(|n| n.tag_name().name() == "text") {
+    for text in records.children().filter(|n| firmware_named(n, "text")) {
         let Some(path) = text.attribute("path") else {
             continue;
         };
@@ -313,6 +284,22 @@ fn reserve(n: &mut u64) -> io::Result<u64> {
     Ok(prev)
 }
 
+fn lock_main(root: &Path, main: Option<&Path>) -> io::Result<Option<fs::File>> {
+    Ok(if let Some(main) = main {
+        if main == root {
+            return Err(io::Error::other("Choose distinct main and card volumes"));
+        }
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(main.join(".rune-device.lock"))?;
+        f.lock()?;
+        Some(f)
+    } else {
+        None
+    })
+}
 pub(crate) fn xml_send(
     root: &Path,
     main: Option<&Path>,
@@ -320,6 +307,7 @@ pub(crate) fn xml_send(
     storage: Storage,
     book: &TransferBook,
     settings: &Value,
+    plan: &Plan,
 ) -> io::Result<()> {
     let (target, raw) = source(root, storage)?;
     let doc = Document::parse(&raw).map_err(io::Error::other)?;
@@ -334,20 +322,7 @@ pub(crate) fn xml_send(
             .canonicalize()?,
         )
     };
-    let _main_lock = if let Some(main) = &main {
-        if main == root {
-            return Err(io::Error::other("Choose distinct main and card volumes"));
-        }
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(main.join(".rune-device.lock"))?;
-        f.lock()?;
-        Some(f)
-    } else {
-        None
-    };
+    let _main_lock = lock_main(root, main.as_deref())?;
     let master = main
         .as_deref()
         .map(|p| source(p, Storage::Main))
@@ -359,6 +334,7 @@ pub(crate) fn xml_send(
     let ns = parent
         .children()
         .filter(|n| n.is_element())
+        .filter(|n| is_firmware_node(*n))
         .find_map(|n| n.tag_name().namespace())
         .or(parent.tag_name().namespace())
         .unwrap_or("http://www.kinoma.com/FskCache/1");
@@ -366,7 +342,7 @@ pub(crate) fn xml_send(
     let path = rel.to_string_lossy().replace('\\', "/");
     let existing = parent
         .children()
-        .find(|n| n.tag_name().name() == "text" && n.attribute("path") == Some(&path));
+        .find(|n| firmware_named(n, "text") && n.attribute("path") == Some(&path));
     let sid = if storage == Storage::Main {
         1
     } else if let Some(id) = parent
@@ -385,7 +361,7 @@ pub(crate) fn xml_send(
         reserve(&mut next)?.to_string()
     };
     let title = book.metadata["title"].as_str().unwrap_or("Unknown");
-    let author = author(book, settings, false);
+    let author = author(&book.metadata, settings, false);
     let date = chrono::Utc::now()
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string();
@@ -400,8 +376,13 @@ pub(crate) fn xml_send(
             .as_str()
             .unwrap_or("application/octet-stream")
     };
+    let sort = book.metadata["title_sort"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| calibre_catalogue::title_sort(title));
     let attrs = [
         ("title", title),
+        ("titleSorter", &sort),
         ("author", &author),
         ("mime", mime),
         ("size", &size),
@@ -423,21 +404,14 @@ pub(crate) fn xml_send(
         }
         added.push_str("/>");
     }
-    for name in names(book, settings) {
-        let item = format!("<item xmlns=\"{ns}\" id=\"{id}\"/>");
-        if let Some(pl) = parent
-            .children()
-            .find(|n| n.tag_name().name() == "playlist" && n.attribute("title") == Some(&name))
-        {
-            if !pl.children().any(|n| n.attribute("id") == Some(&id)) {
-                append(&raw, &mut edits, pl, item)?
-            }
-        } else {
-            let pid = reserve(&mut next)?;
-            let psid = if storage == Storage::Main { 0 } else { sid };
-            added.push_str(&format!("<playlist xmlns=\"{ns}\" id=\"{pid}\" sourceid=\"{psid}\" title=\"{}\">{item}</playlist>",xml_escape(&name)))
-        }
-    }
+    let mut lists = index::Xml {
+        raw: &raw,
+        parent,
+        ns: &ns,
+        source: if storage == Storage::Main { 0 } else { sid },
+        next: &mut next,
+    };
+    added.push_str(&lists.reconcile(plan, Some((&path, &id)), &mut edits)?);
     append(&raw, &mut edits, parent, added)?;
     if let Some((path, master)) = master {
         let master_doc = Document::parse(&master).map_err(io::Error::other)?;
@@ -525,7 +499,7 @@ pub(crate) fn xml_removal(
     let records = records(&doc, storage)?;
     let matching = records
         .children()
-        .filter(|n| n.tag_name().name() == "text" && n.attribute("path") == Some(path))
+        .filter(|n| firmware_named(n, "text") && n.attribute("path") == Some(path))
         .collect::<Vec<_>>();
     if matching.len() > 1 {
         return Err(io::Error::other("Ambiguous Sony book record"));
@@ -535,17 +509,14 @@ pub(crate) fn xml_removal(
             .attribute("id")
             .ok_or_else(|| io::Error::other("Sony book has no record ID"))?;
         let mut edits = vec![(book.range(), String::new())];
-        for group in records
-            .children()
-            .filter(|n| n.tag_name().name() == "playlist")
-        {
+        for group in records.children().filter(|n| firmware_named(n, "playlist")) {
             let items = group
                 .children()
                 .filter(|n| n.is_element())
                 .collect::<Vec<_>>();
             let matches = items
                 .iter()
-                .filter(|n| n.tag_name().name() == "item" && n.attribute("id") == Some(id))
+                .filter(|n| firmware_named(n, "item") && n.attribute("id") == Some(id))
                 .collect::<Vec<_>>();
             if matches.is_empty() {
                 continue;
@@ -572,7 +543,7 @@ pub(crate) fn xml_removal(
         let edits = doc
             .root_element()
             .children()
-            .filter(|n| n.tag_name().name() == "text" && n.attribute("path") == Some(path))
+            .filter(|n| firmware_named(n, "text") && n.attribute("path") == Some(path))
             .map(|n| (n.range(), String::new()))
             .collect::<Edits>();
         if !edits.is_empty() {
@@ -582,4 +553,139 @@ pub(crate) fn xml_removal(
     plan.files
         .push(root.join(thumb).join(path).join("main_thumbnail.jpg"));
     Ok(plan)
+}
+
+fn reconnect_xml(
+    root: &Path,
+    profile: &crate::folder::Profile,
+    storage: Storage,
+    plan: &Plan,
+) -> io::Result<()> {
+    let (target, raw) = source(root, storage)?;
+    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let parent = records(&doc, storage)?;
+    let main = if storage == Storage::Main {
+        None
+    } else {
+        profile
+            .main_storage
+            .as_ref()
+            .map(fs::canonicalize)
+            .transpose()?
+    };
+    let _main_lock = lock_main(root, main.as_deref())?;
+    let master = if storage == Storage::Main {
+        None
+    } else {
+        profile
+            .main_storage
+            .as_deref()
+            .map(|p| source(p, Storage::Main))
+            .transpose()?
+    };
+    let mut next = next_id(&doc);
+    if let Some((_, raw)) = &master {
+        next = next.max(next_id(&Document::parse(raw).map_err(io::Error::other)?));
+    }
+    let before = next;
+    let ns = xml_escape(
+        parent
+            .children()
+            .filter(|n| is_firmware_node(*n))
+            .find_map(|n| n.tag_name().namespace())
+            .or(parent.tag_name().namespace())
+            .unwrap_or("http://www.kinoma.com/FskCache/1"),
+    );
+    let sid = if storage == Storage::Main {
+        0
+    } else {
+        parent
+            .children()
+            .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse().ok()))
+            .unwrap_or(next)
+    };
+    let mut edits = Edits::new();
+    let mut lists = index::Xml {
+        raw: &raw,
+        parent,
+        ns: &ns,
+        source: sid,
+        next: &mut next,
+    };
+    let new = lists.reconcile(plan, None, &mut edits)?;
+    append(&raw, &mut edits, parent, new)?;
+    if next != before {
+        if storage == Storage::Main {
+            set_attr(
+                &raw,
+                &mut edits,
+                doc.root_element(),
+                "nextID",
+                &next.to_string(),
+            );
+        } else {
+            let (path, s) = master.ok_or_else(|| {
+                io::Error::other("Select the Sony main volume to allocate storage-card record IDs")
+            })?;
+            let d = Document::parse(&s).map_err(io::Error::other)?;
+            let mut bump = Edits::new();
+            set_attr(&s, &mut bump, d.root_element(), "nextID", &next.to_string());
+            write_at(&path, finish(s, bump)?.as_bytes())?;
+        }
+    }
+    if !edits.is_empty() {
+        write_at(&target, finish(raw, edits)?.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reconnect(
+    root: &Path,
+    profile: &crate::folder::Profile,
+    storage: Storage,
+    library: Option<&Path>,
+) -> io::Result<()> {
+    let cache = root.join(&profile.cache);
+    if !cache.try_exists()? {
+        return Ok(());
+    }
+    if !cache.canonicalize()?.starts_with(root) {
+        return Err(io::Error::other("Sony cache points outside the reader"));
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".rune-device.lock"))?;
+    lock.lock()?;
+    let raw = fs::read(&cache)?;
+    let mut rows: Vec<Value> = serde_json::from_slice(&raw)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let previous = rows.clone();
+    let settings =
+        crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
+    let plan = plan(root, profile, storage, &settings, library, &mut rows, None)?;
+    if profile.config == "PRST1" {
+        let path = root.join("Sony_Reader/database/books.db").canonicalize()?;
+        if !path.starts_with(root) {
+            return Err(io::Error::other("Sony database points outside the reader"));
+        }
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(io::Error::other)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        index::sql(&tx, &plan, if storage == Storage::Main { 0 } else { 1 })
+            .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)?;
+    } else {
+        reconnect_xml(root, profile, storage, &plan)?;
+    }
+    if previous != rows {
+        crate::folder::save_json(&cache, &rows)?;
+    }
+    Ok(())
 }

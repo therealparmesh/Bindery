@@ -85,7 +85,8 @@ fn main() -> io::Result<()> {
             storage,
         )?]
     } else {
-        folder::open_mounted(root, &profile, storage)?
+        let library = env::var_os("FIXTURE_SONY_LIBRARY").map(std::path::PathBuf::from);
+        folder::open_mounted_for_library(root, &profile, storage, library.as_deref())?
     };
     println!("{}", serde_json::to_string(&books)?);
     Ok(())

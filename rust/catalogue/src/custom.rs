@@ -9,7 +9,7 @@ pub struct Column {
     pub name: String,
     pub kind: String,
     multiple: bool,
-    normalized: bool,
+    pub(crate) normalized: bool,
     pub editable: bool,
     display: Value,
 }

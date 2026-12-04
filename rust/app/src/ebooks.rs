@@ -123,7 +123,7 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     }
     if flag(&mut args, &["--help", "-h"]) {
         println!(
-            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
+            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nDOCX option: --docx-notes footnotes|endnotes|links\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
             calibre_formats::OUTPUT_FORMATS.join(", ")
         );
         return Ok(());
@@ -142,6 +142,13 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
         .collect();
     let explicit_epub = args.iter().any(|arg| EPUB_OPTIONS.contains(&arg.as_str()));
     let explicit_text = args.iter().any(|s| TEXT_OPTIONS.contains(&s.as_str()));
+    let word_mode = match pop_value(&mut args, &["--docx-notes"])?.as_deref() {
+        None => None,
+        Some("footnotes") => Some(calibre_formats::DocxNotes::Footnotes),
+        Some("endnotes") => Some(calibre_formats::DocxNotes::Endnotes),
+        Some("links") => Some(calibre_formats::DocxNotes::Links),
+        _ => return Err("Expected footnotes, endnotes or links".into()),
+    };
     let text_opts = text_options(&mut args)?;
     let options = epub_options(&mut args)?;
     let changes = Changes::read(&mut args)?;
@@ -175,9 +182,18 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     {
         return Err("TXT formatting options require TXT output".into());
     }
+    if word_mode.is_some()
+        && !out
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+    {
+        return Err("DOCX note options require DOCX output".into());
+    }
     let write = |input: &Path| {
         if is_epub {
             calibre_formats::convert_epub(input, &out, &options)
+        } else if let Some(mode) = word_mode {
+            calibre_formats::convert_docx(input, &out, mode)
         } else if explicit_text {
             calibre_formats::convert_text(input, &out, &text_opts)
         } else {

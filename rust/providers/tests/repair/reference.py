@@ -10,6 +10,9 @@ import sys
 from pathlib import Path
 from urllib.error import HTTPError
 
+if not __debug__:
+    raise RuntimeError("Reference source verification requires assertions")
+
 root = Path(os.environ["PROVIDER_CASE_ROOT"])
 original = Path(os.environ["REPAIR_REFERENCE_DIR"])
 

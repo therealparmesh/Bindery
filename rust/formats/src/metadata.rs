@@ -539,6 +539,7 @@ pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
 
 pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     let ext = super::format(path)?;
+    if ext == "kfx" {return crate::kfx_metadata::library_metadata(path);}
     if ext == "opf" {
         return read_opf_metadata(path);
     }

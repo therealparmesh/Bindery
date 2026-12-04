@@ -11,12 +11,15 @@ mod chm;
 mod comics;
 mod djvu;
 mod docx_metadata;
+mod word;
+pub use word::{DocxNotes,convert_docx};
 mod edit;
 pub use edit::{edit_epub, split_authors};
 mod epub_options;
 pub use epub_options::{EpubOptions, EpubVersion, ImageSize, convert_epub};
 mod haodoo;
 mod kepub;
+pub mod kfx_metadata;
 mod kindle_metadata;
 pub use kindle_metadata::page_text::mobi_page_text;
 mod legacy;
@@ -105,6 +108,7 @@ fn open_book(path: &Path, format: &str) -> Result<Book, String> {
         "pml" => return legacy::open_pml(path, name),
         "lrf" => return lrf_input::read(&fs::read(path).map_err(|e| e.to_string())?),
         "snb" => return snb::decode(&fs::read(path).map_err(|e| e.to_string())?),
+        "docx" | "docm" => return word::input::open(path),
         "opf" => return open_opf(path),
         _ => Book::from_file(path),
     };
@@ -215,6 +219,11 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             );
         }
         let bytes = match output.as_str() {
+            "htmlz" | "zip" => {
+                word::flatten_links(&mut book)?;
+                book.export_format_bytes(&output).map_err(|e| e.to_string())?
+            }
+            "docx" => word::encode(&book, DocxNotes::default())?,
             "txt" => legacy::plain_text(&book)?.into_bytes(),
             "pdb" => legacy::write_pdb(&book)?,
             "pmlz" => legacy::pmlz(&book)?,

@@ -7,6 +7,7 @@ mod actions;
 mod bookstores;
 mod cover;
 mod device;
+mod duplicates;
 mod library;
 mod mail;
 mod metadata;
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 40;
 enum Update {
+    Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<calibre_catalogue::protected::kobo::Book>),
     Repair(PathBuf,Result<Vec<calibre_repair::Preview>>),
     Xteink(device::xteink::Response),
@@ -39,6 +41,7 @@ enum Update {
 }
 
 struct State {
+    duplicate_review: Option<duplicates::Batch>,
     protected: protected::Pane,
     mail_settings: Option<std::sync::Arc<calibre_mail::Settings>>,
     mail_editor: Option<mail::Editor>,
@@ -67,6 +70,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            duplicate_review: None,
             protected: Default::default(),
             mail_settings: None,
             mail_editor: None,
@@ -114,6 +118,7 @@ impl State {
     fn set_library(&mut self, lib: Library) {
         if self.root().as_deref() != Some(&lib.root) {
             self.devices.disconnect();
+            self.duplicate_review = None;
             self.protected = Default::default();
             self.sharing = None;
             self.selected = None;
@@ -270,20 +275,6 @@ impl State {
         }
     }
 
-    fn import(&mut self, files: Vec<PathBuf>) {
-        if files.is_empty() {
-            return;
-        }
-        if let Some(root) = self.root() {
-            self.run("Adding books…", move || {
-                let summary = actions::import(&root, &files)?;
-                Ok(Update::Catalogue(
-                    Library::open(&root)?,
-                    summary.trim().to_string(),
-                ))
-            });
-        }
-    }
 
     fn selected_path(&mut self) -> Option<PathBuf> {
         let lib = self.library.as_ref()?;
@@ -447,6 +438,11 @@ fn main() {
             };
             s.busy = false;
             match res {
+                Ok(Update::Duplicates(lib, batch)) => {
+                    s.set_library(lib);
+                    s.message = batch.summary();
+                    s.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
+                }
                 Ok(Update::Catalogue(lib, message)) => {
                     s.set_library(lib);
                     s.message = message;

@@ -10,6 +10,9 @@ from queue import Empty, Queue
 from threading import Event, Lock
 from zipfile import ZipFile
 
+if not __debug__:
+    raise RuntimeError("Reference source verification requires assertions")
+
 from calibre.utils.logging import Log
 
 case_name = sys.argv[-1]

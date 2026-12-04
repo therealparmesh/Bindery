@@ -107,7 +107,7 @@ impl Remote {
         drop(path);
         Ok(url)
     }
-    fn rpc(&self, command: &str, args: &[String]) -> Result<Value> {
+    fn rpc(&self, command: &str, args: &Value) -> Result<Value> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| "Invalid server address")?
@@ -251,7 +251,7 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
             if args.is_empty() {
                 args.push("list".into());
             }
-            let value = remote.rpc("saved_searches", &args)?;
+            let value = remote.rpc("saved_searches", &json!(args))?;
             match args
                 .iter()
                 .map(String::as_str)
@@ -414,6 +414,14 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
                     remote.save_format(&dir, id, f)?;
                 }
             }
+        }
+        "trash" => crate::trash::run(args, |action, ids, formats| {
+            let fields = if matches!(action, "list" | "empty") { json!([action]) } else { json!([action, ids, formats]) };
+            remote.rpc("trash", &fields)
+        })?,
+        "remove_format" => {
+            let [id, format] = args.as_slice() else {return Err("Usage: calibredb remove_format BOOK_ID FORMAT".into())};
+            remote.rpc("remove_format", &json!([id.parse::<i64>()?, format.to_uppercase()]))?;
         }
         "remove" => {
             let ids = args

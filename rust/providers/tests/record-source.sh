@@ -14,7 +14,7 @@ trap 'rm -rf "$scratch"' EXIT
 export CALIBRE_CONFIG_DIRECTORY="$scratch/config" CALIBRE_CACHE_DIRECTORY="$scratch/cache" CALIBRE_NO_LIVE_MODULES=1
 cat > "$scratch/oracle" <<'EOF'
 #!/bin/sh
-exec "$CALIBRE_BIN_DIR/calibre-debug" -e "$PROVIDER_CASE_ROOT/reference.py" -- "$@"
+exec "$CALIBRE_BIN_DIR/calibre-debug" -c 'import sys; p=sys.argv.pop(1); sys.argv[0]=p; exec(compile(open(p,"rb").read(),p,"exec",optimize=0),dict(__name__="__main__",__file__=p))' "$PROVIDER_CASE_ROOT/reference.py" "$@"
 EOF
 cat > "$scratch/native" <<'EOF'
 #!/bin/sh

@@ -33,6 +33,7 @@ pub(crate) struct Devices {
     pub mounted_selected: Option<usize>,
     confirm_mounted: Option<std::path::PathBuf>,
     kobo_shelf: TextEdit,
+    kobo_cover: Option<kobo::CoverEditor>,
     pub books: Vec<DeviceBook>,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
@@ -64,6 +65,7 @@ impl Default for Devices {
             mounted_selected: None,
             confirm_mounted: None,
             kobo_shelf: TextEdit::new(""),
+            kobo_cover: None,
             books: vec![],
             waker: None,
             wireless: None,
@@ -296,9 +298,10 @@ impl State {
         }
     }
     pub(super) fn read_mounted(&mut self, dir: PathBuf, model: Option<Mounted>) {
+        let library = self.root();
         self.run("Reading reader storage…", move || {
             let books = match &model {
-                Some(m) => folder::open_mounted(&dir, &m.profile, m.storage),
+                Some(m) => folder::open_mounted_for_library(&dir, &m.profile, m.storage,library.as_deref()),
                 None => folder::folder_books(&dir),
             }
             .map_err(|e| e.to_string())?;

@@ -52,7 +52,7 @@ fn component(s: &str, max: usize) -> String {
     }
     name
 }
-fn directory(id: i64, title: &str, author: &str) -> PathBuf {
+pub(crate) fn directory(id: i64, title: &str, author: &str) -> PathBuf {
     PathBuf::from(component(author, 95)).join(format!("{} ({id})", component(title, 95)))
 }
 fn basename(title: &str, author: &str) -> String {
@@ -78,23 +78,47 @@ fn author_sort(name: &str) -> String {
     if stripped.contains(',') || words.len() < 2 {
         return name.to_owned();
     }
-    const COPY: &[&str] = &["agency", "corporation", "company", "co.", "council", "committee",
-        "inc.", "institute", "national", "society", "club", "team", "software", "games", "entertainment", "media", "studios"];
+    const COPY: &[&str] = &[
+        "agency",
+        "corporation",
+        "company",
+        "co.",
+        "council",
+        "committee",
+        "inc.",
+        "institute",
+        "national",
+        "society",
+        "club",
+        "team",
+        "software",
+        "games",
+        "entertainment",
+        "media",
+        "studios",
+    ];
     let lower: Vec<_> = words.iter().map(|s| s.to_lowercase()).collect();
     if lower.iter().any(|s| COPY.contains(&s.as_str())) {
         return name.to_owned();
     }
     const PREFIX: &[&str] = &["mr", "mrs", "ms", "dr", "prof"];
-    const SUFFIX: &[&str] = &["jr", "sr", "inc", "ph.d", "phd", "md", "m.d", "i", "ii", "iii", "iv", "junior", "senior"];
-    let listed = |word: &str, choices: &[&str]| choices.contains(&word.strip_suffix('.').unwrap_or(word));
-    let Some(first) = lower.iter().position(|s| !listed(s, PREFIX)) else { return name.to_owned() };
-    let Some(last) = (first..words.len()).rfind(|&i| !listed(&lower[i], SUFFIX)) else { return name.to_owned() };
+    const SUFFIX: &[&str] = &[
+        "jr", "sr", "inc", "ph.d", "phd", "md", "m.d", "i", "ii", "iii", "iv", "junior", "senior",
+    ];
+    let listed =
+        |word: &str, choices: &[&str]| choices.contains(&word.strip_suffix('.').unwrap_or(word));
+    let Some(first) = lower.iter().position(|s| !listed(s, PREFIX)) else {
+        return name.to_owned();
+    };
+    let Some(last) = (first..words.len()).rfind(|&i| !listed(&lower[i], SUFFIX)) else {
+        return name.to_owned();
+    };
     let mut pieces = vec![words[last].to_owned()];
     if last > first {
         pieces[0].push(',');
         pieces.extend(words[first..last].iter().map(|s| (*s).to_owned()));
     }
-    pieces.extend(words[last+1..].iter().map(|s| (*s).to_owned()));
+    pieces.extend(words[last + 1..].iter().map(|s| (*s).to_owned()));
     pieces.join(" ")
 }
 
@@ -108,10 +132,15 @@ pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
     let mut stmt = db.prepare("SELECT sort FROM authors WHERE name=? COLLATE NOCASE")?;
     let mut result = Vec::with_capacity(authors.len());
     for name in authors {
-        let existing: Option<Option<String>> = stmt.query_row(
-            [name.replace(',', "|")], |r| r.get(0),
-        ).optional()?;
-        result.push(existing.flatten().filter(|s| !s.is_empty()).unwrap_or_else(|| author_sort(name)));
+        let existing: Option<Option<String>> = stmt
+            .query_row([name.replace(',', "|")], |r| r.get(0))
+            .optional()?;
+        result.push(
+            existing
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| author_sort(name)),
+        );
     }
     Ok(result.join(" & "))
 }
@@ -317,13 +346,13 @@ fn write_cover(db: &Connection, id: i64, next: &Path, cover: Option<&[u8]>) -> R
     )?;
     Ok(())
 }
-fn extension(src: &Path) -> Result<String> {
+pub(super) fn extension(src: &Path) -> Result<String> {
     let ext = src
         .extension()
         .and_then(|s| s.to_str())
         .ok_or("The file has no format extension")?
         .to_ascii_lowercase();
-    if ext.len() > 32 || !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !valid_extension(&ext) {
         return Err("Invalid format extension".into());
     }
     Ok(ext)
@@ -331,13 +360,116 @@ fn extension(src: &Path) -> Result<String> {
 
 pub fn attach_format(root: &Path, id: i64, src: &Path, replace: bool) -> Result<()> {
     let ext = extension(src)?;
+    format_change(root, id, &ext, FormatChange::Attach(src, replace))
+}
+
+pub fn update_duplicate(
+    root: &Path,
+    id: i64,
+    uuid: &str,
+    src: &Path,
+    replace: bool,
+    cover: Option<&[u8]>,
+) -> Result<()> {
+    let ext = extension(src)?;
+    format_change(
+        root,
+        id,
+        &ext,
+        FormatChange::Update {
+            src,
+            uuid,
+            replace,
+            archive: true,
+            cover,
+        },
+    )
+}
+
+pub fn remove_format(root: &Path, id: i64, format: &str) -> Result<()> {
+    format_change(root, id, format, FormatChange::Remove)
+}
+
+pub fn restore_format(root: &Path, id: i64, format: &str) -> Result<()> {
+    format_change(root, id, format, FormatChange::Restore)
+}
+
+pub(super) enum FormatChange<'a> {
+    Attach(&'a Path, bool),
+    Update {
+        src: &'a Path,
+        uuid: &'a str,
+        replace: bool,
+        archive: bool,
+        cover: Option<&'a [u8]>,
+    },
+    Remove,
+    Restore,
+}
+
+pub fn removed_formats(root: &Path) -> Result<Vec<(i64, String)>> {
+    journal::recover(root)?;
+    let folder = path_inside(root, Path::new(".caltrash/f"))?;
+    let mut formats = Vec::new();
+    if folder.is_dir() {
+        for row in fs::read_dir(folder)? {
+            let row = row?;
+            if !row.file_type()?.is_dir() {
+                continue;
+            }
+            let Ok(id) = row.file_name().to_string_lossy().parse::<i64>() else {
+                continue;
+            };
+            for file in fs::read_dir(row.path())? {
+                let file = file?;
+                let name = file.file_name();
+                let Some(ext) = name.to_str() else { continue };
+                if file.file_type()?.is_file() && valid_extension(ext) {
+                    formats.push((id, ext.to_ascii_uppercase()));
+                }
+            }
+        }
+    }
+    formats.sort();
+    Ok(formats)
+}
+
+#[derive(Debug)]
+struct NoFormatChange;
+impl std::fmt::Display for NoFormatChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Format unchanged")
+    }
+}
+impl std::error::Error for NoFormatChange {}
+
+pub(super) fn format_change(
+    root: &Path,
+    id: i64,
+    extension: &str,
+    change: FormatChange<'_>,
+) -> Result<()> {
+    if !valid_extension(extension) {
+        return Err("Invalid format extension".into());
+    }
+    let ext = extension.to_ascii_lowercase();
     let fmt = ext.to_ascii_uppercase();
-    journal::write_book(root, |db, next| {
-        let old: PathBuf = PathBuf::from(db.query_row::<String, _, _>(
-            "SELECT path FROM books WHERE id=?",
-            [id],
-            |r| r.get(0),
-        )?);
+    let result = journal::write_book_with_trash(root, Some(id), |db, next| {
+        let row: Option<(String, String, bool)> = db
+            .query_row(
+                "SELECT path,coalesce(uuid,''),has_cover FROM books WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((path, uuid, has_cover)) = row else {
+            return if matches!(change, FormatChange::Remove) {
+                Err(NoFormatChange.into())
+            } else {
+                Err("Unknown book".into())
+            };
+        };
+        let old = PathBuf::from(path);
         let existing: Option<String> = db
             .query_row(
                 "SELECT name FROM data WHERE book=? AND format=?",
@@ -345,27 +477,114 @@ pub fn attach_format(root: &Path, id: i64, src: &Path, replace: bool) -> Result<
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_some() && !replace {
-            return Err(format!("Book {id} already has a {fmt} format").into());
-        }
-        journal::stage(root, &old, next)?;
-        let stem = match existing {
-            Some(s) => s,
-            None => {
-                let (t, a) = title_author(db, id)?;
-                basename(&t, &a)
+        let incoming = match change {
+            FormatChange::Attach(_, false) if existing.is_some() => {
+                return Err(format!("Book {id} already has a {fmt} format").into());
             }
+            FormatChange::Attach(src, _) => Some(src.to_owned()),
+            FormatChange::Update { uuid: expected, .. } if expected != uuid => {
+                return Err("The selected book has changed".into());
+            }
+            FormatChange::Update { src, replace, .. } if existing.is_none() || replace => {
+                Some(src.to_owned())
+            }
+            FormatChange::Update { cover, .. } if has_cover || cover.is_none() => {
+                return Err(NoFormatChange.into());
+            }
+            FormatChange::Remove if existing.is_none() => return Err(NoFormatChange.into()),
+            FormatChange::Restore => Some(path_inside(
+                root,
+                &journal::format_trash_path(id).join(&ext),
+            )?),
+            _ => None,
         };
+        journal::stage(root, &old, next)?;
+        let (title, first_author) = title_author(db, id)?;
+        let stem = existing
+            .clone()
+            .unwrap_or_else(|| basename(&title, &first_author));
         let target = path_inside(next, Path::new(&format!("{stem}.{ext}")))?;
-        let mut fresh = tempfile::NamedTempFile::new_in(next)?;
-        let size = std::io::copy(&mut fs::File::open(src)?, fresh.as_file_mut())?;
-        fresh.as_file().sync_all()?;
-        fresh.persist(target)?;
-        db.execute("INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?) ON CONFLICT(book,format) DO UPDATE SET uncompressed_size=excluded.uncompressed_size",params![id,fmt,stem,i64::try_from(size)?])?;
-        apply(db, id, &BTreeMap::new())?;
+        if existing.is_some()
+            && matches!(
+                change,
+                FormatChange::Remove
+                    | FormatChange::Update {
+                        replace: true,
+                        archive: true,
+                        ..
+                    }
+            )
+        {
+            let staged_book = path_inside(root, &old)?;
+            // Some existing libraries have a file with a different on-disk basename.
+            let registered = crate::library::Format {
+                name: fmt.clone(),
+                stem: stem.clone(),
+            };
+            match crate::library::format_file(root, &old, &title, &registered) {
+                Ok(actual) => {
+                    let trash = journal::stage_format_trash(root, next, id)?;
+                    let saved = trash.join(&ext);
+                    if saved.exists() {
+                        fs::remove_file(&saved)?;
+                    }
+                    let staged = path_inside(next, actual.strip_prefix(&staged_book)?)?;
+                    fs::rename(staged, saved)?;
+                    let mi = crate::read_metadata(db, id)?;
+                    let mut file = tempfile::NamedTempFile::new_in(&trash)?;
+                    serde_json::to_writer(
+                        file.as_file_mut(),
+                        &serde_json::json!({"title":title,"authors":mi["authors"]}),
+                    )?;
+                    file.persist(trash.join("metadata.json"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(src) = incoming {
+            let mut fresh = tempfile::NamedTempFile::new_in(next)?;
+            let mut input = fs::File::open(src)?;
+            let size = std::io::copy(&mut input, fresh.as_file_mut())?;
+            if matches!(change, FormatChange::Restore) {
+                fresh
+                    .as_file()
+                    .set_modified(input.metadata()?.modified()?)?;
+            }
+            fresh.as_file().sync_all()?;
+            fresh.persist(&target)?;
+            db.execute("INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?) ON CONFLICT(book,format) DO UPDATE SET uncompressed_size=excluded.uncompressed_size",params![id,fmt,stem,i64::try_from(size)?])?;
+        }
+        if matches!(change, FormatChange::Restore) {
+            let trash = journal::stage_format_trash(root, next, id)?;
+            fs::remove_file(trash.join(&ext))?;
+        }
+        if matches!(change, FormatChange::Remove) {
+            db.execute(
+                "DELETE FROM data WHERE book=? AND format=?",
+                params![id, fmt],
+            )?;
+        }
+        if let FormatChange::Update {
+            cover: Some(bytes), ..
+        } = change
+            && !has_cover
+        {
+            write_cover(db, id, next, Some(bytes))?;
+        }
+        if !matches!(change, FormatChange::Restore) {
+            apply(db, id, &BTreeMap::new())?;
+        }
         crate::opf::save(db, id, next)?;
         Ok(((), Some(old.clone()), old))
-    })
+    });
+    match result {
+        Err(e) if e.is::<NoFormatChange>() => Ok(()),
+        other => other,
+    }
+}
+fn valid_extension(ext: &str) -> bool {
+    !ext.is_empty() && ext.len() <= 32 && ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 pub fn add(root: &Path, src: &Path, mi: &Import) -> Result<i64> {
     add_checked(root, Some(src), mi, true)?.ok_or_else(|| "Duplicate book".into())
@@ -384,6 +603,46 @@ pub fn add_checked(
     mi: &Import,
     allow_duplicates: bool,
 ) -> Result<Option<i64>> {
+    add_with_policy(
+        root,
+        src,
+        mi,
+        if allow_duplicates {
+            DuplicatePolicy::Allow
+        } else {
+            DuplicatePolicy::TitleAndAuthors
+        },
+    )
+}
+
+enum DuplicatePolicy {
+    Allow,
+    Title,
+    TitleAndAuthors,
+}
+
+/// Desktop Add Books asks about every matching title, even for different authors.
+pub fn add_unless_same_title(root: &Path, src: &Path, mi: &Import) -> Result<Option<i64>> {
+    add_with_policy(root, Some(src), mi, DuplicatePolicy::Title)
+}
+
+pub fn same_title_editions(root: &Path, title: &str) -> Result<Vec<(i64, String)>> {
+    journal::recover(root)?;
+    let db = crate::connect(root)?;
+    Ok(db
+        .prepare("SELECT id,uuid FROM books WHERE uuid IS NOT NULL AND rune_lower(title)=? ORDER BY author_sort,id")?
+        .query_map([title.trim().to_lowercase()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn add_with_policy(
+    root: &Path,
+    src: Option<&Path>,
+    mi: &Import,
+    policy: DuplicatePolicy,
+) -> Result<Option<i64>> {
     let format = src
         .map(|path| extension(path).map(|ext| (path, ext)))
         .transpose()?;
@@ -396,15 +655,19 @@ pub fn add_checked(
         } else {
             title
         };
-        if !allow_duplicates {
+        if !matches!(policy, DuplicatePolicy::Allow) {
             let authors = if mi.authors.is_empty() {
                 vec!["Unknown".to_owned()]
             } else {
                 mi.authors.clone()
             };
-            let mut stmt = db.prepare("SELECT id FROM books WHERE title=? COLLATE NOCASE")?;
-            for row in stmt.query_map([title], |r| r.get::<_, i64>(0))? {
-                let original = crate::read_metadata(db, row?)?;
+            let mut stmt = db.prepare("SELECT id FROM books WHERE rune_lower(title)=?")?;
+            for row in stmt.query_map([title.to_lowercase()], |r| r.get::<_, i64>(0))? {
+                let id = row?;
+                if matches!(policy, DuplicatePolicy::Title) {
+                    return Err(Duplicate.into());
+                }
+                let original = crate::read_metadata(db, id)?;
                 if original["authors"].as_array().is_some_and(|a| {
                     a.iter()
                         .filter_map(serde_json::Value::as_str)
@@ -466,15 +729,24 @@ pub fn edit(
 
 /// Recheck the preview snapshot inside the same writer transaction that performs the edit.
 pub fn edit_checked(
-    root:&Path,id:i64,fields:&BTreeMap<String,String>,cover:Option<Option<&[u8]>>,
-    validate:impl FnOnce(&serde_json::Value,&Path)->Result<()>,
-)->Result<()> {
+    root: &Path,
+    id: i64,
+    fields: &BTreeMap<String, String>,
+    cover: Option<Option<&[u8]>>,
+    validate: impl FnOnce(&serde_json::Value, &Path) -> Result<()>,
+) -> Result<()> {
     edit_validated(root, id, fields, cover, |db, directory| {
-        validate(&crate::read_metadata(db, id)?, &journal::path_inside(root, directory)?)
+        validate(
+            &crate::read_metadata(db, id)?,
+            &journal::path_inside(root, directory)?,
+        )
     })
 }
 fn edit_validated(
-    root: &Path, id: i64, fields: &BTreeMap<String, String>, cover: Option<Option<&[u8]>>,
+    root: &Path,
+    id: i64,
+    fields: &BTreeMap<String, String>,
+    cover: Option<Option<&[u8]>>,
     validate: impl FnOnce(&Connection, &Path) -> Result<()>,
 ) -> Result<()> {
     journal::write_book(root, |db, next| {
@@ -600,6 +872,21 @@ fn snapshot(db: &Connection, id: i64) -> Result<Vec<SavedTable>> {
     }
     Ok(out)
 }
+// Retain native-only table rows when restoring our own backup. A different
+// OPF means another application has replaced that trash entry in the interim.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum TrashSnapshot {
+    WithSidecar(TrashBackup),
+    Legacy(Vec<SavedTable>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrashBackup {
+    opf: String,
+    tables: Vec<SavedTable>,
+}
+
 pub fn remove(root: &Path, id: i64) -> Result<()> {
     journal::write_book(root, |db, next| {
         let old = PathBuf::from(db.query_row::<String, _, _>(
@@ -607,15 +894,19 @@ pub fn remove(root: &Path, id: i64) -> Result<()> {
             [id],
             |r| r.get(0),
         )?);
-        let data = snapshot(db, id)?;
+        let tables = snapshot(db, id)?;
         journal::stage(root, &old, next)?;
         crate::opf::save(db, id, next)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS rune_trash(id INTEGER PRIMARY KEY,path TEXT NOT NULL,records BLOB NOT NULL)")?;
+        let backup = TrashBackup {
+            opf: fs::read_to_string(next.join("metadata.opf"))?,
+            tables,
+        };
         db.execute(
-            "INSERT INTO rune_trash VALUES(?,?,?)",
-            params![id, dbpath(&old), serde_json::to_vec(&data)?],
+            "INSERT OR REPLACE INTO rune_trash(id,path,records) VALUES(?,?,?)",
+            params![id, dbpath(&old), serde_json::to_vec(&backup)?],
         )?;
-        for table in data.iter().skip(1) {
+        for table in backup.tables.iter().skip(1) {
             db.execute(
                 &format!("DELETE FROM {} WHERE book=?", sql_ident(&table.name)),
                 [id],
@@ -627,16 +918,63 @@ pub fn remove(root: &Path, id: i64) -> Result<()> {
 }
 pub fn restore_book(root: &Path, id: i64) -> Result<()> {
     journal::write_book(root, |db, next| {
-        let (dest, records): (String, Vec<u8>) = db.query_row(
-            "SELECT path,records FROM rune_trash WHERE id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
         let old = PathBuf::from(format!(".caltrash/b/{id}"));
         journal::stage(root, &old, next)?;
-        let snapshot: Vec<SavedTable> = serde_json::from_slice(&records)?;
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM books WHERE id=?)", [id], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            return Err(format!("Book {id} already exists in the library").into());
+        }
+        let has_snapshots: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rune_trash')",
+            [],
+            |r| r.get(0),
+        )?;
+        let saved: Option<(String, Vec<u8>)> = if has_snapshots {
+            db.query_row(
+                "SELECT path,records FROM rune_trash WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let saved = match saved {
+            Some((dest, record)) => match serde_json::from_slice::<TrashSnapshot>(&record)? {
+                TrashSnapshot::WithSidecar(TrashBackup { opf, tables })
+                    if fs::read(next.join("metadata.opf"))? == opf.as_bytes() =>
+                {
+                    Some((dest, tables))
+                }
+                TrashSnapshot::Legacy(tables) => Some((dest, tables)),
+                _ => None,
+            },
+            None => None,
+        };
+        if has_snapshots {
+            db.execute("DELETE FROM rune_trash WHERE id=?", [id])?;
+        }
+        let Some((dest, snapshot)) = saved else {
+            let dest = crate::recovery::restore_trash_entry(root, db, &old, id)?;
+            return Ok(((), Some(old), dest));
+        };
         let valid = tables_for_book(db)?;
         for t in snapshot {
+            // These dictionary row IDs can be reclaimed by calibre while the book
+            // is in the bin. Recreate the links by name after restoring the book row.
+            if matches!(
+                t.name.as_str(),
+                "books_authors_link"
+                    | "books_languages_link"
+                    | "books_publishers_link"
+                    | "books_ratings_link"
+                    | "books_series_link"
+                    | "books_tags_link"
+            ) || t.name.starts_with("books_custom_column_") && t.name.ends_with("_link")
+            {
+                continue;
+            }
             if !valid.contains(&t.name) {
                 return Err(
                     format!("Library schema changed while book was in Trash: {}", t.name).into(),
@@ -683,31 +1021,31 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 }
             }
         }
-        db.execute("DELETE FROM rune_trash WHERE id=?", [id])?;
+        crate::recovery::restore_trash_links(root, db, &old, id)?;
         Ok(((), Some(old), PathBuf::from(dest)))
     })
 }
 pub fn removed(root: &Path) -> Result<Vec<i64>> {
     journal::recover(root)?;
-    let db = Connection::open_with_flags(
-        root.join("metadata.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    if db
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE name='rune_trash'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_none()
-    {
-        return Ok(vec![]);
+    let folder = path_inside(root, Path::new(".caltrash/b"))?;
+    let mut ids = Vec::new();
+    if folder.is_dir() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(id) = entry.file_name().to_string_lossy().parse::<i64>()
+                && entry
+                    .path()
+                    .join("metadata.opf")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            {
+                ids.push(id);
+            }
+        }
     }
-    Ok(db
-        .prepare("SELECT id FROM rune_trash ORDER BY id DESC")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(ids)
 }
 
 /// Attach the original file even when it has no embedded metadata.

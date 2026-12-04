@@ -5,6 +5,7 @@ mod covers;
 mod device_db;
 pub mod folder;
 mod kindle;
+pub mod kobo_covers;
 pub mod kobo_shelves;
 mod model_removal;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -173,7 +174,7 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
             if candidates.is_empty() && !mtp {
                 return None;
             }
-            Some(UsbReader {
+            let mut reader = UsbReader {
                 label: format!(
                     "{} ({:04x}:{:04x})",
                     d.product_string().unwrap_or("USB device"),
@@ -193,7 +194,23 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 mounts: vec![],
                 candidates,
-            })
+            };
+            if reader
+                .candidates
+                .iter()
+                .any(|d| d.profile.as_ref().is_some_and(folder::Profile::kobo))
+            {
+                let main = kobo_covers::main_volume(&reader.mounts);
+                for p in reader
+                    .candidates
+                    .iter_mut()
+                    .filter_map(|d| d.profile.as_mut())
+                    .filter(|p| p.kobo())
+                {
+                    p.main_storage.clone_from(&main);
+                }
+            }
+            Some(reader)
         })
         .collect())
 }

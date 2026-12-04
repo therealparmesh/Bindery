@@ -218,10 +218,7 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 variants.sort();
                 variants.dedup();
                 for name in variants {
-                    let hash = name.bytes().fold(0u32, |acc, b| {
-                        let h = (acc << 4).wrapping_add(b as u32);
-                        (h ^ ((h & 0xf0000000) >> 23)) & 0x0fffffff
-                    });
+                    let hash = crate::kobo_covers::image_hash(&name);
                     for folder in [
                         main.join(".kobo/images"),
                         main.join(".kobo-images"),

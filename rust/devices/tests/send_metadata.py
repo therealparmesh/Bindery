@@ -41,6 +41,8 @@ def compare(root, executable, bins):
     from io import BytesIO
     import json
 
+    if not __debug__:
+        raise RuntimeError("The comparison requires Python assertions")
     assert numeric_version == (9, 20, 0)
     source = root / 'source'
     source.mkdir()
@@ -267,6 +269,7 @@ if __name__ == '__main__':
                 CALIBRE_CACHE_DIRECTORY=tmp + '/cache',
             )
             env.pop('CALIBRE_DEVELOP_FROM', None)
+            runner = "import sys; p=sys.argv.pop(1); sys.argv[0]=p; exec(compile(open(p,'rb').read(),p,'exec',optimize=0),dict(__name__='__main__',__file__=p))"
             subprocess.run(
-                [bins / 'calibre-debug', '-e', __file__, '--', tmp, exe, bins], env=env, check=True
+                [bins / 'calibre-debug', '-c', runner, '--', __file__, tmp, exe, bins], env=env, check=True
             )

@@ -322,6 +322,7 @@ dependencies = [
 name = "calibre-formats"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "boko",
  "bzip2",
  "calibre-palmdoc",
@@ -339,6 +340,7 @@ dependencies = [
  "regex",
  "roxmltree 0.21.2",
  "rustextile",
+ "serde_json",
  "sevenz-rust2",
  "tempfile",
  "textile-punctuation",

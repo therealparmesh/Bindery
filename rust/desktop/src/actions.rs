@@ -1,33 +1,12 @@
 use crate::library::Library;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, String>;
 
 pub fn create(dir: &Path) -> Result<Library> {
     calibre_catalogue::create(dir).map_err(|e| e.to_string())?;
     Library::open(dir)
-}
-
-pub fn import(dir: &Path, files: &[PathBuf]) -> Result<String> {
-    let mut added = 0;
-    let mut notes = Vec::new();
-    for file in files {
-        match calibre_catalogue::import_file(dir, file) {
-            Ok((_, warning)) => {
-                added += 1;
-                if let Some(text) = warning {
-                    notes.push(text)
-                }
-            }
-            Err(e) => notes.push(format!("{}: {e}", file.display())),
-        }
-    }
-    Ok(format!(
-        "Added {added} of {} books. {}",
-        files.len(),
-        notes.join("\n")
-    ))
 }
 
 pub fn set_fields(dir: &Path, id: i64, changes: &[std::ffi::OsString]) -> Result<()> {

@@ -29,6 +29,8 @@ futures-lite = "2"
 bytes = "1"
 base64 = "0.22"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+icu_collator = "2.4.1"
+icu_locale_core = "2.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 calibre-mac-mounts = { path = "src/mounts/mac" }

@@ -111,9 +111,9 @@ fn kobo(root: &Path, db: &Connection, card: bool) -> rusqlite::Result<Vec<Device
 fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
     let mut collections = groups(
         db,
-        "SELECT books.file_path, collection.title FROM collections JOIN books ON books._id=collections.content_id JOIN collection ON collection._id=collections.collection_id WHERE collection.title IS NOT NULL ORDER BY collection.title",
+        "SELECT books.file_path, collection.title FROM collections JOIN books ON books._id=collections.content_id JOIN collection ON collection._id=collections.collection_id WHERE typeof(collection.title)='text' AND typeof(books.file_path)='text' ORDER BY collection.title",
     )?;
-    let mut stmt = db.prepare("SELECT file_path,title,author FROM books")?;
+    let mut stmt = db.prepare("SELECT file_path,title,author FROM books WHERE typeof(file_path)='text'")?;
     let mut rows = stmt.query([])?;
     let mut books = Vec::new();
     while let Some(row) = rows.next()? {

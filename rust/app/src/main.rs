@@ -6,6 +6,7 @@ mod list;
 mod remote;
 mod protected;
 mod server_cli;
+mod trash;
 use calibre_catalogue::{Result, library::Library};
 use std::{
     collections::BTreeMap,
@@ -85,7 +86,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
             return Ok(());
         }
         println!(
-            "Usage: calibredb {sub} --with-library FOLDER [arguments]\nCommands: create, clone, list, saved_searches, add, add_format, show_metadata, set_metadata, add_custom_column, custom_columns, set_custom, search, check_library, restore_database, backup_metadata, embed_metadata, export, remove, trash, restore"
+            "Usage: calibredb {sub} --with-library FOLDER [arguments]\nCommands: create, clone, list, saved_searches, add, add_format, remove_format, restore_format, show_metadata, set_metadata, add_custom_column, custom_columns, set_custom, search, check_library, restore_database, backup_metadata, embed_metadata, export, remove, trash, restore"
         );
         return Ok(());
     }
@@ -170,10 +171,9 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 let (mut mi, warning) = source
                     .map(calibre_catalogue::read_import)
                     .unwrap_or_default();
-                if let (Some(temp), Some(file)) = (&unlocked, original) {
-                    if mi.title == temp.file_stem().unwrap_or_default().to_string_lossy() {
+                if let (Some(temp), Some(file)) = (&unlocked, original)
+                    && mi.title == temp.file_stem().unwrap_or_default().to_string_lossy() {
                         mi.title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                    }
                 }
                 if let Some(t) = &title {
                     mi.title = t.clone();
@@ -353,6 +353,15 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 None,
             )?;
         }
+        "remove_format" | "restore_format" => {
+            let [id, fmt] = args.as_slice() else { return Err(format!("Usage: calibredb {sub} BOOK_ID FORMAT").into()); };
+            let id = id.parse()?;
+            if sub == "remove_format" {
+                calibre_catalogue::remove_format(&root,id,fmt)?;
+            } else {
+                calibre_catalogue::restore_format(&root,id,fmt)?;
+            }
+        }
         "add_format" => {
             let replace = !flag(&mut args, &["--dont-replace"]);
             if args.len() != 2 {
@@ -461,6 +470,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 }
             }
         }
+        "trash" if !args.is_empty() => trash::run(args, |action, ids, formats| calibre_catalogue::trash::execute(&root,action,ids,formats))?,
         "trash" => println!(
             "{}",
             serde_json::to_string(&calibre_catalogue::removed(&root)?)?

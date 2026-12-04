@@ -1,0 +1,202 @@
+//! Apply a complete ordered collection to existing firmware records without replacing books.
+use super::{Edits, append, collections::Plan, reserve, set_attr, xml_escape};
+use calibre_formats::xml::Node;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+
+pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<()> {
+    let mut q = db.prepare("SELECT file_path,_id FROM books WHERE typeof(file_path)='text'")?;
+    let ids = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for (path, b) in &plan.titles {
+        db.execute("UPDATE books SET title=?1,author=?2,file_size=?3,modified_date=?4 WHERE file_path=?5 AND (title IS NOT ?1 OR author IS NOT ?2 OR file_size IS NOT ?3 OR modified_date IS NOT ?4)",params![b.title,b.author,b.size,b.modified,path])?;
+    }
+    let names: BTreeSet<_> = plan.order.keys().chain(plan.remove.keys()).collect();
+    for name in names {
+        let mut group = db
+            .query_row(
+                "SELECT _id FROM collection WHERE title=? AND source_id=?",
+                [rusqlite::types::Value::Text(name.clone()), store.into()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        let wanted = plan
+            .order
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| ids.get(p))
+            .collect::<Vec<_>>();
+        if group.is_none() && !wanted.is_empty() {
+            let min = if store == 0 { 1i64 } else { 4_294_967_297 };
+            let id = db.query_row(
+                "SELECT max(coalesce(max(_id),0)+1,?) FROM collection",
+                [min],
+                |r| r.get::<_, i64>(0),
+            )?;
+            db.execute(
+                "INSERT INTO collection(_id,title,source_id) VALUES(?,?,?)",
+                params![id, name, store],
+            )?;
+            group = Some(id);
+        }
+        let Some(group) = group else { continue };
+        if let Some(remove) = plan.remove.get(name) {
+            for id in remove.iter().filter_map(|p| ids.get(p)) {
+                db.execute(
+                    "DELETE FROM collections WHERE content_id=? AND collection_id=?",
+                    params![id, group],
+                )?;
+            }
+        }
+        for (index, id) in wanted.iter().enumerate() {
+            let mut q = db.prepare_cached(
+                "SELECT added_order FROM collections WHERE collection_id=? AND content_id=?",
+            )?;
+            match q
+                .query_row(params![group, id], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+            {
+                Some(Some(n)) if n == index as i64 => (),
+                Some(_) => {
+                    db.execute("UPDATE collections SET added_order=? WHERE collection_id=? AND content_id=?",params![index as i64,group,id])?;
+                }
+                None => {
+                    db.execute("INSERT INTO collections(collection_id,content_id,added_order) VALUES(?,?,?)",params![group,id,index as i64])?;
+                }
+            }
+        }
+        if plan.remove.contains_key(name) && wanted.is_empty() {
+            db.execute("DELETE FROM collection WHERE _id=? AND NOT EXISTS(SELECT 1 FROM collections WHERE collection_id=?)",params![group,group])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct Xml<'a> {
+    pub raw: &'a str,
+    pub parent: Node<'a, 'a>,
+    pub ns: &'a str,
+    pub source: u64,
+    pub next: &'a mut u64,
+}
+impl Xml<'_> {
+    pub fn reconcile(
+        &mut self,
+        plan: &Plan,
+        new_book: Option<(&str, &str)>,
+        edits: &mut Edits,
+    ) -> io::Result<String> {
+        let mut ids = BTreeMap::new();
+        let mut lists = BTreeMap::new();
+        for node in self
+            .parent
+            .children()
+            .filter(|n| super::is_firmware_node(*n))
+        {
+            if node.tag_name().name() == "text"
+                && let (Some(path), Some(id)) = (node.attribute("path"), node.attribute("id"))
+            {
+                ids.insert(path, id);
+                if new_book.is_none_or(|(current, _)| current != path)
+                    && let Some(b) = plan.titles.get(path)
+                {
+                    let size = b.size.to_string();
+                    for (k, v) in [
+                        ("title", &b.title),
+                        ("author", &b.author),
+                        ("titleSorter", &b.sort),
+                        ("size", &size),
+                    ] {
+                        if node.attribute(k) != Some(v) {
+                            set_attr(self.raw, edits, node, k, v);
+                        }
+                    }
+                }
+            } else if node.tag_name().name() == "playlist"
+                && let Some(title) = node.attribute("title")
+            {
+                lists.insert(title, node);
+            }
+        }
+        if let Some((path, id)) = new_book {
+            ids.insert(path, id);
+        }
+        let names: BTreeSet<_> = plan.order.keys().chain(plan.remove.keys()).collect();
+        let mut extra = String::new();
+        for name in names {
+            let mut desired: Vec<&str> = plan
+                .order
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| ids.get(p.as_str()).copied())
+                .collect();
+            let item =
+                |id: &str| format!("<item xmlns=\"{}\" id=\"{}\"/>", self.ns, xml_escape(id));
+            if let Some(node) = lists.get(name.as_str()).copied() {
+                let items: Vec<_> = node
+                    .children()
+                    .filter(|c| super::firmware_named(c, "item") && c.attribute("id").is_some())
+                    .collect();
+                let remove: BTreeSet<_> = plan
+                    .remove
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| ids.get(p.as_str()).copied())
+                    .collect();
+                let mut listed: BTreeSet<_> = desired.iter().copied().collect();
+                // Firmware can keep references to protected content outside calibre's inventory.
+                for c in &items {
+                    let id = c.attribute("id").unwrap();
+                    if !remove.contains(id) && listed.insert(id) {
+                        desired.push(id);
+                    }
+                }
+                if desired.is_empty()
+                    && plan.remove.contains_key(name)
+                    && node.children().filter(|c| c.is_element()).count() == items.len()
+                {
+                    edits.push((node.range(), String::new()));
+                    continue;
+                }
+                let markup: BTreeMap<_, _> = items
+                    .iter()
+                    .map(|n| (n.attribute("id").unwrap(), &self.raw[n.range()]))
+                    .collect();
+                let encode = |id: &&str| {
+                    markup
+                        .get(id)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| item(id))
+                };
+                for (i, c) in items.iter().enumerate() {
+                    let replacement = desired.get(i).map(encode).unwrap_or_default();
+                    if self.raw[c.range()] != replacement {
+                        edits.push((c.range(), replacement));
+                    }
+                }
+                let tail = desired.iter().skip(items.len()).map(encode).collect();
+                append(self.raw, edits, node, tail)?;
+            } else if !desired.is_empty() {
+                let pid = reserve(self.next)?;
+                extra.push_str(&format!(
+                    "<playlist xmlns=\"{}\" id=\"{pid}\" sourceid=\"{}\" title=\"{}\">",
+                    self.ns,
+                    self.source,
+                    xml_escape(name)
+                ));
+                for id in desired {
+                    extra.push_str(&item(id));
+                }
+                extra.push_str("</playlist>");
+            }
+        }
+        Ok(extra)
+    }
+}

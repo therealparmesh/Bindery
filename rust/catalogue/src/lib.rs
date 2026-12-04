@@ -1,6 +1,8 @@
 //! Catalogue writes use the calibre on-disk schema and a recoverable book-directory swap.
 #![forbid(unsafe_code)]
+pub mod automerge;
 pub mod check;
+pub mod trash;
 pub mod conversion;
 pub mod custom;
 mod journal;
@@ -16,8 +18,8 @@ pub mod wireless_sync;
 pub mod search;
 pub mod server;
 pub use metadata::{
-    Import, add, add_checked, attach_format, edit, edit_checked, import_file, read_import, remove, removed,
-    restore_book, sort_authors, split_authors,
+    Import, add, add_checked, add_unless_same_title, attach_format, edit, edit_checked, import_file, read_import, remove, removed,
+    restore_book, sort_authors, split_authors, remove_format, restore_format, removed_formats, update_duplicate, same_title_editions,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};
@@ -49,6 +51,10 @@ fn configure(db: &Connection) -> Result<()> {
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
         |c| Ok(title_sort(&c.get::<String>(0)?)),
+    )?;
+    db.create_scalar_function(
+        "rune_lower", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
     )?;
     db.create_scalar_function(
         "uuid4",

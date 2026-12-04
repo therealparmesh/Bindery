@@ -16,6 +16,8 @@ struct Change {
     id: String,
     old: Option<PathBuf>,
     dest: PathBuf,
+    #[serde(default)]
+    format_trash: Option<i64>,
 }
 
 pub(crate) fn path_inside(root: &Path, rel: &Path) -> Result<PathBuf> {
@@ -108,6 +110,18 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
             |r| r.get(0),
         )?;
         if committed {
+            if let Some(id) = change.format_trash {
+                let trash = path_inside(root, &format_trash_path(id))?;
+                if trash.is_dir() {
+                    let files: Vec<_> = fs::read_dir(&trash)?.collect::<std::io::Result<_>>()?;
+                    if files.iter().all(|f| f.file_name() == "metadata.json") {
+                        for file in files {
+                            fs::remove_file(file.path())?;
+                        }
+                        fs::remove_dir(trash)?;
+                    }
+                }
+            }
             if let Some(old) = change.old.as_deref()
                 && let Some(author) = old.parent()
                 && author.components().count() == 1
@@ -117,6 +131,15 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
                 let _ = fs::remove_dir(path_inside(root, author)?);
             }
         } else {
+            if let Some(id) = change.format_trash {
+                let trash = path_inside(root, &format_trash_path(id))?;
+                if !dir.join("trash-next").exists() && trash.exists() {
+                    fs::rename(&trash, dir.join("trash-next"))?;
+                }
+                if dir.join("trash-previous").exists() {
+                    fs::rename(dir.join("trash-previous"), trash)?;
+                }
+            }
             let dest = path_inside(root, &change.dest)?;
             if !dir.join("next").exists() && dest.exists() {
                 fs::rename(&dest, dir.join("next"))?;
@@ -149,6 +172,29 @@ pub(crate) fn write_book<T>(
     root: &Path,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
+    write_book_with_trash(root, None, work)
+}
+
+pub(crate) fn format_trash_path(id: i64) -> PathBuf {
+    PathBuf::from(format!(".caltrash/f/{id}"))
+}
+
+pub(crate) fn stage_format_trash(root: &Path, next: &Path, id: i64) -> Result<PathBuf> {
+    let trash = path_inside(root, &format_trash_path(id))?;
+    let staged = next.with_file_name("trash-next");
+    if trash.exists() {
+        duplicate(&trash, &staged)?;
+    } else {
+        fs::create_dir(&staged)?;
+    }
+    Ok(staged)
+}
+
+pub(crate) fn write_book_with_trash<T>(
+    root: &Path,
+    book_id: Option<i64>,
+    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+) -> Result<T> {
     let root = root.canonicalize()?;
     let _lock = LibraryLock::take(&root)?;
     let mut db = connect(&root)?;
@@ -169,10 +215,15 @@ pub(crate) fn write_book<T>(
             return Err(format!("Another book already uses {}", target.display()).into());
         }
         sync_tree(&dir.join("next"))?;
+        let format_trash = book_id.filter(|_| dir.join("trash-next").exists());
+        if format_trash.is_some() {
+            sync_tree(&dir.join("trash-next"))?;
+        }
         let change = Change {
             id: Uuid::new_v4().to_string(),
             old,
             dest,
+            format_trash,
         };
         let mut file = fs::File::create_new(dir.join("change.tmp"))?;
         file.write_all(&serde_json::to_vec(&change)?)?;
@@ -187,6 +238,19 @@ pub(crate) fn write_book<T>(
             fs::rename(p, dir.join("previous"))?;
         }
         fs::rename(dir.join("next"), &target)?;
+        if let Some(id) = format_trash {
+            let trash = path_inside(&root, &format_trash_path(id))?;
+            let parent = trash.parent().ok_or("Invalid trash path")?;
+            fs::create_dir_all(parent)?;
+            if trash.exists() {
+                fs::rename(&trash, dir.join("trash-previous"))?;
+            }
+            fs::rename(dir.join("trash-next"), &trash)?;
+            sync_directory(parent)?;
+            if let Some(base) = parent.parent() {
+                sync_directory(base)?;
+            }
+        }
         sync_directory(&dir)?;
         let mut parent = target.parent();
         while let Some(path) = parent {
@@ -226,6 +290,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recover_format_replacement_at_each_rename() {
+        for existing_trash in [false, true] {
+            for phase in 0..=5 {
+                let home = tempfile::tempdir().unwrap();
+                let root = home.path();
+                crate::create(root).unwrap();
+                let db = crate::connect(root).unwrap();
+                db.execute_batch("CREATE TABLE rune_file_commits(id TEXT PRIMARY KEY)")
+                    .unwrap();
+                let old = PathBuf::from("Author/Book (1)");
+                let book = root.join(&old);
+                let trash = root.join(format_trash_path(1));
+                let dir = root.join(PENDING);
+                let next = dir.join("next");
+                let staged = dir.join("trash-next");
+                for path in [&book, &next, &staged, trash.parent().unwrap()] {
+                    fs::create_dir_all(path).unwrap();
+                }
+                fs::write(book.join("book.txt"), b"original").unwrap();
+                fs::write(next.join("book.txt"), b"updated").unwrap();
+                fs::write(staged.join("txt"), b"original").unwrap();
+                if existing_trash {
+                    fs::create_dir(&trash).unwrap();
+                    fs::write(trash.join("txt"), b"older").unwrap();
+                }
+                let manifest = Change {
+                    id: "test".into(),
+                    old: Some(old.clone()),
+                    dest: old,
+                    format_trash: Some(1),
+                };
+                fs::write(
+                    dir.join("change.json"),
+                    serde_json::to_vec(&manifest).unwrap(),
+                )
+                .unwrap();
+                if phase >= 1 {
+                    fs::rename(&book, dir.join("previous")).unwrap();
+                }
+                if phase >= 2 {
+                    fs::rename(&next, &book).unwrap();
+                }
+                if phase >= 3 && existing_trash {
+                    fs::rename(&trash, dir.join("trash-previous")).unwrap();
+                }
+                if phase >= 4 {
+                    fs::rename(staged, &trash).unwrap();
+                }
+                if phase == 5 {
+                    db.execute("INSERT INTO rune_file_commits VALUES ('test')", [])
+                        .unwrap();
+                }
+                drop(db);
+                recover(root).unwrap();
+                recover(root).unwrap();
+                let expected: &[u8] = if phase == 5 { b"updated" } else { b"original" };
+                assert_eq!(fs::read(book.join("book.txt")).unwrap(), expected);
+                assert_eq!(trash.exists(), phase == 5 || existing_trash);
+                if trash.exists() {
+                    let expected: &[u8] = if phase == 5 { b"original" } else { b"older" };
+                    assert_eq!(fs::read(trash.join("txt")).unwrap(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reopen_recovers_a_moved_book_on_either_side_of_database_commit() {
         for committed in [false, true] {
             let home = tempfile::tempdir().unwrap();
@@ -244,6 +375,7 @@ mod tests {
                 id: "example".into(),
                 old: Some(old.clone()),
                 dest: dest.clone(),
+                format_trash: None,
             };
             fs::write(
                 dir.join("change.json"),

@@ -70,7 +70,9 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                 if name == "calibre:timestamp" {
                     added = Some(v.to_owned());
                 }
-                if let Some(k) = name.strip_prefix("calibre:user_metadata:") && k.starts_with('#') {
+                if let Some(k) = name.strip_prefix("calibre:user_metadata:")
+                    && k.starts_with('#')
+                {
                     custom.insert(k.to_owned(), serde_json::from_str(v)?);
                 }
             }
@@ -182,11 +184,68 @@ fn is_format(path: &Path) -> Option<String> {
         && ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
     .then_some(ext)
 }
+pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: i64) -> Result<()> {
+    let mut book = read_sidecar(root, dir.to_owned(), id)?;
+    book.fields.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "authors" | "tags" | "series" | "publisher" | "rating" | "languages"
+        )
+    });
+    let (sort, modified): (Option<String>, Option<String>) = db.query_row(
+        "SELECT author_sort,last_modified FROM books WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    metadata::apply(db, id, &book.fields)?;
+    for col in custom::columns(db)? {
+        if col.normalized
+            && let Some(v) = book.custom.get(&col.key)
+        {
+            col.restore(db, id, &v["#value#"], &v["#extra#"])?;
+        }
+    }
+    db.execute(
+        "UPDATE books SET author_sort=?,last_modified=? WHERE id=?",
+        params![sort, modified, id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn restore_trash_entry(
+    root: &Path,
+    db: &Connection,
+    dir: &Path,
+    id: i64,
+) -> Result<PathBuf> {
+    let book = read_sidecar(root, dir.to_owned(), id)?;
+    let columns = custom::columns(db)?;
+    restore_book(root, db, &book, &columns, true)?;
+    let title = book
+        .fields
+        .get("title")
+        .map(String::as_str)
+        .unwrap_or("Unknown");
+    let author=db.query_row("SELECT replace(a.name,'|',',') FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? ORDER BY l.id LIMIT 1",[id],|r|r.get::<_,String>(0)).optional()?.unwrap_or_else(||"Unknown".into());
+    let dest = metadata::directory(id, title, &author);
+    db.execute(
+        "UPDATE books SET path=? WHERE id=?",
+        params![
+            dest.to_str()
+                .ok_or("Invalid library path")?
+                .replace('\\', "/"),
+            id
+        ],
+    )?;
+    Ok(dest)
+}
+
 fn restore_book(
     root: &Path,
     db: &Connection,
     book: &Book,
     columns: &[custom::Column],
+    from_trash: bool,
 ) -> Result<()> {
     let dir = journal::path_inside(root, &book.dir)?;
     let title = book
@@ -224,7 +283,20 @@ fn restore_book(
             continue;
         }
         let path = file.path();
-        if let Some(ext) = is_format(&path) {
+        let ext = if from_trash {
+            path.extension()
+                .and_then(|x| x.to_str())
+                .filter(|ext| {
+                    !ext.is_empty()
+                        && path
+                            .file_name()
+                            .is_some_and(|f| f != "cover.jpg" && f != "metadata.opf")
+                })
+                .map(str::to_lowercase)
+        } else {
+            is_format(&path)
+        };
+        if let Some(ext) = ext {
             let info = file.metadata()?;
             formats.push((info.modified()?, path, ext, i64::try_from(info.len())?));
         }
@@ -361,7 +433,7 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     let columns = custom::columns(&db)?;
     for book in &books {
         let tx = db.transaction()?;
-        match restore_book(&root, &tx, book, &columns) {
+        match restore_book(&root, &tx, book, &columns, false) {
             Ok(()) => {
                 tx.commit()?;
                 report.books += 1;
