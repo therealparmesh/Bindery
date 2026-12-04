@@ -30,6 +30,7 @@ pub(crate) struct Devices {
     pub drivers: Vec<Driver>,
     pub folder: Option<PathBuf>,
     pub mounted_selected: Option<usize>,
+    confirm_mounted: Option<std::path::PathBuf>,
     kobo_shelf: TextEdit,
     pub books: Vec<DeviceBook>,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -56,6 +57,7 @@ impl Default for Devices {
             drivers: vec![],
             folder: None,
             mounted_selected: None,
+            confirm_mounted: None,
             kobo_shelf: TextEdit::new(""),
             books: vec![],
             waker: None,
@@ -172,6 +174,8 @@ impl State {
                 .to_string_lossy()
                 .into(),
             uuid: folder::library_uuid(&root).map_err(|e| e.to_string())?,
+            custom_fields: calibre_catalogue::custom::device_fields(&root, None)
+                .map_err(|e| e.to_string())?,
         };
         let service = Wireless::start(
             Options {
@@ -232,6 +236,31 @@ impl State {
             }
             .map_err(|e| e.to_string())?;
             Ok(Update::Folder(dir, books, model, String::new()))
+        });
+    }
+    fn remove_mounted(&mut self) {
+        let (Some(root), Some(i)) = (self.devices.folder.clone(), self.devices.mounted_selected)
+        else {
+            return;
+        };
+        let Some(book) = self.devices.books.get(i).cloned() else {
+            return;
+        };
+        if self.devices.confirm_mounted.take() != Some(root.join(&book.path)) {
+            return;
+        }
+        let model = self.devices.model.clone();
+        self.run("Removing book from reader…", move || {
+            let profile = model.as_ref().map(|m| m.profile.as_ref());
+            let storage = model.as_ref().map_or(folder::Storage::Main, |m| m.storage);
+            let books = folder::remove_mounted(&root, profile, storage, &book)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::Folder(
+                root,
+                books,
+                model,
+                format!("Removed {}", book.title),
+            ))
         });
     }
     fn send_folder(&mut self) {
@@ -326,19 +355,38 @@ impl State {
             );
         }
     }
-    fn send_wireless(&mut self) {
+    fn send_wireless(&mut self, metadata_only: bool) {
         let (Some(w), Some(root), Some(id)) = (&self.devices.wireless, self.root(), self.selected)
         else {
             return;
         };
         let formats = self.devices.accepted.clone();
         let connection = w.connection.clone();
-        self.run("Sending book to reader…", move || {
-            let book =
-                TransferBook::from_library(&root, id, &formats).map_err(|e| e.to_string())?;
-            connection.send(book).map_err(|e| e.to_string())?;
-            Ok(Update::Notice("Sent book to wireless reader".into()))
-        });
+        self.run(
+            if metadata_only {
+                "Updating book details…"
+            } else {
+                "Sending book to reader…"
+            },
+            move || {
+                let mut book =
+                    TransferBook::from_library(&root, id, &formats).map_err(|e| e.to_string())?;
+                book.metadata["user_metadata"] = serde_json::Value::Object(
+                    calibre_catalogue::custom::device_fields(&root, Some(id))
+                        .map_err(|e| e.to_string())?,
+                );
+                if metadata_only {
+                    connection
+                        .update_metadata(book)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Update::Notice(
+                        "Updated details on the wireless reader".into(),
+                    ));
+                }
+                connection.send(book).map_err(|e| e.to_string())?;
+                Ok(Update::Notice("Sent book to wireless reader".into()))
+            },
+        );
     }
     fn delete_wireless(&mut self) {
         if !self.devices.confirm_delete {
@@ -453,7 +501,14 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                     "Send selected library book",
                     t,
                     !s.busy && s.selected.is_some(),
-                    |s, _| s.send_wireless(),
+                    |s, _| s.send_wireless(false),
+                ))
+                .child(button(
+                    "wireless-update-metadata",
+                    "Update details on reader",
+                    t,
+                    !s.busy && s.selected.is_some(),
+                    |s, _| s.send_wireless(true),
                 ))
                 .child(button("wireless-refresh", "Refresh", t, !s.busy, |s, _| {
                     let c = s.devices.wireless.as_ref().unwrap().connection.clone();
@@ -653,6 +708,35 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                         |s, tx| s.receive_mounted(tx, true),
                     )),
             );
+        }
+        if let Some(book) = d.mounted_selected.and_then(|i| d.books.get(i))
+            && d.model.as_ref().is_none_or(|m| m.profile.can_remove())
+        {
+            let path = folder.join(&book.path);
+            if d.confirm_mounted.as_ref() == Some(&path) {
+                page = page.child(
+                    row()
+                        .gap(6.)
+                        .child(button(
+                            "mounted-confirm-remove",
+                            &format!("Remove “{}” and its reader files?", book.title),
+                            t,
+                            !s.busy,
+                            |s, _| s.remove_mounted(),
+                        ))
+                        .child(button("mounted-keep", "Keep book", t, !s.busy, |s, _| {
+                            s.devices.confirm_mounted = None
+                        })),
+                );
+            } else {
+                page = page.child(button(
+                    "mounted-remove",
+                    "Remove from reader",
+                    t,
+                    !s.busy,
+                    move |s, _| s.devices.confirm_mounted = Some(path.clone()),
+                ));
+            }
         }
         if let Some(controls) = kobo::view(s, t) {
             page = page.child(controls);

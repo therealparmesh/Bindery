@@ -1,0 +1,471 @@
+//! Rebuild metadata.db from calibre OPF sidecars without moving or rewriting book files.
+use crate::{Import, Result, custom, journal, metadata};
+use roxmltree::Document;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+pub struct Recovery {
+    pub books: usize,
+    pub problems: Vec<String>,
+    pub previous: Option<PathBuf>,
+}
+struct Book {
+    id: i64,
+    dir: PathBuf,
+    uuid: Option<String>,
+    added: Option<String>,
+    modified: f64,
+    fields: BTreeMap<String, String>,
+    custom: BTreeMap<String, Value>,
+}
+fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
+    let path = journal::path_inside(root, &dir.join("metadata.opf"))?;
+    let file = fs::File::open(&path)?;
+    let modified = file
+        .metadata()?
+        .modified()?
+        .duration_since(UNIX_EPOCH)?
+        .as_secs_f64();
+    let mut xml = String::new();
+    file.take(16 * 1024 * 1024 + 1).read_to_string(&mut xml)?;
+    if xml.len() > 16 * 1024 * 1024 {
+        return Err("Metadata file exceeds 16 MiB".into());
+    }
+    let doc = Document::parse(&xml)?;
+    let mi = doc
+        .root_element()
+        .children()
+        .find(|n| n.tag_name().name() == "metadata")
+        .ok_or("Missing OPF metadata")?;
+    let mut uuid = None;
+    let mut record = None;
+    let mut added = None;
+    let mut custom = BTreeMap::new();
+    for node in mi.children().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "identifier" => {
+                let scheme = node
+                    .attributes()
+                    .find(|a| a.name() == "scheme")
+                    .map(|a| a.value())
+                    .unwrap_or_default();
+                let v = node.text().unwrap_or_default().trim();
+                if scheme.eq_ignore_ascii_case("calibre") {
+                    record = Some(v.parse::<i64>()?);
+                }
+                if scheme.eq_ignore_ascii_case("uuid") {
+                    uuid =
+                        Some(uuid::Uuid::parse_str(v.trim_start_matches("urn:uuid:"))?.to_string());
+                }
+            }
+            "meta" => {
+                let name = node.attribute("name").unwrap_or_default();
+                let v = node.attribute("content").unwrap_or_default();
+                if name == "calibre:timestamp" {
+                    added = Some(v.to_owned());
+                }
+                if let Some(k) = name.strip_prefix("calibre:user_metadata:") && k.starts_with('#') {
+                    custom.insert(k.to_owned(), serde_json::from_str(v)?);
+                }
+            }
+            _ => (),
+        }
+    }
+    if record != Some(id) {
+        return Err(format!("OPF book ID {record:?} differs from the folder ID {id}").into());
+    }
+    let (fields, _) = Import::from(calibre_formats::read_opf_metadata(&path)?).into_edit();
+    Ok(Book {
+        id,
+        dir,
+        uuid,
+        added,
+        modified,
+        fields,
+        custom,
+    })
+}
+fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
+    let mut books = Vec::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        for entry in fs::read_dir(root.join(&rel))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if rel.as_os_str().is_empty()
+                && (name.starts_with(".calibre-rune")
+                    || matches!(&*name, ".caltrash" | ".calnotes"))
+            {
+                continue;
+            }
+            let next = rel.join(&*name);
+            let id = name
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once(" ("))
+                .and_then(|(_, id)| id.parse::<i64>().ok())
+                .filter(|i| *i > 0);
+            if let Some(id) = id {
+                match read_sidecar(root, next.clone(), id) {
+                    Ok(book) => books.push(book),
+                    Err(e) => problems.push(format!("{}: {e}", next.display())),
+                }
+            } else {
+                todo.push(next);
+            }
+        }
+    }
+    books.sort_by(|a, b| a.modified.total_cmp(&b.modified).then(a.dir.cmp(&b.dir)));
+    Ok(books)
+}
+fn multiple(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    }
+}
+fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recovery) -> Result<()> {
+    let mut defs = BTreeMap::new();
+    for book in books {
+        for (k, v) in &book.custom {
+            defs.insert(k.clone(), v);
+        }
+    }
+    if let Some(fields) = prefs.get("field_metadata").and_then(Value::as_object) {
+        for (k, v) in fields.iter().filter(|(k, _)| k.starts_with('#')) {
+            defs.insert(k.clone(), v);
+        }
+    }
+    for (key, v) in defs {
+        let kind = v["datatype"].as_str().unwrap_or_default();
+        let display = v
+            .get("display")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let label = key.trim_start_matches('#');
+        match custom::create(
+            stage,
+            label,
+            v["name"].as_str().unwrap_or(label),
+            kind,
+            multiple(&v["is_multiple"]),
+            display,
+        ) {
+            Ok(col) if v["is_editable"] == false => {
+                crate::connect(stage)?
+                    .execute("UPDATE custom_columns SET editable=0 WHERE id=?", [col])?;
+            }
+            Ok(_) => (),
+            Err(e) => report.problems.push(format!("Custom column {key}: {e}")),
+        }
+    }
+    Ok(())
+}
+fn is_format(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    (!ext.is_empty()
+        && !matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "gif" | "png" | "bmp" | "opf" | "swp" | "swo"
+        )
+        && ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then_some(ext)
+}
+fn restore_book(
+    root: &Path,
+    db: &Connection,
+    book: &Book,
+    columns: &[custom::Column],
+) -> Result<()> {
+    let dir = journal::path_inside(root, &book.dir)?;
+    let title = book
+        .fields
+        .get("title")
+        .map(String::as_str)
+        .unwrap_or("Unknown");
+    db.execute(
+        "INSERT INTO books(id,title,path,has_cover) VALUES(?,?,?,?)",
+        params![
+            book.id,
+            title,
+            book.dir
+                .to_str()
+                .ok_or("Invalid library path")?
+                .replace('\\', "/"),
+            dir.join("cover.jpg").is_file()
+        ],
+    )?;
+    let mut fields = book.fields.clone();
+    fields
+        .entry("authors".into())
+        .or_insert_with(|| "Unknown".into());
+    metadata::apply(db, book.id, &fields)?;
+    db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,book.added,book.modified,book.id])?;
+    for col in columns {
+        if let Some(v) = book.custom.get(&col.key) {
+            col.restore(db, book.id, &v["#value#"], &v["#extra#"])?;
+        }
+    }
+    let mut formats = Vec::new();
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        if !file.file_type()?.is_file() {
+            continue;
+        }
+        let path = file.path();
+        if let Some(ext) = is_format(&path) {
+            let info = file.metadata()?;
+            formats.push((info.modified()?, path, ext, i64::try_from(info.len())?));
+        }
+    }
+    formats.sort();
+    let mut seen = HashSet::new();
+    for (_, path, ext, size) in formats {
+        if seen.insert(ext.clone()) {
+            db.execute(
+                "INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?)",
+                params![
+                    book.id,
+                    ext.to_ascii_uppercase(),
+                    path.file_stem()
+                        .and_then(|v| v.to_str())
+                        .ok_or("Invalid filename")?,
+                    size
+                ],
+            )?;
+        }
+    }
+    db.execute("DELETE FROM metadata_dirtied WHERE book=?", [book.id])?;
+    Ok(())
+}
+fn previous(root: &Path, live: &Path) -> Result<Option<PathBuf>> {
+    if !live.exists() {
+        return Ok(None);
+    }
+    let mut backup = tempfile::NamedTempFile::new_in(root)?;
+    io::copy(&mut fs::File::open(live)?, backup.as_file_mut())?;
+    backup.as_file().sync_all()?;
+    let mut backup = backup;
+    for n in 0.. {
+        let dest = root.join(if n == 0 {
+            "metadata_pre_restore.db".into()
+        } else {
+            format!("metadata_pre_restore_{n}.db")
+        });
+        match backup.persist_noclobber(&dest) {
+            Ok(_) => return Ok(Some(dest)),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => backup = e.file,
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    unreachable!()
+}
+// Hold SQLite's writer lock while scanning on-disk files. A genuinely corrupt
+// database may have no lockable SQLite header, but must still be recoverable.
+fn lock_original(live: &Path) -> Result<Option<Connection>> {
+    if !live.is_file() {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(live, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    match db.execute_batch("BEGIN EXCLUSIVE") {
+        Ok(()) => Ok(Some(db)),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => {
+            Err(format!("Cannot lock the existing library database for recovery: {e}").into())
+        }
+    }
+}
+pub fn restore(root: &Path) -> Result<Recovery> {
+    let root = root.canonicalize()?;
+    journal::recover(&root)?;
+    let _lock = journal::LibraryLock::take(&root)?;
+    let live = journal::path_inside(&root, Path::new("metadata.db"))?;
+    for file in ["metadata.db-wal", "metadata.db-journal", "metadata.db-shm"] {
+        if root.join(file).exists() {
+            return Err(
+                "Close other library writers and checkpoint the SQLite journal before recovery"
+                    .into(),
+            );
+        }
+    }
+    let original = lock_original(&live)?;
+    let mut report = Recovery {
+        books: 0,
+        problems: vec![],
+        previous: None,
+    };
+    let books = scan(&root, &mut report.problems)?;
+    if books.is_empty() {
+        return Err("No recoverable book sidecars found. Existing database preserved.".into());
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".calibre-rune-restore-")
+        .tempdir_in(&root)?;
+    crate::create(stage.path())?;
+    let prefs = match fs::read(journal::path_inside(
+        &root,
+        Path::new("metadata_db_prefs_backup.json"),
+    )?) {
+        Ok(b) => match serde_json::from_slice::<Value>(&b) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                report
+                    .problems
+                    .push("Could not read library preferences backup".into());
+                Value::Null
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(e) => return Err(e.into()),
+    };
+    add_columns(stage.path(), &books, &prefs, &mut report)?;
+    let mut db = crate::connect(stage.path())?;
+    if let Some(prefs) = prefs.as_object() {
+        let tx = db.transaction()?;
+        for (k, v) in prefs {
+            tx.execute(
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
+                params![k, v.to_string()],
+            )?;
+        }
+        tx.commit()?;
+    }
+    if let Some(old) = &original
+        && let Ok(Some(uuid)) = old
+            .query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+    {
+        db.execute("UPDATE library_id SET uuid=?", [uuid])?;
+    }
+    let columns = custom::columns(&db)?;
+    for book in &books {
+        let tx = db.transaction()?;
+        match restore_book(&root, &tx, book, &columns) {
+            Ok(()) => {
+                tx.commit()?;
+                report.books += 1;
+            }
+            Err(e) => report.problems.push(format!("{}: {e}", book.dir.display())),
+        }
+    }
+    if report.books == 0 {
+        return Err(format!("No book could be recovered. {}", report.problems.join("\n")).into());
+    }
+    let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        return Err(integrity.into());
+    }
+    drop(db);
+    let recovered = stage.path().join("metadata.db");
+    fs::File::open(&recovered)?.sync_all()?;
+    report.previous = previous(&root, &live)?;
+    // Keep both databases on the library volume. Rename replaces the destination atomically.
+    #[cfg(windows)]
+    drop(original); // Windows may deny replacing an open SQLite file.
+    fs::rename(recovered, live)?;
+    #[cfg(unix)]
+    fs::File::open(&root)?.sync_all()?;
+    Ok(report)
+}
+
+fn settings(db: &Connection) -> Result<Value> {
+    let mut prefs = serde_json::Map::new();
+    let mut q = db.prepare("SELECT key,val FROM preferences")?;
+    for pair in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (k, v) = pair?;
+        prefs.insert(k, serde_json::from_str(&v)?);
+    }
+    let mut fields = prefs
+        .remove("field_metadata")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    fields.retain(|k, _| !k.starts_with('#'));
+    for col in custom::columns(db)? {
+        fields.insert(col.key.clone(), col.opf(Value::Null, Value::Null));
+    }
+    prefs.insert("field_metadata".into(), fields.into());
+    Ok(prefs.into())
+}
+
+pub(crate) fn backup_settings(db: &Connection, root: &Path) -> Result<()> {
+    use std::io::Write;
+    let destination = journal::path_inside(root, Path::new("metadata_db_prefs_backup.json"))?;
+    let mut backup = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(backup.as_file_mut(), &settings(db)?)?;
+    backup.flush()?;
+    backup.as_file().sync_all()?;
+    backup.persist(destination)?;
+    Ok(())
+}
+
+/// Create a new library with matching preferences and custom columns.
+pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
+    let source = source.canonicalize()?;
+    fs::create_dir_all(dest)?;
+    let dest = dest.canonicalize()?;
+    if source == dest {
+        return Err("Choose a different folder for the cloned library".into());
+    }
+    let _lock = journal::LibraryLock::take(&dest)?;
+    if fs::read_dir(&dest)?.any(|e| e.map_or(true, |e| e.file_name() != ".calibre-rune.lock")) {
+        return Err("Choose an empty folder for the cloned library".into());
+    }
+    journal::recover(&source)?;
+    let mut source_db = Connection::open_with_flags(
+        journal::path_inside(&source, Path::new("metadata.db"))?,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let snapshot = source_db.transaction()?;
+    let preferences = settings(&snapshot)?;
+    snapshot.commit()?;
+    let stage = tempfile::tempdir_in(&dest)?;
+    crate::create(stage.path())?;
+    let mut report = Recovery {
+        books: 0,
+        problems: Vec::new(),
+        previous: None,
+    };
+    add_columns(stage.path(), &[], &preferences, &mut report)?;
+    if !report.problems.is_empty() {
+        return Err(report.problems.join("\n").into());
+    }
+    let mut out = crate::connect(stage.path())?;
+    let tx = out.transaction()?;
+    for (k, v) in preferences.as_object().unwrap() {
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
+            params![k, v.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    drop(out);
+    let mut file = tempfile::NamedTempFile::new_in(&dest)?;
+    io::copy(
+        &mut fs::File::open(stage.path().join("metadata.db"))?,
+        file.as_file_mut(),
+    )?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(dest.join("metadata.db"))?;
+    Ok(())
+}

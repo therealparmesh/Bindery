@@ -82,7 +82,7 @@ pub(crate) fn xml_source(
     decode_xml(&bytes, name)
 }
 
-fn decode_xml(bytes: &[u8], name: &str) -> Result<(String, XmlEncoding), String> {
+pub(crate) fn decode_xml(bytes: &[u8], name: &str) -> Result<(String, XmlEncoding), String> {
     let (codec, bom) = match encoding_rs::Encoding::for_bom(bytes) {
         Some(pair) => pair,
         None if bytes.starts_with(&[b'<', 0]) => (encoding_rs::UTF_16LE, 0),
@@ -191,7 +191,7 @@ fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: 
     }
 }
 
-fn language(code: &str) -> String {
+pub(crate) fn language(code: &str) -> String {
     let primary = code
         .split(['-', '_'])
         .next()
@@ -206,10 +206,15 @@ fn language(code: &str) -> String {
 
 fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
     let mut m = BookMetadata::default();
-    for n in node.children().filter(Node::is_element) {
+    for n in node.descendants().filter(|n| {
+        n.is_element()
+            && (n.parent() == Some(node)
+                || n.parent()
+                    .is_some_and(|p| matches!(p.tag_name().name(), "dc-metadata" | "x-metadata")))
+    }) {
         let val = value(n);
         if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
-            match n.tag_name().name() {
+            match n.tag_name().name().to_ascii_lowercase().as_str() {
                 "title" if m.title.is_empty() => {
                     m.title = val;
                     if m.title_sort.is_none() {
@@ -368,19 +373,64 @@ pub(crate) fn package_path(archive: &mut ZipArchive<File>) -> Result<String, Str
     Ok(path)
 }
 
+pub(crate) fn archive_package(z: &mut ZipArchive<File>, extz: bool) -> Result<String, String> {
+    if !extz {
+        return package_path(z);
+    }
+    let mut parts = Vec::new();
+    for i in 0..z.len() {
+        let entry = z.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?;
+        if !name.contains('/') && name.ends_with(".opf") {
+            parts.push(name.into_owned());
+        }
+    }
+    parts
+        .into_iter()
+        .min()
+        .ok_or_else(|| "No top-level OPF metadata in this book archive".to_owned())
+}
+
+pub(crate) fn extz_art(doc: &Document<'_>, package: &str) -> Option<String> {
+    let nodes = doc.descendants();
+    nodes
+        .clone()
+        .filter(|n| n.tag_name().name() == "meta" && n.attribute("name") == Some("cover"))
+        .filter_map(|n| n.attribute("content"))
+        .find(|n| {
+            n.rsplit('.').next().is_some_and(|ext| {
+                matches!(
+                    ext.to_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "gif" | "webp"
+                )
+            })
+        })
+        .or_else(|| {
+            nodes
+                .clone()
+                .find(|n| n.tag_name().name() == "cover-relpath-from-base")
+                .and_then(|n| n.text())
+        })
+        .and_then(|s| resolve(package, s))
+}
 pub(crate) fn epub(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let path = package_path(&mut archive)?;
+    let extz = matches!(super::format(path)?.as_str(), "txtz" | "htmlz");
+    let path = archive_package(&mut archive, extz)?;
     let package = xml(&mut archive, &path)?;
     let doc = Document::parse(&package).map_err(|e| e.to_string())?;
     let node = doc
         .root_element()
         .children()
         .find(|n| n.tag_name().name() == "metadata")
+        .or_else(|| {
+            (doc.root_element().tag_name().name() == "metadata").then(|| doc.root_element())
+        })
         .ok_or("Missing EPUB metadata")?;
     let mut data = opf_metadata(node);
     data.cover = cover_resource(&mut archive, &doc, &path)
+        .or_else(|| extz.then(|| extz_art(&doc, &path)).flatten())
         .and_then(|cover| entry(&mut archive, &cover, 64 * 1024 * 1024).ok());
     Ok(data)
 }
@@ -492,10 +542,46 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if ext == "opf" {
         return read_opf_metadata(path);
     }
+    if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz")
+        && let Ok(data) = epub(path)
+    {
+        return Ok(data);
+    }
     if matches!(ext.as_str(), "epub" | "kepub") {
         return epub(path);
     }
-    let book = super::open_book(path, &ext)?;
+    if matches!(ext.as_str(), "mobi" | "azw" | "azw3" | "prc" | "pobi")
+        && let Ok(info) = super::kindle_metadata::read(path)
+    {
+        return Ok(info);
+    }
+    let docx = if ext == "docx" {
+        Some(super::docx_metadata::read(path)?)
+    } else {
+        None
+    };
+    if let Some(m) = &docx
+        && !m.title.is_empty()
+        && m.cover.is_some()
+    {
+        return Ok(m.clone());
+    }
+    let book = match super::open_book(path, &ext) {
+        Ok(b) => b,
+        Err(e) => return docx.ok_or(e),
+    };
+    if let Some(mut m) = docx {
+        if m.title.is_empty() {
+            m.title = book.metadata().title.clone();
+        }
+        if m.authors.is_empty() {
+            m.authors = book.metadata().creators.clone();
+        }
+        if m.cover.is_none() {
+            m.cover = book.cover_image().map(|(bytes, _)| bytes);
+        }
+        return Ok(m);
+    }
     let source = book.metadata();
     let mut identifiers = BTreeMap::new();
     if let Some(id) = &source.identifier {

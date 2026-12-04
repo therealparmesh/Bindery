@@ -4,24 +4,77 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "Usage: fetch-ebook-metadata [options]
+const SOURCES: &[&str] = &[
+    "Google",
+    "Google Images",
+    "Amazon.com",
+    "Edelweiss",
+    "Open Library",
+];
 
-Fetch book metadata from the configured sources by title, author or identifier.
-
-  -h, --help                  Show this help
-  --version                   Show the compatibility version
-  -t, --title TITLE           Book title
-  -a, --authors AUTHORS       Authors separated by &
-  -i, --isbn ISBN             Book ISBN
-  -I, --identifier TYPE:ID    Identifier, repeatable
-  -p, --allowed-plugin NAME   Restrict identification and covers to this built-in source
-      --source NAME           Alias for --allowed-plugin
-  -c, --cover FILE            Save an available cover
-  -o, --opf                   Print OPF 2 metadata instead of a text summary
-  -d, --timeout SECONDS       Request timeout, default 30
-  -v, --verbose               Print provider messages to standard error
-
-Sources: Google, Amazon.com, Open Library, Google Images";
+fn print_help() {
+    println!(
+        "Usage: fetch-ebook-metadata [options]\n\nFetch book metadata from online sources. You must specify at least one\nof title, authors or ISBN.\n\n\nWhenever you pass arguments to fetch-ebook-metadata that have spaces in them, enclose the arguments in quotation marks. For example: \"/some path/with spaces\"\n\nOptions:"
+    );
+    let options = [
+        ("--version", "show program's version number and exit"),
+        ("-h, --help", "show this help message and exit"),
+        ("-t TITLE, --title=TITLE", "Book title"),
+        ("-a AUTHORS, --authors=AUTHORS", "Book author(s)"),
+        ("-i ISBN, --isbn=ISBN", "Book ISBN"),
+        (
+            "-I IDENTIFIER, --identifier=IDENTIFIER",
+            "Identifiers such as ASIN/Goodreads id etc. Can be specified multiple times for multiple identifiers. For example: --identifier asin:B0082BAJA0",
+        ),
+        ("-v, --verbose", "Print the log to the console (stderr)"),
+        (
+            "-o, --opf",
+            "Output the metadata in OPF format instead of human readable text.",
+        ),
+        (
+            "-c COVER, --cover=COVER",
+            "Specify a filename. The cover, if available, will be saved to it. Without this option, no cover will be downloaded.",
+        ),
+        (
+            "-d TIMEOUT, --timeout=TIMEOUT",
+            "Timeout in seconds. Default is 30",
+        ),
+        (
+            "-p ALLOWED_PLUGIN, --allowed-plugin=ALLOWED_PLUGIN",
+            "Specify the name of a metadata download plugin to use. By default, all metadata plugins will be used. Can be specified multiple times for multiple plugins. All plugin names:",
+        ),
+    ];
+    for (index, (opt, desc)) in options.iter().enumerate() {
+        if index > 0 {
+            println!()
+        }
+        let description = if index == options.len() - 1 {
+            format!("{desc} {}", SOURCES.join(", "))
+        } else {
+            desc.to_string()
+        };
+        let mut prefix = format!("  {opt}");
+        if prefix.len() > 22 {
+            println!("{prefix}");
+            prefix.clear()
+        }
+        print!("{prefix:24}");
+        let mut line = String::new();
+        for word in description.split_whitespace() {
+            if !line.is_empty() && line.len() + 1 + word.len() > 54 {
+                println!("{line}");
+                print!("{:24}", "");
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push(' ')
+            }
+            line.push_str(word);
+        }
+        println!("{line}");
+    }
+    println!("\n\nCreated by Kovid Goyal <kovid@kovidgoyal.net>");
+}
 
 #[derive(Default)]
 struct Options {
@@ -139,6 +192,7 @@ fn opf(m: &BookMetadata, cover: Option<&Path>) -> String {
     for (field, tag, sep) in [
         ("title", "title", "\0"),
         ("publisher", "publisher", "\0"),
+        ("pubdate", "date", "\0"),
         ("languages", "language", ", "),
         ("comments", "description", "\0"),
         ("tags", "subject", ", "),
@@ -188,7 +242,7 @@ fn plain(m: &BookMetadata) -> String {
 
 pub fn metadata_cli(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
-        println!("{HELP}");
+        print_help();
         return Ok(());
     }
     if args.iter().any(|a| a == "--version") {
@@ -233,6 +287,12 @@ pub fn metadata_cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opf_carries_the_provider_publication_date() {
+        let mut book = BookMetadata::default();
+        book.insert("pubdate", "2008-05-27".into());
+        assert!(opf(&book, None).contains("<dc:date>2008-05-27</dc:date>"));
+    }
     #[test]
     fn repeated_source_and_identifier_options() {
         let args = [

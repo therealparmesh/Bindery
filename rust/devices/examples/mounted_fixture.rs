@@ -7,6 +7,16 @@ use std::{env, io, path::Path};
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     let root = Path::new(&args[2]);
+    if let Ok(path) = env::var("FIXTURE_REMOVE_BOOK")
+        && args[1] == "Folder"
+    {
+        let book = folder::folder_books(root)?
+            .into_iter()
+            .find(|b| b.path == path)
+            .ok_or_else(|| io::Error::other("Book not listed"))?;
+        folder::remove_mounted(root, None, Storage::Main, &book)?;
+        return Ok(());
+    }
     let mut profile = drivers()
         .into_iter()
         .filter_map(|d| d.profile)
@@ -25,6 +35,14 @@ fn main() -> io::Result<()> {
     } else {
         Storage::Main
     };
+    if let Ok(path) = env::var("FIXTURE_REMOVE_BOOK") {
+        let book = folder::mounted_books(root, &profile, storage)?
+            .into_iter()
+            .find(|b| b.path == path)
+            .ok_or_else(|| io::Error::other(format!("Book not listed: {path}")))?;
+        folder::remove_mounted(root, Some(&profile), storage, &book)?;
+        return Ok(());
+    }
     if let Ok(cmd) = env::var("FIXTURE_SHELF_ACTION") {
         use calibre_devices::kobo_shelves::{Action, edit};
         let action = match cmd.as_str() {
@@ -50,7 +68,10 @@ fn main() -> io::Result<()> {
         vec![folder::send_mounted(
             root,
             Path::new(library),
-            1,
+            env::var("FIXTURE_BOOK_ID")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1),
             &profile,
             storage,
         )?]

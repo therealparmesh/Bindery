@@ -35,6 +35,7 @@ pub fn readers() -> io::Result<Vec<ReaderInfo>> {
 pub struct Reader {
     device: MtpDevice,
     vendor: u16,
+    product: u16,
     pub cover_warning: Option<String>,
 }
 #[derive(Clone)]
@@ -52,15 +53,15 @@ pub struct Entry {
 }
 impl Reader {
     pub fn open(location: u64) -> io::Result<Self> {
-        let vendor = MtpDevice::list_devices()
+        let descriptor = MtpDevice::list_devices()
             .map_err(io::Error::other)?
             .into_iter()
             .find(|d| d.location_id == location)
-            .ok_or_else(|| io::Error::other("MTP reader disconnected"))?
-            .vendor_id;
+            .ok_or_else(|| io::Error::other("MTP reader disconnected"))?;
         let mut device = Self {
             device: block_on(MtpDevice::open_by_location(location)).map_err(io::Error::other)?,
-            vendor,
+            vendor: descriptor.vendor_id,
+            product: descriptor.product_id,
             cover_warning: None,
         };
         if let Err(e) = device.restore_covers() {
@@ -73,23 +74,97 @@ impl Reader {
     pub fn is_kindle(&self) -> bool {
         self.vendor == 0x1949
     }
-    fn kindle_settings(&self) -> io::Result<serde_json::Value> {
+    fn settings(&self) -> io::Result<serde_json::Value> {
         let prefs = folder::config_file("mtp_devices.json")?;
         let mut settings =
             prefs[format!("device-{}", self.device.device_info().serial_number)].clone();
-        if settings["rules"].is_null() {
-            settings["rules"] = prefs["rules"].clone();
+        let generic_formats = &["epub", "azw3", "mobi", "pdf"][..];
+        let generic_paths = &[
+            "Calibre_Companion",
+            "Books",
+            "eBooks/import",
+            "eBooks",
+            "wordplayer/calibretransfer",
+            "sdcard/ebooks",
+            "Android/data/com.amazon.kindle/files",
+            "kindle",
+            "NOOK",
+            "Documents",
+        ][..];
+        let (formats, paths): (Option<&[&str]>, Option<&[&str]>) = match (self.vendor, self.product)
+        {
+            (0x1949, _) => (
+                Some(&["azw3", "mobi", "azw", "azw1", "azw4", "kfx", "pdf"]),
+                Some(&["documents", "kindle", "books"]),
+            ),
+            (0x2080, _) => (
+                Some(&["epub", "pdf"]),
+                Some(&[
+                    "NOOK/My Books",
+                    "NOOK/My Files",
+                    "NOOK",
+                    "Calibre_Companion",
+                    "Books",
+                    "eBooks/import",
+                    "eBooks",
+                    "sdcard/ebooks",
+                ]),
+            ),
+            (0x2207, 0x0031 | 0x0011 | 0x0007 | 0x0017) => (None, Some(&["Document", "Documents"])),
+            _ => (None, None),
+        };
+        for (key, model, fallback) in [
+            ("format_map", formats, generic_formats),
+            ("send_to", paths, generic_paths),
+        ] {
+            if settings[key].is_null() {
+                settings[key] = model
+                    .map(|s| serde_json::json!(s))
+                    .or_else(|| prefs.get(key).cloned())
+                    .unwrap_or_else(|| serde_json::json!(fallback));
+            }
         }
-        if settings["send_template"].is_null() {
-            settings["send_template"] = prefs["send_template"].clone();
+        for key in ["rules", "send_template", "ignored_folders"] {
+            if settings[key].is_null() {
+                settings[key] = prefs[key].clone();
+            }
         }
         Ok(settings)
     }
-    pub fn formats(&self) -> io::Result<Vec<String>> {
+    pub fn library_book(&self, root: &Path, id: i64) -> io::Result<TransferBook> {
+        let formats = self.formats()?;
         if self.is_kindle() {
-            return Ok(kindle::formats(&self.kindle_settings()?));
+            let prefs = folder::config_file("device_drivers_KINDLE2.py.json")?;
+            TransferBook::from_library_with_apnx(root, id, &formats, &prefs["extra_customization"])
+        } else {
+            TransferBook::from_library(root, id, &formats)
         }
-        Ok(EXTENSIONS.clone())
+    }
+    pub fn formats(&self) -> io::Result<Vec<String>> {
+        serde_json::from_value(self.settings()?["format_map"].clone()).map_err(io::Error::other)
+    }
+    pub fn send_default(&self, volume: u64, book: &TransferBook) -> io::Result<()> {
+        let settings = self.settings()?;
+        if !self
+            .formats()?
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&book.format))
+        {
+            return Err(io::Error::other(
+                "The reader does not accept this library format",
+            ));
+        }
+        block_on(async {
+            let storage = self
+                .device
+                .storage(StorageId(volume))
+                .await
+                .map_err(io::Error::other)?;
+            if !storage.info().is_writable {
+                return Err(io::Error::other("Reader storage is read-only"));
+            }
+            kindle::send(&storage, book, &settings, self.is_kindle()).await
+        })
     }
     pub fn restore_covers(&self) -> io::Result<()> {
         if self.is_kindle() {
@@ -155,6 +230,9 @@ impl Reader {
         })
     }
     pub fn send(&self, volume: u64, parent: Option<u64>, book: &TransferBook) -> io::Result<()> {
+        if self.is_kindle() {
+            return self.send_default(volume, book);
+        }
         block_on(async {
             let storage = self
                 .device
@@ -166,18 +244,6 @@ impl Reader {
                     io::ErrorKind::PermissionDenied,
                     "Reader storage is read-only",
                 ));
-            }
-            if self.is_kindle() {
-                let settings = self.kindle_settings()?;
-                if !kindle::formats(&settings)
-                    .iter()
-                    .any(|f| book.format.eq_ignore_ascii_case(f))
-                {
-                    return Err(io::Error::other(
-                        "This library format is not accepted by the MTP Kindle",
-                    ));
-                }
-                return kindle::send(&storage, book, &settings).await;
             }
             let prepared = book.prepared()?;
             let name = folder::default_name(book)?;
@@ -193,6 +259,64 @@ impl Reader {
                 false,
             )
             .await
+        })
+    }
+    /// Revalidate the selection in its original volume and folder before deleting a single file.
+    pub fn remove(&self, volume: u64, folders: &[(u64, String)], entry: &Entry) -> io::Result<()> {
+        block_on(async {
+            let storage = self
+                .device
+                .storage(StorageId(volume))
+                .await
+                .map_err(io::Error::other)?;
+            if !storage.info().is_writable || entry.folder {
+                return Err(io::Error::other("Select a book in writable reader storage"));
+            }
+            let mut parent = None;
+            for (id, name) in folders {
+                let rows = storage
+                    .list_objects(parent)
+                    .await
+                    .map_err(io::Error::other)?;
+                let found = rows
+                    .iter()
+                    .find(|r| r.handle.0 == *id && r.filename == *name && r.is_folder())
+                    .ok_or_else(|| {
+                        io::Error::other("Reader folder changed. Refresh the listing.")
+                    })?;
+                parent = Some(found.handle);
+            }
+            let rows = storage
+                .list_objects(parent)
+                .await
+                .map_err(io::Error::other)?;
+            let found = rows
+                .iter()
+                .find(|r| {
+                    r.handle.0 == entry.id
+                        && r.filename == entry.name
+                        && r.is_file()
+                        && r.size == entry.size
+                })
+                .ok_or_else(|| io::Error::other("Reader book changed. Refresh the listing."))?;
+            storage
+                .delete(found.handle)
+                .await
+                .map_err(io::Error::other)?;
+            if self.is_kindle() {
+                let path = folders
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .chain(std::iter::once(entry.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                kindle::remove_cover(&storage, &path).await.map_err(|e| {
+                    io::Error::other(format!(
+                        "Book removed. Kindle cover cleanup was incomplete: {e}"
+                    ))
+                })?;
+            }
+            Ok(())
         })
     }
     pub fn download(&self, volume: u64, entry: &Entry, path: &Path) -> io::Result<()> {
@@ -233,6 +357,46 @@ impl Reader {
 mod tests {
     use super::*;
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+    fn virtual_reader(backing: &Path, vendor: u16, product: u16) -> Reader {
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Kindle".into(),
+                capacity: 100_000_000,
+                backing_dir: backing.to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        Reader {
+            device,
+            vendor,
+            product,
+            cover_warning: None,
+        }
+    }
+    #[test]
+    #[ignore = "run tests/apnx.py with stock MOBI fixtures"]
+    fn virtual_kindle_page_methods() {
+        let root = std::path::PathBuf::from(std::env::var_os("APNX_MTP_FIXTURE").unwrap());
+        let cases: Vec<(String, i64, serde_json::Value)> =
+            serde_json::from_slice(&std::fs::read(root.join("cases.json")).unwrap()).unwrap();
+        for (name, id, opts) in cases {
+            let backing = root.join("mtp").join(name);
+            std::fs::create_dir_all(backing.join("documents")).unwrap();
+            std::fs::write(
+                root.join("cfg/device_drivers_KINDLE2.py.json"),
+                serde_json::to_vec(&serde_json::json!({"extra_customization":opts})).unwrap(),
+            )
+            .unwrap();
+            let dev = virtual_reader(&backing, 0x1949, 0);
+            let book = dev.library_book(&root.join("library"), id).unwrap();
+            dev.send_default(dev.volumes().unwrap()[0].id, &book)
+                .unwrap();
+        }
+    }
     #[test]
     #[ignore = "run tests/kindle.py to build the independent calibre fixture"]
     fn virtual_kindle_transfers_stock_books_and_sidecars() {
@@ -242,26 +406,7 @@ mod tests {
         for folder in ["documents", "books"] {
             std::fs::create_dir_all(backing.join(folder)).unwrap();
         }
-        let open = || {
-            let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-                storages: vec![VirtualStorageConfig {
-                    description: "Kindle".into(),
-                    capacity: 100_000_000,
-                    backing_dir: backing.clone(),
-                    read_only: false,
-                }],
-                event_poll_interval: std::time::Duration::ZERO,
-                watch_backing_dirs: false,
-                ..Default::default()
-            }))
-            .unwrap();
-            Reader {
-                device,
-                vendor: 0x1949,
-                cover_warning: None,
-            }
-        };
-        let dev = open();
+        let dev = virtual_reader(&backing, 0x1949, 0);
         let formats = dev.formats().unwrap();
         let expected: Vec<String> =
             serde_json::from_slice(&std::fs::read(root.join("formats.json")).unwrap()).unwrap();
@@ -293,7 +438,7 @@ mod tests {
             .unwrap()
             .path();
         std::fs::write(&cover, b"firmware replacement").unwrap();
-        let dev = open();
+        let dev = virtual_reader(&backing, 0x1949, 0);
         dev.restore_covers().unwrap();
         assert_eq!(
             std::fs::read(&cover).unwrap(),
@@ -304,6 +449,64 @@ mod tests {
             )
             .unwrap()
         );
+    }
+    #[test]
+    #[ignore = "run tests/kindle.py with the stock MTP oracle"]
+    fn virtual_mtp_stock_remove_and_routes() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("CALIBRE_MTP_KINDLE_FIXTURE").unwrap());
+        let dev = virtual_reader(&root.join("mtp"), 0x1949, 0);
+        let vol = dev.volumes().unwrap()[0].id;
+        let docs = dev
+            .list(vol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "documents")
+            .unwrap();
+        let entry = dev
+            .list(vol, Some(docs.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name.ends_with(".mobi"))
+            .unwrap();
+        dev.remove(vol, &[(docs.id, docs.name)], &entry).unwrap();
+        drop(dev);
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("routes.json")).unwrap()).unwrap();
+        for row in data.as_array().unwrap() {
+            let backing = root.join(row["label"].as_str().unwrap());
+            for dir in row["folders"].as_array().unwrap() {
+                std::fs::create_dir_all(backing.join(dir.as_str().unwrap())).unwrap();
+            }
+            let dev = virtual_reader(
+                &backing,
+                row["vendor"].as_u64().unwrap() as u16,
+                row["product"].as_u64().unwrap() as u16,
+            );
+            let formats: Vec<String> = serde_json::from_value(row["formats"].clone()).unwrap();
+            assert_eq!(dev.formats().unwrap(), formats);
+            let book = TransferBook {
+                file: root.join("fixture.pdf"),
+                format: "pdf".into(),
+                metadata: serde_json::json!({"title":"Kindle Fixture","authors":["Fixture Reader"]}),
+            };
+            dev.send_default(dev.volumes().unwrap()[0].id, &book)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(backing.join(row["path"].as_str().unwrap())).unwrap(),
+                std::fs::read(&book.file).unwrap()
+            );
+            let mut settings = dev.settings().unwrap();
+            let id = dev.volumes().unwrap()[0].id;
+            settings["ignored_folders"] = serde_json::json!({id.to_string():[row["path"].as_str().unwrap().split('/').next().unwrap()]});
+            let storage = block_on(dev.device.storage(StorageId(id))).unwrap();
+            assert!(
+                block_on(kindle::send(&storage, &book, &settings, false))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ignored")
+            );
+        }
     }
     #[test]
     fn virtual_reader_upload_list_and_download() {
@@ -325,10 +528,12 @@ mod tests {
         let dev = Reader {
             device,
             vendor: 0,
+            product: 0,
             cover_warning: None,
         };
         let volume = dev.volumes().unwrap().remove(0).id;
-        let parent = Some(dev.list(volume, None).unwrap()[0].id);
+        let folder_id = dev.list(volume, None).unwrap()[0].id;
+        let parent = Some(folder_id);
         let source = library.path().join("fixture.txt");
         let data = (0..400_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         std::fs::write(&source, &data).unwrap();
@@ -346,5 +551,11 @@ mod tests {
         let output = library.path().join("received.txt");
         dev.download(volume, &entry, &output).unwrap();
         assert_eq!(std::fs::read(output).unwrap(), data);
+        let folders = [(folder_id, "Books".to_string())];
+        let mut stale = entry.clone();
+        stale.size += 1;
+        assert!(dev.remove(volume, &folders, &stale).is_err());
+        dev.remove(volume, &folders, &entry).unwrap();
+        assert!(dev.list(volume, parent).unwrap().is_empty());
     }
 }

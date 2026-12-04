@@ -27,7 +27,7 @@ pub struct BookMetadata {
 }
 
 impl BookMetadata {
-    fn insert(&mut self, key: &str, value: String) {
+    pub(crate) fn insert(&mut self, key: &str, value: String) {
         if !value.trim().is_empty() {
             self.values.insert(key.into(), value);
         }
@@ -44,7 +44,7 @@ impl BookMetadata {
     }
 }
 
-fn isbn(s: &str) -> Option<String> {
+pub(crate) fn isbn(s: &str) -> Option<String> {
     let digits: Vec<u32> = s
         .chars()
         .filter(|c| !matches!(c, ' ' | '-'))
@@ -466,8 +466,8 @@ impl Providers {
         identifiers: &BTreeMap<String, String>,
     ) -> Result<Option<Vec<u8>>, FetchError> {
         let db = self.db()?;
-        let id = if source == "Google" {
-            identifiers.get("google").cloned()
+        let id = if matches!(source, "Google" | "Edelweiss") {
+            identifiers.get(&source.to_lowercase()).cloned()
         } else {
             identifiers
                 .iter()
@@ -499,6 +499,10 @@ impl Providers {
             .map_err(|e| e.to_string())?;
         let Some(url) = url else { return Ok(None) };
         let url = Url::parse(&url).map_err(|e| e.to_string())?;
+        if source == "Edelweiss" {
+            let data = self.get(url)?;
+            return Ok((!data.is_empty()).then_some(data));
+        }
         if source == "Amazon.com" {
             (self.sleep)(Duration::from_secs(1));
             let data = self.get(url)?;
@@ -529,6 +533,13 @@ impl Providers {
         q: &Lookup,
         download_cover: bool,
     ) -> Result<BookMetadata, String> {
+        if let Some(link) = q.identifiers.get("nook")
+            && (q.sources.is_empty() || q.sources.iter().any(|n| n == "Barnes and Noble"))
+        {
+            return self
+                .nook_metadata(link, download_cover)
+                .map_err(|e| e.to_string());
+        }
         let config = self.prefs(Path::new("customize.py.json"));
         let contains = |key: &str, name: &str| {
             config
@@ -539,15 +550,18 @@ impl Providers {
         let enabled = |name: &str| {
             (q.sources.is_empty() || q.sources.iter().any(|s| s == name))
                 && (contains("enabled_plugins", name)
-                    || (!contains("disabled_plugins", name) && name != "Google Images"))
+                    || (!contains("disabled_plugins", name)
+                        && !matches!(name, "Google Images" | "Edelweiss")))
         };
         let mut out = BookMetadata::default();
-        for source in ["Google", "Amazon.com"] {
+        for source in ["Google", "Amazon.com", "Edelweiss"] {
             if !enabled(source) {
                 continue;
             }
             let result = if source == "Google" {
                 self.google(q)
+            } else if source == "Edelweiss" {
+                self.edelweiss(q)
             } else {
                 self.amazon(q)
             };
@@ -559,7 +573,7 @@ impl Providers {
         }
         if out.values.is_empty() {
             return Err(if out.notices.is_empty() {
-                "No matching metadata found.".into()
+                "No results found".into()
             } else {
                 out.notices.join("\n")
             });
@@ -591,6 +605,13 @@ impl Providers {
                     Ok(Some(data)) => consider("Amazon.com", data),
                     Err(err) => out.notices.push(err.to_string()),
                     _ => {}
+                }
+            }
+            if enabled("Edelweiss") {
+                match self.cached_cover("Edelweiss", &ids) {
+                    Ok(Some(data)) => consider("Edelweiss", data),
+                    Err(e) => out.notices.push(e.to_string()),
+                    _ => (),
                 }
             }
             if enabled("Open Library")

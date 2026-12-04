@@ -1,6 +1,6 @@
 # Native ebook formats
 
-The Rune desktop and native CLI share this Rust library. It reads and converts books, imports catalogue metadata and original cover art, generates covers, and updates the embedded metadata of EPUB and KEPUB files. Its application entry points run entirely in process.
+The Rune desktop and native CLI share this Rust library. It reads and converts books, imports catalogue metadata and original cover art, generates covers, and updates embedded metadata in EPUB, KEPUB and Kindle books. Its application entry points run entirely in process.
 
 ## Formats and coverage
 
@@ -31,7 +31,11 @@ A separate input comparison checks both Haodoo encodings, Chinese vertical punct
 
 `read_metadata` returns the title, author order, tags, languages, publisher, comments, publication date, series, series position, identifiers and available embedded artwork. EPUB metadata reads the OPF package directly, including EPUB 2 cover metadata, EPUB 3 cover-image references and guide references to XHTML/SVG wrappers. Standalone metadata-only OPF sidecars read the same fields, including rating and sort values, without requiring a manifest or a spine. Their cover references resolve inside the accompanying folder. For other formats the fields available depend on the input parser. HTML reports the languages declared by the document.
 
-`edit_epub` edits selected metadata fields or the cover of an existing EPUB or KEPUB. It retains other ZIP members' compressed data, keeps OPF nodes outside the requested changes and preserves the OPF character encoding. Cover replacement updates existing artwork, including artwork referenced by a cover-page wrapper. Clearing a cover removes its designations and preserves page artwork. Signed EPUB edits return an error. Embedded metadata writing targets EPUB and KEPUB. Kindle MOBI/AZW3 catalogue metadata stays editable in the library. The pinned Kindle codec provides a whole-book writer and a read-only EXTH parser, so the original Kindle file receives no in-place metadata updates. Both conversion and EPUB editing stage outputs before replacing files.
+`edit_epub` edits selected metadata fields or the cover of an existing EPUB or KEPUB. It retains other ZIP members' compressed data, keeps OPF nodes outside the requested changes and preserves the OPF character encoding. Cover replacement updates existing artwork, including artwork referenced by a cover-page wrapper. Clearing a cover removes its designations and preserves page artwork. Signed EPUB edits return an error. The shared `edit_metadata` entry point also updates title, ordered authors, publisher, comments, ISBN/ASIN, tags, publication date, language and artwork in unencrypted Kindle MOBI6, standalone KF8/AZW3 and joint MOBI6/KF8 books. The Kindle writer edits the Palm record directory, metadata headers, and applicable cover/thumbnail records. It preserves unrelated record payloads, unknown EXTH values, and both halves of a dual-format book. Adding artwork without an existing cover designation allocates a separate record and preserves existing illustrations. Some Kindle software automatically displays the first image as the cover. Removing its designation cannot hide that image, so such a removal reports an error before modifying the file. Conversion and embedded edits stage outputs before replacing files.
+
+The native `ebook-convert` CLI writes EPUB 2 or EPUB 3 packages (`--epub-version`), flattens the archive and updates linked resources (`--epub-flatten`), inserts a linked table of contents at the start or end (`--epub-inline-toc`, `--epub-toc-at-end`), and constrains PNG, JPEG and GIF artwork to the default profile or specified pixel bounds (`--epub-max-image-size`). Native completion offers these choices for EPUB output.
+
+`--txt-output-formatting plain|markdown|textile` selects how headings, paragraphs, lists, emphasis, tables and quotations appear in TXT output. Link and image options control their text representation. For Textile output, `--unsmarten-punctuation` calls the Rust punctuation port directly. The output comparison checks the original converter’s heading, Unicode list, table, link and quotation syntax.
 
 `cover::generate` draws a 1200 × 1600 title-and-author cover with Unicode text shaping, the included Inter font and available system fallback fonts.
 
@@ -47,6 +51,10 @@ cargo build --locked --manifest-path rust/formats/Cargo.toml --example convert
 Use a separate, unmodified calibre 9.20.0 reference installation for the compatibility checks. Provide the directory containing its calibre-debug and ebook-convert executables. The application packages use neither executable.
 
 ```sh
+cargo build --locked --manifest-path rust/app/Cargo.toml
+python3 rust/formats/tests/options_kindle.py "$CALIBRE_920_BIN" rust/app/target/debug/calibre-cli
+python3 rust/formats/tests/docx_metadata.py rust/app/target/debug/calibre-cli "$CALIBRE_920_BIN"
+python3 rust/formats/tests/archive_metadata.py rust/app/target/debug/calibre-cli "$CALIBRE_920_BIN"
 python3 rust/formats/verify.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert
 python3 rust/formats/verify_inputs.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert
 python3 rust/formats/rust_anything.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert "$RUST_ANYTHING"

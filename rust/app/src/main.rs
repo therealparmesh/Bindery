@@ -2,13 +2,14 @@
 mod completion;
 mod device;
 mod ebooks;
+mod list;
 mod remote;
+mod server_cli;
 use calibre_catalogue::{Result, library::Library};
 use std::{
     collections::BTreeMap,
     env, fs,
     io::{Read, Write},
-    net::IpAddr,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -24,7 +25,15 @@ const PUBLIC: &[&str] = &[
     "calibre-complete",
 ];
 fn pop_value(args: &mut Vec<String>, names: &[&str]) -> Result<Option<String>> {
-    if let Some(pos) = args.iter().position(|a| names.contains(&a.as_str())) {
+    if let Some(pos) = args
+        .iter()
+        .position(|a| names.contains(&a.split_once('=').map_or(a.as_str(), |v| v.0)))
+    {
+        if let Some((_, value)) = args[pos].split_once('=') {
+            let value = value.to_owned();
+            args.remove(pos);
+            return Ok(Some(value));
+        }
         if pos + 1 >= args.len() {
             return Err(format!("Missing value for {}", args[pos]).into());
         }
@@ -52,100 +61,63 @@ fn db(mut args: Vec<String>) -> Result<()> {
         .or_else(|| {
             calibre_catalogue::preferences::last_library().map(|p| p.to_string_lossy().into_owned())
         });
+    let mut credentials = Vec::new();
+    for name in ["--username", "--password", "--timeout"] {
+        if let Some(value) = pop_value(&mut args, &[name])? {
+            credentials.extend([name.to_owned(), value]);
+        }
+    }
+    if flag(&mut args, &["--version"]) {
+        println!("calibredb (calibre 9.20.0)");
+        return Ok(());
+    }
     let sub = if args.is_empty() {
         "list".into()
     } else {
         args.remove(0)
     };
     if flag(&mut args, &["--help", "-h"]) {
+        if sub == "list" {
+            print!("{}", include_str!("help/list.txt"));
+            return Ok(());
+        }
         println!(
-            "Usage: calibredb {sub} --with-library FOLDER [arguments]\nCommands: create, list, add, add_format, show_metadata, set_metadata, add_custom_column, custom_columns, set_custom, search, check_library, backup_metadata, embed_metadata, export, remove, trash, restore"
+            "Usage: calibredb {sub} --with-library FOLDER [arguments]\nCommands: create, clone, list, saved_searches, add, add_format, show_metadata, set_metadata, add_custom_column, custom_columns, set_custom, search, check_library, restore_database, backup_metadata, embed_metadata, export, remove, trash, restore"
         );
         return Ok(());
     }
     let root = root.ok_or("Specify --with-library FOLDER")?;
     if root.starts_with("http://") || root.starts_with("https://") {
+        args.extend(credentials);
         return remote::run(&root, &sub, args);
     }
     let root = PathBuf::from(root);
     flag(&mut args, &["--"]);
     match sub.as_str() {
         "create" => calibre_catalogue::create(&root)?,
-        "list" => {
-            let json = flag(&mut args, &["--for-machine"]);
-            let fields = pop_value(&mut args, &["--fields", "-f"])?
-                .unwrap_or_else(|| "id,title,authors".into());
-            let filter = pop_value(&mut args, &["--search", "-s"])?
-                .unwrap_or_default()
-                .to_lowercase();
-            let limit = pop_value(&mut args, &["--limit"])?
-                .map(|v| v.parse::<i64>())
-                .transpose()?
-                .unwrap_or(-1);
-            let sort = pop_value(&mut args, &["--sort-by"])?;
-            let ascending = flag(&mut args, &["--ascending"]) || sort.is_none();
-            let sort = sort.unwrap_or_else(|| "id".into());
-            let separator = pop_value(&mut args, &["--separator"])?.unwrap_or_else(|| "\t".into());
+        "clone" if args.len() == 1 => {
+            calibre_catalogue::recovery::clone_settings(&root, Path::new(&args[0]))?
+        }
+        "restore_database" => {
+            if !flag(&mut args, &["--really-do-it", "-r"]) {
+                return Err("You must provide the --really-do-it option to do a recovery".into());
+            }
             if !args.is_empty() {
-                return Err(format!("Unknown list argument {}", args[0]).into());
+                return Err("Unknown restore_database argument".into());
             }
-            let filter = calibre_catalogue::search::Search::parse(&filter);
-            let lib = Library::open(&root)?;
-            let ids = lib.books.iter().filter(|b| filter.matches(b)).map(|b| b.id);
-            let mut result = calibre_catalogue::metadata_for_books(&root, ids)?;
-            if let Some(first) = result.first() {
-                for key in sort.split(',').chain(fields.split(',')) {
-                    if key != "all" && first.get(key.trim()).is_none() {
-                        return Err(format!("Unknown metadata field: {key}").into());
-                    }
-                }
+            let report = calibre_catalogue::recovery::restore(&root)?;
+            println!("Restoring database succeeded ({} books)", report.books);
+            if let Some(backup) = report.previous {
+                println!("Old database saved as {}", backup.display());
             }
-            result.sort_by(|a, b| {
-                let mut order = std::cmp::Ordering::Equal;
-                for key in sort.split(',').map(str::trim) {
-                    let (x, y) = (&a[key], &b[key]);
-                    order = match (x.as_f64(), y.as_f64()) {
-                        (Some(x), Some(y)) => x.total_cmp(&y),
-                        _ => display(x).to_lowercase().cmp(&display(y).to_lowercase()),
-                    };
-                    if !order.is_eq() {
-                        break;
-                    }
+            if !report.problems.is_empty() {
+                for problem in report.problems {
+                    eprintln!("{problem}");
                 }
-                if ascending { order } else { order.reverse() }
-            });
-            if limit >= 0 {
-                result.truncate(usize::try_from(limit)?);
-            }
-            if fields != "all" {
-                for m in &mut result {
-                    if let Some(row) = m.as_object_mut() {
-                        row.retain(|k, _| k == "id" || fields.split(',').any(|f| f.trim() == k));
-                    }
-                }
-            }
-            if json {
-                println!("{}", serde_json::to_string(&result)?)
-            } else {
-                let cols: Vec<_> = fields.split(',').collect();
-                if fields != "all" {
-                    println!("{}", cols.join(&separator))
-                }
-                for item in result {
-                    if fields == "all" {
-                        println!("{}", item)
-                    } else {
-                        println!(
-                            "{}",
-                            cols.iter()
-                                .map(|k| display(&item[*k]))
-                                .collect::<Vec<_>>()
-                                .join(&separator)
-                        )
-                    }
-                }
+                std::process::exit(2);
             }
         }
+        "list" => list::run(&root, args)?,
         "add" => {
             let empty = flag(&mut args, &["--empty", "-e"]);
             let duplicates = flag(&mut args, &["--duplicates", "-d"]);
@@ -280,7 +252,10 @@ fn db(mut args: Vec<String>) -> Result<()> {
         "embed_metadata" => {
             let mut formats = Vec::new();
             while let Some(fmt) = pop_value(&mut args, &["--only-formats", "-f"])? {
-                if !matches!(fmt.to_uppercase().as_str(), "EPUB" | "KEPUB") {
+                if !calibre_catalogue::conversion::WRITABLE
+                    .iter()
+                    .any(|kind| kind.eq_ignore_ascii_case(&fmt))
+                {
                     return Err(
                         format!("Embedded metadata writing is unavailable for {fmt}").into(),
                     );
@@ -317,7 +292,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
             }
             for id in ids {
                 let count = calibre_catalogue::conversion::embed_attached(&root, id, &formats)?;
-                println!("Updated {count} EPUB/KEPUB files for book {id}");
+                println!("Updated {count} ebook files for book {id}");
             }
         }
         "backup_metadata" => {
@@ -423,11 +398,39 @@ fn db(mut args: Vec<String>) -> Result<()> {
             }
             calibre_catalogue::edit(&root, id, &fields, cover.as_ref().map(|v| v.as_deref()))?;
         }
+        "saved_searches" => {
+            match args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [] | ["list"] => {
+                    for (name, value) in Library::open(&root)?.saved_searches {
+                        println!("Name: {name}\nSearch string: {value}\n");
+                    }
+                }
+                ["add", name, value] => {
+                    calibre_catalogue::saved::update(&root, name, Some(value))?;
+                    println!("{name} added");
+                }
+                ["remove", name] => {
+                    calibre_catalogue::saved::update(&root, name, None)?;
+                    println!("{name} removed");
+                }
+                _ => {
+                    return Err(
+                        "Usage: calibredb saved_searches [list|add NAME QUERY|remove NAME]".into(),
+                    );
+                }
+            }
+        }
         "search" => {
-            let query = calibre_catalogue::search::Search::parse(&args.join(" "));
+            let library = Library::open(&root)?;
+            let query = library.search(&args.join(" "));
             println!(
                 "{}",
-                Library::open(&root)?
+                library
                     .books
                     .iter()
                     .filter(|b| query.matches(b))
@@ -490,7 +493,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
                         .path()
                         .join(path.file_name().ok_or("Invalid format path")?);
                     fs::copy(&path, &dst)?;
-                    if update && calibre_catalogue::conversion::is_epub(&dst) {
+                    if update && calibre_catalogue::conversion::can_embed(&dst) {
                         calibre_catalogue::conversion::embed(&root, b.id, &dst)?;
                     }
                 }
@@ -557,7 +560,7 @@ fn run() -> Result<()> {
             let dest = pop_value(&mut args, &["-f", "--file"])?;
             let mut text = String::new();
             if let Some(f) = args.first() {
-                text = fs::read_to_string(f)?;
+                text = fs::read_to_string(f).map_err(|e| format!("Could not read {f}: {e}"))?;
             } else {
                 std::io::stdin().read_to_string(&mut text)?;
             }
@@ -572,34 +575,7 @@ fn run() -> Result<()> {
         }
         "calibre-smtp" => calibre_mail::mail_cli(&args)?,
         "fetch-ebook-metadata" => calibre_providers::metadata_cli(&args)?,
-        "calibre-server" => {
-            if flag(&mut args, &["--help", "-h"]) {
-                println!(
-                    "Usage: calibre-server [--listen-on ADDRESS] [--port NUMBER] LIBRARY\nServes a read-only HTML and OPDS library."
-                );
-                return Ok(());
-            }
-            let address: IpAddr = pop_value(&mut args, &["--listen-on"])?
-                .unwrap_or_else(|| "127.0.0.1".into())
-                .parse()?;
-            let port = pop_value(&mut args, &["--port"])?
-                .unwrap_or_else(|| "8080".into())
-                .parse()?;
-            let local_writes = flag(&mut args, &["--enable-local-write"]);
-            flag(&mut args, &["--disable-use-bonjour"]);
-            if args.len() != 1 {
-                return Err("Specify one library folder".into());
-            }
-            let server = calibre_catalogue::server::Sharing::start_with_access(
-                Path::new(source(&args)?),
-                (address, port).into(),
-                local_writes,
-            )?;
-            println!("Listening at http://{}/opds", server.address);
-            loop {
-                std::thread::park()
-            }
-        }
+        "calibre-server" => server_cli::run(args)?,
         "ebook-device" => device::run(args)?,
         _ => return Err(format!("Unknown command {tool}").into()),
     }

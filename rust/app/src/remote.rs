@@ -1,17 +1,100 @@
 //! Talk to the Content server's documented JSON library endpoints.
 use super::{Result, display, flag, pop_value, source};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use digest_auth::{AuthContext, HttpMethod, WwwAuthenticateHeader};
 use serde_json::{Value, json};
+use std::{cell::RefCell, io::Read};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 use url::Url;
+enum Credentials {
+    Basic(String),
+    Digest {
+        username: String,
+        password: String,
+        prompt: Box<RefCell<WwwAuthenticateHeader>>,
+    },
+}
+
 struct Remote {
     base: Url,
+    credentials: Option<Credentials>,
     library: Option<String>,
     agent: ureq::Agent,
 }
 impl Remote {
+    fn authorize<B>(
+        &self,
+        url: &Url,
+        method: &str,
+        request: ureq::RequestBuilder<B>,
+    ) -> Result<ureq::RequestBuilder<B>> {
+        let Some(creds) = &self.credentials else {
+            return Ok(request);
+        };
+        let h = match creds {
+            Credentials::Basic(v) => format!("Basic {v}"),
+            Credentials::Digest {
+                username,
+                password,
+                prompt,
+            } => {
+                let uri = &url[url::Position::BeforePath..url::Position::AfterQuery];
+                let ctx = AuthContext::new_with_method(
+                    username.as_str(),
+                    password.as_str(),
+                    uri,
+                    None::<&[u8]>,
+                    HttpMethod(method.into()),
+                );
+                prompt.borrow_mut().respond(&ctx)?.to_string()
+            }
+        };
+        Ok(request.header("Authorization", h))
+    }
+    fn get(&self, url: Url) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>> {
+        self.authorize(&url, "GET", self.agent.get(url.as_str()))
+    }
+    fn post(&self, url: Url) -> Result<ureq::RequestBuilder<ureq::typestate::WithBody>> {
+        self.authorize(&url, "POST", self.agent.post(url.as_str()))
+    }
+    fn login(&mut self, user: String, pw: String) -> Result<()> {
+        let root = self.base.join(&format!(
+            "{}/ajax/library-info",
+            self.base.path().trim_end_matches('/')
+        ))?;
+        let r = self
+            .agent
+            .get(root.as_str())
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call()?;
+        match r.status().as_u16() {
+            200 => return Ok(()),
+            401 => (),
+            n => return Err(format!("Server returned {n} while checking credentials").into()),
+        }
+        let mut auth = None;
+        for h in r.headers().get_all("WWW-Authenticate") {
+            let v = h.to_str()?;
+            if v.to_ascii_lowercase().starts_with("digest ") {
+                auth = Some(Credentials::Digest {
+                    username: user.clone(),
+                    password: pw.clone(),
+                    prompt: Box::new(RefCell::new(digest_auth::parse(v)?)),
+                });
+                break;
+            }
+            if v.to_ascii_lowercase().starts_with("basic ") {
+                auth = Some(Credentials::Basic(STANDARD.encode(format!("{user}:{pw}"))));
+            }
+        }
+        self.credentials = Some(auth.ok_or("No supported authentication challenge")?);
+        Ok(())
+    }
     fn endpoint(&self, parts: &[&str]) -> Result<Url> {
         let mut url = self.base.clone();
         let mut path = url
@@ -24,10 +107,31 @@ impl Remote {
         drop(path);
         Ok(url)
     }
+    fn rpc(&self, command: &str, args: &[String]) -> Result<Value> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| "Invalid server address")?
+            .pop_if_empty()
+            .extend(["cdb", "cmd", command, "0"]);
+        if let Some(lib) = &self.library {
+            url.query_pairs_mut().append_pair("library_id", lib);
+        }
+        let data: Value = self
+            .post(url)?
+            .header("Accept", "application/json")
+            .send_json(args)?
+            .body_mut()
+            .read_json()?;
+        if let Some(error) = data["err"].as_str() {
+            return Err(error.to_string().into());
+        }
+        data.get("result")
+            .cloned()
+            .ok_or_else(|| "Invalid server command response".into())
+    }
     fn book(&self, id: i64) -> Result<Value> {
         Ok(self
-            .agent
-            .get(self.endpoint(&["ajax", "book", &id.to_string()])?.as_str())
+            .get(self.endpoint(&["ajax", "book", &id.to_string()])?)?
             .call()?
             .body_mut()
             .read_json()?)
@@ -42,12 +146,7 @@ impl Remote {
                 .append_pair("num", &page.to_string())
                 .append_pair("offset", &ids.len().to_string())
                 .append_pair("sort", "id");
-            let data: Value = self
-                .agent
-                .get(url.as_str())
-                .call()?
-                .body_mut()
-                .read_json()?;
+            let data: Value = self.get(url)?.call()?.body_mut().read_json()?;
             let batch = data["book_ids"]
                 .as_array()
                 .ok_or("Server did not return book IDs")?;
@@ -69,8 +168,7 @@ impl Remote {
     }
     fn post_file(&self, parts: &[&str], path: &Path) -> Result<Value> {
         Ok(self
-            .agent
-            .post(self.endpoint(parts)?.as_str())
+            .post(self.endpoint(parts)?)?
             .header("Content-Type", "application/octet-stream")
             .send(&fs::File::open(path)?)?
             .body_mut()
@@ -81,8 +179,7 @@ impl Remote {
             return Err("Invalid format returned by server".into());
         }
         let mut res = self
-            .agent
-            .get(self.endpoint(&["get", fmt, &id.to_string()])?.as_str())
+            .get(self.endpoint(&["get", fmt, &id.to_string()])?)?
             .call()?;
         let mut out = tempfile::NamedTempFile::new_in(dir)?;
         io::copy(&mut res.body_mut().as_reader(), out.as_file_mut())?;
@@ -97,17 +194,83 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
     }
     let library = base.fragment().map(str::to_owned);
     base.set_fragment(None);
-    let remote = Remote {
+    if !base.username().is_empty() || base.password().is_some() {
+        return Err("Use --username and --password for server credentials".into());
+    }
+    let username = pop_value(&mut args, &["--username"])?;
+    let mut password = pop_value(&mut args, &["--password"])?;
+    if let Some(pw) = password.as_mut() {
+        if pw == "<stdin>" {
+            pw.clear();
+            std::io::stdin().read_to_string(pw)?;
+            pw.truncate(pw.trim_end().len());
+        } else if let Some(path) = pw.strip_prefix("<f:").and_then(|p| p.strip_suffix('>')) {
+            *pw = fs::read_to_string(path)?.trim_end().to_owned();
+        }
+    }
+    let timeout = pop_value(&mut args, &["--timeout"])?
+        .map(|n| n.parse::<u64>())
+        .transpose()?
+        .unwrap_or(60);
+    let mut remote = Remote {
+        credentials: None,
         base,
         library,
         agent: ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .max_redirects(0)
-                .timeout_global(Some(std::time::Duration::from_secs(60)))
+                .timeout_global(Some(std::time::Duration::from_secs(timeout)))
                 .build(),
         ),
     };
+    match (username, password) {
+        (Some(user), Some(pw)) => remote.login(user, pw)?,
+        (None, None) => (),
+        _ => return Err("Supply both a username and password".into()),
+    }
+    if remote.library.as_deref() == Some("-") {
+        remote.library = None;
+        let info: Value = remote
+            .get(remote.endpoint(&["ajax", "library-info"])?)?
+            .call()?
+            .body_mut()
+            .read_json()?;
+        let map = info["library_map"]
+            .as_object()
+            .ok_or("Invalid library map")?;
+        if let Some(first) = info["default_library"].as_str() {
+            println!("{first}");
+            for n in map.keys().filter(|k| *k != first) {
+                println!("{n}")
+            }
+        }
+        return Ok(());
+    }
     match sub {
+        "saved_searches" => {
+            if args.is_empty() {
+                args.push("list".into());
+            }
+            let value = remote.rpc("saved_searches", &args)?;
+            match args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["list"] => {
+                    for (name, query) in value.as_object().ok_or("Invalid saved search list")? {
+                        println!(
+                            "Name: {name}\nSearch string: {}\n",
+                            query.as_str().unwrap_or_default()
+                        );
+                    }
+                }
+                ["add", name, _] => println!("{name} added"),
+                ["remove", name] => println!("{name} removed"),
+                _ => return Err("Invalid saved_searches arguments".into()),
+            }
+        }
         "search" => println!(
             "{}",
             remote
@@ -218,8 +381,7 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
                 remote.post_file(&["cdb", "set-cover", &id], &p)?;
             } else {
                 remote
-                    .agent
-                    .post(remote.endpoint(&["cdb", "set-fields", &id])?.as_str())
+                    .post(remote.endpoint(&["cdb", "set-fields", &id])?)?
                     .send_json(json!({"changes":changes,"loaded_book_ids":[]}))?;
             }
         }
@@ -265,8 +427,7 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(",");
             remote
-                .agent
-                .post(remote.endpoint(&["cdb", "delete-books", &list])?.as_str())
+                .post(remote.endpoint(&["cdb", "delete-books", &list])?)?
                 .header("Content-Type", "application/json")
                 .send_empty()?;
         }

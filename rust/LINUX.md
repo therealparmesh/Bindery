@@ -22,7 +22,7 @@ The packaging command builds the desktop and CLI using their checked-in Cargo lo
 
 ## Verification
 
-Run the release checks with a new library and a virtual display using `rust/parity/linux_standalone.sh`. It checks shared library dependencies, the installed notices, conversion from TXT to EPUB and back, adding and tagging a book, catalogue search, USB discovery, byte-for-byte transfers to simulated reader and card storage, local-only SMTP failure with Maildir storage, the OPDS feed and an exact download, and the title and rendered pixels of the Rune window on a software-rendered X11 session. Physical readers and a Wayland display require separate testing.
+Run the release checks with a new library and a virtual display using `rust/parity/linux_standalone.sh`. It checks shared library dependencies, the installed notices, conversion from TXT to EPUB and back, adding and tagging a book, catalogue search, USB discovery, byte-for-byte transfers to simulated reader and card storage, local-only SMTP failure with Maildir storage, authenticated catalogue access, the OPDS feed and an exact download, and the title and rendered pixels of the Rune window on a software-rendered X11 session. Physical readers and a Wayland display require separate testing.
 
 To reproduce on Docker with the standalone archive as the only application input, run the following from the repository root. The test image uses Debian's Xvfb and Mesa software Vulkan driver.
 
@@ -34,4 +34,4 @@ docker run --rm --platform linux/arm64 \
   calibre-rune-linux-test sh /check.sh /release.tar.gz
 ```
 
-The published ARM64 archive passed these checks on Debian 12.15. Its SHA-256 is `da632c0b0a111cad5abff6a8e1d4543a2ff9753eb612a4922deedb83bdd1d7c6`. A separate test used the same release to create and reopen email preferences in the visible desktop and deliver an EPUB to a local SMTP relay.
+The release checks run on Debian 12.15 without Python, Qt or the original calibre. A prior build also passed live desktop email-settings and loopback SMTP delivery checks.

@@ -1,4 +1,4 @@
-use super::LibraryIdentity;
+use super::{LibraryIdentity, cache::BookCache};
 use crate::{DeviceBook, EXTENSIONS, TransferBook, folder};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -15,21 +15,17 @@ use uuid::Uuid;
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
-#[derive(Default)]
-pub(super) struct BookCache {
-    device: String,
-    books: std::collections::HashMap<String, Value>,
-}
-
 pub(super) struct Peer {
     input: BufReader<TcpStream>,
     pub name: String,
     pub formats: Vec<String>,
     ack: bool,
+    uuid_filenames: bool,
     cover_width: Option<u32>,
     cover_height: u32,
     use_cache: bool,
     device_id: String,
+    library: String,
 }
 
 impl Peer {
@@ -42,10 +38,12 @@ impl Peer {
             name: String::new(),
             formats: vec![],
             ack: false,
+            uuid_filenames: false,
             cover_width: None,
             cover_height: 160,
             use_cache: false,
             device_id: String::new(),
+            library: library.uuid.clone(),
         };
         let challenge = if password.is_empty() {
             String::new()
@@ -90,8 +88,9 @@ impl Peer {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(160);
         peer.cover_width = info["coverWidth"].as_f64().map(|v| v as u32);
+        peer.uuid_filenames = info["useUuidFileNames"] == true;
         peer.ack = info["canSendOkToSendbook"] == true;
-        peer.use_cache = info["canUseCachedMetadata"] == true && info["cacheUsesLpaths"] == true;
+        peer.use_cache = info["canUseCachedMetadata"] == true;
         peer.formats = info["acceptedExtensions"]
             .as_array()
             .into_iter()
@@ -123,9 +122,29 @@ impl Peer {
             .to_string();
         peer.call(1, drive)?;
         if info["canAcceptLibraryInfo"] == true {
-            let fields: Value =
+            let mut fields: Value =
                 serde_json::from_str(include_str!("../../data/field_metadata.json"))?;
-            peer.call(19,json!({"libraryName":library.name,"libraryUuid":library.uuid,"fieldMetadata":fields,"otherInfo":{"id_link_rules":{}}}))?;
+            if let Some(base) = fields.as_object_mut() {
+                let n = library
+                    .custom_fields
+                    .values()
+                    .filter_map(|f| f["rec_index"].as_u64())
+                    .max()
+                    .unwrap_or(22)
+                    .saturating_sub(22);
+                for field in base.values_mut() {
+                    if let Some(i) = field["rec_index"].as_u64().filter(|i| *i > 22) {
+                        field["rec_index"] = json!(i + n);
+                    }
+                }
+                base.extend(library.custom_fields.clone());
+            }
+            let prefs = folder::config_file("metadata_sources/global.json")?;
+            let links = prefs["id_link_rules"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            peer.call(19,json!({"libraryName":library.name,"libraryUuid":library.uuid,"fieldMetadata":fields,"otherInfo":{"id_link_rules":links}}))?;
         }
         Ok(peer)
     }
@@ -184,24 +203,44 @@ impl Peer {
         Ok(())
     }
     pub fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
-        if cache.device != self.device_id {
-            cache.device = self.device_id.clone();
-            cache.books.clear();
-        }
+        cache.select(&self.device_id, &self.library);
         let count=self.call(6,json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":false,"canSupportBookFormatSync":false}))?["count"].as_u64().ok_or_else(||io::Error::other("Reader omitted book count"))?;
         if count > 1_000_000 {
             return Err(io::Error::other("Reader reported too many books"));
         }
         let mut metadata = Vec::new();
         if self.use_cache {
+            let mut by_ext = std::collections::HashMap::new();
+            for (path, book) in &cache.books {
+                if let (Some(uuid), Some(ext)) = (
+                    book["uuid"].as_str(),
+                    Path::new(path).extension().and_then(|s| s.to_str()),
+                ) {
+                    by_ext
+                        .entry((uuid, ext))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(book));
+                }
+            }
             let mut missing = Vec::new();
             for _ in 0..count {
                 let index = self.receive()?;
-                let known = index["lpath"]
-                    .as_str()
-                    .and_then(|path| cache.books.get(path));
+                let known = match index["lpath"].as_str().filter(|s| !s.is_empty()) {
+                    Some(path) => cache.books.get(path),
+                    None => index["uuid"]
+                        .as_str()
+                        .zip(
+                            index["extension"]
+                                .as_str()
+                                .map(|s| s.trim_start_matches('.')),
+                        )
+                        .and_then(|key| by_ext.get(&key).copied().flatten()),
+                };
                 if let Some(book) = known.filter(|book| {
-                    book["uuid"] == index["uuid"] && book["last_modified"] == index["last_modified"]
+                    book["uuid"].as_str().is_some()
+                        && book["uuid"] == index["uuid"]
+                        && index["last_modified"].as_str().is_some_and(|s| s != "None")
+                        && book["last_modified"] == index["last_modified"]
                 }) {
                     metadata.push(book.clone());
                 } else {
@@ -234,14 +273,12 @@ impl Peer {
             .zip(metadata)
             .map(|(b, m)| (b.path.clone(), m))
             .collect();
+        // Persistence is optional on read-only or full hosts.
+        let _ = cache.persist();
         Ok(books)
     }
-    pub fn upload(&mut self, book: TransferBook) -> io::Result<String> {
-        let mut path = folder::default_name(&book)?;
-        let prepared = book.prepared()?;
-        let mut file = File::open(&prepared.path)?;
-        let len = file.metadata()?.len();
-        let mut metadata = book.metadata;
+    fn metadata(&self, book: &TransferBook) -> Value {
+        let mut metadata = book.metadata.clone();
         if let Ok(Some(cover)) =
             crate::covers::thumbnail(&book.file, self.cover_width, self.cover_height, 75)
         {
@@ -251,6 +288,94 @@ impl Peer {
                 base64::engine::general_purpose::STANDARD.encode(&cover.jpeg)
             ]);
         }
+        metadata
+    }
+    /// Update every copy of the same library UUID. Reader paths, byte sizes and
+    /// reader-only state belong to the remote file, independent of library edits.
+    pub fn update_metadata(&mut self, book: &TransferBook, cache: &BookCache) -> io::Result<usize> {
+        let Some(uuid) = book.metadata["uuid"].as_str() else {
+            return Ok(0);
+        };
+        let fresh = self.metadata(book);
+        let mut updates = Vec::new();
+        for old in cache
+            .books
+            .values()
+            .filter(|v| v["uuid"].as_str() == Some(uuid))
+        {
+            let mut merged = old.clone();
+            for (key, value) in fresh.as_object().into_iter().flatten() {
+                if !matches!(
+                    key.as_str(),
+                    "lpath" | "size" | "device_collections" | "path"
+                ) {
+                    merged[key] = value.clone();
+                }
+            }
+            updates.push(merged);
+        }
+        if !updates.is_empty() {
+            self.send_metadata(&updates)?;
+        }
+        Ok(updates.len())
+    }
+    fn send_metadata(&mut self, books: &[Value]) -> io::Result<()> {
+        let count = books.len();
+        self.write(
+            7,
+            json!({"count":count,"collections":{},"willStreamMetadata":true,"supportsSync":false}),
+        )?;
+        for (i, item) in books.iter().enumerate() {
+            self.write(
+                16,
+                json!({"index":i,"count":count,"data":item,"supportsSync":false}),
+            )?;
+        }
+        self.keepalive()
+    }
+    pub fn upload(&mut self, book: TransferBook, cache: &BookCache) -> io::Result<String> {
+        let settings = folder::config_file("device_drivers_SMART_DEVICE_APP.py.json")?;
+        let uuid = book.metadata["uuid"].as_str();
+        let mut existing = cache.books.iter().filter(|(path, m)| {
+            uuid.is_some()
+                && m["uuid"].as_str() == uuid
+                && Path::new(path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&book.format))
+        });
+        let prior = existing
+            .next()
+            .filter(|_| existing.next().is_none())
+            .map(|(p, _)| p.to_owned());
+        let mut path = if let Some(previous) = prior
+            && settings["extra_customization"][12]
+                .as_bool()
+                .unwrap_or(true)
+        {
+            previous
+        } else if self.uuid_filenames
+            && let Some(id) = uuid.filter(|id| {
+                !id.is_empty()
+                    && id.len() < 160
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            format!("{id}.{}", book.format)
+        } else {
+            book.relative_name(
+                settings["save_template"]
+                    .as_str()
+                    .unwrap_or("{author_sort}/{title} - {authors}"),
+                settings["use_subdirs"].as_bool().unwrap_or(true),
+            )?
+        };
+        let prepared = book.prepared()?;
+        let mut file = File::open(&prepared.path)?;
+        let len = file.metadata()?.len();
+        let mut metadata = self.metadata(&book);
         metadata["lpath"] = json!(path);
         metadata["size"] = json!(len);
         self.write(8,json!({"lpath":path,"length":len,"metadata":metadata,"thisBook":0,"totalBooks":1,"willStreamBooks":true,"willStreamBinary":true,"wantsSendOkToSendbook":self.ack,"canSupportLpathChanges":true}))?;
@@ -267,15 +392,7 @@ impl Peer {
             ));
         }
         metadata["lpath"] = json!(path);
-        self.write(
-            7,
-            json!({"count":1,"collections":{},"willStreamMetadata":true,"supportsSync":false}),
-        )?;
-        self.write(
-            16,
-            json!({"index":0,"count":1,"data":metadata,"supportsSync":false}),
-        )?;
-        self.keepalive()?;
+        self.send_metadata(&[metadata])?;
         Ok(path)
     }
     pub fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {

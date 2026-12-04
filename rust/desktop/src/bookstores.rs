@@ -106,13 +106,13 @@ impl StoreSession {
         let (store, _, _) = self
             .last_search
             .as_ref()
-            .ok_or("Search Google Books before requesting details.")?;
+            .ok_or("Search for a book before requesting details.")?;
         let listing = self
             .listings
             .get_mut(index)
             .ok_or("This listing is no longer in the results.")?;
-        if store != "Google Books" {
-            return Err("Choose a Google Books listing.".into());
+        if !matches!(store.as_str(), "Google Books" | "Barnes and Noble") {
+            return Err("Choose a Google Books or NOOK listing.".into());
         }
         if !self.details_loaded.contains(&listing.link) {
             *listing = self.providers.as_ref().unwrap().details(store, listing)?;
@@ -158,6 +158,18 @@ impl State {
             }
             Response::Listings(rows) => {
                 self.bookstores.rows = rows;
+                if STORES[self.bookstores.selected].1 == "Barnes and Noble"
+                    && !self.bookstores.query.text.trim().contains("://")
+                {
+                    self.bookstores.website_search =
+                        website_search("Barnes and Noble", self.bookstores.query.text.trim());
+                    self.message = format!(
+                        "{} matching featured NOOK editions.",
+                        self.bookstores.rows.len()
+                    );
+                    return;
+                }
+
                 self.message = if self.bookstores.rows.is_empty() {
                     "The store returned no matching listings.".into()
                 } else {
@@ -214,11 +226,16 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
             },
         ));
     }
+    let query_label = if STORES[b.selected].1 == "Barnes and Noble" {
+        "Title, author, ISBN or NOOK product link"
+    } else {
+        "Title, author or ISBN"
+    };
     let query = text_input(&b.query, type_::BODY)
         .key("bookstore-query")
-        .label("Title, author or ISBN")
+        .label(query_label)
         .single_line()
-        .placeholder("Title, author or ISBN", t.text_secondary)
+        .placeholder(query_label, t.text_secondary)
         .color(t.text)
         .grow(1.)
         .min_w(0.)
@@ -262,7 +279,7 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 )
                 .grow(1.),
             );
-        if STORES[b.selected].1 == "Google Books" {
+        if matches!(STORES[b.selected].1, "Google Books" | "Barnes and Noble") {
             details = details.child(button(
                 &format!("store-details-{index}"),
                 "Fetch details",
@@ -270,7 +287,7 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 ready && !url.is_empty(),
                 move |s, _| {
                     let session = s.bookstores.session.clone();
-                    s.run("Loading Google Books details…", move || {
+                    s.run("Loading edition details…", move || {
                         session
                             .lock()
                             .map_err(|_| "Store session interrupted")?

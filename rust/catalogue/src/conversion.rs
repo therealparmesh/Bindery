@@ -2,10 +2,13 @@
 use crate::{Result, metadata};
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub fn is_epub(path: &Path) -> bool {
+pub const WRITABLE: &[&str] = &[
+    "epub", "kepub", "mobi", "prc", "pobi", "azw", "azw3", "docx", "txtz", "htmlz",
+];
+pub fn can_embed(path: &Path) -> bool {
     path.extension()
         .and_then(|v| v.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub") || ext.eq_ignore_ascii_case("kepub"))
+        .is_some_and(|ext| WRITABLE.iter().any(|v| ext.eq_ignore_ascii_case(v)))
 }
 pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
     let m = metadata(root, id)?;
@@ -14,6 +17,19 @@ pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
 }
 
 fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> {
+    let docx = path
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case("docx"));
+    let kindle = !docx
+        && !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|v| {
+                matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "epub" | "kepub" | "htmlz" | "txtz"
+                )
+            });
     let mut fields = BTreeMap::new();
     for key in [
         "title",
@@ -54,6 +70,7 @@ fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> 
         .as_object()
         .into_iter()
         .flatten()
+        .filter(|(k, _)| !kindle || matches!(k.as_str(), "isbn" | "mobi-asin" | "asin" | "amazon"))
         .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
         .collect::<Vec<_>>();
     fields.insert("identifiers".into(), ids.join(", "));
@@ -65,7 +82,35 @@ fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> 
     } else {
         None
     };
-    calibre_formats::edit_epub(path, &fields, Some(cover.as_deref()))?;
+    if kindle {
+        fields.retain(|key: &String, _| {
+            matches!(
+                key.as_str(),
+                "title"
+                    | "authors"
+                    | "publisher"
+                    | "comments"
+                    | "tags"
+                    | "pubdate"
+                    | "languages"
+                    | "identifiers"
+            )
+        });
+    }
+    if docx {
+        fields.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "title" | "authors" | "comments" | "publisher" | "tags" | "languages"
+            )
+        });
+    }
+    let change_cover = if kindle || docx {
+        cover.as_deref().map(Some)
+    } else {
+        Some(cover.as_deref())
+    };
+    calibre_formats::edit_metadata(path, &fields, change_cover)?;
     Ok(())
 }
 pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
@@ -83,9 +128,7 @@ pub fn embed_attached(root: &Path, id: i64, formats: &[String]) -> Result<usize>
         let metadata = crate::read_metadata(db, id)?;
         let dir = std::path::PathBuf::from(metadata["path"].as_str().ok_or("Missing book path")?);
         crate::journal::stage(root, &dir, next)?;
-        let mut stmt = db.prepare(
-            "SELECT format, name FROM data WHERE book=? AND upper(format) IN ('EPUB','KEPUB')",
-        )?;
+        let mut stmt = db.prepare("SELECT format, name FROM data WHERE book=?")?;
         let files = stmt
             .query_map([id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -93,7 +136,9 @@ pub fn embed_attached(root: &Path, id: i64, formats: &[String]) -> Result<usize>
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut count = 0;
         for (format, stem) in files {
-            if !formats.is_empty() && !formats.iter().any(|f| f.eq_ignore_ascii_case(&format)) {
+            if !WRITABLE.iter().any(|v| v.eq_ignore_ascii_case(&format))
+                || (!formats.is_empty() && !formats.iter().any(|f| f.eq_ignore_ascii_case(&format)))
+            {
                 continue;
             }
             let leaf = format!("{stem}.{}", format.to_lowercase());

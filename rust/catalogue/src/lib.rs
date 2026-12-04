@@ -9,7 +9,9 @@ mod metadata;
 mod opf;
 pub use opf::standalone as standalone_opf;
 pub mod preferences;
+pub mod recovery;
 mod remote;
+pub mod saved;
 pub mod search;
 pub mod server;
 pub use metadata::{
@@ -117,6 +119,13 @@ pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Valu
         "id":id,"title":r.get::<_,String>(0)?,"uuid":r.get::<_,Option<String>>(1)?,"path":r.get::<_,String>(2)?,"author_sort":r.get::<_,Option<String>>(3)?,"title_sort":r.get::<_,Option<String>>(4)?,"series_index":r.get::<_,f64>(5)?,
         "timestamp":r.get::<_,Option<String>>(6)?,"pubdate":r.get::<_,Option<String>>(7)?,"last_modified":r.get::<_,Option<String>>(8)?,"has_cover":r.get::<_,bool>(9)?,"series":r.get::<_,String>(10)?,"publisher":r.get::<_,String>(11)?,"comments":r.get::<_,String>(12)?,"rating":f64::from(r.get::<_,i32>(13)?)/2.
     })))?;
+    data["size"] = db
+        .query_row(
+            "SELECT max(uncompressed_size) FROM data WHERE book=?",
+            [id],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .into();
     for (key, sql) in [
         (
             "authors",
@@ -128,7 +137,7 @@ pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Valu
         ),
         (
             "tags",
-            "SELECT a.name FROM tags a JOIN books_tags_link l ON l.tag=a.id WHERE l.book=? ORDER BY a.name",
+            "SELECT a.name FROM tags a JOIN books_tags_link l ON l.tag=a.id WHERE l.book=? ORDER BY l.id",
         ),
         (
             "formats",
@@ -183,6 +192,7 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
         tx.commit()?;
         saved.push((id, title));
     }
+    recovery::backup_settings(&db, root)?;
     Ok(saved)
 }
 

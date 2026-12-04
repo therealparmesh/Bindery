@@ -16,40 +16,60 @@ pub(crate) struct Reply {
 
 pub(crate) trait Wire: Send + Sync {
     fn get(&self, url: &Url) -> Result<Reply, String>;
+    fn form(&self, url: &Url, body: &str) -> Result<Reply, String>;
 }
 
 struct Https(ureq::Agent);
 
 impl Wire for Https {
     fn get(&self, url: &Url) -> Result<Reply, String> {
-        let mut response = self.0.get(url.as_str()).call().map_err(|e| e.to_string())?;
-        let header = |key| {
-            response
-                .headers()
-                .get(key)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
-        let status = response.status().as_u16();
-        let retry_after = header("retry-after");
-        let location = header("location");
-        let bytes = if (200..300).contains(&status) {
-            response
-                .body_mut()
-                .with_config()
-                .limit(32 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|e| e.to_string())?
-        } else {
-            Vec::new()
-        };
-        Ok(Reply {
-            status,
-            retry_after,
-            location,
-            bytes,
-        })
+        let mut req = self.0.get(url.as_str());
+        if url.host_str() == Some("www.edelweiss.plus") {
+            req = req
+                .header("Referer", "https://www.edelweiss.plus/")
+                .header("X-Requested-With", "XMLHttpRequest");
+        }
+        reply(req.call().map_err(|e| e.to_string())?)
     }
+    fn form(&self, url: &Url, body: &str) -> Result<Reply, String> {
+        let res = self
+            .0
+            .post(url.as_str())
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Referer", "https://www.edelweiss.plus/")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send(body)
+            .map_err(|e| e.to_string())?;
+        reply(res)
+    }
+}
+fn reply(mut response: ureq::http::Response<ureq::Body>) -> Result<Reply, String> {
+    let header = |key| {
+        response
+            .headers()
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let status = response.status().as_u16();
+    let retry_after = header("retry-after");
+    let location = header("location");
+    let bytes = if (200..300).contains(&status) {
+        response
+            .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    Ok(Reply {
+        status,
+        retry_after,
+        location,
+        bytes,
+    })
 }
 
 #[derive(Debug)]
@@ -162,7 +182,14 @@ impl Providers {
         Ok(())
     }
 
-    pub(crate) fn get(&self, mut url: Url) -> Result<Vec<u8>, FetchError> {
+    pub(crate) fn get(&self, url: Url) -> Result<Vec<u8>, FetchError> {
+        self.request(url, None)
+    }
+    pub(crate) fn request(
+        &self,
+        mut url: Url,
+        mut form: Option<&str>,
+    ) -> Result<Vec<u8>, FetchError> {
         for _ in 0..=5 {
             if !public_web_url(&url) {
                 return Err(format!("Invalid retailer URL: {url}").into());
@@ -197,7 +224,10 @@ impl Providers {
                     "{host} requested a cooldown (HTTP {status}, {wait} seconds remaining)."
                 )));
             }
-            let reply = self.wire.get(&url)?;
+            let reply = match form {
+                Some(body) => self.wire.form(&url, body)?,
+                None => self.wire.get(&url)?,
+            };
             if matches!(reply.status, 403 | 429 | 503) {
                 if matches!(reply.status, 429 | 503)
                     && let Some(raw) = reply.retry_after
@@ -232,6 +262,12 @@ impl Providers {
                     return Err("The retailer redirected to an insecure URL."
                         .to_owned()
                         .into());
+                }
+                if form.is_some() {
+                    if matches!(reply.status, 307 | 308) {
+                        return Err("Retailer redirected the form submission.".to_owned().into());
+                    }
+                    form = None;
                 }
                 url = next;
                 continue;

@@ -1,6 +1,8 @@
 //! USB Kindle cover restoration, read-only collections and MOBI page maps.
 mod kfx;
+mod pages;
 use crate::{DeviceBook, TransferBook, covers};
+pub(crate) use pages::read_page_columns;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::{
@@ -209,9 +211,9 @@ impl Mobi {
         Ok(Some(book))
     }
 
-    pub(crate) fn apnx(&self) -> io::Result<Vec<u8>> {
-        let pages = self.length.div_ceil(2300);
-        let count = u16::try_from(pages)
+    pub(crate) fn apnx(&self, book: &TransferBook, opts: &Value, mtp: bool) -> io::Result<Vec<u8>> {
+        let pages = pages::offsets(book, opts, self.length, mtp)?;
+        let count = u16::try_from(pages.len())
             .map_err(|_| io::Error::other("Kindle page count exceeds APNX capacity"))?;
         let guid = uuid::Uuid::new_v4().simple().to_string();
         let cde = if self.cde.is_empty() {
@@ -246,8 +248,8 @@ impl Mobi {
             result.extend(v.to_be_bytes())
         }
         result.extend(header.as_bytes());
-        for i in 0..pages {
-            result.extend((2300 * i).to_be_bytes())
+        for pos in pages {
+            result.extend(pos.to_be_bytes())
         }
         Ok(result)
     }
@@ -298,16 +300,6 @@ pub(crate) fn upload(
     };
     let opts = &settings["extra_customization"];
     let make_pages = opts[0].as_bool().unwrap_or(true) && mobi.length > 0;
-    if make_pages
-        && (opts[1].as_str().is_some_and(|s| s != "fast")
-            || [2, 3]
-                .iter()
-                .any(|i| opts[*i].as_str().is_some_and(|s| !s.is_empty())))
-    {
-        return Err(io::Error::other(
-            "This Kindle's configured APNX method requires accurate, pagebreak or custom-column processing",
-        ));
-    }
     if make_pages {
         let mut dir = rel.parent().unwrap_or(Path::new("")).to_owned();
         let stem = rel
@@ -323,7 +315,7 @@ pub(crate) fn upload(
             .join(stem)
             .with_added_extension("apnx");
         if opts[4].as_bool().unwrap_or(true) || !dest.exists() {
-            write_at(&dest, &mobi.apnx()?)?;
+            write_at(&dest, &mobi.apnx(book, opts, false)?)?;
         }
     }
     Ok(())

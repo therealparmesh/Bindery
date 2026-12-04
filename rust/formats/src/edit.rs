@@ -1,6 +1,6 @@
 //! Edit selected OPF nodes in place within the package document. All other ZIP
 //! entries are carried over directly, including their compressed payloads.
-use crate::metadata::{DC, OPF, package_path, resolve, xml_source};
+use crate::metadata::{DC, OPF, archive_package, resolve, xml_source};
 use ebook_rs::dom::xml_escape;
 use roxmltree::{Document, Node};
 use std::{
@@ -53,7 +53,7 @@ fn insert_before_close(
     edits.push((pos..pos, value));
     Ok(())
 }
-fn attribute(edits: &mut Edits, source: &str, n: Node<'_, '_>, key: &str, value: &str) {
+pub(crate) fn attribute(edits: &mut Edits, source: &str, n: Node<'_, '_>, key: &str, value: &str) {
     if let Some(a) = n.attributes().find(|a| a.name() == key) {
         edits.push((a.range_value(), xml_escape(value)));
     } else {
@@ -126,7 +126,10 @@ fn modify_fields(
         if let Some(dc) = dc {
             let mut nodes: Vec<_> = metadata
                 .children()
-                .filter(|n| n.has_tag_name((DC, dc)))
+                .filter(|n| {
+                    n.tag_name().namespace() == Some(DC)
+                        && n.tag_name().name().eq_ignore_ascii_case(dc)
+                })
                 .collect();
             if dc == "title" {
                 nodes.truncate(1);
@@ -477,6 +480,77 @@ fn modify_cover(
     Ok(Some(path))
 }
 
+// TXT/HTML archives may have only a metadata section, with the artwork named
+// directly in a calibre meta or cover-relpath-from-base element.
+fn extz_cover(
+    doc: &Document<'_>,
+    src: &str,
+    archive: &mut ZipArchive<File>,
+    package: &str,
+    cover: Option<&[u8]>,
+    edits: &mut Edits,
+) -> Result<Option<String>, String> {
+    let root = doc.root_element();
+    let meta = root
+        .children()
+        .find(|n| n.tag_name().name() == "metadata")
+        .or_else(|| (root.tag_name().name() == "metadata").then_some(root))
+        .ok_or("Missing book metadata")?;
+    let previous = crate::metadata::extz_art(doc, package);
+    for n in root.descendants().filter(|n| n.is_element()) {
+        match n.tag_name().name() {
+            "meta" if n.attribute("name") == Some("cover") => {
+                edits.push((n.range(), String::new()))
+            }
+            "reference" if n.attribute("type") == Some("cover") => {
+                edits.push((n.range(), String::new()))
+            }
+            "cover-relpath-from-base" => edits.push((n.range(), String::new())),
+            "item"
+                if n.attribute("properties")
+                    .is_some_and(|v| v.split_whitespace().any(|s| s == "cover-image")) =>
+            {
+                let props = n
+                    .attribute("properties")
+                    .unwrap()
+                    .split_whitespace()
+                    .filter(|s| *s != "cover-image")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                attribute(edits, src, n, "properties", &props);
+            }
+            _ => (),
+        }
+    }
+    let Some(bytes) = cover else { return Ok(None) };
+    let ext = match image::guess_format(bytes).map_err(|e| e.to_string())? {
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Png => "png",
+        _ => return Err("Use a PNG or JPEG archive cover".into()),
+    };
+    let path = (0..)
+        .map(|i| {
+            if i == 0 {
+                format!("rune-cover.{ext}")
+            } else {
+                format!("rune-cover-{i}.{ext}")
+            }
+        })
+        .find(|p| archive.index_for_name(p).is_none() || previous.as_ref() == Some(p))
+        .unwrap();
+    if root.tag_name().name() == "metadata" {
+        insert_before_close(
+            edits,
+            src,
+            root,
+            format!("<cover-relpath-from-base>{path}</cover-relpath-from-base>"),
+        )?;
+    } else {
+        insert_before_close(edits, src, meta, meta_node("cover", &path))?;
+    }
+    Ok(Some(path))
+}
+
 /// Change the indicated fields in the EPUB itself. Cover removal clears the
 /// cover designations while retaining artwork referenced by the book's pages.
 pub fn edit_epub(
@@ -484,7 +558,9 @@ pub fn edit_epub(
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
 ) -> Result<(), String> {
-    if !matches!(crate::format(path)?.as_str(), "epub" | "kepub") {
+    let format = crate::format(path)?;
+    let extz = matches!(format.as_str(), "txtz" | "htmlz");
+    if !extz && !matches!(format.as_str(), "epub" | "kepub") {
         return Err("Embedded edits require EPUB or KEPUB.".into());
     }
     if fields.is_empty() && cover.is_none() {
@@ -496,17 +572,23 @@ pub fn edit_epub(
     if archive.index_for_name("META-INF/signatures.xml").is_some() {
         return Err("Editing would invalidate this EPUB’s digital signatures.".into());
     }
-    let package = package_path(&mut archive)?;
+    let package = archive_package(&mut archive, extz)?;
     let (mut src, encoding) = xml_source(&mut archive, &package)?;
     let doc = Document::parse(&src).map_err(|e| e.to_string())?;
     let metadata = doc
         .root_element()
         .children()
         .find(|n| n.tag_name().name() == "metadata")
+        .or_else(|| {
+            doc.root_element()
+                .children()
+                .find(|n| n.tag_name().name() == "dc-metadata")
+        })
         .ok_or("Missing EPUB metadata")?;
     let mut edits = vec![];
     modify_fields(&doc, &src, metadata, fields, &mut edits)?;
     let cover_path = match cover {
+        Some(value) if extz => extz_cover(&doc, &src, &mut archive, &package, value, &mut edits)?,
         Some(value) => modify_cover(&doc, &src, &package, &mut archive, value, &mut edits)?,
         None => None,
     };

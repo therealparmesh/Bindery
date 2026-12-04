@@ -1,0 +1,265 @@
+//! Prepare a selected book's firmware changes before staging files on the reader.
+//! An uncommitted SQLite connection rolls back if any filesystem operation fails.
+use crate::folder::{Profile, Storage};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[derive(Default)]
+pub(crate) struct Plan {
+    pub files: Vec<PathBuf>,
+    pub rewrites: Vec<(PathBuf, String)>,
+    pub(super) db: Option<Connection>,
+}
+impl Plan {
+    pub fn commit(&self) -> io::Result<()> {
+        if let Some(db) = &self.db {
+            db.execute_batch("COMMIT").map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+fn tx(root: &Path, path: &str) -> Result<Connection> {
+    let path = root.join(path);
+    if path.canonicalize()? != path {
+        return Err("Unexpected reader database location".into());
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    Ok(db)
+}
+fn column(db: &Connection, table: &str, field: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=? COLLATE NOCASE)",
+        [table, field],
+        |r| r.get(0),
+    )
+}
+fn exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)",
+        [table],
+        |r| r.get(0),
+    )
+}
+pub(crate) fn prepare(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Plan> {
+    match profile.config.as_str() {
+        "PRS505" => crate::sony::xml_removal(root, slot, path).map_err(Into::into),
+        "PRST1" => sony_t1(root, path),
+        "KOBO" | "KOBOTOUCH" => kobo(root, profile, slot, path),
+        _ => Ok(Plan::default()),
+    }
+}
+fn sony_t1(root: &Path, path: &str) -> Result<Plan> {
+    let db = tx(root, "Sony_Reader/database/books.db")?;
+    let id = db
+        .query_row("SELECT _id FROM books WHERE file_path=?", [path], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()?;
+    let mut files = Vec::new();
+    if let Some(id) = id {
+        if column(&db, "books", "prevent_delete")?
+            && db.query_row(
+                "SELECT coalesce(prevent_delete,0) != 0 FROM books WHERE _id=?",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err("This Sony book is protected against deletion".into());
+        }
+        if column(&db, "books", "thumbnail")? {
+            let name = db.query_row("SELECT thumbnail FROM books WHERE _id=?", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })?;
+            if let Some(name) = name
+                && name
+                    == format!("Sony_Reader/database/cache/books/{id}/thumbnail/main_thumbnail.jpg")
+            {
+                files.push(root.join(name));
+            }
+        }
+        for table in [
+            "collections",
+            "annotation",
+            "bookmark",
+            "current_position",
+            "freehand",
+            "history",
+            "layout_cache",
+            "preference",
+        ] {
+            if exists(&db, table)? {
+                db.execute(&format!("DELETE FROM {table} WHERE content_id=?"), [id])?;
+            }
+        }
+        db.execute(
+            "DELETE FROM books WHERE _id=? AND file_path=?",
+            params![id, path],
+        )?;
+    }
+    Ok(Plan {
+        db: Some(db),
+        files,
+        ..Default::default()
+    })
+}
+
+fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Plan> {
+    if path
+        .split('/')
+        .any(|s| s.starts_with('.') || s == "koboExtStorage")
+        || path.contains('\\')
+    {
+        return Err("Store books and Kobo system files are protected".into());
+    }
+    let main = if slot == Storage::Main {
+        root.to_owned()
+    } else {
+        profile
+            .main_storage
+            .as_ref()
+            .ok_or("Select Kobo main storage to remove a book from the card")?
+            .canonicalize()?
+    };
+    let db = tx(&main, ".kobo/KoboReader.sqlite")?;
+    let ver: i64 = db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
+    let max = if profile.config == "KOBO" { 170 } else { 222 };
+    if !(53..=max).contains(&ver) {
+        return Err(
+            format!("Unsupported Kobo removal database version {ver} (expected 53–{max})").into(),
+        );
+    }
+    let raw = format!(
+        "/mnt/{}/{}",
+        if slot == Storage::Main {
+            "onboard"
+        } else {
+            "sd"
+        },
+        path
+    );
+    let url = format!("file://{raw}");
+    let has_image = column(&db, "content", "ImageID")?;
+    let image = if has_image { "ImageID" } else { "NULL" };
+    let mut query = format!(
+        "SELECT ContentID,{image} FROM content WHERE BookID IS NULL AND ContentID IN (?,?)"
+    );
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM content WHERE BookID IS NULL AND ContentID IN (?,?)",
+        params![url, raw],
+        |r| r.get(0),
+    )?;
+    if column(&db, "content", "Accessibility")? {
+        query += " AND Accessibility=-1";
+    }
+    if column(&db, "content", "IsDownloaded")? {
+        query += " AND IsDownloaded IN (1,'true')";
+    }
+    let ids = db
+        .prepare(&query)?
+        .query_map(params![url, raw], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if count > 1 || count != ids.len() as i64 {
+        return Err("Kobo catalogue entry is protected or ambiguous".into());
+    }
+    let mut files = Vec::new();
+    if let Some((id, image)) = ids.first() {
+        for (table, col) in [
+            ("volume_shortcovers", "volumeid"),
+            ("content_keys", "volumeid"),
+        ] {
+            if exists(&db, table)? {
+                db.execute(&format!("DELETE FROM {table} WHERE {col}=?"), [id])?;
+            }
+        }
+        db.execute("DELETE FROM content WHERE BookID=?", [id])?;
+        // Legacy KOBO sideloaded EPUB/PDF files are content type 16. KoboTouch
+        // removes the selected parent and its firmware records after the base driver.
+        db.execute(
+            "DELETE FROM content WHERE BookID IS NULL AND ContentID=?",
+            [id],
+        )?;
+        if profile.config == "KOBOTOUCH" {
+            for (table, col) in [
+                ("Bookmark", "VolumeID"),
+                ("ShelfContent", "ContentID"),
+                ("content_settings", "ContentID"),
+                ("ratings", "ContentID"),
+                ("Activity", "Id"),
+            ] {
+                if (table != "Activity" || ver >= 77) && exists(&db, table)? {
+                    db.execute(&format!("DELETE FROM {table} WHERE {col}=?"), [id])?;
+                }
+            }
+        }
+        if let Some(image) = image
+            && !image.is_empty()
+            && !image.contains(['/', '\\'])
+        {
+            let shared: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
+                [image],
+                |r| r.get(0),
+            )?;
+            if !shared {
+                let mut variants = vec![image.clone()];
+                if matches!(profile.usb_product, 0x5237..=0x5239) {
+                    variants.push(image.replace('.', "_"));
+                    if let Some((stem, ext)) = image.rsplit_once('.') {
+                        variants.push(format!("{}.{ext}", stem.replace('.', "_")));
+                    }
+                }
+                variants.sort();
+                variants.dedup();
+                for name in variants {
+                    let hash = name.bytes().fold(0u32, |acc, b| {
+                        let h = (acc << 4).wrapping_add(b as u32);
+                        (h ^ ((h & 0xf0000000) >> 23)) & 0x0fffffff
+                    });
+                    for folder in [
+                        main.join(".kobo/images"),
+                        main.join(".kobo-images"),
+                        root.join("koboExtStorage/images"),
+                        root.join("koboExtStorage/images-cache"),
+                    ] {
+                        for dir in [
+                            folder.clone(),
+                            folder
+                                .join((hash & 255).to_string())
+                                .join(((hash >> 8) & 255).to_string()),
+                        ] {
+                            for suffix in [
+                                "AndroidBookLoadTablet_Aspect",
+                                "N3_FULL",
+                                "N3_LIBRARY_FULL",
+                                "N3_LIBRARY_GRID",
+                                "N3_LIBRARY_LIST",
+                                "N3_LIBRARY_SHELF",
+                                "N3_SOCIAL_CURRENTREAD",
+                                "NickelBookCover",
+                                "bbMediumGridList",
+                                "iPhoneThumbnail",
+                            ] {
+                                let p = dir.join(format!("{name} - {suffix}.parsed"));
+                                if p.try_exists()? {
+                                    files.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Plan {
+        files,
+        db: Some(db),
+        ..Default::default()
+    })
+}

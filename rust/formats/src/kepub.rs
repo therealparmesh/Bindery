@@ -14,15 +14,15 @@ use unicode_segmentation::UnicodeSegmentation;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const SCRIPT: &[u8] = include_bytes!("../../../resources/templates/kobo.js");
-type Edits = Vec<(Range<usize>, String)>;
+pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
-fn qualified(n: Node<'_, '_>, tag: &str) -> String {
+pub(crate) fn qualified(n: Node<'_, '_>, tag: &str) -> String {
     n.tag_name()
         .namespace()
         .and_then(|ns| n.lookup_prefix(ns))
         .map_or_else(|| tag.into(), |p| format!("{p}:{tag}"))
 }
-fn close(source: &str, n: Node<'_, '_>) -> Result<usize, String> {
+pub(crate) fn close(source: &str, n: Node<'_, '_>) -> Result<usize, String> {
     source[n.range()]
         .rfind("</")
         .map(|v| n.range().start + v)
@@ -31,14 +31,14 @@ fn close(source: &str, n: Node<'_, '_>) -> Result<usize, String> {
 fn insert(edits: &mut Edits, at: usize, v: String) {
     edits.push((at..at, v));
 }
-fn apply(mut source: String, mut edits: Edits) -> String {
+pub(crate) fn apply(mut source: String, mut edits: Edits) -> String {
     edits.sort_by_key(|(r, _)| (r.start, r.end));
     for (pos, replacement) in edits.into_iter().rev() {
         source.replace_range(pos, &replacement);
     }
     source
 }
-fn relative(base: &str, target: &str) -> String {
+pub(crate) fn relative(base: &str, target: &str) -> String {
     let mut from = base.split('/').collect::<Vec<_>>();
     from.pop();
     let to = target.split('/').collect::<Vec<_>>();

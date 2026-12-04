@@ -1,8 +1,14 @@
 //! HTTP book downloads, an OPDS acquisition catalogue and optional loopback catalogue writes.
+pub mod accounts;
+mod auth;
+mod rpc;
 use crate::{
     Result,
     library::{Book, Library},
 };
+use accounts::{Restriction, Users};
+use auth::Auth;
+pub use auth::Scheme;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -50,7 +56,7 @@ fn response(req: Request, status: u16, body: String, kind: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn entry(book: &Book) -> String {
+fn entry(book: &Book, library: &str) -> String {
     let mut x = format!(
         "<entry><id>urn:calibre:book:{}</id><title>{}</title><updated>{}</updated>",
         book.id,
@@ -65,7 +71,7 @@ fn entry(book: &Book) -> String {
     }
     for f in &book.formats {
         x += &format!(
-            "<link rel=\"http://opds-spec.org/acquisition\" type=\"{}\" href=\"/get/{}/{}\"/>",
+            "<link rel=\"http://opds-spec.org/acquisition\" type=\"{}\" href=\"/get/{}/{}?library_id={library}\"/>",
             mime(&f.name),
             xml(&f.name),
             book.id
@@ -118,30 +124,226 @@ fn send_file(req: Request, mut file: File, kind: &str) -> Result<()> {
     }
     Ok(())
 }
-fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr) -> Result<()> {
+pub fn tls_config(cert: &Path, key: &Path) -> Result<tiny_http::SslConfig> {
+    Ok(tiny_http::SslConfig {
+        certificate: std::fs::read(cert)?,
+        private_key: std::fs::read(key)?,
+    })
+}
+fn supported_access_filter(q: &crate::search::Search) -> bool {
+    use crate::search::Search;
+    match q {
+        Search::All | Search::None => false,
+        Search::Not(a) => supported_access_filter(a),
+        Search::And(a, b) | Search::Or(a, b) => {
+            supported_access_filter(a) && supported_access_filter(b)
+        }
+        Search::Term(field, value) => {
+            matches!(
+                field.as_str(),
+                "" | "all"
+                    | "tags"
+                    | "tag"
+                    | "authors"
+                    | "author"
+                    | "title"
+                    | "id"
+                    | "formats"
+                    | "format"
+                    | "series"
+                    | "publisher"
+                    | "languages"
+                    | "language"
+                    | "comments"
+                    | "comment"
+                    | "isbn"
+                    | "identifier"
+                    | "identifiers"
+            ) && !value.trim_start_matches('=').is_empty()
+                && !value.starts_with(['~', '<', '>'])
+                && (field != "id" || value.trim_start_matches('=').parse::<i64>().is_ok())
+        }
+    }
+}
+fn browser_write_allowed(req: &Request, ctx: &Context, authenticated: bool) -> bool {
+    let header_value = |name: &'static str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+    let origin = header_value("Origin");
+    let site = header_value("Sec-Fetch-Site");
+    (origin.is_none() && site.is_none())
+        || (authenticated
+            && site.is_none_or(|s| s == "same-origin")
+            && origin.is_none_or(|o| {
+                let scheme = if ctx.secure { "https" } else { "http" };
+                header_value("Host")
+                    .and_then(|h| Url::parse(&format!("{scheme}://{h}")).ok())
+                    .is_some_and(|u| u.origin().ascii_serialization().eq_ignore_ascii_case(o))
+            }))
+}
+struct Catalogue {
+    id: String,
+    name: String,
+    root: PathBuf,
+}
+struct Context {
+    libraries: Vec<Catalogue>,
+    auth: Option<Auth>,
+    local_writes: bool,
+    address: SocketAddr,
+    secure: bool,
+}
+fn library_arg<'a>(parts: &[&'a str]) -> Option<&'a str> {
+    let i = match parts {
+        ["get", ..]
+        | ["ajax", "book", ..]
+        | ["cdb", "set-fields" | "set-cover" | "delete-books", ..] => 3,
+        ["ajax", "books" | "search", ..] => 2,
+        ["cdb", "add-book", ..] => 5,
+        _ => return None,
+    };
+    parts.get(i).copied()
+}
+fn serve(mut req: Request, ctx: &Context) -> Result<()> {
     let url = Url::parse("http://localhost")?.join(req.url())?;
     let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
-    if req.method() == &Method::Post {
-        let authorized = local_writes
-            && req.remote_addr().is_some_and(|a| a.ip().is_loopback())
-            && req.headers().iter().any(|h| {
-                h.field.equiv("Host")
-                    && (h.value.as_str() == address.to_string()
-                        || h.value.as_str() == format!("localhost:{}", address.port()))
+    let account = if let Some(auth) = &ctx.auth {
+        match auth.check(&req) {
+            Ok(Some(a)) => Some(a),
+            Ok(None) => {
+                let h = Header::from_bytes("WWW-Authenticate", auth.challenge()).unwrap();
+                req.respond(
+                    Response::from_string("Authentication required")
+                        .with_status_code(401)
+                        .with_header(h),
+                )?;
+                return Ok(());
+            }
+            Err(_) => {
+                return response(
+                    req,
+                    503,
+                    "Cannot read account settings".into(),
+                    "text/plain",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if parts == ["users", "change-pw"] && req.method() == &Method::Post {
+        let Some((auth, user)) = ctx.auth.as_ref().zip(account.as_ref()) else {
+            return response(req, 403, "Authentication required".into(), "text/plain");
+        };
+        if !browser_write_allowed(&req, ctx, true)
+            || !auth.users.change_set_password(&user.name, "show")?
+        {
+            return response(req, 403, "Password changes are denied".into(), "text/plain");
+        }
+        let mut data = Vec::new();
+        req.as_reader().take(65537).read_to_end(&mut data)?;
+        let result = (|| -> Result<()> {
+            if data.len() > 65536 {
+                return Err("Request too large".into());
+            }
+            let v: serde_json::Value = serde_json::from_slice(&data)?;
+            auth.users.change_own_password(
+                &user.name,
+                v["oldpw"].as_str().ok_or("Expected old password")?,
+                v["newpw"].as_str().ok_or("Expected new password")?,
+            )
+        })();
+        return match result {
+            Ok(()) => response(
+                req,
+                200,
+                format!("password for {} changed", user.name),
+                "text/plain",
+            ),
+            Err(e) => response(req, 400, e.to_string(), "text/plain"),
+        };
+    }
+    let unrestricted = Restriction::default();
+    let restrictions = account
+        .as_ref()
+        .map(|a| &a.restrictions)
+        .unwrap_or(&unrestricted);
+    let libraries = ctx
+        .libraries
+        .iter()
+        .filter(|l| restrictions.allows(&l.name))
+        .collect::<Vec<_>>();
+    if parts == ["ajax", "library-info"] && matches!(req.method(), Method::Get | Method::Head) {
+        let map = libraries
+            .iter()
+            .map(|l| (l.id.clone(), l.name.clone().into()))
+            .collect::<serde_json::Map<_, _>>();
+        return response(req,200,serde_json::json!({"library_map":map,"default_library":libraries.first().map(|l|&l.id)}).to_string(),"application/json");
+    }
+    let requested = url
+        .query_pairs()
+        .find(|(k, _)| k == "library_id")
+        .map(|(_, v)| v.into_owned())
+        .or_else(|| {
+            library_arg(&parts).map(|s| {
+                percent_encoding::percent_decode_str(s)
+                    .decode_utf8_lossy()
+                    .into_owned()
             })
-            && !req
-                .headers()
-                .iter()
-                .any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site"));
-        if !authorized {
+        });
+    let selected = match requested.as_deref() {
+        Some(id) => libraries.iter().find(|l| l.id == id).copied(),
+        None => libraries.first().copied(),
+    };
+    let Some(selected) = selected else {
+        return response(req, 404, "Library not found".into(), "text/plain");
+    };
+    let root = selected.root.as_path();
+    let filter = restrictions.filter(&selected.name);
+    let mut lib = Library::open(root)?;
+    if let Some(query) = filter {
+        let restriction = lib.search(query);
+        if !supported_access_filter(&restriction) {
             return response(
                 req,
                 403,
-                "Local write access is disabled for this caller".into(),
+                "This account has an unsupported book-access filter".into(),
                 "text/plain",
             );
         }
-        return match crate::remote::change(&mut req, root, &parts) {
+        lib.books.retain(|b| restriction.matches(b));
+    }
+    if req.method() == &Method::Post {
+        let rpc = matches!(parts.as_slice(), ["cdb", "cmd", _, _]);
+        let readonly_rpc =
+            rpc && matches!(parts[2], "search" | "list" | "show_metadata" | "export");
+        if filter.is_some() {
+            return response(
+                req,
+                403,
+                "The command interface is disabled for per-library search restrictions".into(),
+                "text/plain",
+            );
+        }
+        let local = ctx.local_writes
+            && req.remote_addr().is_some_and(|a| a.ip().is_loopback())
+            && req.headers().iter().any(|h| {
+                h.field.equiv("Host")
+                    && (h.value.as_str() == ctx.address.to_string()
+                        || h.value.as_str() == format!("localhost:{}", ctx.address.port()))
+            });
+        let browser_ok = browser_write_allowed(&req, ctx, account.is_some());
+        if !readonly_rpc && (!browser_ok || !account.as_ref().map(|u| !u.readonly).unwrap_or(local))
+        {
+            return response(req, 403, "Write access denied".into(), "text/plain");
+        }
+        if rpc {
+            return rpc::respond(req, root, &lib, parts[2], parts[3]);
+        }
+        return match crate::remote::change(&mut req, root, &parts, &selected.id) {
             Ok(value) => response(req, 200, value.to_string(), "application/json"),
             Err(e) => response(req, 400, e.to_string(), "text/plain"),
         };
@@ -149,7 +351,6 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
     if !matches!(req.method(), Method::Get | Method::Head) {
         return response(req, 405, "Unsupported method".into(), "text/plain");
     }
-    let lib = Library::open(root).map_err(|e| format!("Cannot open library: {e}"))?;
     if let ["get", format, id, ..] = parts.as_slice() {
         let Some(book) = id
             .parse::<i64>()
@@ -182,15 +383,6 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
         return response(req, 404, "Format unavailable".into(), "text/plain");
     }
     let name = root.file_name().unwrap_or_default().to_string_lossy();
-    if parts == ["ajax", "library-info"] {
-        return response(
-            req,
-            200,
-            serde_json::json!({"library_map":{"library":name},"default_library":"library"})
-                .to_string(),
-            "application/json",
-        );
-    }
     if let ["ajax", "book", id, ..] = parts.as_slice() {
         if let Some(b) = id
             .parse::<i64>()
@@ -200,7 +392,7 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
             return response(
                 req,
                 200,
-                crate::remote::book(root, b.id)?.to_string(),
+                crate::remote::book(root, b.id, &selected.id)?.to_string(),
                 "application/json",
             );
         }
@@ -226,7 +418,10 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
             .iter()
             .filter(|b| ids.as_ref().is_none_or(|v| v.contains(&b.id)))
         {
-            map.insert(b.id.to_string(), crate::remote::book(root, b.id)?);
+            map.insert(
+                b.id.to_string(),
+                crate::remote::book(root, b.id, &selected.id)?,
+            );
         }
         return response(
             req,
@@ -235,8 +430,16 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
             "application/json",
         );
     }
+    let library = url::form_urlencoded::byte_serialize(selected.id.as_bytes()).collect::<String>();
     if parts == ["opds", "opensearch.xml"] {
-        return response(req,200,"<?xml version=\"1.0\"?><OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\"><ShortName>Library</ShortName><Description>Search books</Description><Url type=\"application/atom+xml\" template=\"/opds/search?q={searchTerms}\"/></OpenSearchDescription>".into(),"application/opensearchdescription+xml");
+        return response(
+            req,
+            200,
+            format!(
+                "<?xml version=\"1.0\"?><OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\"><ShortName>Library</ShortName><Description>Search books</Description><Url type=\"application/atom+xml\" template=\"/opds/search?library_id={library}&amp;q={{searchTerms}}\"/></OpenSearchDescription>"
+            ),
+            "application/opensearchdescription+xml",
+        );
     }
     let query = url
         .query_pairs()
@@ -248,12 +451,14 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
         .find(|(k, _)| k == "offset")
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let search = crate::search::Search::parse(&query);
+    let search = lib.search(&query);
     let books: Vec<_> = lib.books.iter().filter(|b| search.matches(b)).collect();
     let page = books.iter().skip(offset).take(50);
+
     let mut next = url.clone();
     next.set_query(None);
     next.query_pairs_mut()
+        .append_pair("library_id", &selected.id)
         .append_pair("q", &query)
         .append_pair("offset", &offset.saturating_add(50).to_string());
     let next = xml(&format!("{}?{}", next.path(), next.query().unwrap_or("")));
@@ -266,7 +471,7 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
             .max()
             .unwrap_or("1970-01-01T00:00:00Z");
         let mut feed = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><id>urn:calibre:catalog</id><title>{}</title><updated>{modified}</updated><link rel=\"start\" href=\"/opds\"/><link rel=\"self\" href=\"{}\"/><link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"/opds/opensearch.xml\"/>",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><id>urn:calibre:catalog</id><title>{}</title><updated>{modified}</updated><link rel=\"start\" href=\"/opds?library_id={library}\"/><link rel=\"self\" href=\"{}\"/><link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"/opds/opensearch.xml?library_id={library}\"/>",
             xml(&name),
             xml(req.url())
         );
@@ -274,7 +479,7 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
             feed += &format!("<link rel=\"next\" href=\"{next}\"/>")
         }
         for b in page {
-            feed += &entry(b)
+            feed += &entry(b, &library)
         }
         feed += "</feed>";
         return response(
@@ -286,10 +491,19 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
     }
     if parts == [""] {
         let mut html = format!(
-            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{0}</title><main><h1>{0}</h1><form><label>Search books <input name=q value=\"{1}\"></label><button>Search</button></form><p><a href='/opds'>OPDS catalogue</a></p><ul>",
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{0}</title><main><h1>{0}</h1><form><input type=hidden name=library_id value=\"{2}\"><label>Search books <input name=q value=\"{1}\"></label><button>Search</button></form><p><a href='/opds?library_id={library}'>OPDS catalogue</a></p><ul>",
             xml(&name),
-            xml(&query)
+            xml(&query),
+            xml(&selected.id)
         );
+        if libraries.len() > 1 {
+            html += "<nav>";
+            for l in libraries {
+                let id = url::form_urlencoded::byte_serialize(l.id.as_bytes()).collect::<String>();
+                html += &format!("<a href='/?library_id={id}'>{}</a> ", xml(&l.name));
+            }
+            html += "</nav>";
+        }
         for b in page {
             html += &format!(
                 "<li><b>{}</b> · {} ",
@@ -298,7 +512,7 @@ fn serve(mut req: Request, root: &Path, local_writes: bool, address: SocketAddr)
             );
             for f in &b.formats {
                 html += &format!(
-                    "<a href='/get/{}/{}'>{}</a> ",
+                    "<a href='/get/{}/{}?library_id={library}'>{}</a> ",
                     xml(&f.name),
                     b.id,
                     xml(&f.name)
@@ -325,29 +539,71 @@ impl Sharing {
         Self::start_with_access(root, address, false)
     }
     pub fn start_with_access(root: &Path, address: SocketAddr, local_writes: bool) -> Result<Self> {
+        Self::configured(&[root.to_owned()], address, local_writes, None, None)
+    }
+    pub fn configured(
+        roots: &[PathBuf],
+        address: SocketAddr,
+        local_writes: bool,
+        auth: Option<(Users, Scheme)>,
+        tls: Option<tiny_http::SslConfig>,
+    ) -> Result<Self> {
         if local_writes && !address.ip().is_loopback() {
             return Err("Local-write mode requires a loopback listening address".into());
         }
-        let root: PathBuf = root.canonicalize()?;
-        Library::open(&root)?;
-        let server = Arc::new(Server::http(address)?);
+        if roots.is_empty() {
+            return Err("Supply at least one library directory".into());
+        }
+        let mut libraries: Vec<Catalogue> = Vec::new();
+        for path in roots {
+            let root = path.canonicalize()?;
+            Library::open(&root)?;
+            if libraries.iter().any(|l| l.root == root) {
+                continue;
+            }
+            let name = root
+                .file_name()
+                .ok_or("Invalid library directory")?
+                .to_string_lossy()
+                .into_owned();
+            let base = name.replace(' ', "_");
+            let mut id = base.clone();
+            let mut i = 0;
+            while libraries.iter().any(|l| l.id == id) {
+                i += 1;
+                id = format!("{base}{i}");
+            }
+            libraries.push(Catalogue { id, name, root });
+        }
+        let secure = tls.is_some();
+        let server = Arc::new(match tls {
+            Some(config) => Server::https(address, config)?,
+            None => Server::http(address)?,
+        });
         let address = server
             .server_addr()
             .to_ip()
             .ok_or("Cannot obtain listening address")?;
+        let ctx = Context {
+            libraries,
+            local_writes,
+            address,
+            secure,
+            auth: auth.map(|(u, s)| Auth::new(u, s)),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let worker = thread::spawn(move || {
             thread::scope(|scope| {
                 for _ in 0..4 {
                     let server = server.clone();
-                    let root = &root;
+                    let ctx = &ctx;
                     let signal = &signal;
                     scope.spawn(move || {
                         while !signal.load(Ordering::Relaxed) {
                             match server.recv_timeout(Duration::from_millis(150)) {
                                 Ok(Some(req)) => {
-                                    let _ = serve(req, root, local_writes, address);
+                                    let _ = serve(req, ctx);
                                 }
                                 Ok(None) => (),
                                 Err(_) => break,

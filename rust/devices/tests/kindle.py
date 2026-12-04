@@ -145,6 +145,45 @@ for j in (2,3):
                     return unpack('>HH',jpeg[pos+5:pos+9])
                 assert dimensions(actual)==dimensions(expected)
             else: assert actual==expected
+        removal_oracle="""
+from types import SimpleNamespace
+from pathlib import Path
+import json,sys
+from calibre.devices.mtp.driver import MTP_DEVICE
+from calibre.devices.mtp.defaults import DeviceDefaults
+from calibre.constants import iswindows
+from calibre.ebooks.metadata.book.base import Metadata
+root=Path(sys.argv[1]);golden=root/'mtp-oracle'
+class Disk:
+    def find_path(self,path):
+        target=golden.joinpath(*path)
+        return target if target.is_file() else None
+    def get_mtp_file(self,obj,out):out.write(obj.read_bytes())
+    def delete_file_or_folder(self,obj):obj.unlink()
+globals().update(locals())
+dest=json.loads((root/'mtp-path.json').read_text())
+MTP_DEVICE.delete_kindle_cover_thumbnail_for(Disk(),Disk(),tuple(v.lower() for v in dest))
+mi=Metadata('Kindle Fixture',['Fixture Reader'])
+routes=[]
+driver=MTP_DEVICE(None)
+for label,v,p,folders in [('nook',0x2080,1,['NOOK/My Files','NOOK/My Books']),('supernote',0x2207,7,['Books','Document']),('generic',0x1234,1,['eBooks','Books'])]:
+    device=fr'VID_{v:04X}&PID_{p:04X}' if iswindows else SimpleNamespace(vendor_id=v,product_id=p)
+    dd,*_=DeviceDefaults()(device,None)
+    defaults=dict(driver.prefs.defaults);defaults.update(dd or {})
+    storage=SimpleNamespace(find_path=lambda parts,folders=folders:'/'.join(parts) in folders or None)
+    adapter=SimpleNamespace(location_paths=None,_main_id=1,_carda_id=None,_cardb_id=None,filesystem_cache=SimpleNamespace(storage=lambda _,storage=storage:storage),get_pref=lambda k,defaults=defaults:defaults[k])
+    prefix=MTP_DEVICE.prefix_for_location(adapter,None)
+    path=MTP_DEVICE.create_upload_path(SimpleNamespace(save_template=defaults['send_template'],MAX_PATH_LEN=driver.MAX_PATH_LEN,NEWS_IN_FOLDER=driver.NEWS_IN_FOLDER),prefix,mi,'fixture.pdf',{})
+    routes.append(dict(label=label,vendor=v,product=p,folders=folders,formats=defaults['format_map'],path='/'.join(path)))
+(root/'routes.json').write_text(json.dumps(routes))
+"""
+        subprocess.run([bins/'calibre-debug','-c',removal_oracle,'--',root],env=env,check=True)
+        (root/'fixture.pdf').write_bytes(b'%PDF-1.4\nreader routing fixture\n%%EOF')
+        subprocess.run(['cargo','test','--quiet','--manifest-path',crate/'Cargo.toml','--lib','virtual_mtp_stock_remove_and_routes','--','--ignored'],env=dict(env,CALIBRE_MTP_KINDLE_FIXTURE=str(root)),check=True)
+        remaining={p.relative_to(golden) for p in golden.rglob('*') if p.is_file()}
+        assert len(remaining)==7
+        assert {p.relative_to(mtp) for p in mtp.rglob('*') if p.is_file()}==remaining|(target_books-{dest.relative_to(mtp)})
+        print('MTP removal matched the stock Kindle cover cleanup, retaining the separate page-map folder and unrelated books. NOOK, Supernote and generic MTP format orders and file placement matched their stock drivers.')
         print('MTP Kindle matched stock preferred formats, destination path, MOBI and two KFX cover identities/sizes, backups, SHA-1 indices and MOBI APNX pages after two sends, download and reconnect.')
         print('Kindle matched stock MOBI thumbnail name, APNX headers and every page position. Cached cover restored, collections resolved, and .sdr assets excluded.')
 

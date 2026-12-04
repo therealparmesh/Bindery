@@ -513,3 +513,73 @@ pub(crate) fn xml_send(
     }
     write_at(&target, xml.as_bytes())
 }
+
+pub(crate) fn xml_removal(
+    root: &Path,
+    storage: Storage,
+    path: &str,
+) -> io::Result<crate::model_removal::Plan> {
+    let mut plan = crate::model_removal::Plan::default();
+    let (file, raw) = source(root, storage)?;
+    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let records = records(&doc, storage)?;
+    let matching = records
+        .children()
+        .filter(|n| n.tag_name().name() == "text" && n.attribute("path") == Some(path))
+        .collect::<Vec<_>>();
+    if matching.len() > 1 {
+        return Err(io::Error::other("Ambiguous Sony book record"));
+    }
+    if let Some(book) = matching.first() {
+        let id = book
+            .attribute("id")
+            .ok_or_else(|| io::Error::other("Sony book has no record ID"))?;
+        let mut edits = vec![(book.range(), String::new())];
+        for group in records
+            .children()
+            .filter(|n| n.tag_name().name() == "playlist")
+        {
+            let items = group
+                .children()
+                .filter(|n| n.is_element())
+                .collect::<Vec<_>>();
+            let matches = items
+                .iter()
+                .filter(|n| n.tag_name().name() == "item" && n.attribute("id") == Some(id))
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
+                continue;
+            }
+            if matches.len() == items.len() {
+                edits.push((group.range(), String::new()));
+            } else {
+                for m in matches {
+                    edits.push((m.range(), String::new()));
+                }
+            }
+        }
+        plan.rewrites.push((file, finish(raw, edits)?));
+    }
+    let (thumb, extension) = if storage == Storage::Main {
+        ("database/thumbnail", "database/cache/cacheExt.xml")
+    } else {
+        ("Sony Reader/thumbnail", "Sony Reader/database/cacheExt.xml")
+    };
+    let ext = xml_path(root, extension, false)?;
+    if ext.try_exists()? {
+        let raw = fs::read_to_string(&ext)?;
+        let doc = Document::parse(&raw).map_err(io::Error::other)?;
+        let edits = doc
+            .root_element()
+            .children()
+            .filter(|n| n.tag_name().name() == "text" && n.attribute("path") == Some(path))
+            .map(|n| (n.range(), String::new()))
+            .collect::<Edits>();
+        if !edits.is_empty() {
+            plan.rewrites.push((ext, finish(raw, edits)?));
+        }
+    }
+    plan.files
+        .push(root.join(thumb).join(path).join("main_thumbnail.jpg"));
+    Ok(plan)
+}

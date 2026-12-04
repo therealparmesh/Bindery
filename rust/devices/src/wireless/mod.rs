@@ -1,5 +1,6 @@
 //! calibre SmartDevice protocol version 1. TCP carries control frames and book
 //! streams. UDP discovery and DNS-SD advertise the same listening port.
+mod cache;
 mod peer;
 use crate::{DeviceBook, TransferBook};
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
@@ -21,6 +22,7 @@ use std::{
 pub struct LibraryIdentity {
     pub name: String,
     pub uuid: String,
+    pub custom_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 pub struct Options {
@@ -44,6 +46,7 @@ pub enum Event {
 enum Operation {
     Refresh,
     Send(TransferBook),
+    UpdateMetadata(TransferBook),
     Download(String, PathBuf),
     Delete(String),
     Eject,
@@ -72,6 +75,9 @@ impl Connection {
     }
     pub fn send(&self, book: TransferBook) -> io::Result<()> {
         self.run(Operation::Send(book))
+    }
+    pub fn update_metadata(&self, book: TransferBook) -> io::Result<()> {
+        self.run(Operation::UpdateMetadata(book))
     }
     pub fn download(&self, path: String, output: PathBuf) -> io::Result<()> {
         self.run(Operation::Download(path, output))
@@ -222,7 +228,7 @@ impl Wireless {
                 wake();
             };
             let mut peer: Option<Peer> = None;
-            let mut cache = peer::BookCache::default();
+            let mut cache = cache::BookCache::default();
             let mut heartbeat = Instant::now();
             while !stopped.load(Ordering::Acquire) {
                 if let Ok((mut incoming, _)) = listener.accept() {
@@ -274,9 +280,23 @@ impl Wireless {
                                 p.books(&mut cache).map(|books| report(Event::Books(books)))
                             }
                             Operation::Send(book) => p
-                                .upload(book)
+                                .upload(book, &cache)
                                 .and_then(|_| p.books(&mut cache))
                                 .map(|books| report(Event::Books(books))),
+                            Operation::UpdateMetadata(book) => {
+                                match p.update_metadata(&book, &cache) {
+                                    Ok(0) => {
+                                        let _ = reply.send(Err(io::Error::other(
+                                            "The selected library book is not on this reader",
+                                        )));
+                                        continue;
+                                    }
+                                    Ok(_) => {
+                                        p.books(&mut cache).map(|books| report(Event::Books(books)))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
                             Operation::Download(path, to) => p.download(&path, &to),
                             Operation::Delete(path) => p
                                 .delete(&path)

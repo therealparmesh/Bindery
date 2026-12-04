@@ -127,7 +127,7 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
     }
     Ok(())
 }
-fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>) -> Result<()> {
+pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>) -> Result<()> {
     for (k, v) in fields {
         match k.as_str() {
             "title" => {

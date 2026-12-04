@@ -106,7 +106,7 @@ impl State {
                 calibre_catalogue::conversion::convert(&root, id, &path, &destination)
                     .map_err(|e| e.to_string())?;
                 destination
-            } else if calibre_catalogue::conversion::is_epub(&path) {
+            } else if calibre_catalogue::conversion::can_embed(&path) {
                 let destination = scratch.path().join(name);
                 std::fs::copy(&path, &destination).map_err(|e| e.to_string())?;
                 calibre_catalogue::conversion::embed(&root, id, &destination)

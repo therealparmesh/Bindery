@@ -8,7 +8,8 @@ from calibre.devices.folder_device.driver import FOLDER_DEVICE_FOR_CONFIG
 from calibre.devices.mtp.driver import MTP_DEVICE
 from calibre.devices.smart_device_app.driver import SMART_DEVICE_APP
 from calibre.devices.usbms.driver import USBMS
-from calibre.library.field_metadata import FieldMetadata
+from calibre.db.legacy import LibraryDatabase
+import tempfile
 
 if numeric_version != (9,20,0):
     raise RuntimeError('Generate the native inventory with calibre 9.20.0')
@@ -35,7 +36,7 @@ for d in device_plugins(True):
         supported=cls.__name__ in ('ANDROID','BOOX','TOLINO','ODYSSEY','MOOVYBOOK','COBY','EX124G','WAYTEQ','JETBOOK','AZBOOKA','KINDLE','NOOK_COLOR','KINDLE2','KINDLE_DX','KINDLE_FIRE','KOBO','KOBOTOUCH','CYBOOK','MUSE','DIVA','ORIZON','PDNOVEL','PDNOVEL_KOBO','ALEX','LUMIREAD','NOOK','WEBOS','PRS505','PRST1')
         get_dirs=not any(func(cls,n) is not func(USBMS,n) for n in ('get_main_ebook_dir','get_carda_ebook_dir','get_cardb_ebook_dir')) or supported
         row['profile']=dict(main=array(d.EBOOK_DIR_MAIN),card_a=array(d.EBOOK_DIR_CARD_A),card_b=array(d.EBOOK_DIR_CARD_B),formats=d.FORMATS,
-                            cache=d.METADATA_CACHE,supports_subdirs=bool(d.SUPPORTS_SUB_DIRS),subdirs=bool(d.SUPPORTS_SUB_DIRS and opts.use_subdirs),recursive=bool(d.SUPPORTS_SUB_DIRS or d.SUPPORTS_SUB_DIRS_FOR_SCAN),
+                            cache=d.METADATA_CACHE,delete_exts=d.DELETE_EXTS,supports_subdirs=bool(d.SUPPORTS_SUB_DIRS),subdirs=bool(d.SUPPORTS_SUB_DIRS and opts.use_subdirs),recursive=bool(d.SUPPORTS_SUB_DIRS or d.SUPPORTS_SUB_DIRS_FOR_SCAN),
                             scan_root=d.SCAN_FROM_ROOT,template=d.save_template(),config=d._config_base_name(), overrides=[n for n in hooks if func(cls,n) is not func(USBMS,n)])
         row['profile']['extra']=getattr(opts,'extra_customization',None)
         row['profile']['model_rules']=supported
@@ -49,4 +50,7 @@ for d in device_plugins(True):
     records.append(row)
 (out/'drivers.json').write_text(json.dumps(records,sort_keys=True,ensure_ascii=False,indent=1,default=lambda x:list(x))+'\n')
 (out/'extensions.json').write_text(json.dumps(SMART_DEVICE_APP.ALL_FORMATS)+'\n')
-(out/'field_metadata.json').write_text(json.dumps(FieldMetadata().all_metadata(),sort_keys=True,separators=(',',':'),default=lambda x:list(x))+'\n')
+with tempfile.TemporaryDirectory() as tmp:
+    db=LibraryDatabase(tmp)
+    (out/'field_metadata.json').write_text(json.dumps(db.new_api.field_metadata.all_metadata(),sort_keys=True,separators=(',',':'),ensure_ascii=False,default=str)+'\n')
+    db.close()

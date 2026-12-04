@@ -112,6 +112,15 @@ impl TransferBook {
     }
 
     pub fn from_library(root: &Path, id: i64, accepted: &[String]) -> io::Result<Self> {
+        Self::from_library_with_apnx(root, id, accepted, &Value::Null)
+    }
+
+    pub(super) fn from_library_with_apnx(
+        root: &Path,
+        id: i64,
+        accepted: &[String],
+        opts: &Value,
+    ) -> io::Result<Self> {
         let root = root.canonicalize()?;
         let mut db =
             Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -164,6 +173,7 @@ impl TransferBook {
                 .collect::<Result<BTreeMap<_, _>, _>>()
                 .map_err(db_error)?
         );
+        crate::kindle::read_page_columns(&db, id, opts, &mut m)?;
         let formats = query("SELECT format FROM data WHERE book=?")?;
         let format = preferred_format(accepted, &formats)
             .ok_or_else(|| io::Error::other("No book format accepted by this reader"))?
@@ -275,6 +285,8 @@ pub struct Profile {
     pub model_rules: bool,
     pub formats: Vec<String>,
     pub cache: String,
+    #[serde(default)]
+    pub delete_exts: Vec<String>,
     pub subdirs: bool,
     pub supports_subdirs: bool,
     pub recursive: bool,
@@ -291,6 +303,9 @@ pub enum Storage {
 }
 
 impl Profile {
+    pub fn can_remove(&self) -> bool {
+        self.standalone()
+    }
     pub fn kobo(&self) -> bool {
         matches!(self.config.as_str(), "KOBO" | "KOBOTOUCH")
     }
@@ -450,6 +465,7 @@ impl Profile {
             model_rules: false,
             formats: EXTENSIONS.clone(),
             cache: ".metadata.calibre".into(),
+            delete_exts: vec![],
             subdirs: true,
             supports_subdirs: true,
             recursive: true,
@@ -617,6 +633,170 @@ pub fn open_mounted(
     mounted_books(root, profile, storage)
 }
 
+/// Stage the book and its model-specific companion files on the same volume.
+/// If updating the device catalogue fails, rename the originals back in place.
+pub fn remove_mounted(
+    root: &Path,
+    model: Option<&Profile>,
+    storage: Storage,
+    selected: &DeviceBook,
+) -> io::Result<Vec<DeviceBook>> {
+    let folder = Profile::folder();
+    let profile = model.unwrap_or(&folder);
+    if !profile.can_remove() {
+        return Err(io::Error::other(
+            "This reader requires database-aware removal",
+        ));
+    }
+    let root = check_root(root)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".rune-device.lock"))?;
+    lock.lock()?;
+    let rel = Path::new(&selected.path);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_)))
+        || !mounted_books(&root, profile, storage)?.contains(selected)
+    {
+        return Err(io::Error::other(
+            "The selected book is no longer on this reader",
+        ));
+    }
+    let path = root.join(rel);
+    if !fs::symlink_metadata(&path)?.file_type().is_file() || path.canonicalize()? != path {
+        return Err(io::Error::other("Select a file on the mounted reader"));
+    }
+    let mut targets = std::collections::BTreeSet::from([path.clone()]);
+    if matches!(profile.config.as_str(), "ALEX" | "AZBOOKA") {
+        targets.insert(
+            path.parent()
+                .unwrap()
+                .join("covers")
+                .join(path.file_stem().unwrap())
+                .with_added_extension("png"),
+        );
+    } else {
+        let base = path.with_extension("");
+        for ext in &profile.delete_exts {
+            for p in [&base, &path] {
+                let mut name = p.as_os_str().to_owned();
+                name.push(ext);
+                targets.insert(name.into());
+            }
+        }
+    }
+    if profile.config == "KINDLE2" && storage == Storage::Main {
+        let mobi = crate::kindle::Mobi::read(&path)?;
+        let book = TransferBook {
+            file: path.clone(),
+            metadata: Value::Null,
+            format: path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase(),
+        };
+        if let Some(name) = crate::kindle::cover_for(&book, mobi.as_ref())? {
+            for dir in ["amazon-cover-bug", "system/thumbnails"] {
+                targets.insert(root.join(dir).join(&name));
+            }
+        }
+    }
+    let plan = crate::model_removal::prepare(&root, profile, storage, &selected.path)
+        .map_err(io::Error::other)?;
+    let cache_path = root.join(&profile.cache);
+    targets.insert(cache_path.clone());
+    targets.extend(plan.files.iter().cloned());
+    targets.extend(plan.rewrites.iter().map(|(p, _)| p.clone()));
+    let main = profile
+        .main_storage
+        .as_ref()
+        .map(|p| p.canonicalize())
+        .transpose()?;
+    let mut records = metadata_cache(&root, &profile.cache)?;
+    records.retain(|r| r["lpath"] != selected.path);
+    let mut cache = NamedTempFile::new_in(&root)?;
+    serde_json::to_writer_pretty(&mut cache, &records)?;
+    cache.as_file().sync_all()?;
+    let stage = tempfile::Builder::new()
+        .prefix(".rune-remove-")
+        .tempdir_in(&root)?
+        .keep();
+    let mut moved = Vec::new();
+    let mut written = Vec::new();
+    let mut main_stage = None;
+    let edit = (|| -> io::Result<()> {
+        for source in targets {
+            let meta = match fs::symlink_metadata(&source) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink()
+                || source.canonicalize()? != source
+                || !(source.starts_with(&root)
+                    || main.as_ref().is_some_and(|p| source.starts_with(p)))
+            {
+                return Err(io::Error::other(
+                    "A reader companion file points outside the selected location",
+                ));
+            }
+            let staging = if source.starts_with(&root) {
+                &stage
+            } else {
+                if main_stage.is_none() {
+                    main_stage = Some(
+                        tempfile::Builder::new()
+                            .prefix(".rune-remove-")
+                            .tempdir_in(main.as_ref().unwrap())?
+                            .keep(),
+                    );
+                }
+                main_stage.as_ref().unwrap()
+            };
+            let temp = staging.join(moved.len().to_string());
+            fs::rename(&source, &temp)?;
+            moved.push((temp, source));
+        }
+        for (file, body) in &plan.rewrites {
+            crate::kindle::write_at(file, body.as_bytes())?;
+            written.push(file.clone());
+        }
+        cache.persist(&cache_path)?;
+        written.push(cache_path);
+        plan.commit()
+    })();
+    if let Err(e) = edit {
+        for file in written {
+            fs::remove_file(file)?;
+        }
+        for (temp, source) in moved.into_iter().rev() {
+            fs::rename(temp, source)?;
+        }
+        if let Some(s) = main_stage {
+            fs::remove_dir(s)?;
+        }
+        fs::remove_dir(&stage)?;
+        return Err(e);
+    }
+    fs::remove_dir_all(stage)?;
+    if let Some(s) = main_stage {
+        fs::remove_dir_all(s)?;
+    }
+    if profile.supports_subdirs {
+        let mut next = path.parent();
+        while let Some(d) = next {
+            if d == root || fs::remove_dir(d).is_err() {
+                break;
+            }
+            next = d.parent();
+        }
+    }
+    mounted_books(&root, profile, storage)
+}
+
 pub fn send_to_folder(root: &Path, library: &Path, id: i64) -> io::Result<DeviceBook> {
     send_mounted(root, library, id, &Profile::folder(), Storage::Main)
 }
@@ -643,7 +823,16 @@ pub fn send_mounted(
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let formats: Vec<String> = serde_json::from_value(settings["format_map"].clone())
         .unwrap_or_else(|_| profile.formats.clone());
-    let mut book = TransferBook::from_library(&library, id, &formats)?;
+    let mut book = if crate::kindle::newer(&profile.config) {
+        TransferBook::from_library_with_apnx(
+            &library,
+            id,
+            &formats,
+            &settings["extra_customization"],
+        )?
+    } else {
+        TransferBook::from_library(&library, id, &formats)?
+    };
     let profile = profile.configured(&settings);
     let prepared = book.prepared()?;
     let mut name = profile.book_name(&book, &settings)?;
@@ -731,6 +920,19 @@ pub fn send_mounted(
         )?;
     }
     crate::reader_covers::write(&root, rel, &book, &profile.config)?;
+    // These two scalar inputs are only used to choose Kindle page offsets.
+    // Device metadata caches encode custom fields separately in user_metadata.
+    if crate::kindle::newer(&profile.config)
+        && let Some(fields) = book.metadata.as_object_mut()
+    {
+        for key in [2, 3]
+            .into_iter()
+            .filter_map(|i| settings["extra_customization"][i].as_str())
+            .filter(|s| s.starts_with('#'))
+        {
+            fields.remove(key);
+        }
+    }
     records.push(book.metadata.clone());
     let mut cache = NamedTempFile::new_in(&root)?;
     serde_json::to_writer_pretty(&mut cache, &records)?;

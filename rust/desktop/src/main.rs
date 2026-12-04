@@ -158,7 +158,7 @@ impl State {
 
     fn filter(&mut self) {
         let Some(lib) = &self.library else { return };
-        let query = calibre_catalogue::search::Search::parse(&self.query.text);
+        let query = lib.search(&self.query.text);
         self.matches = lib
             .books
             .iter()

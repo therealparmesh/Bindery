@@ -6,6 +6,9 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+textile-punctuation = { path = "../textile-punctuation", default-features = false }
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 rustextile = { path = "vendor/rustextile" }
 libchm = "=0.3.1"
 rars = {version="=0.13.2",default-features=false}
@@ -20,7 +23,7 @@ boko = { version = "=0.6.0", default-features = false }
 cosmic-text = "0.19"
 ebook-rs = { version = "=0.20.0", default-features = false, features = ["pdf"] }
 isolang = "2"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif"] }
 percent-encoding = "2"
 roxmltree = "0.21"
 tempfile = "3"

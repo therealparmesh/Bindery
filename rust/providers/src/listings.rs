@@ -316,6 +316,12 @@ pub fn listing_page(
     bytes: &[u8],
     limit: usize,
 ) -> Result<Vec<Listing>, String> {
+    if store == "Barnes and Noble" && !bytes.windows(8).any(|b| b == b"gridView") {
+        let base = Url::parse(query).unwrap_or_else(|_| {
+            Url::parse("https://www.barnesandnoble.com/collections/ebooks-nook").unwrap()
+        });
+        return crate::nook::page(&base, bytes, query, limit).map_err(|e| e.to_string());
+    }
     let url = search_url(store, query)?;
     parse_listings(store, &url, bytes, limit).map_err(|e| e.to_string())
 }
@@ -331,11 +337,21 @@ impl Providers {
         if query.trim().is_empty() {
             return Err("Enter a title, author or ISBN.".into());
         }
+        if store == "Barnes and Noble" {
+            return self.nook_search(query, limit);
+        }
         let url = search_url(store, query)?;
         let data = self.get(url.clone()).map_err(|e| e.to_string())?;
         parse_listings(store, &url, &data, limit).map_err(|e| e.to_string())
     }
     pub fn details(&self, store: &str, listing: &Listing) -> Result<Listing, String> {
+        if store == "Barnes and Noble" {
+            return self
+                .nook_search(&listing.link, 1)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| "NOOK edition unavailable".into());
+        }
         if store != "Google Books" {
             return Ok(listing.clone());
         }

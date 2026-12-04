@@ -61,13 +61,60 @@ impl Changes {
         self.fields.is_empty() && self.cover.is_none()
     }
     fn apply(&self, path: &Path) -> Result<()> {
-        calibre_formats::edit_epub(
+        calibre_formats::edit_metadata(
             path,
             &self.fields,
             self.cover.as_ref().map(|v| v.as_deref()),
         )?;
         Ok(())
     }
+}
+pub const EPUB_OPTIONS: &[&str] = &[
+    "--epub-flatten",
+    "--epub-inline-toc",
+    "--epub-max-image-size",
+    "--epub-toc-at-end",
+    "--epub-version",
+];
+fn epub_options(args: &mut Vec<String>) -> Result<calibre_formats::EpubOptions> {
+    let version = match pop_value(args, &["--epub-version"])?.as_deref() {
+        None | Some("2") => calibre_formats::EpubVersion::Two,
+        Some("3") => calibre_formats::EpubVersion::Three,
+        _ => return Err("EPUB version must be 2 or 3".into()),
+    };
+    Ok(calibre_formats::EpubOptions {
+        version,
+        flatten: flag(args, &["--epub-flatten"]),
+        inline_toc: flag(args, &["--epub-inline-toc"]),
+        toc_at_end: flag(args, &["--epub-toc-at-end"]),
+        max_image_size: pop_value(args, &["--epub-max-image-size"])?
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or_default(),
+    })
+}
+pub const TEXT_OPTIONS: &[&str] = &[
+    "--txt-output-formatting",
+    "--keep-links",
+    "--keep-image-references",
+    "--use-alt-text-for-images",
+    "--unsmarten-punctuation",
+];
+fn text_options(args: &mut Vec<String>) -> Result<calibre_formats::TextOptions> {
+    use calibre_formats::TextFormatting::*;
+    let formatting = match pop_value(args, &["--txt-output-formatting"])?.as_deref() {
+        None | Some("plain") => Plain,
+        Some("markdown") => Markdown,
+        Some("textile") => Textile,
+        _ => return Err("Expected plain, markdown or textile".into()),
+    };
+    Ok(calibre_formats::TextOptions {
+        formatting,
+        keep_links: flag(args, &["--keep-links"]),
+        keep_image_references: flag(args, &["--keep-image-references"]),
+        use_alt_text_for_images: flag(args, &["--use-alt-text-for-images"]),
+        unsmarten_punctuation: flag(args, &["--unsmarten-punctuation"]),
+    })
 }
 pub fn convert(mut args: Vec<String>) -> Result<()> {
     if args == ["--version"] {
@@ -76,11 +123,27 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     }
     if flag(&mut args, &["--help", "-h"]) {
         println!(
-            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}",
+            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
             calibre_formats::OUTPUT_FORMATS.join(", ")
         );
         return Ok(());
     }
+    args = args
+        .into_iter()
+        .flat_map(|arg| {
+            if arg.starts_with("--")
+                && let Some((key, value)) = arg.split_once('=')
+            {
+                vec![key.to_string(), value.to_string()]
+            } else {
+                vec![arg]
+            }
+        })
+        .collect();
+    let explicit_epub = args.iter().any(|arg| EPUB_OPTIONS.contains(&arg.as_str()));
+    let explicit_text = args.iter().any(|s| TEXT_OPTIONS.contains(&s.as_str()));
+    let text_opts = text_options(&mut args)?;
+    let options = epub_options(&mut args)?;
     let changes = Changes::read(&mut args)?;
     if args.len() != 2 {
         return Err("Usage: ebook-convert INPUT OUTPUT [metadata options]".into());
@@ -98,21 +161,44 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     } else {
         PathBuf::from(&args[1])
     };
+    let is_epub = out.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let n = n.to_ascii_lowercase();
+        n.ends_with(".epub") && !n.ends_with(".kepub.epub")
+    });
+    if explicit_epub && !is_epub {
+        return Err("EPUB output options require EPUB output".into());
+    }
+    if explicit_text
+        && !out
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+    {
+        return Err("TXT formatting options require TXT output".into());
+    }
+    let write = |input: &Path| {
+        if is_epub {
+            calibre_formats::convert_epub(input, &out, &options)
+        } else if explicit_text {
+            calibre_formats::convert_text(input, &out, &text_opts)
+        } else {
+            calibre_formats::convert(input, &out)
+        }
+    };
     if changes.empty() {
-        calibre_formats::convert(src, &out)?;
+        write(src)?;
     } else {
         let temp = tempfile::tempdir()?;
         let intermediate = temp.path().join("metadata.epub");
         calibre_formats::convert(src, &intermediate)?;
         changes.apply(&intermediate)?;
-        calibre_formats::convert(&intermediate, &out)?;
+        write(&intermediate)?;
     }
     Ok(())
 }
 pub fn metadata(mut args: Vec<String>) -> Result<()> {
     if flag(&mut args, &["--help", "-h"]) {
         println!(
-            "Usage: ebook-meta FILE [--title TITLE] [--authors AUTHORS] [--cover IMAGE] [--get-cover FILE]\nEmbedded metadata editing is available for EPUB and KEPUB."
+            "Usage: ebook-meta FILE [--title TITLE] [--authors AUTHORS] [--cover IMAGE] [--get-cover FILE]\nEmbedded metadata editing supports EPUB, KEPUB and unencrypted Kindle MOBI/AZW3 books."
         );
         return Ok(());
     }
@@ -120,6 +206,16 @@ pub fn metadata(mut args: Vec<String>) -> Result<()> {
     let to_opf = pop_value(&mut args, &["--to-opf"])?;
     let from_opf = pop_value(&mut args, &["--from-opf"])?;
     let mut changes = Changes::read(&mut args)?;
+    if args.len() != 1 {
+        return Err("Expected one book file and supported metadata options".into());
+    }
+    let path = Path::new(&args[0]);
+    let kindle = path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "mobi" | "prc" | "pobi" | "azw" | "azw3"
+        )
+    });
     if let Some(file) = from_opf {
         let (mut fields, cover) =
             calibre_catalogue::Import::from(calibre_formats::read_opf_metadata(Path::new(&file))?)
@@ -127,16 +223,39 @@ pub fn metadata(mut args: Vec<String>) -> Result<()> {
         if let Some(r) = fields.get_mut("rating") {
             *r = (r.parse::<f64>()? * 2.).to_string();
         }
+        if kindle {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "title"
+                        | "authors"
+                        | "publisher"
+                        | "comments"
+                        | "isbn"
+                        | "tags"
+                        | "pubdate"
+                        | "languages"
+                        | "identifiers"
+                )
+            });
+            if let Some(ids) = fields.get_mut("identifiers") {
+                *ids = ids
+                    .split(',')
+                    .filter(|v| {
+                        v.trim().split_once(':').is_some_and(|(k, _)| {
+                            matches!(k, "isbn" | "asin" | "mobi-asin" | "amazon")
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+        }
         fields.extend(changes.fields);
         changes.fields = fields;
         if changes.cover.is_none() {
             changes.cover = cover.map(Some);
         }
     }
-    if args.len() != 1 {
-        return Err("Expected one book file and supported metadata options".into());
-    }
-    let path = Path::new(&args[0]);
     for output in [&artwork, &to_opf].into_iter().flatten() {
         if Path::new(output).exists() && fs::canonicalize(output)? == path.canonicalize()? {
             return Err("Choose an output distinct from the input book".into());
@@ -171,6 +290,16 @@ pub fn metadata(mut args: Vec<String>) -> Result<()> {
         (
             "Languages",
             (!m.languages.is_empty()).then(|| m.languages.join(", ")),
+        ),
+        (
+            "Identifiers",
+            (kindle && !m.identifiers.is_empty()).then(|| {
+                m.identifiers
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }),
         ),
         ("Comments", m.comments),
     ] {

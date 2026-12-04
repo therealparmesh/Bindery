@@ -66,6 +66,25 @@ def exercise():
             return subprocess.check_output([cli, 'calibredb', *args, '--with-library', library], env=env)
         db('create')
         db('add', inp)
+        stock_fields='--stock-fields' in sys.argv
+        if stock_fields:
+            db('add_custom_column','themes','Themes','text','--is-multiple')
+            db('set_custom','themes','1','Cities,Food')
+            db('add_custom_column','sequence','Sequence','series')
+            db('set_custom','sequence','1','Fixture sequence [2.5]')
+            db('add_custom_column','points','Points','int')
+            db('set_custom','points','1','7')
+            reference="""
+import json,sys
+from calibre.db.legacy import LibraryDatabase
+from calibre.ebooks.metadata.book.json_codec import JsonCodec
+db=LibraryDatabase(sys.argv[1]); mi=db.new_api.get_metadata(1)
+print(json.dumps([db.new_api.field_metadata.all_metadata(),JsonCodec().encode_metadata_attr(mi,'user_metadata')],default=str))
+db.close()
+"""
+            oracle=Path(os.environ['CALIBRE_BIN_DIR'])/'calibre-debug'
+            ref_env=dict(env);ref_env.pop('CALIBRE_DEVELOP_FROM',None)
+            fields,user_values=json.loads(subprocess.check_output([oracle,'-c',reference,'--',library],env=ref_env).decode().splitlines()[-1])
         if epub:
             artwork=root/'cover.png'
             artwork.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'))
@@ -99,7 +118,7 @@ def exercise():
             return
         script = root / 'navigation.json'
         script.write_text(json.dumps([{'t': t, 'type': 'click', 'key': key} for t, key in [
-            (.2, 'devices'), (.8, 'wireless-device'), (3.5, 'send-wireless'), (5., 'reader-book-0'),
+            (.2, 'devices'), (.8, 'wireless-device'), (3.5, 'send-wireless'), (4.4,'wireless-update-metadata'), (5., 'reader-book-0'),
             (5.6, 'wireless-import'), (7.5, 'wireless-eject'), (8.5, 'stop-wireless')]]))
         tree = root / 'tree.json'
         reader = Reader()
@@ -118,8 +137,14 @@ def exercise():
             assert proc.returncode == 0 and tree.exists(), proc.returncode
             reader.join()
             assert reader.library and reader.library['libraryName'] == library.name, tree.read_text()[-3000:]
-            assert len(reader.store) == 1 and reader.metadata_updates == 1, (reader.opcodes, tree.read_text()[-3000:])
+            assert len(reader.store) == 1 and reader.metadata_updates == 2, (reader.opcodes, tree.read_text()[-3000:])
             [(metadata, body)] = reader.store.values()
+            if stock_fields:
+                advertised=reader.library['fieldMetadata']
+                for k in ('#themes','#sequence','#sequence_index','#points','title','ondevice'):
+                    assert advertised[k]==fields[k], (k,advertised[k],fields[k])
+                assert metadata['user_metadata']==user_values,(metadata['user_metadata'],user_values)
+                print('Stock calibre confirmed the library field descriptions, record indices, series position, multivalue and numeric custom metadata on the reader.')
             if epub:
                 assert_embedded(source,payload,source_cover,metadata,body)
             else:

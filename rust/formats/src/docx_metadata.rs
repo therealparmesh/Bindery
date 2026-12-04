@@ -1,0 +1,378 @@
+//! Selective edits to OPC properties and the package thumbnail. Document parts stay intact.
+use crate::metadata::{self, BookMetadata, DC, xml_source};
+use ebook_rs::dom::xml_escape;
+use roxmltree::Document;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+const RELS: &str = "_rels/.rels";
+const TYPES: &str = "[Content_Types].xml";
+const PR: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const CP: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+const EP: &str = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
+const CORE: &str = "metadata/core-properties";
+const APP: &str = "extended-properties";
+const THUMB: &str = "metadata/thumbnail";
+type Changes = BTreeMap<String, Vec<u8>>;
+type Result<T> = std::result::Result<T, String>;
+
+fn part(rels: &str, kind: &str) -> Result<Option<String>> {
+    let d = Document::parse(rels).map_err(|e| e.to_string())?;
+    for r in d.root_element().children().filter(|r| r.is_element()) {
+        if r.attribute("Type")
+            .is_some_and(|s| s.ends_with(&format!("/{kind}")))
+        {
+            if r.attribute("TargetMode") == Some("External") {
+                return Err("External document property part".into());
+            }
+            let target = r.attribute("Target").ok_or("Missing relationship target")?;
+            return metadata::resolve(
+                RELS.trim_start_matches("_rels/"),
+                target.trim_start_matches('/'),
+            )
+            .map(Some)
+            .ok_or_else(|| "Invalid document property path".into());
+        }
+    }
+    Ok(None)
+}
+/// Replace selected direct children while retaining unrelated properties and extension markup.
+fn children(
+    src: &str,
+    drop: impl Fn(roxmltree::Node<'_, '_>) -> bool,
+    add: &str,
+) -> Result<String> {
+    let d = Document::parse(src).map_err(|e| e.to_string())?;
+    let root = d.root_element();
+    let mut out = src.to_owned();
+    let range = root.range();
+    let end = &src[range.clone()];
+    let remove: Vec<_> = root
+        .children()
+        .filter(|n| n.is_element() && drop(*n))
+        .map(|n| n.range())
+        .collect();
+    if end.ends_with("/>") {
+        let name = end[1..]
+            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .next()
+            .ok_or("Invalid XML root")?;
+        out.replace_range(range.end - 2..range.end, &format!(">{add}</{name}>"));
+    } else {
+        let pos = end.rfind("</").ok_or("Missing XML closing tag")? + range.start;
+        out.insert_str(pos, add);
+        for range in remove.into_iter().rev() {
+            out.replace_range(range, "");
+        }
+    }
+    Document::parse(&out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<()> {
+    let old = Document::parse(rels).map_err(|e| e.to_string())?;
+    let suffix = format!("/{kind}");
+    let current = old
+        .root_element()
+        .children()
+        .find(|r| r.attribute("Type").is_some_and(|v| v.ends_with(&suffix)));
+    let id = current
+        .and_then(|r| r.attribute("Id"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            (1..)
+                .map(|i| format!("rIdCalibre{i}"))
+                .find(|id| {
+                    !old.root_element()
+                        .children()
+                        .any(|r| r.attribute("Id") == Some(id))
+                })
+                .unwrap()
+        });
+    let base = if kind == APP {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    } else {
+        PR
+    };
+    let typ = current
+        .and_then(|r| r.attribute("Type"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{base}/{kind}"));
+    let add = target.map_or(String::new(), |t| {
+        format!(
+            "<Relationship xmlns=\"{PR}\" Id=\"{}\" Type=\"{}\" Target=\"{}\"/>",
+            xml_escape(&id),
+            xml_escape(&typ),
+            xml_escape(t)
+        )
+    });
+    *rels = children(
+        rels,
+        |r| r.attribute("Type").is_some_and(|v| v.ends_with(&suffix)),
+        &add,
+    )?;
+    Ok(())
+}
+fn content_type(types: &mut String, target: &str, mime: &str) -> Result<()> {
+    let name = format!("/{target}");
+    *types = children(
+        types,
+        |n| {
+            n.tag_name().name() == "Override"
+                && n.attribute("PartName")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+        },
+        &format!(
+            "<Override xmlns=\"{CT}\" PartName=\"{}\" ContentType=\"{mime}\"/>",
+            xml_escape(&name)
+        ),
+    )?;
+    Ok(())
+}
+fn props(
+    z: &mut ZipArchive<File>,
+    path: &str,
+    kind: &str,
+    values: &[(&str, &str, String)],
+    changes: &mut Changes,
+) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let (ns, root) = if kind == CORE {
+        (CP, "coreProperties")
+    } else {
+        (EP, "Properties")
+    };
+    let original = if z.index_for_name(path).is_some() {
+        Some(xml_source(z, path)?)
+    } else {
+        None
+    };
+    let default = format!("<{root} xmlns=\"{ns}\"/>");
+    let source = original
+        .as_ref()
+        .map_or(default.as_str(), |(s, _)| s.as_str());
+    if Document::parse(source)
+        .map_err(|e| e.to_string())?
+        .root_element()
+        .tag_name()
+        .name()
+        != root
+    {
+        return Err("Unexpected document properties part".into());
+    }
+    let inserted = values
+        .iter()
+        .map(|(ns, key, val)| format!("<{key} xmlns=\"{ns}\">{}</{key}>", xml_escape(val)))
+        .collect::<String>();
+    let text = children(
+        source,
+        |n| {
+            values
+                .iter()
+                .any(|(ns, key, _)| n.has_tag_name((*ns, *key)))
+        },
+        &inserted,
+    )?;
+    changes.insert(
+        path.into(),
+        original.map_or_else(|| text.as_bytes().to_vec(), |(_, enc)| enc.encode(&text)),
+    );
+    Ok(())
+}
+fn properties<'a>(doc: &'a Document<'a>, ns: &str, key: &str) -> Option<&'a str> {
+    doc.root_element()
+        .children()
+        .find(|n| n.has_tag_name((ns, key)))
+        .and_then(|n| n.text())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn read(path: &Path) -> Result<BookMetadata> {
+    let mut z =
+        ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let rels = metadata::xml(&mut z, RELS)?;
+    let mut m = BookMetadata::default();
+    if let Some(core) = part(&rels, CORE)? {
+        let xml = metadata::xml(&mut z, &core)?;
+        let d = Document::parse(&xml).map_err(|e| e.to_string())?;
+        m.title = properties(&d, DC, "title").unwrap_or_default().into();
+        m.authors = crate::split_authors(properties(&d, DC, "creator").unwrap_or_default());
+        m.comments = properties(&d, DC, "description").map(str::to_owned);
+        m.tags = properties(&d, CP, "keywords")
+            .unwrap_or_default()
+            .split([',', ';', ':'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        m.languages = properties(&d, DC, "language")
+            .into_iter()
+            .map(metadata::language)
+            .collect();
+    }
+    if let Some(app) = part(&rels, APP)? {
+        let xml = metadata::xml(&mut z, &app)?;
+        let d = Document::parse(&xml).map_err(|e| e.to_string())?;
+        m.publisher = d
+            .root_element()
+            .children()
+            .find(|n| n.tag_name().name() == "Company")
+            .and_then(|n| n.text())
+            .map(str::to_owned);
+    }
+    if let Some(t) = part(&rels, THUMB)?
+        && let Ok(file) = z.by_name(&t)
+        && file.size() <= 32 << 20
+    {
+        let mut b = vec![];
+        file.take((32 << 20) + 1)
+            .read_to_end(&mut b)
+            .map_err(|e| e.to_string())?;
+        if b.len() <= 32 << 20 && image::guess_format(&b).is_ok() {
+            m.cover = Some(b);
+        }
+    }
+    Ok(m)
+}
+
+pub fn edit(
+    path: &Path,
+    fields: &BTreeMap<String, String>,
+    cover: Option<Option<&[u8]>>,
+) -> Result<()> {
+    let info = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !info.is_file() {
+        return Err("Choose a regular Word document".into());
+    }
+    let mut z =
+        ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (original_rels, re) = xml_source(&mut z, RELS)?;
+    let (original_types, ce) = xml_source(&mut z, TYPES)?;
+    let (mut rels, mut types) = (original_rels.clone(), original_types.clone());
+    let mut changes = Changes::new();
+    let mut core = vec![];
+    let mut app = vec![];
+    for (key, value) in fields {
+        let v = value.clone();
+        match key.as_str() {
+            "title" => core.push((DC, "title", v)),
+            "authors" => core.push((DC, "creator", v)),
+            "comments" => core.push((DC, "description", v)),
+            "tags" => core.push((CP, "keywords", v)),
+            "languages" => {
+                let v = value.split(',').next().unwrap_or("").trim();
+                let lang = isolang::Language::from_639_3(v)
+                    .and_then(|l| l.to_639_1())
+                    .unwrap_or(v);
+                core.push((DC, "language", lang.into()));
+            }
+            "publisher" => app.push((EP, "Company", v)),
+            k => return Err(format!("Word document properties do not support {k}")),
+        }
+    }
+    for (kind, default, mime, values) in [
+        (
+            CORE,
+            "docProps/core.xml",
+            "application/vnd.openxmlformats-package.core-properties+xml",
+            core,
+        ),
+        (
+            APP,
+            "docProps/app.xml",
+            "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+            app,
+        ),
+    ] {
+        if values.is_empty() {
+            continue;
+        }
+        let p = part(&rels, kind)?.unwrap_or_else(|| default.into());
+        props(&mut z, &p, kind, &values, &mut changes)?;
+        relationship(&mut rels, kind, Some(&p))?;
+        content_type(&mut types, &p, mime)?;
+    }
+    if let Some(cover) = cover {
+        let name = if let Some(bytes) = cover {
+            let (mime, ext) = match image::guess_format(bytes).map_err(|e| e.to_string())? {
+                image::ImageFormat::Png => ("image/png", "png"),
+                image::ImageFormat::Jpeg => ("image/jpeg", "jpg"),
+                _ => return Err("Choose a JPEG or PNG document thumbnail".into()),
+            };
+            let current = part(&rels, THUMB)?;
+            let p = (0..)
+                .map(|i| {
+                    if i == 0 {
+                        format!("docProps/calibre-cover.{ext}")
+                    } else {
+                        format!("docProps/calibre-cover-{i}.{ext}")
+                    }
+                })
+                .find(|n| z.index_for_name(n).is_none() || current.as_ref() == Some(n))
+                .unwrap();
+            content_type(&mut types, &p, mime)?;
+            changes.insert(p.clone(), bytes.to_vec());
+            Some(p)
+        } else {
+            None
+        };
+        relationship(&mut rels, THUMB, name.as_deref())?;
+    }
+    if rels != original_rels {
+        changes.insert(RELS.into(), re.encode(&rels));
+    }
+    if types != original_types {
+        changes.insert(TYPES.into(), ce.encode(&types));
+    }
+    let mut stage = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut writer = ZipWriter::new(stage.as_file_mut());
+    writer
+        .set_raw_comment(z.comment().to_vec().into_boxed_slice())
+        .map_err(|e| e.to_string())?;
+    let mut seen = HashSet::new();
+    for i in 0..z.len() {
+        let f = z.by_index(i).map_err(|e| e.to_string())?;
+        let key = f.name().map_err(|e| e.to_string())?.into_owned();
+        if !seen.insert(key.clone()) {
+            return Err(format!("Duplicate document part {key}"));
+        }
+        if let Some(bytes) = changes.remove(&key) {
+            writer
+                .start_file(key, f.options())
+                .map_err(|e| e.to_string())?;
+            writer.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else {
+            writer.raw_copy_file(f).map_err(|e| e.to_string())?;
+        }
+    }
+    for (key, data) in changes {
+        writer
+            .start_file(key, SimpleFileOptions::default())
+            .map_err(|e| e.to_string())?;
+        writer.write_all(&data).map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    drop(z);
+    stage
+        .as_file()
+        .set_permissions(info.permissions())
+        .map_err(|e| e.to_string())?;
+    stage.as_file().sync_all().map_err(|e| e.to_string())?;
+    let now = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if now.len() != info.len() || now.modified().ok() != info.modified().ok() {
+        return Err("Document changed during the edit".into());
+    }
+    stage.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}

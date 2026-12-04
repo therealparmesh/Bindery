@@ -21,6 +21,7 @@ pub(crate) struct Browser {
     volume: Option<Volume>,
     path: Vec<(u64, String)>,
     entries: Vec<Entry>,
+    pending_remove: Option<u64>,
 }
 pub(crate) enum Response {
     Scan(Vec<ReaderInfo>, Vec<calibre_devices::UsbReader>),
@@ -32,6 +33,7 @@ impl Browser {
         self.path.last().map(|(id, _)| *id)
     }
     fn reload(mut self) -> Result<Update, String> {
+        self.pending_remove = None;
         self.entries = match &self.volume {
             Some(v) => self
                 .device
@@ -130,6 +132,7 @@ impl State {
                 volume: None,
                 path: vec![],
                 entries: vec![],
+                pending_remove: None,
             })))
         })
     }
@@ -330,7 +333,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             &if browser.device.is_kindle() {
                 format!("Send “{}” to Kindle", book.title)
             } else {
-                format!("Send “{}” here", book.title)
+                format!("Send “{}” to reader", book.title)
             },
             t,
             !s.busy,
@@ -341,6 +344,36 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     return;
                 };
                 s.run("Sending MTP book…", move || {
+                    let book = browser
+                        .device
+                        .library_book(&root, id)
+                        .map_err(|e| e.to_string())?;
+                    browser
+                        .device
+                        .send_default(browser.volume.as_ref().unwrap().id, &book)
+                        .map_err(|e| e.to_string())?;
+                    browser.reload()
+                });
+            },
+        ));
+    }
+    if volume.writable
+        && !browser.device.is_kindle()
+        && !browser.path.is_empty()
+        && s.book().is_some()
+    {
+        section_ui = section_ui.child(button(
+            "mtp-send-folder",
+            "Send to this folder",
+            t,
+            !s.busy,
+            |s, _| {
+                let (Some(browser), Some(root), Some(id)) =
+                    (s.devices.mtp.live.clone(), s.root(), s.selected)
+                else {
+                    return;
+                };
+                s.run("Sending book to selected folder…", move || {
                     let book = TransferBook::from_library(
                         &root,
                         id,
@@ -374,24 +407,78 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 },
             ));
         } else {
-            section_ui = section_ui.child(
-                row()
-                    .gap(6.)
-                    .child(button(
-                        &format!("mtp-save-{id}"),
-                        &format!("Save {name}"),
+            let mut actions = row()
+                .gap(6.)
+                .child(button(
+                    &format!("mtp-save-{id}"),
+                    &format!("Save {name}"),
+                    t,
+                    !s.busy,
+                    move |s, tx| s.download_mtp(index, tx, false),
+                ))
+                .child(button(
+                    &format!("mtp-import-{id}"),
+                    "Add to library",
+                    t,
+                    !s.busy && s.library.is_some(),
+                    move |s, tx| s.download_mtp(index, tx, true),
+                ));
+            if volume.writable {
+                if browser.pending_remove == Some(id) {
+                    actions = actions
+                        .child(button(
+                            &format!("mtp-confirm-{id}"),
+                            &format!("Remove “{name}” from reader?"),
+                            t,
+                            !s.busy,
+                            move |s, _| {
+                                let Some(browser) = s.devices.mtp.live.clone() else {
+                                    return;
+                                };
+                                let Some(entry) =
+                                    browser.entries.iter().find(|e| e.id == id).cloned()
+                                else {
+                                    return;
+                                };
+                                let Some(volume) = browser.volume.as_ref() else {
+                                    return;
+                                };
+                                let volume = volume.id;
+                                s.run("Removing book from reader…", move || {
+                                    browser
+                                        .device
+                                        .remove(volume, &browser.path, &entry)
+                                        .map_err(|e| e.to_string())?;
+                                    browser.reload()
+                                });
+                            },
+                        ))
+                        .child(button(
+                            &format!("mtp-keep-{id}"),
+                            "Keep book",
+                            t,
+                            !s.busy,
+                            |s, _| {
+                                if let Some(b) = s.devices.mtp.live.as_mut() {
+                                    b.pending_remove = None;
+                                }
+                            },
+                        ));
+                } else {
+                    actions = actions.child(button(
+                        &format!("mtp-remove-{id}"),
+                        "Remove from reader",
                         t,
                         !s.busy,
-                        move |s, tx| s.download_mtp(index, tx, false),
-                    ))
-                    .child(button(
-                        &format!("mtp-import-{id}"),
-                        "Add to library",
-                        t,
-                        !s.busy && s.library.is_some(),
-                        move |s, tx| s.download_mtp(index, tx, true),
-                    )),
-            );
+                        move |s, _| {
+                            if let Some(b) = s.devices.mtp.live.as_mut() {
+                                b.pending_remove = Some(id);
+                            }
+                        },
+                    ));
+                }
+            }
+            section_ui = section_ui.child(actions);
         }
     }
     section_ui

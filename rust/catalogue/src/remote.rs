@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 use tiny_http::Request;
 
-pub(crate) fn book(root: &Path, id: i64) -> Result<Value> {
+pub(crate) fn book(root: &Path, id: i64, library: &str) -> Result<Value> {
+    let library =
+        percent_encoding::utf8_percent_encode(library, percent_encoding::NON_ALPHANUMERIC);
     let mut m = crate::metadata(root, id)?;
     let formats = m["formats"]
         .as_array()
@@ -17,12 +19,17 @@ pub(crate) fn book(root: &Path, id: i64) -> Result<Value> {
     m["format_metadata"] = Value::Object(
         formats
             .iter()
-            .map(|f| (f.to_uppercase(), json!({"path":format!("/get/{f}/{id}")})))
+            .map(|f| {
+                (
+                    f.to_uppercase(),
+                    json!({"path":format!("/get/{f}/{id}/{library}")}),
+                )
+            })
             .collect(),
     );
     if m["has_cover"] == true {
-        m["cover"] = format!("/get/cover/{id}").into();
-        m["thumbnail"] = format!("/get/thumb/{id}").into();
+        m["cover"] = format!("/get/cover/{id}/{library}").into();
+        m["thumbnail"] = format!("/get/thumb/{id}/{library}").into();
     }
     m["rating"] = (m["rating"].as_f64().unwrap_or(0.) * 2.).into();
     Ok(m)
@@ -35,7 +42,12 @@ fn bytes(req: &mut Request, limit: u64) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
-pub(crate) fn change(req: &mut Request, root: &Path, parts: &[&str]) -> Result<Value> {
+pub(crate) fn change(
+    req: &mut Request,
+    root: &Path,
+    parts: &[&str],
+    library: &str,
+) -> Result<Value> {
     const IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
     match parts {
         ["cdb", "set-fields", id, ..] => {
@@ -76,7 +88,7 @@ pub(crate) fn change(req: &mut Request, root: &Path, parts: &[&str]) -> Result<V
                 fields.insert(key.to_owned(), value);
             }
             crate::edit(root, id, &fields, None)?;
-            Ok(json!({id.to_string():book(root,id)?}))
+            Ok(json!({id.to_string():book(root,id,library)?}))
         }
         ["cdb", "set-cover", id, ..] => {
             let id = id.parse()?;
@@ -110,7 +122,10 @@ pub(crate) fn change(req: &mut Request, root: &Path, parts: &[&str]) -> Result<V
             let temp = tempfile::tempdir()?;
             let source = temp.path().join(name);
             let mut file = fs::File::create_new(&source)?;
-            std::io::copy(req.as_reader(), &mut file)?;
+            const LIMIT: u64 = 500 * 1024 * 1024;
+            if std::io::copy(&mut req.as_reader().take(LIMIT + 1), &mut file)? > LIMIT {
+                return Err("Book upload exceeds 500 MiB".into());
+            }
             drop(file);
             let (info, _) = crate::metadata::read_import(&source);
             let allow_matches = matches!(*duplicates, "y" | "1");
@@ -135,7 +150,7 @@ pub(crate) fn search(lib: &Library, url: &url::Url) -> Value {
     let query = value("query");
     let offset = value("offset").parse().unwrap_or(0);
     let num = value("num").parse::<usize>().unwrap_or(100);
-    let filter = crate::search::Search::parse(query);
+    let filter = lib.search(query);
     let mut items: Vec<_> = lib.books.iter().filter(|b| filter.matches(b)).collect();
     let sort = if value("sort").is_empty() {
         "title"

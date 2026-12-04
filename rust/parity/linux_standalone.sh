@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run in a disposable Debian ARM64 container with the archive as the only app input.
+# Run in a disposable Debian container for the target CPU with the archive as the only app input.
 set -eu
 artifact=${1:?Specify the standalone Linux archive}
 work=$(mktemp -d)
@@ -40,6 +40,14 @@ calibredb add "$work/book.epub" --with-library "$work/library"
 calibredb list --for-machine --with-library "$work/library" | grep -q 'book'
 calibredb set_metadata 1 --field tags:linux-check --with-library "$work/library"
 calibredb search 'tags:linux-check' --with-library "$work/library" | grep -qw 1
+calibredb saved_searches add favorites 'tags:linux-check' --with-library "$work/library"
+calibredb backup_metadata --all --with-library "$work/library"
+calibredb clone "$work/template" --with-library "$work/library"
+test "$(calibredb list --for-machine --with-library "$work/template")" = '[]'
+printf 'damaged test database' > "$work/library/metadata.db"
+calibredb restore_database --really-do-it --with-library "$work/library"
+test "$(cat "$work/library/metadata_pre_restore.db")" = 'damaged test database'
+test "$(calibredb search 'search:favorites' --with-library "$work/library")" = '1'
 ebook-device devices >/dev/null
 mkdir "$work/reader" "$work/card"
 ebook-device --mount "$work/reader" cp "$work/book.epub" dev:/received.epub
@@ -47,14 +55,17 @@ ebook-device --mount "$work/reader" cp dev:/received.epub "$work/from-reader.epu
 cmp "$work/book.epub" "$work/from-reader.epub"
 ebook-device --mount "$work/reader" --card-a "$work/card" cp "$work/book.epub" dev:carda:/reader.epub
 cmp "$work/book.epub" "$work/card/reader.epub"
-calibre-server --listen-on 127.0.0.1 --port 47283 "$work/library" >"$work/server.log" 2>&1 &
+calibre-server --userdb "$work/users.sqlite" --manage-users -- add --readonly reader fixture-pass
+calibre-server --enable-auth --auth-mode digest --userdb "$work/users.sqlite" --listen-on 127.0.0.1 --port 47283 "$work/library" >"$work/server.log" 2>&1 &
 server_pid=$!
 for wait in $(seq 1 100); do
-    if curl -fsS http://127.0.0.1:47283/opds >"$work/feed" 2>/dev/null; then break; fi
+    if curl --digest -u reader:fixture-pass -fsS http://127.0.0.1:47283/opds >"$work/feed" 2>/dev/null; then break; fi
     sleep .1
 done
 grep -q '<feed' "$work/feed"
-curl -fsS http://127.0.0.1:47283/get/EPUB/1 -o "$work/received.epub"
+test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:47283/ajax/library-info)" = 401
+calibredb search tags:linux-check --with-library http://127.0.0.1:47283 --username reader --password fixture-pass | grep -qw 1
+curl --digest -u reader:fixture-pass -fsS http://127.0.0.1:47283/get/EPUB/1 -o "$work/received.epub"
 cmp "$work/book.epub" "$work/received.epub"
 kill "$server_pid"; wait "$server_pid" || :; server_pid=
 xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $work" sh -ec '

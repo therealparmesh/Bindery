@@ -10,18 +10,25 @@ mod archives;
 mod chm;
 mod comics;
 mod djvu;
+mod docx_metadata;
 mod edit;
 pub use edit::{edit_epub, split_authors};
+mod epub_options;
+pub use epub_options::{EpubOptions, EpubVersion, ImageSize, convert_epub};
 mod haodoo;
 mod kepub;
+mod kindle_metadata;
+pub use kindle_metadata::page_text::mobi_page_text;
 mod legacy;
 mod legacy_content;
 mod lrf;
 mod lrf_input;
 mod metadata;
 mod snb;
+mod text_output;
 mod textile;
 pub use metadata::{BookMetadata, read_metadata, read_opf_metadata};
+pub use text_output::{TextFormatting, TextOptions, convert_text};
 
 use ebook_rs::Book;
 use std::{
@@ -218,4 +225,20 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     tmp.flush().map_err(|e| e.to_string())?;
     tmp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Select a record-preserving embedded metadata editor for the original file.
+pub fn edit_metadata(
+    path: &Path,
+    fields: &std::collections::BTreeMap<String, String>,
+    cover: Option<Option<&[u8]>>,
+) -> Result<(), String> {
+    match format(path)?.as_str() {
+        "epub" | "kepub" | "htmlz" | "txtz" => edit_epub(path, fields, cover),
+        "docx" => docx_metadata::edit(path, fields, cover),
+        "mobi" | "prc" | "pobi" | "azw" | "azw3" => kindle_metadata::edit(path, fields, cover),
+        ext => Err(format!(
+            "Embedded metadata editing is unavailable for {ext}"
+        )),
+    }
 }

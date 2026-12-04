@@ -20,6 +20,10 @@ struct Fake {
     calls: Calls,
 }
 impl Wire for Fake {
+    fn form(&self, url: &Url, body: &str) -> Result<Reply, String> {
+        assert!(body.contains("skus=SKU123"));
+        self.get(url)
+    }
     fn get(&self, url: &Url) -> Result<Reply, String> {
         self.calls.lock().unwrap().push(url.clone());
         Ok(self
@@ -254,10 +258,10 @@ fn nine_kindle_markets() {
 #[test]
 fn barnes_noble_listing_encoding_and_manual_handoff() {
     let r = run(vec![
-        ok(&fixture("nook.html")),
+        ok(&fixture("nook-collection.html")),
         response(404, b"missing", None),
     ]);
-    let query = "C# / été";
+    let query = "Night Harbor";
     let rows = r.api.search("Barnes and Noble", query, 3).unwrap();
     assert_eq!(rows[0].title, "Night Harbor");
     assert_eq!(rows[0].price, "$4.99");
@@ -270,7 +274,7 @@ fn barnes_noble_listing_encoding_and_manual_handoff() {
     );
     let calls = r.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].path(), "/s/C%23-%2F-%C3%A9t%C3%A9");
+    assert_eq!(calls[0].path(), "/collections/ebooks-nook");
     assert!(
         website_search("Barnes and Noble", query)
             .unwrap()
@@ -314,7 +318,7 @@ fn store_verification_is_an_error() {
 fn origin_cooldown_resumes_at_expiry() {
     let r = run(vec![
         response(429, b"", Some("17")),
-        ok(&fixture("nook.html")),
+        ok(&fixture("nook-collection.html")),
     ]);
     assert!(r.api.search("Barnes and Noble", "book", 3).is_err());
     r.clock.store(1016, Ordering::Relaxed);
@@ -327,7 +331,7 @@ fn origin_cooldown_resumes_at_expiry() {
     assert_eq!(r.calls.lock().unwrap().len(), 1);
     r.clock.store(1017, Ordering::Relaxed);
     assert_eq!(
-        r.api.search("Barnes and Noble", "again", 3).unwrap().len(),
+        r.api.search("Barnes and Noble", "Night", 3).unwrap().len(),
         1
     );
 }
@@ -549,4 +553,68 @@ fn recognized_verification_redirect_never_loads_another_page() {
             .contains("verification")
     );
     assert_eq!(run.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
+    let html=br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Found by SKU</span><span class="headerPublisher">Publisher A</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><img src="https://images.example/9780743273565.jpg?small"></section>"#;
+    let r = run(vec![
+        ok(html),
+        ok(br#"<div id="desc_SKU123summary-content">Description.</div>"#),
+        ok(b"image"),
+    ]);
+    std::fs::create_dir_all(&r.api.config).unwrap();
+    std::fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"enabled_plugins":["Edelweiss"]}"#,
+    )
+    .unwrap();
+    let mut q = Lookup {
+        sources: vec!["Edelweiss".into()],
+        ..Default::default()
+    };
+    q.title = "Unknown title".into();
+    assert!(r.api.lookup(&q).is_err());
+    assert!(r.calls.lock().unwrap().is_empty());
+    q.identifiers.insert("edelweiss".into(), "SKU123".into());
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.values["title"], "Found by SKU");
+    assert_eq!(m.values["comments"], "Description.");
+    assert_eq!(m.identifiers["isbn"], "9780743273565");
+    assert_eq!(m.cover.unwrap(), b"image");
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].as_str(),
+        "https://images.example/9780743273565.jpg"
+    );
+}
+
+#[test]
+fn nook_product_reads_only_requested_edition_and_optional_cover() {
+    let link = "https://www.barnesandnoble.com/w/night-harbor/10001?ean=9780743273565";
+    let doc = format!(
+        r#"<div class='product__contributor'><a href='/authors/iris'>Iris Park</a></div><script type='application/ld+json'>{{"@graph":[{{"publisher":"Shelf Press","datePublished":"2020-01-02","hasVariant":[{{"bookFormat":"https://schema.org/Hardcover","name":"Print"}},{{"url":"{link}","sku":"9780743273565","bookFormat":"https://schema.org/EBook","name":"Night Harbor","image":"https://cdn.shopify.com/cover.jpg","offers":{{"price":"4.99","priceCurrency":"USD"}}}}]}}]}}</script>"#
+    );
+    let query = Lookup {
+        identifiers: [("nook".into(), link.into())].into(),
+        ..Default::default()
+    };
+    let r = run(vec![ok(doc.as_bytes()), ok(b"image")]);
+    let m = r.api.lookup(&query).unwrap();
+    assert_eq!(m.values["publisher"], "Shelf Press");
+    assert_eq!(m.values["authors"], "Iris Park");
+    assert_eq!(m.identifiers["isbn"], "9780743273565");
+    assert_eq!(m.cover.unwrap(), b"image");
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+    let r = run(vec![ok(doc.as_bytes())]);
+    let m = r.api.lookup_with_cover(&query, false).unwrap();
+    assert!(m.cover.is_none());
+    let r = run(vec![]);
+    assert!(
+        r.api
+            .search("Barnes and Noble", "https://example.com/w/x/1", 1)
+            .is_err()
+    );
+    assert!(r.calls.lock().unwrap().is_empty());
 }

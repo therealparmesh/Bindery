@@ -18,11 +18,15 @@ pub struct Tools {
     confirm: Option<(Vec<i64>, String, String)>,
     tab: Tab,
     removed: Vec<i64>,
+    search_name: TextEdit,
+    search_query: TextEdit,
+    recover_folder: Option<std::path::PathBuf>,
 }
 #[derive(PartialEq)]
 enum Tab {
     Library,
     Columns,
+    Searches,
     Bulk,
 }
 impl Default for Tools {
@@ -37,6 +41,9 @@ impl Default for Tools {
             confirm: None,
             tab: Tab::Library,
             removed: vec![],
+            search_name: TextEdit::new(""),
+            search_query: TextEdit::new(""),
+            recover_folder: None,
         }
     }
 }
@@ -46,6 +53,7 @@ impl State {
         self.bookstores.visible = false;
         self.devices.visible = false;
         self.tools.confirm = None;
+        self.tools.recover_folder = None;
         self.message.clear();
         self.refresh_trash();
     }
@@ -56,6 +64,49 @@ impl State {
                 Err(e) => self.message = e.to_string(),
             }
         }
+    }
+    fn rebuild_library(&mut self) {
+        let Some(path) = self.tools.recover_folder.take() else {
+            return;
+        };
+        self.run("Rebuilding library database…", move || {
+            let report = calibre_catalogue::recovery::restore(&path).map_err(|e| e.to_string())?;
+            let mut message = format!("Recovered {} books.", report.books);
+            if let Some(backup) = report.previous {
+                message.push_str(&format!(
+                    " Previous database saved at {}.",
+                    backup.display()
+                ));
+            }
+            if !report.problems.is_empty() {
+                message.push_str(&format!(
+                    " {} recovery issues: {}",
+                    report.problems.len(),
+                    report.problems.join(" • ")
+                ));
+            }
+            Ok(Update::Catalogue(crate::Library::open(&path)?, message))
+        });
+    }
+    fn save_search(&mut self, delete: bool) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        let name = self.tools.search_name.text.trim().to_owned();
+        let query = self.tools.search_query.text.clone();
+        self.run("Updating saved searches…", move || {
+            calibre_catalogue::saved::update(&root, &name, (!delete).then_some(query.as_str()))
+                .map_err(|e| e.to_string())?;
+            let msg = if delete {
+                "Removed saved search"
+            } else {
+                "Saved search"
+            };
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                format!("{msg} “{name}”."),
+            ))
+        });
     }
     fn create_column(&mut self) {
         let Some(root) = self.root() else {
@@ -141,6 +192,31 @@ pub fn view(s: &State, t: Theme) -> El {
             ready,
             |s, _| s.edit_account(None),
         ));
+    if s.library.is_none() || s.tools.tab == Tab::Library {
+        if let Some(path) = &s.tools.recover_folder {
+            panel = panel.child(muted(format!("Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.", path.display()), t))
+                .child(row().gap(6.)
+                    .child(button("confirm-rebuild", "Rebuild database", t, ready, |s, _| s.rebuild_library()))
+                    .child(button("cancel-rebuild", "Cancel", t, ready, |s,_|s.tools.recover_folder=None)));
+        } else {
+            panel = panel.child(button(
+                "choose-rebuild",
+                "Recover a library from backups…",
+                t,
+                ready && s.sharing.is_none(),
+                |_, tx| {
+                    tx.open_folder(
+                        crate::dialog("Choose the library folder to recover"),
+                        |s: &mut State, answer, _| {
+                            if let Some(path) = s.picked(answer) {
+                                s.tools.recover_folder = Some(path);
+                            }
+                        },
+                    );
+                },
+            ));
+        }
+    }
     if s.library.is_none() {
         return panel.child(button(
             "create-library",
@@ -172,7 +248,16 @@ pub fn view(s: &State, t: Theme) -> El {
                 s.tools.tab = Tab::Bulk;
             },
         ));
-    panel = panel.child(nav);
+    panel = panel.child(nav.child(button(
+        "saved-searches",
+        "Saved searches",
+        t,
+        ready,
+        |s, _| {
+            s.tools.tab = Tab::Searches;
+            s.tools.search_query = TextEdit::new(&s.query.text);
+        },
+    )));
     match s.tools.tab {
         Tab::Library => {
             let label = if s.sharing.is_some() {
@@ -187,6 +272,32 @@ pub fn view(s: &State, t: Theme) -> El {
                     t,
                     ready,
                     |s, tx| s.open(tx, true),
+                ))
+                .child(button(
+                    "clone-settings",
+                    "Copy settings to a new library…",
+                    t,
+                    ready,
+                    |s, tx| {
+                        let Some(root) = s.root() else {
+                            return;
+                        };
+                        tx.open_folder(
+                            crate::dialog("Choose an empty folder for the new library"),
+                            move |s: &mut State, answer, _| {
+                                if let Some(target) = s.picked(answer) {
+                                    s.run("Copying library settings…", move || {
+                                        calibre_catalogue::recovery::clone_settings(&root, &target)
+                                            .map_err(|e| e.to_string())?;
+                                        Ok(Update::Notice(format!(
+                                            "Created an empty library at {}.",
+                                            target.display()
+                                        )))
+                                    });
+                                }
+                            },
+                        );
+                    },
                 ))
                 .child(button("sharing", label, t, ready, |s, _| {
                     s.toggle_sharing()
@@ -221,6 +332,74 @@ pub fn view(s: &State, t: Theme) -> El {
                     ready,
                     move |s, _| s.restore_removed(id),
                 ));
+            }
+        }
+        Tab::Searches => {
+            panel = panel
+                .child(input(
+                    "Search name",
+                    &s.tools.search_name,
+                    |s| &mut s.tools.search_name,
+                    t,
+                ))
+                .child(input(
+                    "Search expression",
+                    &s.tools.search_query,
+                    |s| &mut s.tools.search_query,
+                    t,
+                ))
+                .child(button(
+                    "save-search",
+                    "Save search",
+                    t,
+                    ready
+                        && !s.tools.search_name.text.trim().is_empty()
+                        && !s.tools.search_query.text.trim().is_empty(),
+                    |s, _| s.save_search(false),
+                ));
+            if let Some(lib) = &s.library {
+                if lib
+                    .saved_searches
+                    .contains_key(s.tools.search_name.text.trim())
+                {
+                    panel = panel.child(button(
+                        "delete-search",
+                        "Remove saved search",
+                        t,
+                        ready,
+                        |s, _| s.save_search(true),
+                    ));
+                }
+                for (name, query) in &lib.saved_searches {
+                    let (label, value) = (name.clone(), query.clone());
+                    let apply = query.clone();
+                    panel = panel.child(
+                        row()
+                            .gap(6.)
+                            .child(button(
+                                &format!("open-search-{name}"),
+                                name,
+                                t,
+                                ready,
+                                move |s, _| {
+                                    s.query = TextEdit::new(&apply);
+                                    s.tools_visible = false;
+                                    s.page = 0;
+                                    s.filter();
+                                },
+                            ))
+                            .child(button(
+                                &format!("edit-search-{name}"),
+                                "Edit",
+                                t,
+                                ready,
+                                move |s, _| {
+                                    s.tools.search_name = TextEdit::new(&label);
+                                    s.tools.search_query = TextEdit::new(&value);
+                                },
+                            )),
+                    );
+                }
             }
         }
         Tab::Columns => {

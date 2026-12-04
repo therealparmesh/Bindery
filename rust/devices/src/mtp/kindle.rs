@@ -12,7 +12,6 @@ use std::{
 };
 use uuid::Uuid;
 
-const FORMATS: &[&str] = &["azw3", "mobi", "azw", "azw1", "azw4", "kfx", "pdf"];
 fn components(path: &str) -> io::Result<Vec<String>> {
     if path.is_empty()
         || path.contains('\\')
@@ -31,10 +30,6 @@ fn components(path: &str) -> io::Result<Vec<String>> {
 fn list(v: &Value) -> Option<Vec<String>> {
     serde_json::from_value(v.clone()).ok()
 }
-pub(super) fn formats(settings: &Value) -> Vec<String> {
-    list(&settings["format_map"]).unwrap_or_else(|| FORMATS.iter().map(|s| s.to_string()).collect())
-}
-
 async fn directory(
     storage: &Storage,
     parts: &[String],
@@ -203,14 +198,37 @@ pub(super) async fn send(
     storage: &Storage,
     book: &TransferBook,
     settings: &Value,
+    kindle: bool,
 ) -> io::Result<()> {
     let path = default_path(storage, book, settings).await?;
+    let folded = path.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
+    let excluded = settings["ignored_folders"][storage.id().0.to_string()].as_array();
+    let ignored = folded.iter().enumerate().any(|(i, d)| {
+        (kindle && d.ends_with(".sdr"))
+            || excluded.is_some_and(|rules| {
+                rules
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| s.to_lowercase() == folded[..=i].join("/"))
+            })
+    }) || (excluded.is_none()
+        && folded
+            .first()
+            .is_some_and(|d| d == "system" || (d.starts_with('.') && d != ".tolino")));
+    if ignored {
+        return Err(io::Error::other(
+            "The configured MTP destination is an ignored reader folder",
+        ));
+    }
     let (name, parents) = path
         .split_last()
         .ok_or_else(|| io::Error::other("Missing Kindle book name"))?;
     let parent = directory(storage, parents, true).await?;
     let prepared = book.prepared()?;
     put_file(storage, parent, name, &prepared.path, true).await?;
+    if !kindle {
+        return Ok(());
+    }
     extras(storage, book, &path, name, parents, &prepared.path)
         .await
         .map_err(|e| {
@@ -248,16 +266,7 @@ async fn extras(
         && opts[0].as_bool().unwrap_or(true)
         && m.length > 0
     {
-        if opts[1].as_str().is_some_and(|s| s != "fast")
-            || [2, 3]
-                .iter()
-                .any(|i| opts[*i].as_str().is_some_and(|s| !s.is_empty()))
-        {
-            return Err(io::Error::other(
-                "This device's configured APNX method requires accurate, pagebreak or custom-column processing",
-            ));
-        }
-        Some(m.apnx()?)
+        Some(m.apnx(book, opts, true)?)
     } else {
         None
     };
@@ -269,6 +278,98 @@ async fn extras(
         put_bytes(storage, dir, &format!("{stem}.apnx"), map).await?;
     }
     Ok(())
+}
+
+pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()> {
+    let Some(cache) = directory(storage, &["amazon-cover-bug".into()], false).await? else {
+        return Ok(());
+    };
+    let files = storage
+        .list_objects(Some(cache))
+        .await
+        .map_err(io::Error::other)?;
+    let index_name = format!("{:x}", Sha1::digest(path.to_lowercase().as_bytes()));
+    let Some(index) = files
+        .iter()
+        .find(|f| f.is_file() && f.filename == index_name)
+    else {
+        return Ok(());
+    };
+    if index.size > 512 {
+        return Err(io::Error::other("Invalid Kindle cover index size"));
+    }
+    let mut input = storage
+        .download(index.handle, ByteRange::Full)
+        .await
+        .map_err(io::Error::other)?;
+    let mut data = Vec::new();
+    while let Some(chunk) = input.next_chunk().await {
+        data.extend(chunk.map_err(io::Error::other)?);
+        if data.len() as u64 > index.size {
+            return Err(io::Error::other("Kindle cover index changed"));
+        }
+    }
+    drop(input);
+    let key = std::str::from_utf8(&data).map_err(io::Error::other)?;
+    if data.len() as u64 != index.size
+        || !key.starts_with("thumbnail_")
+        || !key.ends_with("_portrait.jpg")
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(io::Error::other("Invalid Kindle cover index"));
+    }
+    // Another edition can share the same cover identity. Keep its artwork.
+    for other in files.iter().filter(|o| {
+        o.is_file()
+            && o.handle != index.handle
+            && o.filename.len() == 40
+            && o.filename.bytes().all(|b| b.is_ascii_hexdigit())
+            && o.size == index.size
+    }) {
+        let mut read = storage
+            .download(other.handle, ByteRange::Full)
+            .await
+            .map_err(io::Error::other)?;
+        let mut offset = 0;
+        let mut matches = true;
+        while let Some(chunk) = read.next_chunk().await {
+            let chunk = chunk.map_err(io::Error::other)?;
+            if data
+                .get(offset..)
+                .is_none_or(|rest| !rest.starts_with(&chunk))
+            {
+                matches = false;
+                break;
+            }
+            offset += chunk.len();
+        }
+        drop(read);
+        if matches && offset == data.len() {
+            return storage.delete(index.handle).await.map_err(io::Error::other);
+        }
+    }
+    if let Some(sys) = directory(storage, &["system".into(), "thumbnails".into()], false).await?
+        && let Some(cover) = storage
+            .list_objects(Some(sys))
+            .await
+            .map_err(io::Error::other)?
+            .iter()
+            .find(|f| f.is_file() && f.filename == key)
+    {
+        storage
+            .delete(cover.handle)
+            .await
+            .map_err(io::Error::other)?;
+    }
+    if let Some(cover) = files.iter().find(|f| f.is_file() && f.filename == key) {
+        storage
+            .delete(cover.handle)
+            .await
+            .map_err(io::Error::other)?;
+    }
+    storage.delete(index.handle).await.map_err(io::Error::other)
 }
 
 pub(super) async fn restore(storage: &Storage) -> io::Result<()> {

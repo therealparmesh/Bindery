@@ -160,7 +160,55 @@ impl Column {
         if !self.editable {
             return Err(format!("{} is read-only", self.name).into());
         }
-        let input = input.trim();
+        self.write_values(
+            db,
+            book,
+            if self.multiple {
+                input
+                    .split(self.separator().trim())
+                    .map(str::trim)
+                    .collect()
+            } else {
+                vec![input.trim()]
+            },
+        )
+    }
+
+    pub(crate) fn restore(
+        &self,
+        db: &Connection,
+        book: i64,
+        value: &Value,
+        extra: &Value,
+    ) -> Result<()> {
+        if self.kind == "composite" || value.is_null() {
+            return Ok(());
+        }
+        let value = value.get("__value__").unwrap_or(value);
+        let text;
+        let values = if let Some(list) = value.as_array() {
+            list.iter()
+                .map(|v| v.as_str().ok_or("Invalid custom column text"))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            text = self.text(value);
+            vec![text.as_str()]
+        };
+        self.write_values(db, book, values)?;
+        if self.kind == "series"
+            && let Some(index) = extra.as_f64()
+        {
+            db.execute(
+                &format!(
+                    "UPDATE books_custom_column_{}_link SET extra=? WHERE book=?",
+                    self.id
+                ),
+                params![index, book],
+            )?;
+        }
+        Ok(())
+    }
+    fn write_values(&self, db: &Connection, book: i64, values: Vec<&str>) -> Result<()> {
         let table = format!("custom_column_{}", self.id);
         if self.normalized {
             let links = format!("books_{table}_link");
@@ -177,14 +225,6 @@ impl Column {
                 1.
             };
             db.execute(&format!("DELETE FROM {links} WHERE book=?"), [book])?;
-            let values: Vec<_> = if self.multiple {
-                input
-                    .split(self.separator().trim())
-                    .map(str::trim)
-                    .collect()
-            } else {
-                vec![input]
-            };
             for s in values.into_iter().filter(|s| !s.is_empty()) {
                 let v = self.parse(db, s)?;
                 db.execute(
@@ -210,7 +250,7 @@ impl Column {
             }
         } else {
             db.execute(&format!("DELETE FROM {table} WHERE book=?"), [book])?;
-            if !input.is_empty() {
+            if let Some(input) = values.first().filter(|v| !v.is_empty()) {
                 db.execute(
                     &format!("INSERT INTO {table}(book,value) VALUES(?,?)"),
                     params![book, self.parse(db, input)?],
@@ -300,4 +340,60 @@ pub fn descriptions(root: &std::path::Path) -> Result<Vec<Value>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     Ok(columns(&db)?.into_iter().map(|c|json!({"label":c.key,"name":c.name,"datatype":c.kind,"is_multiple":c.multiple,"editable":c.editable})).collect())
+}
+
+/// Encode stored custom fields using calibre's device field-metadata and JsonCodec layouts.
+/// A schema describes column separators; a book also carries its value and series position.
+pub fn device_fields(
+    root: &std::path::Path,
+    book: Option<i64>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut db = Connection::open_with_flags(
+        root.join("metadata.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let snapshot = db.transaction()?;
+    let mut columns = columns(&snapshot)?;
+    columns.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut fields = serde_json::Map::new();
+    let mut rec_index = 23;
+    for c in columns {
+        let at = rec_index;
+        rec_index += if c.kind == "series" { 2 } else { 1 };
+        if c.kind == "composite" {
+            continue;
+        }
+        let (mut value, extra) = if let Some(id) = book {
+            c.read(&snapshot, id)?
+        } else {
+            (Value::Null, Value::Null)
+        };
+        if book.is_some() && c.kind == "datetime" {
+            value = value
+                .as_str()
+                .map(|s| {
+                    let mut date = s.replace(' ', "T");
+                    if date.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
+                        date.push_str("+00:00");
+                    }
+                    json!(date)
+                })
+                .unwrap_or_else(|| json!("None"));
+        }
+        let mut entry = c.opf(value, extra);
+        entry["rec_index"] = json!(at);
+        if book.is_none() {
+            let obj = entry.as_object_mut().unwrap();
+            let multiple = obj.remove("is_multiple2").unwrap_or_default();
+            obj.insert("is_multiple".into(), multiple);
+            obj.remove("#value#");
+            obj.remove("#extra#");
+            if c.kind == "series" {
+                let key = format!("{}_index", c.key);
+                fields.insert(key.clone(),json!({"table":null,"column":null,"datatype":"float","is_multiple":{},"kind":"field","name":"","search_terms":[key],"label":key.trim_start_matches('#'),"colnum":null,"display":{},"is_custom":false,"is_category":false,"link_column":null,"category_sort":null,"is_editable":false,"is_csp":false,"rec_index":at+1}));
+            }
+        }
+        fields.insert(c.key, entry);
+    }
+    Ok(fields)
 }

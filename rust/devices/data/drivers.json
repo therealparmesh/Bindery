@@ -28,6 +28,7 @@
     ""
    ],
    "config": "HANLINV3",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -92,6 +93,7 @@
     ""
    ],
    "config": "HANLINV5",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -163,6 +165,7 @@
     ""
    ],
    "config": "BLACKBERRY",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "mobi",
@@ -221,6 +224,7 @@
     ""
    ],
    "config": "PLAYBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub"
@@ -280,6 +284,13 @@
     ""
    ],
    "config": "CYBOOK",
+   "delete_exts": [
+    ".mbp",
+    ".dat",
+    ".bin",
+    "_6090.t2b",
+    ".thn"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -347,6 +358,13 @@
     ""
    ],
    "config": "ORIZON",
+   "delete_exts": [
+    ".mbp",
+    ".dat",
+    ".bin",
+    "_6090.t2b",
+    ".thn"
+   ],
    "extra": [
     "Digital Editions"
    ],
@@ -415,6 +433,13 @@
     ""
    ],
    "config": "MUSE",
+   "delete_exts": [
+    ".mbp",
+    ".dat",
+    ".bin",
+    "_6090.t2b",
+    ".thn"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -479,6 +504,13 @@
     ""
    ],
    "config": "DIVA",
+   "delete_exts": [
+    ".mbp",
+    ".dat",
+    ".bin",
+    "_6090.t2b",
+    ".thn"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -542,6 +574,9 @@
     ""
    ],
    "config": "ILIAD",
+   "delete_exts": [
+    ".mbp"
+   ],
    "extra": null,
    "formats": [
     "mobi",
@@ -603,6 +638,9 @@
     ""
    ],
    "config": "IREXDR1000",
+   "delete_exts": [
+    ".mbp"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -666,6 +704,7 @@
     ""
    ],
    "config": "IREXDR800",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -727,6 +766,7 @@
     ""
    ],
    "config": "JETBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -792,6 +832,7 @@
     ""
    ],
    "config": "JETBOOK_MINI",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "fb2",
@@ -850,6 +891,7 @@
     ""
    ],
    "config": "JETBOOK_COLOR",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -914,6 +956,7 @@
     ""
    ],
    "config": "SHINEBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -976,6 +1019,7 @@
     ""
    ],
    "config": "POCKETBOOK360",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1042,6 +1086,7 @@
     ""
    ],
    "config": "POCKETBOOK301",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1109,6 +1154,7 @@
     ""
    ],
    "config": "POCKETBOOK602",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1176,6 +1222,7 @@
     ""
    ],
    "config": "POCKETBOOK701",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1243,6 +1290,7 @@
     ""
    ],
    "config": "POCKETBOOK360P",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1311,6 +1359,7 @@
     ""
    ],
    "config": "POCKETBOOK622",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1378,6 +1427,9 @@
     ""
    ],
    "config": "PI2",
+   "delete_exts": [
+    ".rec"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -1443,6 +1495,7 @@
     ""
    ],
    "config": "POCKETBOOKHD",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1510,6 +1563,7 @@
     ""
    ],
    "config": "POCKETBOOK740",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -1577,6 +1631,14 @@
     ""
    ],
    "config": "KINDLE",
+   "delete_exts": [
+    ".mbp",
+    ".tan",
+    ".pdr",
+    ".ea",
+    ".apnx",
+    ".phl"
+   ],
    "extra": null,
    "formats": [
     "azw",
@@ -1646,6 +1708,18 @@
     ""
    ],
    "config": "KINDLE2",
+   "delete_exts": [
+    ".mbp",
+    ".tan",
+    ".pdr",
+    ".ea",
+    ".apnx",
+    ".phl",
+    ".mbp1",
+    ".mbs",
+    ".sdr",
+    ".han"
+   ],
    "extra": [
     true,
     "fast",
@@ -1725,6 +1799,18 @@
     ""
    ],
    "config": "KINDLE_DX",
+   "delete_exts": [
+    ".mbp",
+    ".tan",
+    ".pdr",
+    ".ea",
+    ".apnx",
+    ".phl",
+    ".mbp1",
+    ".mbs",
+    ".sdr",
+    ".han"
+   ],
    "extra": [
     true,
     "fast",
@@ -1803,6 +1889,18 @@
     ""
    ],
    "config": "KINDLE_FIRE",
+   "delete_exts": [
+    ".mbp",
+    ".tan",
+    ".pdr",
+    ".ea",
+    ".apnx",
+    ".phl",
+    ".mbp1",
+    ".mbs",
+    ".sdr",
+    ".han"
+   ],
    "extra": [
     true,
     "fast",
@@ -1882,6 +1980,9 @@
     ""
    ],
    "config": "NOOK",
+   "delete_exts": [
+    ".jpg"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -1956,6 +2057,9 @@
     ""
    ],
    "config": "NOOK_COLOR",
+   "delete_exts": [
+    ".jpg"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -2025,6 +2129,7 @@
     ""
    ],
    "config": "PRS505",
+   "delete_exts": [],
    "extra": [
     "series, tags",
     false,
@@ -2101,6 +2206,7 @@
     ""
    ],
    "config": "PRST1",
+   "delete_exts": [],
    "extra": [
     "series, tags",
     true,
@@ -2172,6 +2278,7 @@
     ""
    ],
    "config": "ANDROID",
+   "delete_exts": [],
    "extra": [
     "eBooks/import, wordplayer/calibretransfer, Books, sdcard/ebooks",
     ""
@@ -2245,9 +2352,6 @@
     ]
    },
    "1256": {
-    "4660": [
-     1024
-    ],
     "26176": [
      256
     ],
@@ -2283,6 +2387,9 @@
     "26782": [
      1024
     ],
+    "4660": [
+     1024
+    ],
     "57069": [
      546
     ]
@@ -2295,6 +2402,13 @@
    },
    "1478": {
     "36888": [
+     550
+    ]
+   },
+   "16700": {
+    "45063": [
+     256,
+     548,
      550
     ]
    },
@@ -2312,6 +2426,17 @@
    "2996": {
     "1": [
      597
+    ],
+    "10512": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
     ],
     "3073": [
      256,
@@ -2554,17 +2679,6 @@
      553,
      561,
      39321
-    ],
-    "10512": [
-     256,
-     546,
-     548,
-     550,
-     551,
-     552,
-     553,
-     561,
-     39321
     ]
    },
    "3705": {
@@ -2688,8 +2802,33 @@
      597,
      39321
     ],
+    "11521": [
+     39321
+    ],
+    "19985": [
+     256,
+     550,
+     551
+    ],
+    "19986": [
+     256,
+     550,
+     551
+    ],
     "2": [
      39321
+    ],
+    "20001": [
+     256,
+     550,
+     551,
+     561
+    ],
+    "20002": [
+     256,
+     550,
+     551,
+     561
     ],
     "3": [
      560,
@@ -2715,31 +2854,6 @@
     "4089": [
      550
     ],
-    "11521": [
-     39321
-    ],
-    "19985": [
-     256,
-     550,
-     551
-    ],
-    "19986": [
-     256,
-     550,
-     551
-    ],
-    "20001": [
-     256,
-     550,
-     551,
-     561
-    ],
-    "20002": [
-     256,
-     550,
-     551,
-     561
-    ],
     "45144": [
      546,
      550,
@@ -2762,11 +2876,11 @@
     ]
    },
    "7784": {
-    "98": [
-     546
-    ],
     "106": [
      561
+    ],
+    "98": [
+     546
     ]
    },
    "8711": {
@@ -2857,13 +2971,6 @@
     "10088": [
      552
     ]
-   },
-   "16700": {
-    "45063": [
-     256,
-     548,
-     550
-    ]
    }
   }
  },
@@ -2895,6 +3002,7 @@
     ""
    ],
    "config": "S60",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "fb2"
@@ -2953,6 +3061,7 @@
     ""
    ],
    "config": "WEBOS",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "mobi",
@@ -3014,6 +3123,7 @@
     ""
    ],
    "config": "N770",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "mobi",
@@ -3082,6 +3192,7 @@
     ""
    ],
    "config": "E71X",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "mobi",
@@ -3142,6 +3253,7 @@
     ""
    ],
    "config": "E52",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3207,6 +3319,7 @@
     ""
    ],
    "config": "N810",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "mobi",
@@ -3275,6 +3388,7 @@
     ""
    ],
    "config": "COOL_ER",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3336,6 +3450,7 @@
     ""
    ],
    "config": "ESLICK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3396,6 +3511,7 @@
     ""
    ],
    "config": "EBK52",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3456,6 +3572,7 @@
     ""
    ],
    "config": "NUUT2",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3521,6 +3638,7 @@
     ""
    ],
    "config": "IRIVER_STORY",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3582,6 +3700,7 @@
     ""
    ],
    "config": "GER2",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "pdf"
@@ -3639,6 +3758,7 @@
     ""
    ],
    "config": "ITALICA",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3703,6 +3823,7 @@
     ""
    ],
    "config": "ECLICTO",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3764,6 +3885,7 @@
     ""
    ],
    "config": "DBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3829,6 +3951,7 @@
     ""
    ],
    "config": "INVESBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -3895,6 +4018,7 @@
     ""
    ],
    "config": "BOOX",
+   "delete_exts": [],
    "extra": "MyBooks",
    "formats": [
     "epub",
@@ -3964,6 +4088,7 @@
     ""
    ],
    "config": "BOOQ",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4029,6 +4154,7 @@
     ""
    ],
    "config": "EB600",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4099,6 +4225,7 @@
     ""
    ],
    "config": "TOLINO",
+   "delete_exts": [],
    "extra": [
     true
    ],
@@ -4164,6 +4291,7 @@
     ""
    ],
    "config": "README",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "txt"
@@ -4223,6 +4351,7 @@
     ""
    ],
    "config": "N516",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4285,6 +4414,7 @@
     ""
    ],
    "config": "KIBANO",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4344,6 +4474,7 @@
     ""
    ],
    "config": "THEBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4406,6 +4537,7 @@
     ""
    ],
    "config": "LIBREAIR",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4469,6 +4601,7 @@
     ""
    ],
    "config": "EB511",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4529,6 +4662,7 @@
     ""
    ],
    "config": "ELONEX",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4590,6 +4724,7 @@
     ""
    ],
    "config": "TECLAST_K3",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4652,6 +4787,7 @@
     ""
    ],
    "config": "NEWSMY",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4716,6 +4852,7 @@
     ""
    ],
    "config": "PICO",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "EPUB",
@@ -4781,6 +4918,7 @@
     ""
    ],
    "config": "SUNSTECH_EB700",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4843,6 +4981,7 @@
     ""
    ],
    "config": "ARCHOS7O",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4908,6 +5047,7 @@
     ""
    ],
    "config": "SOVOS",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -4969,6 +5109,7 @@
     ""
    ],
    "config": "STASH",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5035,6 +5176,7 @@
     ""
    ],
    "config": "WEXLER",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5096,6 +5238,7 @@
     ""
    ],
    "config": "IPAPYRUS",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5155,6 +5298,7 @@
     ""
    ],
    "config": "EDGE",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5215,6 +5359,7 @@
     ""
    ],
    "config": "SNE",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5276,6 +5421,7 @@
     ""
    ],
    "config": "ALEX",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5337,6 +5483,7 @@
     ""
    ],
    "config": "ODYSSEY",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5403,6 +5550,7 @@
     ""
    ],
    "config": "PALMPRE",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5468,6 +5616,7 @@
     ""
    ],
    "config": "KOBO",
+   "delete_exts": [],
    "extra": [
     "tags",
     true,
@@ -5601,6 +5750,7 @@
     ""
    ],
    "config": "KOBOTOUCH",
+   "delete_exts": [],
    "extra": [],
    "formats": [
     "kepub",
@@ -5676,6 +5826,7 @@
     ""
    ],
    "config": "AZBOOKA",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5761,6 +5912,7 @@
     ""
    ],
    "config": "AVANT",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5826,6 +5978,7 @@
     ""
    ],
    "config": "CERVANTES",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5889,6 +6042,7 @@
     ""
    ],
    "config": "MENTOR",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -5954,6 +6108,7 @@
     ""
    ],
    "config": "SWEEX",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6021,6 +6176,11 @@
     ""
    ],
    "config": "PDNOVEL",
+   "delete_exts": [
+    ".jpg",
+    ".jpeg",
+    ".png"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -6081,6 +6241,7 @@
     ""
    ],
    "config": "SPECTRA",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6145,6 +6306,7 @@
     ""
    ],
    "config": "GEMEI",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6207,6 +6369,7 @@
     ""
    ],
    "config": "VELOCITYMICRO",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6269,6 +6432,11 @@
     ""
    ],
    "config": "PDNOVEL_KOBO",
+   "delete_exts": [
+    ".jpg",
+    ".jpeg",
+    ".png"
+   ],
    "extra": null,
    "formats": [
     "epub",
@@ -6329,6 +6497,7 @@
     ""
    ],
    "config": "LUMIREAD",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6395,6 +6564,7 @@
     ""
    ],
    "config": "ALURATEK_COLOR",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6469,6 +6639,7 @@
     ""
    ],
    "config": "TREKSTOR",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6529,6 +6700,7 @@
     ""
    ],
    "config": "EEEREADER",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6589,6 +6761,7 @@
     ""
    ],
    "config": "NEXTBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6649,6 +6822,7 @@
     ""
    ],
    "config": "ADAM",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6708,6 +6882,7 @@
     ""
    ],
    "config": "MOOVYBOOK",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6769,6 +6944,7 @@
     ""
    ],
    "config": "COBY",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6829,6 +7005,7 @@
     ""
    ],
    "config": "EX124G",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "mobi",
@@ -6889,6 +7066,7 @@
     ""
    ],
    "config": "WAYTEQ",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -6959,6 +7137,7 @@
     ""
    ],
    "config": "WOXTER",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -7025,6 +7204,7 @@
     ""
    ],
    "config": "POCKETBOOK626",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -7092,6 +7272,7 @@
     ""
    ],
    "config": "SONYDPTS1",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "pdf"
@@ -7147,6 +7328,7 @@
     ""
    ],
    "config": "BOEYE_BEX",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -7215,6 +7397,7 @@
     ""
    ],
    "config": "BOEYE_BDX",
+   "delete_exts": [],
    "extra": null,
    "formats": [
     "epub",
@@ -7321,6 +7504,7 @@
     ""
    ],
    "config": "USER_DEFINED",
+   "delete_exts": [],
    "extra": [
     "0xffff",
     "0xffff",

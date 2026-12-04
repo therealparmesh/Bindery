@@ -78,9 +78,13 @@ impl Book {
 pub struct Library {
     pub root: PathBuf,
     pub books: Vec<Book>,
+    pub saved_searches: crate::saved::Searches,
 }
 
 impl Library {
+    pub fn search(&self, query: &str) -> crate::search::Search {
+        crate::search::Search::parse_saved(query, &self.saved_searches)
+    }
     pub fn open(root: &Path) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         crate::journal::recover(&root).map_err(|e| e.to_string())?;
@@ -185,6 +189,7 @@ impl Library {
                 }
             }
         }
+        let saved_searches = crate::saved::read(&tx)?;
         tx.commit()?;
         let mut books: Vec<_> = books.into_values().collect();
         for b in &mut books {
@@ -211,6 +216,7 @@ impl Library {
         Ok(Self {
             root: root.to_owned(),
             books,
+            saved_searches,
         })
     }
 }

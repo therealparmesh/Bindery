@@ -61,6 +61,34 @@ pub fn run() -> Option<()> {
                     .filter(|s| s.starts_with(prefix))
                     .map(|s| format!("{s} ")),
             );
+            let out = words[2].to_ascii_lowercase();
+            if out.ends_with(".txt") {
+                options.extend(
+                    super::ebooks::TEXT_OPTIONS
+                        .iter()
+                        .filter(|s| s.starts_with(prefix))
+                        .map(|s| format!("{s} ")),
+                );
+            }
+            if out.ends_with(".epub") && !out.ends_with(".kepub.epub") {
+                options.extend(
+                    super::ebooks::EPUB_OPTIONS
+                        .iter()
+                        .filter(|s| s.starts_with(prefix))
+                        .map(|s| format!("{s} ")),
+                );
+                let values: &[&str] = match words[n - 2].as_str() {
+                    "--epub-version" => &["2", "3"],
+                    "--epub-max-image-size" => &["none", "profile"],
+                    _ => &[],
+                };
+                options.extend(
+                    values
+                        .iter()
+                        .filter(|s| s.starts_with(prefix))
+                        .map(|s| format!("{s} ")),
+                );
+            }
             if words[n - 2].starts_with('-') {
                 options.extend(paths(prefix, &[]));
             }

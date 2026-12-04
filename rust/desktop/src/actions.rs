@@ -87,7 +87,7 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
         .map_err(|e| e.to_string())?
         .into_temp_path();
     std::fs::copy(source, &temp).map_err(|e| e.to_string())?;
-    if calibre_catalogue::conversion::is_epub(source) {
+    if calibre_catalogue::conversion::can_embed(source) {
         calibre_catalogue::conversion::embed(root, id, &temp).map_err(|e| e.to_string())?;
     }
     temp.persist(destination).map_err(|e| e.to_string())?;

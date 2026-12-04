@@ -7,6 +7,9 @@ description = "Native calibre library, ebook conversion, provider and OPDS comma
 autolib = false
 
 [dependencies]
+dirs = "6"
+digest_auth = "0.4"
+base64 = "0.22"
 calibre-mail = { path = "../mail" }
 calibre-catalogue = {path="../catalogue"}
 calibre-formats = {path="../formats"}
@@ -19,3 +22,6 @@ tempfile = "3"
 ureq = {version="3.5", features=["json"]}
 url = "2"
 fs2 = "0.4"
+
+chrono = "0.4"
+unicode-width = "0.2"

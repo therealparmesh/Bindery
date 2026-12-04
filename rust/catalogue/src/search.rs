@@ -60,6 +60,46 @@ impl Search {
             _ => Self::None,
         }
     }
+    pub(crate) fn parse_saved(query: &str, saved: &crate::saved::Searches) -> Self {
+        fn expand(
+            node: &mut Search,
+            saved: &crate::saved::Searches,
+            stack: &mut Vec<String>,
+            budget: &mut usize,
+        ) -> Option<()> {
+            match node {
+                Search::Term(field, name) if field == "search" => {
+                    let name = name.strip_prefix('=').unwrap_or(name);
+                    if stack.len() >= 32 || *budget == 0 || stack.iter().any(|n| n == name) {
+                        return None;
+                    }
+                    let value = saved
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name) || k.to_lowercase() == name)?
+                        .1;
+                    *budget -= 1;
+                    stack.push(name.to_owned());
+                    *node = Search::parse(value);
+                    expand(node, saved, stack, budget)?;
+                    stack.pop();
+                }
+                Search::And(l, r) | Search::Or(l, r) => {
+                    expand(l, saved, stack, budget)?;
+                    expand(r, saved, stack, budget)?;
+                }
+                Search::Not(v) => {
+                    expand(v, saved, stack, budget)?;
+                }
+                _ => (),
+            }
+            Some(())
+        }
+        let mut query = Self::parse(query);
+        if expand(&mut query, saved, &mut Vec::new(), &mut 256).is_none() {
+            return Self::None;
+        }
+        query
+    }
     pub fn matches(&self, b: &Book) -> bool {
         match self {
             Self::All => true,

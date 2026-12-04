@@ -49,8 +49,10 @@ class Reader:
         self.library = None
         self.password_errors = 0
         self.metadata_updates = 0
+        self.uuid_names = False
         self.ack = True
         self.use_cache = False
+        self.cache_paths = True
         self.cache_requests = []
         self.disconnect_during_download = False
 
@@ -76,8 +78,8 @@ class Reader:
                         assert bool(challenge) == bool(password)
                         packet(stream, dict(versionOK=True, maxBookContentPacketLen=4096,
                                             canStreamBooks=True, canStreamMetadata=True, canReceiveBookBinary=True,
-                                            canDeleteMultipleBooks=True, canSendOkToSendbook=self.ack, coverHeight=20, coverWidth=10,
-                                            canAcceptLibraryInfo=True, canUseCachedMetadata=self.use_cache, cacheUsesLpaths=True, acceptedExtensions=['epub', 'txt'],
+                                            canDeleteMultipleBooks=True, canSendOkToSendbook=self.ack, useUuidFileNames=self.uuid_names, coverHeight=20, coverWidth=10,
+                                            canAcceptLibraryInfo=True, canUseCachedMetadata=self.use_cache, cacheUsesLpaths=self.cache_paths, acceptedExtensions=['epub', 'txt'],
                                             passwordHash=hashlib.sha1((password + challenge).encode()).hexdigest() if password else '',
                                             deviceName='Fixture Reader', appName='Loopback reader'))
                     elif opcode == 17:
@@ -99,7 +101,8 @@ class Reader:
                         packet(stream, {'count': len(self.store)})
                         for metadata, _ in self.store.values():
                             if data['willUseCachedMetadata']:
-                                packet(stream, dict(uuid=metadata['uuid'], lpath=metadata['lpath'], priKey=metadata['lpath'],
+                                key = {'lpath':metadata['lpath']} if self.cache_paths else {'extension':Path(metadata['lpath']).suffix}
+                                packet(stream, dict(uuid=metadata['uuid'], priKey=metadata['lpath'], **key,
                                                     last_modified=metadata['last_modified']))
                             else:
                                 packet(stream, metadata)
