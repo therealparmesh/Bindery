@@ -304,6 +304,7 @@ dependencies = [
  "image",
  "isolang",
  "percent-encoding",
+ "regex",
  "rmpv",
  "roxmltree 0.21.2",
  "rusqlite",
