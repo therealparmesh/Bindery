@@ -766,11 +766,24 @@ impl Sharing {
             if libraries.iter().any(|l| l.root == root) {
                 continue;
             }
-            let name = root
-                .file_name()
-                .ok_or("Invalid library directory")?
-                .to_string_lossy()
-                .into_owned();
+            // Advertise the folder the user opened, including a named symlink.
+            let requested = std::path::absolute(path)?;
+            let name = match (requested.parent(), requested.file_name()) {
+                (Some(parent), Some(name)) => {
+                    let typed = name.to_string_lossy();
+                    let lower = typed.to_lowercase();
+                    let matches = std::fs::read_dir(parent).into_iter().flatten().flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.to_lowercase() == lower).collect::<Vec<_>>();
+                    if matches.iter().any(|name| name == typed.as_ref()) {
+                        typed.into_owned()
+                    } else {
+                        matches.into_iter().next().unwrap_or_else(|| typed.into_owned())
+                    }
+                }
+                _ => requested.to_string_lossy().chars().next().filter(|c| cfg!(windows) && c.is_ascii_alphabetic())
+                    .map(|c| c.to_string()).unwrap_or_else(|| "Library".into()),
+            };
             let base = name.replace(' ', "_");
             let mut id = base.clone();
             let mut i = 0;

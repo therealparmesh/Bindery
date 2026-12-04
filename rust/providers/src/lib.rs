@@ -4,7 +4,12 @@ mod edelweiss;
 mod http;
 mod kindle_covers;
 pub use kindle_covers::{KINDLE_COVERS, KindleCover, KindleCovers};
+mod identify;
+pub use identify::ApplyPreferences;
+mod identify_map;
 mod listings;
+#[cfg(feature = "identify-fixture")]
+pub use identify::{Candidate, IdentifyPreferences, identify_editions};
 mod metadata;
 mod nook;
 pub mod repair;

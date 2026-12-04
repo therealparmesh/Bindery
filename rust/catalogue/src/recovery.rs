@@ -504,10 +504,7 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
         return Err("Choose an empty folder for the cloned library".into());
     }
     journal::recover(&source)?;
-    let mut source_db = Connection::open_with_flags(
-        journal::path_inside(&source, Path::new("metadata.db"))?,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut source_db = crate::connect_read(&source)?;
     let snapshot = source_db.transaction()?;
     let preferences = settings(&snapshot)?;
     snapshot.commit()?;

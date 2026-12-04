@@ -261,10 +261,7 @@ impl Column {
     }
 }
 pub fn editable_fields(root: &std::path::Path, book: i64) -> Result<Vec<(String, String, String)>> {
-    let db = Connection::open_with_flags(
-        root.join("metadata.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db = crate::connect_read(root)?;
     let mut fields = vec![];
     for c in columns(&db)?.into_iter().filter(|c| c.editable) {
         let value = c.text(&c.read(&db, book)?.0);
@@ -335,10 +332,7 @@ pub fn create(
     Ok(id)
 }
 pub fn descriptions(root: &std::path::Path) -> Result<Vec<Value>> {
-    let db = Connection::open_with_flags(
-        root.join("metadata.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db = crate::connect_read(root)?;
     Ok(columns(&db)?.into_iter().map(|c|json!({"label":c.key,"name":c.name,"datatype":c.kind,"is_multiple":c.multiple,"editable":c.editable})).collect())
 }
 
@@ -348,10 +342,7 @@ pub fn device_fields(
     root: &std::path::Path,
     book: Option<i64>,
 ) -> Result<serde_json::Map<String, Value>> {
-    let mut db = Connection::open_with_flags(
-        root.join("metadata.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut db = crate::connect_read(root)?;
     let snapshot = db.transaction()?;
     let mut columns = columns(&snapshot)?;
     columns.sort_by(|a, b| a.key.cmp(&b.key));

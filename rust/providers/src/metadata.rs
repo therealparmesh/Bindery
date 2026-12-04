@@ -33,16 +33,6 @@ impl BookMetadata {
             self.values.insert(key.into(), value);
         }
     }
-    fn merge(&mut self, other: Self) {
-        for (k, v) in other.values {
-            self.values.entry(k).or_insert(v);
-        }
-        self.identifiers.extend(other.identifiers);
-        if self.cover.is_none() {
-            self.cover = other.cover;
-        }
-        self.notices.extend(other.notices);
-    }
 }
 
 pub(crate) fn isbn(s: &str) -> Option<String> {
@@ -102,6 +92,7 @@ fn google_entry(n: Node<'_, '_>) -> (BookMetadata, String, bool) {
         ("title", "title"),
         ("publisher", "publisher"),
         ("comments", "description"),
+        ("pubdate", "date"),
         ("languages", "language"),
     ] {
         m.insert(field, named(n, key).join(", "));
@@ -224,14 +215,14 @@ impl Providers {
         tx.commit().map_err(|e| e.to_string().into())
     }
 
-    fn google(&self, q: &Lookup) -> Result<Option<BookMetadata>, FetchError> {
+    fn google(&self, q: &Lookup) -> Result<Vec<BookMetadata>, FetchError> {
         let mut details = Vec::new();
         if let Some(id) = q.identifiers.get("google") {
             details.push(google_detail(id));
         }
         if details.is_empty() {
             let Some(url) = google_search_url(q) else {
-                return Ok(None);
+                return Ok(vec![]);
             };
             for (m, detail, _) in google_entries(&self.get(url)?)?.into_iter().take(20) {
                 if let Ok(u) = Url::parse(&detail)
@@ -282,8 +273,24 @@ impl Providers {
                 }
             }
         }
-        for url in details {
-            let bytes = self.get(url)?;
+        let mut editions: Vec<BookMetadata> = Vec::new();
+        let mut seen = HashSet::new();
+        for url in details
+            .into_iter()
+            .filter(|u| seen.insert(u.clone()))
+            .take(20)
+        {
+            let bytes = match self.get(url) {
+                Ok(bytes) => bytes,
+                Err(error) if !editions.is_empty() => {
+                    editions[0].notices.push(error.to_string());
+                    if matches!(error, FetchError::Refused(_)) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some((m, _, thumb)) = google_entries(&bytes)?
                 .into_iter()
                 .find(|(m, _, _)| m.values.contains_key("title"))
@@ -302,10 +309,10 @@ impl Providers {
                         if thumb { cover.as_str() } else { "" },
                     )?;
                 }
-                return Ok(Some(m));
+                editions.push(m);
             }
         }
-        Ok(None)
+        Ok(editions)
     }
 
     pub(crate) fn amazon_id(&self, q: &Lookup, prefs: &Value) -> (String, Option<String>) {
@@ -410,14 +417,14 @@ impl Providers {
         Ok(Some(m))
     }
 
-    fn amazon(&self, q: &Lookup) -> Result<Option<BookMetadata>, FetchError> {
+    fn amazon(&self, q: &Lookup) -> Result<Vec<BookMetadata>, FetchError> {
         let prefs = self.prefs(Path::new("metadata_sources/Amazon.com.json"));
         let (region, id) = self.amazon_id(q, &prefs);
         let suffix = amazon_suffix(&region).unwrap();
         let base = Url::parse(&format!("https://www.amazon.{suffix}/")).unwrap();
         if let Some(id) = &id {
             match self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region) {
-                Ok(Some(m)) => return Ok(Some(m)),
+                Ok(Some(m)) => return Ok(vec![m]),
                 Err(err @ FetchError::Refused(_)) => return Err(err),
                 Err(err) if !err.to_string().contains("HTTP 404") => return Err(err),
                 _ => {}
@@ -450,15 +457,39 @@ impl Providers {
                 .filter_map(|row| asin(row.attr("data-asin")?))
                 .filter(|id| seen.insert(*id))
                 .take(5);
+            let mut editions: Vec<BookMetadata> = Vec::new();
             for id in ids {
-                if let Some(m) =
-                    self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region)?
-                {
-                    return Ok(Some(m));
+                match self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region) {
+                    Ok(Some(m)) => editions.push(m),
+                    Ok(None) => (),
+                    Err(error) if !editions.is_empty() => {
+                        editions[0].notices.push(error.to_string());
+                        if matches!(error, FetchError::Refused(_)) {
+                            break;
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
             }
+            if !editions.is_empty() {
+                return Ok(editions);
+            }
         }
-        Ok(None)
+        Ok(vec![])
+    }
+
+    fn has_identified_cover(&self, source: &str, ids: &BTreeMap<String, String>) -> bool {
+        if source == "Google" {
+            return false;
+        }
+        let id = if source == "Edelweiss" {
+            ids.get("edelweiss")
+        } else {
+            ids.iter()
+                .find(|(k, _)| k.as_str() == "amazon" || k.starts_with("amazon_"))
+                .map(|(_, v)| v)
+        };
+        id.and_then(|id|self.db().ok()?.query_row("SELECT EXISTS(SELECT 1 FROM provider_covers WHERE source=?1 AND identifier=?2)",params![source,id],|row|row.get::<_,bool>(0)).ok()).unwrap_or(false)
     }
 
     pub(crate) fn cached_cover(
@@ -541,20 +572,52 @@ impl Providers {
                 .nook_metadata(link, download_cover)
                 .map_err(|e| e.to_string());
         }
+        let best = self
+            .identify_candidates(q)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        self.finish_edition(q, best, download_cover)
+    }
+
+    fn enabled_sources<'a>(&self, q: &'a Lookup) -> impl Fn(&str) -> bool + 'a {
         let config = self.prefs(Path::new("customize.py.json"));
-        let contains = |key: &str, name: &str| {
-            config
-                .get(key)
-                .and_then(|v| v.as_array().or_else(|| v["__value__"].as_array()))
-                .is_some_and(|list| list.iter().any(|entry| entry == name))
-        };
-        let enabled = |name: &str| {
+        move |name: &str| {
+            let contains = |key: &str, name: &str| {
+                config
+                    .get(key)
+                    .and_then(|v| v.as_array().or_else(|| v["__value__"].as_array()))
+                    .is_some_and(|list| list.iter().any(|entry| entry == name))
+            };
             (q.sources.is_empty() || q.sources.iter().any(|s| s == name))
                 && (contains("enabled_plugins", name)
                     || (!contains("disabled_plugins", name)
                         && !matches!(name, "Google Images" | "Edelweiss")))
-        };
-        let mut out = BookMetadata::default();
+        }
+    }
+
+    /// Identify first; resolve a selected edition's cover only once.
+    pub fn desktop_editions(&self, q: &Lookup) -> Result<Vec<BookMetadata>, String> {
+        if let Some(link) = q.identifiers.get("nook")
+            && (q.sources.is_empty() || q.sources.iter().any(|s| s == "Barnes and Noble"))
+        {
+            return self
+                .nook_metadata(link, true)
+                .map(|m| vec![m])
+                .map_err(|e| e.to_string());
+        }
+        let mut editions = self.identify_candidates(q);
+        if editions.len() == 1 {
+            let first = editions.remove(0);
+            editions.push(self.finish_edition(q, first, true)?);
+        }
+        Ok(editions)
+    }
+
+    fn identify_candidates(&self, q: &Lookup) -> Vec<BookMetadata> {
+        let enabled = self.enabled_sources(q);
+        let mut notices = Vec::new();
+        let mut collected = Vec::new();
         for source in ["Google", "Amazon.com", "Edelweiss"] {
             if !enabled(source) {
                 continue;
@@ -562,16 +625,41 @@ impl Providers {
             let result = if source == "Google" {
                 self.google(q)
             } else if source == "Edelweiss" {
-                self.edelweiss(q)
+                self.edelweiss(q).map(|m| m.into_iter().collect())
             } else {
                 self.amazon(q)
             };
             match result {
-                Ok(Some(m)) => out.merge(m),
-                Ok(None) => {}
-                Err(err) => out.notices.push(format!("{source}: {err}")),
+                Ok(results) => {
+                    let mut candidates = Vec::new();
+                    for mut book in results {
+                        notices.append(&mut book.notices);
+                        let cached_cover = self.has_identified_cover(source, &book.identifiers);
+                        candidates.push(crate::identify::Candidate { book, cached_cover });
+                    }
+                    collected.push((source.to_owned(), candidates));
+                }
+                Err(err) => notices.push(format!("{source}: {err}")),
             }
         }
+        let mut editions =
+            crate::identify::identify_editions(q, collected, &self.identify_preferences());
+        if editions.is_empty() {
+            editions.push(BookMetadata::default());
+        }
+        for edition in &mut editions {
+            edition.notices = notices.clone();
+        }
+        editions
+    }
+
+    pub fn finish_edition(
+        &self,
+        q: &Lookup,
+        mut out: BookMetadata,
+        download_cover: bool,
+    ) -> Result<BookMetadata, String> {
+        let enabled = self.enabled_sources(q);
         let has_metadata = !out.values.is_empty();
         if !has_metadata && (!download_cover || !enabled(crate::KINDLE_COVERS)) {
             return Err(if out.notices.is_empty() {
@@ -604,8 +692,12 @@ impl Providers {
                     selected = Some((rank.0, rank.1, data));
                 }
             };
-            let mut ids = q.identifiers.clone();
-            ids.extend(out.identifiers.clone());
+            // The cover phase receives only the chosen edition's identifiers.
+            let ids = if has_metadata {
+                out.identifiers.clone()
+            } else {
+                q.identifiers.clone()
+            };
             if enabled("Amazon.com") {
                 match self.cached_cover("Amazon.com", &ids) {
                     Ok(Some(data)) => consider("Amazon.com", data),

@@ -20,6 +20,13 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
     }
 }
 
+pub(crate) fn read_json(name: &str) -> serde_json::Value {
+    config_dir()
+        .and_then(|dir| fs::read(dir.join(name)).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 pub fn last_library() -> Option<PathBuf> {
     let config = config_dir()?;
     for name in ["calibre-rune.json", "global.py.json"] {
@@ -35,6 +42,22 @@ pub fn last_library() -> Option<PathBuf> {
     None
 }
 
+/// The standalone Content server opens libraries in the desktop's usage order.
+pub fn known_libraries() -> Vec<PathBuf> {
+    let gui = read_json("gui.json");
+    let stats = gui["library_usage_stats"].as_object();
+    if let Some(stats) = stats.filter(|stats| !stats.is_empty()) {
+        let mut paths: Vec<_> = stats.iter().collect();
+        paths.sort_by_key(|(_, count)| std::cmp::Reverse(count.as_u64().unwrap_or(0)));
+        return paths
+            .into_iter()
+            .map(|(path, _)| PathBuf::from(path))
+            .filter(|path| path.join("metadata.db").is_file())
+            .collect();
+    }
+    last_library().into_iter().collect()
+}
+
 pub fn remember(path: &Path) -> io::Result<()> {
     let dir = config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))?;
     fs::create_dir_all(&dir)?;
@@ -45,7 +68,34 @@ pub fn remember(path: &Path) -> io::Result<()> {
     )?;
     file.flush()?;
     file.persist(dir.join("calibre-rune.json"))?;
-    Ok(())
+    edit_gui(&dir, |prefs| {
+        let stats = prefs
+            .entry("library_usage_stats")
+            .or_insert_with(|| serde_json::json!({}));
+        let stats = stats
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other("Invalid library usage settings"))?;
+        let key = path
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let count = stats
+            .get(&key)
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        stats.insert(key, count.into());
+        if stats.len() > 500 {
+            let mut ordered: Vec<_> = stats
+                .iter()
+                .map(|(path, count)| (path.clone(), count.as_u64().unwrap_or(0)))
+                .collect();
+            ordered.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            for (path, _) in &ordered[500..] {
+                stats.remove(path);
+            }
+        }
+        Ok(())
+    })
 }
 
 const REPLACE_FORMATS: &str = "duplicates_question_replace_formats";
@@ -60,7 +110,17 @@ pub fn replace_duplicate_formats() -> bool {
 
 pub fn set_replace_duplicate_formats(value: bool) -> io::Result<()> {
     let dir = config_dir().ok_or_else(|| io::Error::other("Missing calibre settings directory"))?;
-    fs::create_dir_all(&dir)?;
+    edit_gui(&dir, |prefs| {
+        prefs.insert(REPLACE_FORMATS.to_owned(), value.into());
+        Ok(())
+    })
+}
+
+fn edit_gui(
+    dir: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> io::Result<()>,
+) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -74,7 +134,7 @@ pub fn set_replace_duplicate_formats(value: bool) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(e),
     };
-    prefs.insert(REPLACE_FORMATS.to_owned(), value.into());
+    change(&mut prefs)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(tmp.as_file_mut(), &prefs)?;
     tmp.as_file_mut().sync_all()?;

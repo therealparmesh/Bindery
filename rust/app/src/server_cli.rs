@@ -177,10 +177,8 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         return Err(format!("Unsupported server option: {arg}").into());
     }
     let mut roots = args.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-    if roots.is_empty()
-        && let Some(root) = calibre_catalogue::preferences::last_library()
-    {
-        roots.push(root);
+    if roots.is_empty() {
+        roots = calibre_catalogue::preferences::known_libraries();
     }
     let addr = (host.as_str(), port)
         .to_socket_addrs()?

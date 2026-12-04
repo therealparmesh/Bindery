@@ -1,6 +1,7 @@
 //! Native calibre device protocols and mounted folder transfers.
 #![forbid(unsafe_code)]
 
+pub mod conversion;
 mod covers;
 mod device_db;
 pub mod folder;

@@ -323,7 +323,6 @@ dependencies = [
  "digest_auth",
  "hostname",
  "image",
- "isolang",
  "mdns-sd",
  "percent-encoding",
  "py_literal",

@@ -38,6 +38,7 @@ enum Update {
         String,
     ),
     Catalogue(Library, String),
+    DeviceConverted(Library, device::convert::AfterConversion),
     Notice(String),
     Stores(bookstores::Response),
     Lookup(metadata::LookupQuery, metadata::Downloaded),
@@ -117,7 +118,13 @@ impl State {
             .or_else(|| preferences::last_library().map(PathBuf::into_os_string))
         {
             match Library::open(Path::new(&path)) {
-                Ok(lib) => state.set_library(lib),
+                Ok(lib) => {
+                    let remembered = preferences::remember(&lib.root);
+                    state.set_library(lib);
+                    if let Err(e) = remembered {
+                        state.message = format!("Opened library. Could not remember it: {e}");
+                    }
+                }
                 Err(e) => state.message = e,
             }
         }
@@ -476,6 +483,7 @@ fn main() {
                     s.set_library(lib);
                     s.message = message;
                 }
+                Ok(Update::DeviceConverted(library, job)) => s.device_converted(library, job),
                 Ok(Update::Xteink(response)) => s.apply_xteink(response),
                 Ok(Update::Kobo(path, books)) => s.set_kobo_source(path, books),
                 Ok(Update::Mtp(response)) => s.apply_mtp(response),

@@ -17,7 +17,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const FIELDS: [(&str, &str); 10] = [
+const FIELDS: [(&str, &str); 11] = [
     ("title", "Title"),
     ("authors", "Authors (separate with &)"),
     ("series", "Series"),
@@ -28,11 +28,13 @@ const FIELDS: [(&str, &str); 10] = [
     ("languages", "Languages (comma-separated)"),
     ("rating", "Rating (0–5)"),
     ("comments", "Description"),
+    ("pubdate", "Publication date"),
 ];
 type Values = BTreeMap<String, String>;
 
 pub(crate) struct Editor {
     original: Values,
+    editions: Option<(LookupQuery, Vec<calibre_providers::BookMetadata>)>,
     custom: Vec<(String, String, String, TextEdit)>,
     fields: Vec<TextEdit>,
     cover_path: Option<PathBuf>,
@@ -52,8 +54,10 @@ pub(crate) struct LookupQuery {
     source: Option<&'static str>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Downloaded {
+    choices: Vec<calibre_providers::BookMetadata>,
+    preferences: calibre_providers::ApplyPreferences,
     values: Values,
     cover: Option<PathBuf>,
     notices: Vec<String>,
@@ -86,6 +90,11 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
     let languages = joined(
         "SELECT l.lang_code FROM books_languages_link bl JOIN languages l ON l.id=bl.lang_code WHERE bl.book=?1 ORDER BY bl.item_order,bl.id",
     )?;
+    let pubdate: Option<String> = db
+        .query_row("SELECT pubdate FROM books WHERE id=?", [book.id], |r| {
+            r.get(0)
+        })
+        .map_err(sql)?;
     let values = [
         book.title.clone(),
         book.authors
@@ -101,6 +110,9 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
         languages,
         rating.to_string(),
         comments,
+        pubdate
+            .filter(|s| !s.starts_with("0101-"))
+            .unwrap_or_default(),
     ];
     Ok(FIELDS
         .iter()
@@ -142,6 +154,7 @@ impl Editor {
             custom,
             fields,
             original,
+            editions: None,
             cover_path: original_cover.clone(),
             original_cover,
             kindle_editions: Vec::new(),
@@ -213,21 +226,50 @@ impl Editor {
     }
 }
 
-fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
-    let providers = calibre_providers::Providers::new()?;
+fn provider_query(query: &LookupQuery) -> calibre_providers::Lookup {
     let identifiers = query
         .identifiers
         .split(',')
         .filter_map(|s| s.trim().split_once(':'))
         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
         .collect();
-    let request = calibre_providers::Lookup {
+    calibre_providers::Lookup {
         title: query.title.clone(),
         authors: query.authors.clone(),
         identifiers,
         sources: query.source.into_iter().map(str::to_owned).collect(),
+    }
+}
+
+fn comment_html(value: &str) -> String {
+    if value.trim_start().starts_with('<') {
+        return value.to_string();
+    }
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .split("\n\n")
+        .map(|p| format!("<p class=\"description\">{}</p>", p.replace('\n', "<br />")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
+    let providers = calibre_providers::Providers::new()?;
+    let mut editions = providers.desktop_editions(&provider_query(query))?;
+    if editions.len() > 1 {
+        return Ok(Downloaded {
+            choices: editions,
+            ..Downloaded::default()
+        });
+    }
+    let Some(book) = editions.pop() else {
+        return Err("No results found".into());
     };
-    stage_download(providers.lookup(&request)?, &dir)
+    let mut result = stage_download(book, &dir)?;
+    result.preferences = providers.desktop_apply_preferences();
+    Ok(result)
 }
 
 fn stage_download(result: calibre_providers::BookMetadata, dir: &Path) -> Result<Downloaded> {
@@ -259,6 +301,7 @@ fn stage_download(result: calibre_providers::BookMetadata, dir: &Path) -> Result
         kindle_editions,
         notices: result.notices,
         cover,
+        ..Default::default()
     })
 }
 
@@ -350,6 +393,29 @@ impl State {
         }
     }
 
+    fn select_edition(&mut self, index: usize) {
+        let Some(e) = &mut self.editor else { return };
+        let Some((query, options)) = &e.editions else {
+            return;
+        };
+        let Some(book) = options.get(index).cloned() else {
+            return;
+        };
+        let query = query.clone();
+        let dir = e.output().with_extension("edition");
+        if let Err(err) = std::fs::create_dir(&dir) {
+            self.message = err.to_string();
+            return;
+        }
+        self.run("Looking up the selected edition’s cover…", move || {
+            let providers = calibre_providers::Providers::new()?;
+            let book = providers.finish_edition(&provider_query(&query), book, true)?;
+            let mut result = stage_download(book, &dir)?;
+            result.preferences = providers.desktop_apply_preferences();
+            Ok(Update::Lookup(query, result))
+        });
+    }
+
     fn download_metadata(&mut self, source: Option<&'static str>) {
         let Some(e) = &mut self.editor else { return };
         let query = LookupQuery {
@@ -386,7 +452,20 @@ impl State {
 
     fn apply_lookup(&mut self, result: Downloaded) {
         let Some(e) = &mut self.editor else { return };
+        if !result.choices.is_empty() {
+            if let Some((query, _, _)) = &e.last_lookup {
+                e.editions = Some((query.clone(), result.choices));
+            }
+            self.message = "Choose an edition to review its metadata and cover.".into();
+            return;
+        }
+        e.editions = None;
         for ((key, _), field) in FIELDS.iter().zip(&mut e.fields) {
+            if result.preferences.ignored.contains(*key)
+                || (*key == "series_index" && result.preferences.ignored.contains("series"))
+            {
+                continue;
+            }
             if let Some(value) = result.values.get(*key) {
                 if *key == "identifiers" {
                     let mut ids = BTreeMap::new();
@@ -401,6 +480,33 @@ impl State {
                             .collect::<Vec<_>>()
                             .join(", "),
                     );
+                } else if *key == "tags" && !field.text.is_empty() {
+                    let existing: Vec<_> = field
+                        .text
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .collect();
+                    let mut combined: Vec<_> = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|t| {
+                            !existing
+                                .iter()
+                                .any(|v| v.to_lowercase() == t.to_lowercase())
+                        })
+                        .collect();
+                    combined.extend(existing);
+                    *field = TextEdit::new(combined.join(", "));
+                } else if *key == "comments"
+                    && result.preferences.append_comments
+                    && !field.text.is_empty()
+                {
+                    *field = TextEdit::new(format!(
+                        "{}\n\n{}",
+                        comment_html(&field.text),
+                        comment_html(value)
+                    ));
                 } else {
                     *field = TextEdit::new(value);
                 }
@@ -493,6 +599,25 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
                 s.change_cover("generate")
             })),
     );
+    if let Some((_, editions)) = &editor.editions {
+        art = art.child(section("Matching editions", t));
+        for (index, edition) in editions.iter().enumerate() {
+            let description = ["title", "authors", "publisher", "pubdate"]
+                .into_iter()
+                .filter_map(|k| edition.values.get(k))
+                .chain(edition.identifiers.get("isbn"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            art = art.child(button(
+                &format!("metadata-edition-{index}"),
+                &description,
+                t,
+                ready,
+                move |s, _| s.select_edition(index),
+            ));
+        }
+    }
     if editor.kindle_editions.len() > 1 {
         art = art.child(section("Kindle editions", t));
         for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {

@@ -118,7 +118,7 @@ pub(super) fn upload(
         parts = category
             .split('/')
             .filter(|c| !c.trim().is_empty())
-            .map(|s| crate::folder::wireless_component(s))
+            .map(crate::folder::wireless_component)
             .filter(|s| !s.is_empty())
             .collect();
         parts.push(file);

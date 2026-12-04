@@ -178,6 +178,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
             values: Values::from([("identifiers".into(), "google:book123".into())]),
             cover: Some(picked),
             notices: Vec::new(),
+            ..Default::default()
         },
     );
     // Repeating the same input and source restores the reviewed result without a network job.
@@ -318,4 +319,110 @@ fn kindle_edition_covers_are_individually_selectable_drafts() {
     let (label, path) = &staged.kindle_editions[1];
     assert!(label.contains("B000000001"));
     assert_eq!(image::image_dimensions(path).unwrap(), (24, 32));
+}
+
+#[test]
+fn selecting_a_ranked_edition_and_applying_saved_preferences() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("Editions");
+    seed_library(work.path(), &root);
+    let mut state = State {
+        images: Some(rune::ImageCache::new(Arc::new(|| {}))),
+        ..State::default()
+    };
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let query = LookupQuery {
+        title: "Atlas".into(),
+        authors: "Ada".into(),
+        identifiers: String::new(),
+        source: Some("Google"),
+    };
+    let edition = |title: &str, isbn: &str| calibre_providers::BookMetadata {
+        values: Values::from([
+            ("title".into(), title.into()),
+            ("authors".into(), "Ada Reader".into()),
+        ]),
+        identifiers: BTreeMap::from([("isbn".into(), isbn.into())]),
+        ..Default::default()
+    };
+    state.received_lookup(
+        query.clone(),
+        Downloaded {
+            choices: vec![
+                edition("Atlas: Compact", "9780743273565"),
+                edition("Atlas: Illustrated", "9780062315007"),
+            ],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        state.editor.as_ref().unwrap().value("title"),
+        "An earlier title"
+    );
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (1450., 1700.),
+        Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.frame(0.);
+    let (x, y) = rt.find("metadata-edition-1").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1. / 60.);
+    let start = Instant::now();
+    while rt.state.busy && start.elapsed() < Duration::from_secs(8) {
+        thread::sleep(Duration::from_millis(10));
+        if let Some(result) = rt.state.job.take() {
+            rt.state.busy = false;
+            match result.unwrap() {
+                Update::Lookup(query, result) => rt.state.received_lookup(query, result),
+                _ => panic!("expected an edition lookup"),
+            }
+        }
+        rt.frame(1. / 60.);
+    }
+    let state = &mut rt.state;
+    assert_eq!(
+        state.editor.as_ref().unwrap().value("title"),
+        "Atlas: Illustrated",
+        "{}",
+        state.message
+    );
+    assert!(
+        state
+            .editor
+            .as_ref()
+            .unwrap()
+            .value("identifiers")
+            .contains("isbn:9780062315007")
+    );
+    let result = Downloaded {
+        values: Values::from([
+            ("title".into(), "Ignored".into()),
+            ("tags".into(), "Collected, Sea".into()),
+            ("comments".into(), "New line".into()),
+        ]),
+        preferences: calibre_providers::ApplyPreferences {
+            ignored: ["title".into()].into_iter().collect(),
+            append_comments: true,
+        },
+        ..Default::default()
+    };
+    state.received_lookup(query, result);
+    let e = state.editor.as_ref().unwrap();
+    assert_eq!(e.value("title"), "Atlas: Illustrated");
+    assert_eq!(e.value("tags"), "Sea, Collected, Rare");
+    assert_eq!(
+        e.value("comments"),
+        "<p>Earlier text</p>\n\n<p class=\"description\">New line</p>"
+    );
+    assert_eq!(
+        Library::open(&root).unwrap().books[0].title,
+        "An earlier title"
+    );
 }

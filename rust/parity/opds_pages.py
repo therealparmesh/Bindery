@@ -42,7 +42,7 @@ def serve(command, lib, env, opts):
             str(port),
             "--disable-use-bonjour",
             *opts,
-            lib,
+            *([lib] if lib is not None else []),
         ],
         env=env,
         stdout=subprocess.PIPE,

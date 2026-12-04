@@ -8,6 +8,10 @@ pub mod trash;
 pub mod conversion;
 pub mod custom;
 mod journal;
+mod schema;
+mod title_order;
+mod author_order;
+mod languages;
 pub mod library;
 mod metadata;
 mod opf;
@@ -29,30 +33,26 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub fn title_sort(title: &str) -> String {
-    let plain = title.trim();
-    for prefix in ["The ", "An ", "A "] {
-        if let Some(start) = plain.get(..prefix.len())
-            && start.eq_ignore_ascii_case(prefix)
-        {
-            return format!(
-                "{}, {}",
-                plain[prefix.len()..].trim_start(),
-                start.trim_end()
-            );
-        }
-    }
-    plain.into()
+    title_order::TitleOrder::load().sort(title)
 }
 fn configure(db: &Connection) -> Result<()> {
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
+    let title_order = title_order::TitleOrder::load();
     db.create_scalar_function(
         "title_sort",
         1,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
-        |c| Ok(title_sort(&c.get::<String>(0)?)),
+        move |c| Ok(title_order.sort(&c.get::<String>(0)?)),
+    )?;
+    let author_order = author_order::AuthorOrder::load();
+    db.create_scalar_function(
+        "author_to_author_sort",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS,
+        move |c| Ok(author_order.sort(&c.get::<Option<String>>(0)?.unwrap_or_default().replace('|', ","))),
     )?;
     db.create_scalar_function(
         "rune_lower", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -67,12 +67,24 @@ fn configure(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn connect(root: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         journal::path_inside(root, Path::new("metadata.db"))?,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     configure(&db)?;
+    schema::upgrade(&mut db)?;
     Ok(db)
+}
+fn connect_read(root: &Path) -> Result<Connection> {
+    let path = journal::path_inside(root, Path::new("metadata.db"))?;
+    let open = || Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let db = open()?;
+    if !schema::needs_upgrade(&db)? {
+        return Ok(db);
+    }
+    drop(db);
+    drop(connect(root)?);
+    Ok(open()?)
 }
 pub fn create(root: &Path) -> Result<()> {
     fs::create_dir_all(root)?;
@@ -97,10 +109,7 @@ pub fn create(root: &Path) -> Result<()> {
 
 pub fn metadata(root: &Path, id: i64) -> Result<serde_json::Value> {
     journal::recover(root)?;
-    let mut db = Connection::open_with_flags(
-        journal::path_inside(root, Path::new("metadata.db"))?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut db = crate::connect_read(root)?;
     let tx = db.transaction()?;
     let result = read_metadata(&tx, id)?;
     tx.commit()?;
@@ -111,10 +120,7 @@ pub fn metadata_for_books(
     ids: impl IntoIterator<Item = i64>,
 ) -> Result<Vec<serde_json::Value>> {
     journal::recover(root)?;
-    let mut db = Connection::open_with_flags(
-        journal::path_inside(root, Path::new("metadata.db"))?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut db = crate::connect_read(root)?;
     let tx = db.transaction()?;
     let result = ids
         .into_iter()
@@ -207,10 +213,7 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
 
 pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
     journal::recover(root)?;
-    let mut db = Connection::open_with_flags(
-        journal::path_inside(root, Path::new("metadata.db"))?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut db = crate::connect_read(root)?;
     let db = db.transaction()?;
     let dir: String = db.query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))?;
     opf::bytes(&db, id, &journal::path_inside(root, Path::new(&dir))?)

@@ -2,11 +2,11 @@
 use crate::{
     Import, Result, add, connect, journal,
     metadata::{FormatChange, extension, format_change},
-    preferences::config_dir,
+    preferences::read_json,
 };
 use regex::Regex;
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[derive(PartialEq)]
 enum Mode {
@@ -23,64 +23,17 @@ pub struct AutoMerge {
 
 impl AutoMerge {
     pub fn configured() -> Option<Self> {
-        let dir = config_dir()?;
-        let read = |name: &str| -> Value {
-            fs::read(dir.join(name))
-                .ok()
-                .and_then(|v| serde_json::from_slice(&v).ok())
-                .unwrap_or_default()
-        };
-        let global = read("global.py.json");
+        let global = read_json("global.py.json");
         if global["add_formats_to_existing"] != true {
             return None;
         }
-        let mode = match read("gui.json")["automerge"].as_str() {
+        let mode = match read_json("gui.json")["automerge"].as_str() {
             Some("overwrite") => Mode::Overwrite,
             Some("new record") => Mode::NewRecord,
             _ => Mode::Keep,
         };
-        let tweaks = read("tweaks.json");
-        let locale = std::env::var("LC_ALL")
-            .ok()
-            .filter(|x| !x.is_empty())
-            .or_else(|| std::env::var("LC_MESSAGES").ok())
-            .or_else(|| std::env::var("LANG").ok())
-            .unwrap_or_default();
-        let lang = tweaks["default_language_for_title_sort"]
-            .as_str()
-            .or(global["language"].as_str())
-            .unwrap_or(&locale)
-            .split(['_', '-', '.'])
-            .next()
-            .unwrap_or("");
-        let lang = isolang::Language::from_639_1(lang)
-            .or_else(|| isolang::Language::from_639_3(lang))
-            .map(|x| x.to_639_3())
-            .unwrap_or("eng");
-        let defaults: Value =
-            serde_json::from_str(include_str!("title_articles.json")).expect("title articles");
-        let patterns = tweaks["per_language_title_sort_articles"]
-            .as_object()
-            .unwrap_or_else(|| defaults.as_object().unwrap());
-        let patterns = patterns
-            .get(lang)
-            .or_else(|| patterns.get("eng"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .unwrap_or_else(|| r"(a|an|the)\s+".into());
-        let articles = if patterns.is_empty() {
-            None
-        } else {
-            Some(
-                Regex::new(&format!("(?i)^({patterns})"))
-                    .unwrap_or_else(|_| Regex::new(r"(?i)^(a|an|the)\s+").unwrap()),
-            )
-        };
+        let tweaks = read_json("tweaks.json");
+        let articles = crate::title_order::articles(&tweaks, &global, None);
         Some(Self {
             mode,
             articles,

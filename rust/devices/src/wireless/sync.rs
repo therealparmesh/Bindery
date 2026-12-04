@@ -18,6 +18,7 @@ pub(super) struct Sync {
     seen_warnings: BTreeSet<String>,
     marks: BTreeSet<i64>,
     initialized_marks: bool,
+    format_update_failed: bool,
     pub event: Option<Event>,
 }
 impl Sync {
@@ -176,18 +177,28 @@ impl Peer {
                 updates.push(item.clone());
             }
         }
-        if changed || marks_changed || !future.is_empty() {
+        if !updates.is_empty() {
+            self.send_metadata(&updates)?;
+        }
+        let transfer_error = match self.refresh_formats(files, inventory) {
+            Ok(()) => None,
+            Err(e)
+                if e.get_ref()
+                    .is_some_and(|v| v.is::<super::peer::TransferRefused>()) =>
+            {
+                Some(e.to_string())
+            }
+            Err(e) => return Err(e),
+        };
+        let report_transfer = transfer_error.is_some() || self.sync.format_update_failed;
+        self.sync.format_update_failed = transfer_error.is_some();
+        if changed || marks_changed || !future.is_empty() || report_transfer {
             self.sync.event = Some(Event::Synchronized {
                 changed,
                 marks: marks_changed.then(|| self.sync.marks.iter().copied().collect()),
                 future,
+                transfer_error,
             });
-        }
-        if !updates.is_empty() {
-            self.send_metadata(&updates)?;
-        }
-        for (index, path, book) in files {
-            inventory[index] = self.upload_to(&book, path)?;
         }
         Ok(())
     }

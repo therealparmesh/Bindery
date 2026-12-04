@@ -214,6 +214,16 @@ fn opf(m: &BookMetadata, cover: Option<&Path>) -> String {
             .unwrap();
         }
     }
+    for field in ["series", "series_index", "rating"] {
+        if let Some(value) = m.values.get(field) {
+            writeln!(
+                out,
+                "<meta name=\"calibre:{field}\" content=\"{}\"/>",
+                escape(value)
+            )
+            .unwrap();
+        }
+    }
     if let Some(path) = cover {
         writeln!(out,"<meta name=\"cover\" content=\"cover\"/></metadata><manifest><item id=\"cover\" href=\"{}\" media-type=\"image/jpeg\"/></manifest>",escape(&path.to_string_lossy())).unwrap();
     } else {
@@ -228,14 +238,35 @@ fn plain(m: &BookMetadata) -> String {
     for (key, label) in [
         ("title", "Title"),
         ("authors", "Author(s)"),
-        ("publisher", "Publisher"),
+        ("series", "Series"),
+        ("rating", "Rating"),
         ("tags", "Tags"),
+        ("publisher", "Publisher"),
+        ("pubdate", "Published"),
         ("languages", "Languages"),
         ("identifiers", "Identifiers"),
         ("comments", "Comments"),
     ] {
         if let Some(v) = m.values.get(key) {
-            writeln!(result, "{label:<20}: {v}").unwrap();
+            let display = match key {
+                "series" => format!(
+                    "{v} #{}",
+                    m.values
+                        .get("series_index")
+                        .map(String::as_str)
+                        .unwrap_or("1")
+                ),
+                // Upstream's plain text renderer interprets its rating as a ten-point value.
+                "rating" => v
+                    .parse::<f64>()
+                    .map(|r| (r / 2.).to_string())
+                    .unwrap_or_else(|_| v.clone()),
+                "pubdate" if chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok() => {
+                    format!("{v}T00:00:00+00:00")
+                }
+                _ => v.clone(),
+            };
+            writeln!(result, "{label:<20}: {display}").unwrap();
         }
     }
     result

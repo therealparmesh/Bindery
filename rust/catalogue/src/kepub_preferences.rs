@@ -59,7 +59,7 @@ impl Defaults {
             return Ok(Self::default());
         };
         let contents = contents(&dir.join("conversion/kepub_output.py"))?;
-        Ok(parse(&contents)
+        Ok(decode_recommendations(&contents)
             .and_then(|v| Ok(serde_json::from_value(Value::Object(v))?))
             .unwrap_or_default())
     }
@@ -77,7 +77,7 @@ impl Defaults {
             .open(dir.join(".rune-kepub.lock"))?;
         lock.lock()?;
         let dest = dir.join("kepub_output.py");
-        let mut existing = parse(&contents(&dest)?)?;
+        let mut existing = decode_recommendations(&contents(&dest)?)?;
         if let Value::Object(v) = serde_json::to_value(self)? {
             existing.extend(v);
         }
@@ -97,7 +97,8 @@ fn contents(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-fn parse(data: &[u8]) -> Result<Map<String, Value>> {
+/// Decode calibre's current JSON and historical literal conversion settings.
+pub fn decode_recommendations(data: &[u8]) -> Result<Map<String, Value>> {
     if data.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }

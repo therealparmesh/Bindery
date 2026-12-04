@@ -1,5 +1,5 @@
 //! A consistent read-only snapshot of a calibre library.
-use rusqlite::{Connection, OpenFlags};
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -102,11 +102,11 @@ impl Library {
         if !path.is_file() {
             return Err(format!("No calibre metadata.db in {}", root.display()));
         }
-        Self::read(&root, &path).map_err(|e| format!("Could not read {}: {e}", path.display()))
+        Self::read(&root).map_err(|e| format!("Could not read {}: {e}", path.display()))
     }
 
-    fn read(root: &Path, path: &Path) -> crate::Result<Self> {
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    fn read(root: &Path) -> crate::Result<Self> {
+        let mut db = crate::connect_read(root)?;
         let tx = db.transaction()?;
         let mut books = BTreeMap::new();
         {

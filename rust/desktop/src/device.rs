@@ -1,3 +1,4 @@
+pub(crate) mod convert;
 mod kobo;
 pub(crate) mod mtp;
 pub(crate) mod xteink;
@@ -28,6 +29,9 @@ pub(crate) struct Mounted {
 pub(crate) struct Devices {
     pub model: Option<Mounted>,
     pub visible: bool,
+    conversion: Option<convert::Prompt>,
+    generation: u64,
+    auto_convert: bool,
     pub drivers: Vec<Driver>,
     pub folder: Option<PathBuf>,
     pub mounted_selected: Option<usize>,
@@ -61,6 +65,9 @@ impl Default for Devices {
     fn default() -> Self {
         Self {
             visible: false,
+            conversion: None,
+            generation: 0,
+            auto_convert: false,
             model: None,
             drivers: vec![],
             folder: None,
@@ -95,6 +102,8 @@ impl Default for Devices {
 impl Devices {
     pub(crate) fn disconnect(&mut self) {
         self.wireless.take();
+        self.conversion = None;
+        self.generation = self.generation.wrapping_add(1);
         self.sync_marks.clear();
         self.reader = None;
         self.remote.clear();
@@ -138,6 +147,7 @@ impl State {
                 self.devices.bind = TextEdit::new(p);
             }
         }
+        self.devices.auto_convert = calibre_devices::conversion::auto_confirm().unwrap_or(false);
         self.devices.loaded = true;
     }
     pub(crate) fn init_device_connections(&mut self) {
@@ -187,6 +197,7 @@ impl State {
                     formats,
                     books,
                 } => {
+                    self.devices.generation = self.devices.generation.wrapping_add(1);
                     self.devices.reader = Some(name);
                     self.devices.accepted = formats;
                     self.devices.selected = None;
@@ -201,6 +212,7 @@ impl State {
                     changed,
                     marks,
                     future,
+                    transfer_error,
                 } => {
                     if let Some(marks) = marks {
                         self.devices.sync_marks = marks.into_iter().collect();
@@ -208,12 +220,14 @@ impl State {
                     if changed {
                         self.refresh();
                     }
+                    let mut warnings = Vec::new();
                     if !future.is_empty() {
-                        self.devices.status = format!(
-                            "These library files have dates in the future and could not be sent: {}",
-                            future.join(", ")
-                        );
+                        warnings.push(format!("These library files have dates in the future and could not be sent: {}", future.join(", ")));
                     }
+                    if let Some(err) = transfer_error {
+                        warnings.push(format!("Wireless format update failed: {err}"));
+                    }
+                    self.devices.status = warnings.join("\n");
                 }
                 Event::Disconnected(reason) => {
                     self.devices.reader = None;
@@ -348,22 +362,31 @@ impl State {
             return;
         };
         let model = self.devices.model.clone();
-        self.run("Sending book to reader storage…", move || {
-            let (sent, books) = if let Some(m) = &model {
-                let sent = folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
-                    .map_err(|e| e.to_string())?;
-                (sent, folder::mounted_books(&dir, &m.profile, m.storage))
-            } else {
-                let sent = folder::send_to_folder(&dir, &lib, id).map_err(|e| e.to_string())?;
-                (sent, folder::folder_books(&dir))
-            };
-            Ok(Update::Folder(
-                dir,
-                books.map_err(|e| e.to_string())?,
-                model,
-                format!("Sent {}", sent.title),
-            ))
-        });
+        let formats = model.as_ref().map_or_else(
+            || folder::Profile::folder().send_formats(),
+            |m| m.profile.send_formats(),
+        );
+        self.device_send(
+            formats,
+            false,
+            "Sending book to reader storage…",
+            move || {
+                let (sent, books) = if let Some(m) = &model {
+                    let sent = folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
+                        .map_err(|e| e.to_string())?;
+                    (sent, folder::mounted_books(&dir, &m.profile, m.storage))
+                } else {
+                    let sent = folder::send_to_folder(&dir, &lib, id).map_err(|e| e.to_string())?;
+                    (sent, folder::folder_books(&dir))
+                };
+                Ok(Update::Folder(
+                    dir,
+                    books.map_err(|e| e.to_string())?,
+                    model,
+                    format!("Sent {}", sent.title),
+                ))
+            },
+        );
     }
     fn receive_mounted(&mut self, tx: &mut Tx, import: bool) {
         let (Some(folder), Some(book)) = (
@@ -440,31 +463,30 @@ impl State {
         };
         let formats = self.devices.accepted.clone();
         let connection = w.connection.clone();
-        self.run(
+        let accepted = formats.clone();
+        let send = move || {
+            let mut book =
+                TransferBook::from_library(&root, id, &formats).map_err(|e| e.to_string())?;
+            book.metadata["user_metadata"] = serde_json::Value::Object(
+                calibre_catalogue::custom::device_fields(&root, Some(id))
+                    .map_err(|e| e.to_string())?,
+            );
             if metadata_only {
-                "Updating book details…"
-            } else {
-                "Sending book to reader…"
-            },
-            move || {
-                let mut book =
-                    TransferBook::from_library(&root, id, &formats).map_err(|e| e.to_string())?;
-                book.metadata["user_metadata"] = serde_json::Value::Object(
-                    calibre_catalogue::custom::device_fields(&root, Some(id))
-                        .map_err(|e| e.to_string())?,
-                );
-                if metadata_only {
-                    connection
-                        .update_metadata(book)
-                        .map_err(|e| e.to_string())?;
-                    return Ok(Update::Notice(
-                        "Updated details on the wireless reader".into(),
-                    ));
-                }
-                connection.send(book).map_err(|e| e.to_string())?;
-                Ok(Update::Notice("Sent book to wireless reader".into()))
-            },
-        );
+                connection
+                    .update_metadata(book)
+                    .map_err(|e| e.to_string())?;
+                return Ok(Update::Notice(
+                    "Updated details on the wireless reader".into(),
+                ));
+            }
+            connection.send(book).map_err(|e| e.to_string())?;
+            Ok(Update::Notice("Sent book to wireless reader".into()))
+        };
+        if metadata_only {
+            self.run("Updating book details…", send);
+        } else {
+            self.device_send(Ok(accepted), true, "Sending book to reader…", send);
+        }
     }
     fn delete_wireless(&mut self) {
         if !self.devices.confirm_delete {
@@ -545,6 +567,9 @@ impl State {
 }
 pub(crate) fn view(s: &State, t: Theme) -> El {
     let d = &s.devices;
+    if let Some(prompt) = &d.conversion {
+        return convert::view(prompt, t);
+    }
     let mut page = col()
         .w_full()
         .grow(1.)
@@ -584,6 +609,18 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 }
             },
         ));
+    if d.auto_convert {
+        page = page.child(button(
+            "ask-before-device-conversion",
+            "Ask before converting books for a reader",
+            t,
+            !s.busy,
+            |s, _| match calibre_devices::conversion::set_auto_confirm(false) {
+                Ok(()) => s.devices.auto_convert = false,
+                Err(e) => s.message = e.to_string(),
+            },
+        ));
+    }
     if let Some(w) = &d.wireless {
         let addresses = w
             .addresses

@@ -70,7 +70,12 @@ fn main() -> io::Result<()> {
                             changed,
                             marks,
                             future,
-                        } => json!({"changed":changed,"marks":marks,"future":future}),
+                            transfer_error,
+                        } => {
+                            let mut result=json!({"changed":changed,"marks":marks,"future":future});
+                            if let Some(err)=transfer_error {result["transfer_error"]=json!(err);}
+                            result
+                        },
                         Event::Books(books) => json!({"books":books}),
                         Event::Disconnected(reason) => json!({"disconnected":reason}),
                     },

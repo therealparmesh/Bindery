@@ -801,3 +801,84 @@ fn kindle_perfect_goodreads_match_reuses_redirected_detail() {
     r.api.kindle_covers(&q).unwrap();
     assert_eq!(r.calls.lock().unwrap().len(), 4);
 }
+
+#[test]
+fn multiple_google_editions_are_ranked_before_amazon_is_merged() {
+    let correct = String::from_utf8(fixture("google.xml")).unwrap();
+    let unrelated = correct
+        .replace("harbor123", "island456")
+        .replace("Night Harbor", "Other Book")
+        .replace("9780743273565", "9780062315007");
+    let entry = |s: &str| {
+        s.split("<entry>")
+            .nth(1)
+            .unwrap()
+            .split("</entry>")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let feed = format!(
+        "<feed xmlns='http://www.w3.org/2005/Atom' xmlns:dc='http://purl.org/dc/terms'><entry>{}</entry><entry>{}</entry></feed>",
+        entry(&unrelated),
+        entry(&correct)
+    );
+    let r = run(vec![
+        ok(feed.as_bytes()),
+        ok(unrelated.as_bytes()),
+        ok(correct.as_bytes()),
+        ok(&fixture("amazon.html")),
+    ]);
+    let mut q = query("Google", &[("asin", "B012345678")]);
+    q.title = "Night Harbor".into();
+    q.sources.push("Amazon.com".into());
+    let m = r.api.lookup_with_cover(&q, false).unwrap();
+    assert_eq!(m.identifiers["google"], "harbor123");
+    assert_eq!(m.identifiers["amazon"], "B012345678");
+    assert_eq!(m.identifiers["isbn"], "9780743273565");
+    assert_eq!(r.calls.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn rejected_editions_cannot_supply_the_selected_cover() {
+    let amazon = String::from_utf8(fixture("amazon.html"))
+        .unwrap()
+        .replace("Night Harbor", "Other Book");
+    let r = run(vec![ok(&fixture("google.xml")), ok(amazon.as_bytes())]);
+    let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
+    q.sources.push("Amazon.com".into());
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.identifiers["google"], "harbor123");
+    assert!(!m.identifiers.contains_key("amazon"));
+    assert!(m.cover.is_none());
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn desktop_waits_to_download_a_cover_until_the_edition_is_chosen() {
+    let ashore = String::from_utf8(fixture("amazon.html"))
+        .unwrap()
+        .replace("Night Harbor", "Ashore");
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(ashore.as_bytes()),
+        ok(b"selected Amazon image"),
+    ]);
+    let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
+    q.sources.push("Amazon.com".into());
+    let candidates = r.api.desktop_editions(&q).unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|m| m.cover.is_none()));
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+    let chosen = candidates
+        .into_iter()
+        .find(|m| m.values["title"] == "Ashore")
+        .unwrap();
+    let result = r.api.finish_edition(&q, chosen, true).unwrap();
+    assert_eq!(
+        result.cover.as_deref(),
+        Some(b"selected Amazon image".as_slice())
+    );
+    assert!(!result.identifiers.contains_key("google"));
+    assert_eq!(r.calls.lock().unwrap().len(), 3);
+}

@@ -16,7 +16,6 @@ hostname = "0.4"
 mdns-sd = "0.22"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","gif","tiff","bmp"] }
-isolang = "2"
 tiny_http = {version="0.12", features=["ssl-rustls"]}
 url = "2"
 calibre-formats = { path = "../formats" }

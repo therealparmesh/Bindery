@@ -420,6 +420,14 @@ impl Profile {
             _ => {}
         }
     }
+    fn formats_from(&self, settings: &Value) -> Vec<String> {
+        serde_json::from_value(settings["format_map"].clone())
+            .unwrap_or_else(|_| self.formats.clone())
+    }
+    pub fn send_formats(&self) -> io::Result<Vec<String>> {
+        let settings = config_file(&format!("device_drivers_{}.py.json", self.config))?;
+        Ok(self.formats_from(&settings))
+    }
     fn configured(&self, settings: &Value) -> Self {
         let mut profile = self.clone();
         let csv = |v: &str| {
@@ -535,7 +543,7 @@ impl Profile {
             Storage::CardB => &self.card_b,
         }
     }
-    fn folder() -> Self {
+    pub fn folder() -> Self {
         Self {
             usb_product: 0,
             main_storage: None,
@@ -925,8 +933,7 @@ pub fn send_mounted(
         ));
     }
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
-    let formats: Vec<String> = serde_json::from_value(settings["format_map"].clone())
-        .unwrap_or_else(|_| profile.formats.clone());
+    let formats = profile.formats_from(&settings);
     let mut book = if crate::kindle::newer(&profile.config) {
         TransferBook::from_library_with_apnx(
             &library,

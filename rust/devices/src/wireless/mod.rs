@@ -48,6 +48,7 @@ pub enum Event {
         changed: bool,
         marks: Option<Vec<i64>>,
         future: Vec<String>,
+        transfer_error: Option<String>,
     },
     Disconnected(String),
 }

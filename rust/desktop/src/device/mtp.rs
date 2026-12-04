@@ -343,17 +343,22 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 else {
                     return;
                 };
-                s.run("Sending MTP book…", move || {
-                    let book = browser
-                        .device
-                        .library_book(&root, id)
-                        .map_err(|e| e.to_string())?;
-                    browser
-                        .device
-                        .send_default(browser.volume.as_ref().unwrap().id, &book)
-                        .map_err(|e| e.to_string())?;
-                    browser.reload()
-                });
+                s.device_send(
+                    browser.device.formats(),
+                    false,
+                    "Sending MTP book…",
+                    move || {
+                        let book = browser
+                            .device
+                            .library_book(&root, id)
+                            .map_err(|e| e.to_string())?;
+                        browser
+                            .device
+                            .send_default(browser.volume.as_ref().unwrap().id, &book)
+                            .map_err(|e| e.to_string())?;
+                        browser.reload()
+                    },
+                );
             },
         ));
     }
@@ -373,19 +378,24 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 else {
                     return;
                 };
-                s.run("Sending book to selected folder…", move || {
-                    let book = TransferBook::from_library(
-                        &root,
-                        id,
-                        &browser.device.formats().map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    browser
-                        .device
-                        .send(browser.volume.as_ref().unwrap().id, browser.parent(), &book)
+                s.device_send(
+                    browser.device.formats(),
+                    false,
+                    "Sending book to selected folder…",
+                    move || {
+                        let book = TransferBook::from_library(
+                            &root,
+                            id,
+                            &browser.device.formats().map_err(|e| e.to_string())?,
+                        )
                         .map_err(|e| e.to_string())?;
-                    browser.reload()
-                });
+                        browser
+                            .device
+                            .send(browser.volume.as_ref().unwrap().id, browser.parent(), &book)
+                            .map_err(|e| e.to_string())?;
+                        browser.reload()
+                    },
+                );
             },
         ));
     }

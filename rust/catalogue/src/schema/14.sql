@@ -1,0 +1,1 @@
+ALTER TABLE books ADD COLUMN has_cover BOOL DEFAULT 0;

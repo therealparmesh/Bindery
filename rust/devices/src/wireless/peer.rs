@@ -417,13 +417,39 @@ impl Peer {
                 self.path_lengths.get(&book.format).copied().unwrap_or(40),
             )?
         };
-        self.upload_to(&book, path)
+        let prepared = book.prepared()?;
+        let size = prepared.path.metadata()?.len();
+        self.check_space(size)?;
+        self.send_payload(&book, path, &prepared.path, size, (0, 1))
             .map(|m| m["lpath"].as_str().unwrap_or_default().to_owned())
     }
-    pub(super) fn upload_to(&mut self, book: &TransferBook, mut path: String) -> io::Result<Value> {
-        let prepared = book.prepared()?;
-        let mut file = File::open(&prepared.path)?;
-        let len = file.metadata()?.len();
+    pub(super) fn refresh_formats(
+        &mut self,
+        books: Vec<(usize, String, TransferBook)>,
+        inventory: &mut [Value],
+    ) -> io::Result<()> {
+        if books.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Vec::with_capacity(books.len());
+        let mut bytes = 0u64;
+        for (index, path, book) in books {
+            let prepared = book.prepared()?;
+            let len = prepared.path.metadata()?.len();
+            bytes = bytes
+                .checked_add(len)
+                .ok_or_else(|| io::Error::other("Wireless transfer batch is too large"))?;
+            batch.push((index, path, book, prepared, len));
+        }
+        self.check_space(bytes)?;
+        let total = batch.len();
+        for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
+            inventory[index] =
+                self.send_payload(&book, path, &copy.path, len, (position, total))?;
+        }
+        Ok(())
+    }
+    fn check_space(&mut self, len: u64) -> io::Result<()> {
         let ignore_space = folder::config_file(super::preferences::FILE)?["extra_customization"]
             [17]
         .as_bool()
@@ -439,13 +465,24 @@ impl Peer {
                 ));
             }
         }
+        Ok(())
+    }
+    fn send_payload(
+        &mut self,
+        book: &TransferBook,
+        mut path: String,
+        source: &Path,
+        len: u64,
+        position: (usize, usize),
+    ) -> io::Result<Value> {
+        let mut file = File::open(source)?;
         let mut metadata = self.metadata(book);
         if self.sync.formats() {
             metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
         }
         metadata["lpath"] = json!(path);
         metadata["size"] = json!(len);
-        self.write(8,json!({"lpath":path,"length":len,"metadata":metadata,"thisBook":0,"totalBooks":1,"willStreamBooks":true,"willStreamBinary":true,"wantsSendOkToSendbook":self.ack,"canSupportLpathChanges":true}))?;
+        self.write(8,json!({"lpath":path,"length":len,"metadata":metadata,"thisBook":position.0,"totalBooks":position.1,"willStreamBooks":true,"willStreamBinary":true,"wantsSendOkToSendbook":self.ack,"canSupportLpathChanges":true}))?;
         if self.ack {
             let ack = self.read_reply(true)?;
             if let Some(changed) = ack["lpath"].as_str() {

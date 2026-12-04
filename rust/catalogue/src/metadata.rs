@@ -58,77 +58,11 @@ pub(crate) fn directory(id: i64, title: &str, author: &str) -> PathBuf {
 fn basename(title: &str, author: &str) -> String {
     format!("{} - {}", component(title, 70), component(author, 70))
 }
-/// Stock calibre's default comma sort. Preserve spelling of suffixes and corporate authors.
-fn author_sort(name: &str) -> String {
-    let mut brackets = [0usize; 3];
-    let mut stripped = String::with_capacity(name.len());
-    for ch in name.chars() {
-        match ch {
-            '(' => brackets[0] += 1,
-            '[' => brackets[1] += 1,
-            '{' => brackets[2] += 1,
-            ')' => brackets[0] = brackets[0].saturating_sub(1),
-            ']' => brackets[1] = brackets[1].saturating_sub(1),
-            '}' => brackets[2] = brackets[2].saturating_sub(1),
-            _ if brackets == [0; 3] => stripped.push(ch),
-            _ => {}
-        }
-    }
-    let words: Vec<_> = stripped.split_whitespace().collect();
-    if stripped.contains(',') || words.len() < 2 {
-        return name.to_owned();
-    }
-    const COPY: &[&str] = &[
-        "agency",
-        "corporation",
-        "company",
-        "co.",
-        "council",
-        "committee",
-        "inc.",
-        "institute",
-        "national",
-        "society",
-        "club",
-        "team",
-        "software",
-        "games",
-        "entertainment",
-        "media",
-        "studios",
-    ];
-    let lower: Vec<_> = words.iter().map(|s| s.to_lowercase()).collect();
-    if lower.iter().any(|s| COPY.contains(&s.as_str())) {
-        return name.to_owned();
-    }
-    const PREFIX: &[&str] = &["mr", "mrs", "ms", "dr", "prof"];
-    const SUFFIX: &[&str] = &[
-        "jr", "sr", "inc", "ph.d", "phd", "md", "m.d", "i", "ii", "iii", "iv", "junior", "senior",
-    ];
-    let listed =
-        |word: &str, choices: &[&str]| choices.contains(&word.strip_suffix('.').unwrap_or(word));
-    let Some(first) = lower.iter().position(|s| !listed(s, PREFIX)) else {
-        return name.to_owned();
-    };
-    let Some(last) = (first..words.len()).rfind(|&i| !listed(&lower[i], SUFFIX)) else {
-        return name.to_owned();
-    };
-    let mut pieces = vec![words[last].to_owned()];
-    if last > first {
-        pieces[0].push(',');
-        pieces.extend(words[first..last].iter().map(|s| (*s).to_owned()));
-    }
-    pieces.extend(words[last + 1..].iter().map(|s| (*s).to_owned()));
-    pieces.join(" ")
-}
-
 /// Use the calibre author record's sort override when it exists.
 pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
     use rusqlite::OptionalExtension;
-    let db = Connection::open_with_flags(
-        journal::path_inside(root, Path::new("metadata.db"))?,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db = crate::connect_read(root)?;
+    let rules = crate::author_order::AuthorOrder::load();
     let mut stmt = db.prepare("SELECT sort FROM authors WHERE name=? COLLATE NOCASE")?;
     let mut result = Vec::with_capacity(authors.len());
     for name in authors {
@@ -139,7 +73,7 @@ pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
             existing
                 .flatten()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| author_sort(name)),
+                .unwrap_or_else(|| rules.sort(name)),
         );
     }
     Ok(result.join(" & "))
@@ -168,8 +102,8 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
         };
         if kind == "authors" {
             db.execute(
-                "INSERT OR IGNORE INTO authors(name,sort) VALUES (?1,?2)",
-                params![value, author_sort(v)],
+                "INSERT OR IGNORE INTO authors(name,sort) VALUES (?1,author_to_author_sort(?1))",
+                [&value],
             )?;
         } else {
             db.execute(
@@ -193,15 +127,11 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
     }
     if kind == "authors" {
         db.execute(
-            "UPDATE books SET author_sort=? WHERE id=?",
-            params![
-                values
-                    .iter()
-                    .map(|s| author_sort(s))
-                    .collect::<Vec<_>>()
-                    .join(" & "),
-                id
-            ],
+            "UPDATE books SET author_sort=(SELECT group_concat(author_sort, ' & ') FROM (
+                SELECT coalesce(a.sort,author_to_author_sort(a.name)) AS author_sort
+                FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=?1 ORDER BY l.id
+             )) WHERE id=?1",
+            [id],
         )?;
     }
     Ok(())
@@ -257,12 +187,10 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             }
             "languages" => {
                 let mut codes = Vec::new();
-                for v in csv(v) {
-                    let v = v.to_ascii_lowercase();
-                    let lang = isolang::Language::from_639_1(&v)
-                        .or_else(|| isolang::Language::from_639_3(&v))
-                        .ok_or_else(|| format!("Unknown language code {v}"))?;
-                    codes.push(lang.to_639_3().into());
+                for code in csv(v).filter_map(crate::languages::canonical) {
+                    if !matches!(code, "und" | "zxx" | "mis" | "mul") && !codes.iter().any(|stored| stored == code) {
+                        codes.push(code.to_owned());
+                    }
                 }
                 replace_links(db, id, k, &codes)?;
             }
@@ -689,6 +617,11 @@ fn add_with_policy(
         };
         replace_links(db, id, "authors", &authors)?;
         apply(db, id, &mi.fields)?;
+        if mi.fields.get("title_sort").is_none_or(|s| s.is_empty())
+            && let Some(language) = mi.fields.get("languages").and_then(|s| csv(s).find_map(crate::languages::canonical)) {
+            let sort = crate::title_order::TitleOrder::for_language(Some(language)).sort(title);
+            db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
+        }
         let (title, author) = title_author(db, id)?;
         let dest = directory(id, &title, &author);
         let stem = basename(&title, &author);
@@ -1101,12 +1034,7 @@ impl From<calibre_formats::BookMetadata> for Import {
         let codes = m
             .languages
             .iter()
-            .filter_map(|v| {
-                let s = v.split(['-', '_']).next()?.to_ascii_lowercase();
-                isolang::Language::from_639_1(&s)
-                    .or_else(|| isolang::Language::from_639_3(&s))
-                    .map(|l| l.to_639_3())
-            })
+            .filter_map(|v| crate::languages::canonical(v))
             .collect::<Vec<_>>();
         if !codes.is_empty() {
             mi.fields.insert("languages".into(), codes.join(", "));

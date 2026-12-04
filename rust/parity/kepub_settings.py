@@ -3,10 +3,13 @@
 import argparse
 import json
 import os
+import posixpath
 from pathlib import Path
 import subprocess
 import sqlite3
 import tempfile
+from xml.etree import ElementTree as ET
+from urllib.parse import unquote
 from zipfile import ZipFile
 
 
@@ -28,13 +31,19 @@ def fixture(path):
 
 
 def chapters(path):
+    markers = (b"One ship", b"Two ships")
     with ZipFile(path) as book:
-        return [
-            [mark for mark in (b"One ship", b"Two ships") if mark in book.read(n)]
-            for n in book.namelist()
-            if n.endswith((".html", ".xhtml"))
-            and any(mark in book.read(n) for mark in (b"One ship", b"Two ships"))
-        ]
+        package = ET.fromstring(book.read("META-INF/container.xml")).find(".//{*}rootfile").attrib["full-path"]
+        opf = ET.fromstring(book.read(package))
+        items = {item.attrib["id"]: item.attrib["href"] for item in opf.findall("{*}manifest/{*}item")}
+        result = []
+        for ref in opf.findall("{*}spine/{*}itemref"):
+            file = posixpath.normpath(posixpath.join(posixpath.dirname(package), unquote(items[ref.attrib["idref"]])))
+            chapter = book.read(file)
+            present = [mark for mark in markers if mark in chapter]
+            if present:
+                result.append(present)
+        return result
 
 
 def verify(stock, gui, cli, legacy=False):
@@ -52,16 +61,13 @@ def verify(stock, gui, cli, legacy=False):
                 [
                     stock,
                     "-c",
-                    "from calibre.ebooks.conversion.config import save_defaults,load_defaults,GuiRecommendations\n"
-                    + code,
+                    "from calibre.ebooks.conversion.config import save_defaults,load_defaults,GuiRecommendations\n" + code,
                 ],
                 env=env,
                 text=True,
             )
 
-        original(
-            "save_defaults('kepub_output',GuiRecommendations({'kepub_hyphenation_min_chars':9,'flow_size':410}))"
-        )
+        original("save_defaults('kepub_output',GuiRecommendations({'kepub_hyphenation_min_chars':9,'flow_size':410}))")
         if legacy:
             original(
                 "from calibre.ebooks.conversion.config import name_to_path\nfrom pathlib import Path\nr=load_defaults('kepub_output')\nr['extra']=['Unicode é', True, None]\nPath(name_to_path('kepub_output')).write_text(str(r),encoding='utf-8')"
@@ -119,9 +125,7 @@ def verify(stock, gui, cli, legacy=False):
             timeout=60,
         )
         assert "Added KEPUB to this book" in tree.read_text(), tree.read_text()[-1400:]
-        saved = json.loads(
-            original("import json;print(json.dumps(load_defaults('kepub_output')))")
-        )
+        saved = json.loads(original("import json;print(json.dumps(load_defaults('kepub_output')))"))
         assert (
             saved["kepub_affect_hyphenation"]
             and saved["kepub_prefer_justification"]
@@ -132,9 +136,7 @@ def verify(stock, gui, cli, legacy=False):
         if legacy:
             assert saved["extra"] == ["Unicode é", True, None]
         with sqlite3.connect(lib / "metadata.db") as db:
-            path, stem = db.execute(
-                "SELECT b.path,d.name FROM books b JOIN data d ON b.id=d.book WHERE d.format='KEPUB'"
-            ).fetchone()
+            path, stem = db.execute("SELECT b.path,d.name FROM books b JOIN data d ON b.id=d.book WHERE d.format='KEPUB'").fetchone()
         native = lib / path / (stem + ".kepub")
         ref = w / "stock.kepub"
         subprocess.run(
@@ -156,15 +158,9 @@ def verify(stock, gui, cli, legacy=False):
             expected,
         )
         with ZipFile(native) as z:
-            chapter = next(
-                z.read(f)
-                for f in z.namelist()
-                if f.endswith((".html", ".xhtml")) and b"Two ships" in z.read(f)
-            )
+            chapter = next(z.read(f) for f in z.namelist() if f.endswith((".html", ".xhtml")) and b"Two ships" in z.read(f))
             assert b"koboSpan" in chapter and b"hyphenate-limit-chars: 9 3 3" in chapter
-        print(
-            "Stock saved hyphenation preferences; Rune edited them, kept unrelated values, and attached a KEPUB using the saved options."
-        )
+        print("Stock saved hyphenation preferences; Rune edited them, kept unrelated values, and attached a KEPUB using the saved options.")
 
 
 if __name__ == "__main__":
