@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -171,11 +172,71 @@ def desktop_startup(desktop, cli, image, root):
     print('Released KOReader paired with the generic startup listener both at app launch and after opening a library. Both UI sends arrived byte-for-byte.')
 
 
+def released_desktop_startup(desktop, cli, image, root):
+    config = root / "config"
+    config.mkdir()
+    inbox = root / "inbox"
+    inbox.mkdir()
+    library = root / "Library"
+    env = dict(
+        os.environ, CALIBRE_CONFIG_DIRECTORY=str(config), CALIBRE_CACHE_DIRECTORY=str(root / "cache")
+    )
+    subprocess.run([cli, "calibredb", "create", "--with-library", library], env=env, check=True)
+    with sqlite3.connect(library / "metadata.db") as db:
+        library_id = db.execute("SELECT uuid FROM library_id").fetchone()[0]
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    settings = [True, "", "wire-test", "", True, str(port), False, "", "", "", False, "127.0.0.1"]
+    (config / "device_drivers_SMART_DEVICE_APP.py.json").write_text(
+        json.dumps({"extra_customization": settings})
+    )
+    store_id = None
+    previous_connection = None
+    for _ in range(2):
+        desktop_process = subprocess.Popen([desktop, "--library", library], env=env)
+        try:
+            with reader(image, root, port):
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and desktop_process.poll() is None:
+                    drives = list(inbox.glob("*driveinfo.calibre"))
+                    if drives:
+                        try:
+                            info = json.loads(drives[0].read_bytes())
+                        except (FileNotFoundError, json.JSONDecodeError):
+                            time.sleep(0.1)
+                            continue
+                        if (
+                            info.get("last_library_uuid") == library_id
+                            and info.get("date_last_connected") != previous_connection
+                        ):
+                            break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("KOReader did not save the paired library identity")
+                assert info["device_store_uuid"]
+                if store_id is not None:
+                    assert info["device_store_uuid"] == store_id
+                store_id = info["device_store_uuid"]
+                previous_connection = info["date_last_connected"]
+        finally:
+            desktop_process.terminate()
+            desktop_process.wait(timeout=15)
+    print("Released KOReader paired twice with the packaged desktop startup listener and retained its device identity.")
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('fixture',type=Path);p.add_argument('cli',type=Path)
-    p.add_argument('--desktop',action='store_true',help='The first executable is the Rune desktop. Exercise generic wireless autostart.')
+    group=p.add_mutually_exclusive_group()
+    group.add_argument('--released-desktop', action='store_true', help='Test a normal packaged desktop launch and a second pairing after restarting both apps')
+    group.add_argument('--desktop',action='store_true',help='The first executable is the Rune desktop. Exercise generic wireless autostart.')
     p.add_argument('--reader-image',required=True,help='Linux image containing a released /usr/bin/koreader; Docker Desktop provides host.docker.internal')
     a=p.parse_args()
+    check = verify
+    if a.released_desktop:
+        check = released_desktop_startup
+    elif a.desktop:
+        check = desktop_startup
     with tempfile.TemporaryDirectory() as d:
-        (desktop_startup if a.desktop else verify)(a.fixture.resolve(),a.cli.resolve(),a.reader_image,Path(d))
+        check(a.fixture.resolve(), a.cli.resolve(), a.reader_image, Path(d))
