@@ -1,0 +1,62 @@
+//! Exercise the mounted storage entry points used by Rune without physical USB.
+use calibre_devices::{
+    drivers,
+    folder::{self, Storage},
+};
+use std::{env, io, path::Path};
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().collect();
+    let root = Path::new(&args[2]);
+    let mut profile = drivers()
+        .into_iter()
+        .filter_map(|d| d.profile)
+        .find(|p| p.config == args[1])
+        .ok_or_else(|| io::Error::other("Unknown model"))?;
+    profile.main_storage = env::var_os("FIXTURE_SONY_MAIN").map(std::path::PathBuf::from);
+    profile.apply_usb_revision(
+        env::var("FIXTURE_USB_PRODUCT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4),
+        0x100,
+    );
+    let storage = if std::env::var_os("FIXTURE_READER_CARD").is_some() {
+        Storage::CardA
+    } else {
+        Storage::Main
+    };
+    if let Ok(cmd) = env::var("FIXTURE_SHELF_ACTION") {
+        use calibre_devices::kobo_shelves::{Action, edit};
+        let action = match cmd.as_str() {
+            "add" => Action::Add,
+            "create" => Action::CreateAndAdd,
+            "remove" => Action::Remove,
+            "configured" => Action::Configured,
+            _ => return Err(io::Error::other("Invalid test shelf action")),
+        };
+        let count = edit(
+            root,
+            &profile,
+            storage,
+            &args[3],
+            args.get(4).map(String::as_str).unwrap_or(""),
+            action,
+        )
+        .map_err(io::Error::other)?;
+        println!("{count}");
+        return Ok(());
+    }
+    let books = if let Some(library) = args.get(3) {
+        vec![folder::send_mounted(
+            root,
+            Path::new(library),
+            1,
+            &profile,
+            storage,
+        )?]
+    } else {
+        folder::open_mounted(root, &profile, storage)?
+    };
+    println!("{}", serde_json::to_string(&books)?);
+    Ok(())
+}

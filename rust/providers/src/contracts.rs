@@ -1,0 +1,552 @@
+// Matrix of real request builders, response parsers, source selection and persistent transport limits.
+use super::http::{Reply, Wire};
+use super::*;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
+};
+use tempfile::TempDir;
+use url::Url;
+
+type Calls = Arc<Mutex<Vec<Url>>>;
+struct Fake {
+    responses: Mutex<VecDeque<Reply>>,
+    calls: Calls,
+}
+impl Wire for Fake {
+    fn get(&self, url: &Url) -> Result<Reply, String> {
+        self.calls.lock().unwrap().push(url.clone());
+        Ok(self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| panic!("unrecorded request {url}")))
+    }
+}
+fn response(status: u16, data: &[u8], retry: Option<&str>) -> Reply {
+    Reply {
+        status,
+        retry_after: retry.map(str::to_owned),
+        location: None,
+        bytes: data.to_vec(),
+    }
+}
+fn ok(data: &[u8]) -> Reply {
+    response(200, data, None)
+}
+fn fixture(path: &str) -> Vec<u8> {
+    fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(path),
+    )
+    .unwrap()
+}
+struct Run {
+    api: Providers,
+    calls: Calls,
+    clock: Arc<AtomicU64>,
+    waits: Arc<Mutex<Vec<Duration>>>,
+    dir: TempDir,
+}
+fn run(replies: Vec<Reply>) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Calls::default();
+    let clock = Arc::new(AtomicU64::new(1000));
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let api = Providers {
+        wire: Arc::new(Fake {
+            responses: Mutex::new(replies.into()),
+            calls: calls.clone(),
+        }),
+        cache: dir.path().join("cache"),
+        config: dir.path().join("config"),
+        now: {
+            let c = clock.clone();
+            Arc::new(move || UNIX_EPOCH + Duration::from_secs(c.load(Ordering::Relaxed)))
+        },
+        sleep: {
+            let w = waits.clone();
+            Arc::new(move |d| w.lock().unwrap().push(d))
+        },
+    };
+    Run {
+        api,
+        calls,
+        clock,
+        waits,
+        dir,
+    }
+}
+fn query(source: &str, ids: &[(&str, &str)]) -> Lookup {
+    Lookup {
+        title: "Night Harbor".into(),
+        authors: "A. Reader".into(),
+        identifiers: ids
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        sources: vec![source.into()],
+    }
+}
+#[test]
+fn google_identification_and_cover_workers() {
+    let r = run(vec![ok(&fixture("google.xml")), ok(&fixture("google.xml"))]);
+    let m = r
+        .api
+        .lookup(&query("Google", &[("isbn", "9780743273565")]))
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(m.values["authors"], "A. Reader");
+    assert_eq!(m.values["tags"], "Ships, Fiction");
+    assert_eq!(m.identifiers["google"], "harbor123");
+    assert!(m.cover.is_none());
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].domain(), Some("books.google.com"));
+    assert_eq!(
+        calls[0].query_pairs().collect::<BTreeMap<_, _>>()["q"],
+        "isbn:9780743273565"
+    );
+    assert_eq!(
+        calls[1].as_str(),
+        "https://www.google.com/books/feeds/volumes/harbor123"
+    );
+}
+#[test]
+fn direct_google_id_and_terminal_status() {
+    for status in [200, 403, 429, 503] {
+        let r = run(vec![response(status, &fixture("google.xml"), None)]);
+        let result = r.api.lookup(&query("Google", &[("google", "harbor123")]));
+        assert_eq!(result.is_ok(), status == 200);
+        assert_eq!(r.calls.lock().unwrap().len(), 1);
+        assert!(r.waits.lock().unwrap().is_empty());
+    }
+}
+#[test]
+fn amazon_regions_and_mobi_id() {
+    let prefs = serde_json::json!({"domain":"uk","use_mobi_asin":true});
+    for (region, suffix) in [
+        ("com", "com"),
+        ("fr", "fr"),
+        ("de", "de"),
+        ("uk", "co.uk"),
+        ("au", "com.au"),
+        ("it", "it"),
+        ("jp", "co.jp"),
+        ("es", "es"),
+        ("br", "com.br"),
+        ("in", "in"),
+        ("nl", "nl"),
+        ("cn", "cn"),
+        ("ca", "ca"),
+        ("se", "se"),
+    ] {
+        let r = run(vec![response(429, b"", None)]);
+        let q = query(
+            "Amazon.com",
+            &[
+                (&format!("amazon_{region}"), "B012345678"),
+                ("mobi-asin", "B000000001"),
+            ],
+        );
+        assert!(r.api.lookup(&q).is_err());
+        assert_eq!(
+            r.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            [format!("https://www.amazon.{suffix}/dp/B012345678")]
+        );
+        assert_eq!(
+            r.api.amazon_id(&q, &prefs),
+            (region.into(), Some("B012345678".into()))
+        );
+    }
+    let r = run(vec![]);
+    let q = query("Amazon.com", &[("mobi-asin", "B012345678")]);
+    assert!(r.api.amazon_id(&q, &serde_json::json!({})).1.is_none());
+    assert_eq!(r.api.amazon_id(&q, &prefs).1.as_deref(), Some("B012345678"));
+}
+#[test]
+fn amazon_metadata_and_covers() {
+    let r = run(vec![ok(&fixture("amazon.html")), ok(b"cover")]);
+    let m = r
+        .api
+        .lookup(&query("Amazon.com", &[("asin", "B012345678")]))
+        .unwrap();
+    assert_eq!(m.values["authors"], "A. Reader");
+    assert_eq!(m.identifiers["amazon"], "B012345678");
+    assert_eq!(m.cover.as_deref(), Some(&b"cover"[..]));
+    assert_eq!(
+        r.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|u| u.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://www.amazon.com/dp/B012345678",
+            "https://images.example/cover.jpg"
+        ]
+    );
+    assert_eq!(*r.waits.lock().unwrap(), [Duration::from_secs(1)]);
+}
+#[test]
+fn amazon_unmatched_id_uses_two_searches_but_captcha_stops() {
+    let r = run(vec![ok(b"<html/>"), ok(b"<html/>"), ok(b"<html/>")]);
+    assert!(
+        r.api
+            .lookup(&query("Amazon.com", &[("asin", "B012345678")]))
+            .is_err()
+    );
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].as_str().contains("B012345678"));
+    assert!(calls[2].as_str().contains("Harbor"));
+    let r = run(vec![ok(b"<div id='challenge-container'></div>")]);
+    assert!(
+        r.api
+            .lookup(&query("Amazon.com", &[("asin", "B012345678")]))
+            .unwrap_err()
+            .contains("verification")
+    );
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+}
+#[test]
+fn nine_kindle_markets() {
+    for (store, market) in [
+        ("Amazon Kindle", "com"),
+        ("Amazon UK Kindle", "co.uk"),
+        ("Amazon FR Kindle", "fr"),
+        ("Amazon CA Kindle", "ca"),
+        ("Amazon AU Kindle", "com.au"),
+        ("Amazon IN Kindle", "in"),
+        ("Amazon ES Kindle", "es"),
+        ("Amazon IT Kindle", "it"),
+        ("Amazon DE Kindle", "de"),
+    ] {
+        let mut html = fixture("kindle.html");
+        html.extend_from_within(..);
+        let r = run(vec![ok(&html)]);
+        let rows = r.api.search(store, "Night Harbor", 9).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].formats, "Kindle");
+        assert_eq!(
+            rows[0].link,
+            format!("https://amazon.{market}/dp/B012345678")
+        );
+        assert_eq!(
+            r.calls.lock().unwrap()[0].domain().unwrap(),
+            format!("www.amazon.{market}")
+        );
+    }
+}
+#[test]
+fn barnes_noble_listing_encoding_and_manual_handoff() {
+    let r = run(vec![
+        ok(&fixture("nook.html")),
+        response(404, b"missing", None),
+    ]);
+    let query = "C# / été";
+    let rows = r.api.search("Barnes and Noble", query, 3).unwrap();
+    assert_eq!(rows[0].title, "Night Harbor");
+    assert_eq!(rows[0].price, "$4.99");
+    assert_eq!(rows[0].cover_url, "https://img.example/cover.jpg");
+    assert!(
+        r.api
+            .search("Barnes and Noble", query, 3)
+            .unwrap_err()
+            .contains("404")
+    );
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].path(), "/s/C%23-%2F-%C3%A9t%C3%A9");
+    assert!(
+        website_search("Barnes and Noble", query)
+            .unwrap()
+            .contains("/search?q=")
+    );
+    assert!(calls.iter().all(|u| u.path() != "/search"));
+}
+#[test]
+fn google_store_explicit_details() {
+    let r = run(vec![
+        ok(&fixture("google.html")),
+        ok(&fixture("google-detail.html")),
+    ]);
+    let row = r
+        .api
+        .search("Google Books", "été & sky", 12)
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.authors, "A. Reader");
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+    let detailed = r.api.details("Google Books", &row).unwrap();
+    assert_eq!(detailed.price, "$0.00");
+    assert_eq!(detailed.formats, "EPUB, PDF");
+    assert_eq!(detailed.cover_url, "https://img.example/harbor.jpg");
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+}
+#[test]
+fn store_verification_is_an_error() {
+    for store in ["Google Books", "Barnes and Noble", "Amazon Kindle"] {
+        let r = run(vec![ok(b"<form id='captcha-form'></form>")]);
+        assert!(
+            r.api
+                .search(store, "book", 10)
+                .unwrap_err()
+                .contains("verification")
+        );
+        assert_eq!(r.calls.lock().unwrap().len(), 1);
+    }
+}
+#[test]
+fn origin_cooldown_resumes_at_expiry() {
+    let r = run(vec![
+        response(429, b"", Some("17")),
+        ok(&fixture("nook.html")),
+    ]);
+    assert!(r.api.search("Barnes and Noble", "book", 3).is_err());
+    r.clock.store(1016, Ordering::Relaxed);
+    assert!(
+        r.api
+            .search("Barnes and Noble", "different", 3)
+            .unwrap_err()
+            .contains("cooldown")
+    );
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+    r.clock.store(1017, Ordering::Relaxed);
+    assert_eq!(
+        r.api.search("Barnes and Noble", "again", 3).unwrap().len(),
+        1
+    );
+}
+#[test]
+fn retry_after_date_and_redirect_scope() {
+    let mut redirect = response(302, b"", None);
+    redirect.location = Some("https://images.example/book".into());
+    let r = run(vec![
+        redirect,
+        response(503, b"", Some("Thu, 01 Jan 1970 00:17:40 GMT")),
+        ok(b"other"),
+        ok(b"port"),
+    ]);
+    assert!(
+        r.api
+            .get(Url::parse("https://www.example.com/start").unwrap())
+            .is_err()
+    );
+    r.clock.store(1040, Ordering::Relaxed);
+    let mut other = run(vec![]);
+    other.api.cache = r.api.cache.clone();
+    other.api.now = r.api.now.clone();
+    let error = other
+        .api
+        .get(Url::parse("https://images.example:443/other").unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("20 seconds"));
+    assert!(other.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        r.api
+            .get(Url::parse("http://images.example/ok").unwrap())
+            .unwrap(),
+        b"other"
+    );
+    assert_eq!(
+        r.api
+            .get(Url::parse("https://images.example:8443/ok").unwrap())
+            .unwrap(),
+        b"port"
+    );
+}
+#[test]
+fn google_images_size_limit_and_candidates() {
+    let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/image",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/image2",800,1000]]</script>"#;
+    let r = run(vec![ok(page), ok(b"one"), ok(b"two"), ok(page), ok(b"one")]);
+    let p = r.dir.path().join("config/metadata_sources");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("Google Images.json"), br#"{"max_covers":2}"#).unwrap();
+    let q = query("Google Images", &[]);
+    assert_eq!(r.api.image_covers(&q, false).unwrap().len(), 2);
+    assert_eq!(r.api.image_covers(&q, true).unwrap().len(), 1);
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    let params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(params["imgsz"], "svga");
+    assert_eq!(params["as_q"], "Night Harbor A. Reader");
+}
+#[test]
+fn thumbnail_variants_and_abort_on_refusal() {
+    let r = run(vec![ok(b""), ok(b"cover"), response(429, b"", Some("12"))]);
+    let isbn = "9780743273565".to_string();
+    r.api
+        .remember_cover(
+            "Google",
+            "harbor123",
+            Some(&isbn),
+            "https://images.example/cover?id=123",
+        )
+        .unwrap();
+    let ids = BTreeMap::from([("isbn".to_string(), isbn)]);
+    assert_eq!(
+        r.api.cached_cover("Google", &ids).unwrap().unwrap(),
+        b"cover"
+    );
+    assert!(r.api.cached_cover("Google", &ids).is_err());
+    assert!(r.api.cached_cover("Google", &ids).is_err());
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].as_str().ends_with("zoom=0"));
+    assert!(calls[1].as_str().ends_with("zoom=1"));
+}
+#[test]
+fn feed_only_falls_back_after_an_empty_response() {
+    let empty = b"<feed xmlns='http://www.w3.org/2005/Atom'/>";
+    let search=b"<a href='/url?q=https%3A%2F%2Fbooks.google.com%2Fbooks%3Fid%3Dharbor123'>Night Harbor</a>";
+    let r = run(vec![ok(empty), ok(search), ok(&fixture("google.xml"))]);
+    let m = r.api.lookup(&query("Google", &[])).unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(r.calls.lock().unwrap().len(), 3);
+    let r = run(vec![response(429, b"", None)]);
+    assert!(r.api.lookup(&query("Google", &[])).is_err());
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+}
+#[test]
+fn pacing_reserves_a_slot_across_clients() {
+    let r = run(vec![]);
+    r.api.pace_search("google").unwrap();
+    r.clock.store(1001, Ordering::Relaxed);
+    let mut second = run(vec![]);
+    second.api.cache = r.api.cache.clone();
+    second.api.now = r.api.now.clone();
+    second.api.pace_search("google").unwrap();
+    second.api.pace_search("bing").unwrap();
+    assert_eq!(*second.waits.lock().unwrap(), [Duration::from_secs(1)]);
+}
+#[test]
+fn configured_workers_and_open_library() {
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&fixture("amazon.html")),
+        ok(b"image"),
+        ok(b"open"),
+    ]);
+    let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
+    q.sources.clear();
+    let m = r.api.lookup(&q).unwrap();
+    assert!(m.identifiers.contains_key("google") && m.identifiers.contains_key("amazon"));
+    assert_eq!(r.calls.lock().unwrap().len(), 4);
+    let r = run(vec![ok(&fixture("google.xml")), ok(b"open-library-cover")]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":{"__class__":"set","__value__":["Amazon.com"]}}"#,
+    )
+    .unwrap();
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.cover.unwrap(), b"open-library-cover");
+    assert_eq!(
+        r.calls.lock().unwrap()[1].as_str(),
+        "https://covers.openlibrary.org/b/isbn/9780743273565-L.jpg?default=false"
+    );
+}
+#[test]
+fn metadata_without_cover_skips_cover_workers() {
+    let r = run(vec![ok(&fixture("amazon.html"))]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B012345678")]), false)
+        .unwrap();
+    assert!(m.cover.is_none());
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn saved_rust_anything_listing_recordings() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for store in [
+        "Google Books",
+        "Barnes and Noble",
+        "Amazon Kindle",
+        "Amazon AU Kindle",
+        "Amazon CA Kindle",
+        "Amazon DE Kindle",
+        "Amazon ES Kindle",
+        "Amazon FR Kindle",
+        "Amazon IN Kindle",
+        "Amazon IT Kindle",
+        "Amazon UK Kindle",
+    ] {
+        let fname = if store == "Google Books" {
+            "google.html"
+        } else if store == "Barnes and Noble" {
+            "nook.html"
+        } else {
+            "kindle.html"
+        };
+        let want = fs::read_to_string(
+            root.join("recordings")
+                .join(format!("{}.stdout", store.to_lowercase().replace(' ', "-"))),
+        )
+        .unwrap();
+        let list = listing_page(store, "Night Harbor", &fixture(fname), 15).unwrap();
+        let rows = list
+            .into_iter()
+            .map(|v| [v.title, v.authors, v.price, v.formats, v.link, v.cover_url])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_string(&rows).unwrap(),
+            want.trim(),
+            "{store}"
+        );
+    }
+}
+
+#[test]
+fn shared_database_across_processes() {
+    const KEY: &str = "CALIBRE_PROVIDER_ORIGIN_TEST_DB";
+    let r = run(vec![response(503, b"", Some("60"))]);
+    let u = Url::parse("https://store.example/book").unwrap();
+    if let Some(cache) = std::env::var_os(KEY) {
+        let mut r = run(vec![]);
+        r.api.cache = cache.into();
+        assert!(r.api.get(u).unwrap_err().to_string().contains("cooldown"));
+        assert!(r.calls.lock().unwrap().is_empty());
+        return;
+    }
+    assert!(r.api.get(u).is_err());
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "contracts::shared_database_across_processes"])
+        .env(KEY, &r.api.cache)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+}
+
+#[test]
+fn recognized_verification_redirect_never_loads_another_page() {
+    let mut r = response(302, b"", None);
+    r.location = Some("https://www.google.com/sorry/index".into());
+    let run = run(vec![r]);
+    assert!(
+        run.api
+            .search("Google Books", "Night Harbor", 3)
+            .unwrap_err()
+            .contains("verification")
+    );
+    assert_eq!(run.calls.lock().unwrap().len(), 1);
+}

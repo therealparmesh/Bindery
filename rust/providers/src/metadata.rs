@@ -1,0 +1,702 @@
+use crate::http::{FetchError, Providers, public_web_url};
+use crate::listings::{amazon_suffix, asin, attr, dp_asin, first, parse_page, sel, text};
+use roxmltree::{Document, Node};
+use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::Duration,
+};
+use url::Url;
+
+#[derive(Clone, Debug, Default)]
+pub struct Lookup {
+    pub title: String,
+    pub authors: String,
+    pub identifiers: BTreeMap<String, String>,
+    /// Empty means use the enabled native providers.
+    pub sources: Vec<String>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct BookMetadata {
+    pub values: BTreeMap<String, String>,
+    pub identifiers: BTreeMap<String, String>,
+    pub cover: Option<Vec<u8>>,
+    pub notices: Vec<String>,
+}
+
+impl BookMetadata {
+    fn insert(&mut self, key: &str, value: String) {
+        if !value.trim().is_empty() {
+            self.values.insert(key.into(), value);
+        }
+    }
+    fn merge(&mut self, other: Self) {
+        for (k, v) in other.values {
+            self.values.entry(k).or_insert(v);
+        }
+        self.identifiers.extend(other.identifiers);
+        if self.cover.is_none() {
+            self.cover = other.cover;
+        }
+        self.notices.extend(other.notices);
+    }
+}
+
+fn isbn(s: &str) -> Option<String> {
+    let digits: Vec<u32> = s
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-'))
+        .map(|c| {
+            if matches!(c, 'x' | 'X') {
+                Some(10)
+            } else {
+                c.to_digit(10)
+            }
+        })
+        .collect::<Option<_>>()?;
+    let ok = match digits.len() {
+        10 => {
+            digits[..9].iter().all(|&d| d < 10)
+                && digits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (10 - i) as u32 * d)
+                    .sum::<u32>()
+                    % 11
+                    == 0
+        }
+        13 => {
+            digits.iter().all(|&d| d < 10)
+                && digits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| if i % 2 == 0 { *d } else { 3 * d })
+                    .sum::<u32>()
+                    % 10
+                    == 0
+        }
+        _ => false,
+    };
+    ok.then(|| {
+        s.chars()
+            .filter(|c| !matches!(c, ' ' | '-'))
+            .flat_map(char::to_uppercase)
+            .collect()
+    })
+}
+fn named<'a>(n: Node<'a, 'a>, key: &str) -> Vec<String> {
+    n.children()
+        .filter(|x| x.is_element() && x.tag_name().name() == key)
+        .filter_map(|x| x.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+fn google_entry(n: Node<'_, '_>) -> (BookMetadata, String, bool) {
+    let mut m = BookMetadata::default();
+    for (field, key) in [
+        ("title", "title"),
+        ("publisher", "publisher"),
+        ("comments", "description"),
+        ("languages", "language"),
+    ] {
+        m.insert(field, named(n, key).join(", "));
+    }
+    m.insert("authors", named(n, "creator").join(" & "));
+    let tags = named(n, "subject")
+        .iter()
+        .flat_map(|s| s.split('/'))
+        .map(|s| s.trim().replace(',', ";"))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    m.insert("tags", tags.join(", "));
+    if let Some(id) = named(n, "id").first().and_then(|s| s.rsplit('/').next())
+        && !id.is_empty()
+    {
+        m.identifiers.insert("google".into(), id.to_owned());
+    }
+    if let Some(id) = named(n, "identifier")
+        .iter()
+        .filter_map(|s| s.strip_prefix("ISBN:").and_then(isbn))
+        .max_by_key(String::len)
+    {
+        m.identifiers.insert("isbn".into(), id);
+    }
+    let links = n
+        .children()
+        .filter(|x| x.is_element() && x.tag_name().name() == "link")
+        .collect::<Vec<_>>();
+    let detail = links
+        .iter()
+        .find(|l| l.attribute("rel") == Some("self"))
+        .and_then(|l| l.attribute("href"))
+        .unwrap_or_default()
+        .to_owned();
+    let thumb = links.iter().any(|l| {
+        l.attribute("rel")
+            .is_some_and(|v| v.ends_with("/thumbnail"))
+    });
+    (m, detail, thumb)
+}
+
+fn google_entries(bytes: &[u8]) -> Result<Vec<(BookMetadata, String, bool)>, FetchError> {
+    let raw = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let doc = Document::parse(raw).map_err(|e| format!("Invalid Google Books feed: {e}"))?;
+    Ok(doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "entry")
+        .map(google_entry)
+        .collect())
+}
+fn google_detail(id: &str) -> Url {
+    let mut u = Url::parse("https://www.google.com/books/feeds/volumes").unwrap();
+    u.path_segments_mut().unwrap().push(id);
+    u
+}
+fn google_search_url(q: &Lookup) -> Option<Url> {
+    let terms = if let Some(id) = q.identifiers.get("isbn").and_then(|s| isbn(s)) {
+        format!("isbn:{id}")
+    } else {
+        let title = q
+            .title
+            .split_whitespace()
+            .map(|v| format!("intitle:{v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let author = q
+            .authors
+            .split(" & ")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|v| format!("inauthor:{v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        [title, author]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    if terms.is_empty() {
+        return None;
+    }
+    let mut url = Url::parse("https://books.google.com/books/feeds/volumes").unwrap();
+    url.query_pairs_mut()
+        .append_pair("q", &terms)
+        .append_pair("max-results", "20")
+        .append_pair("start-index", "1")
+        .append_pair("min-viewability", "none");
+    Some(url)
+}
+
+impl Providers {
+    pub(crate) fn remember_cover(
+        &self,
+        source: &str,
+        id: &str,
+        isbn: Option<&String>,
+        url: &str,
+    ) -> Result<(), FetchError> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        if !url.is_empty() {
+            tx.execute(
+                "INSERT OR REPLACE INTO provider_covers VALUES(?1,?2,?3)",
+                params![source, id, url],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(isbn) = isbn {
+            tx.execute(
+                "INSERT OR REPLACE INTO provider_isbns VALUES(?1,?2,?3)",
+                params![source, isbn, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string().into())
+    }
+
+    fn google(&self, q: &Lookup) -> Result<Option<BookMetadata>, FetchError> {
+        let mut details = Vec::new();
+        if let Some(id) = q.identifiers.get("google") {
+            details.push(google_detail(id));
+        }
+        if details.is_empty() {
+            let Some(url) = google_search_url(q) else {
+                return Ok(None);
+            };
+            for (m, detail, _) in google_entries(&self.get(url)?)?.into_iter().take(20) {
+                if let Ok(u) = Url::parse(&detail)
+                    && u.domain()
+                        .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+                {
+                    details.push(u);
+                } else if let Some(id) = m.identifiers.get("google") {
+                    details.push(google_detail(id));
+                }
+            }
+        }
+        if details.is_empty() {
+            let isbn = q.identifiers.get("isbn").and_then(|s| isbn(s));
+            let terms = isbn
+                .clone()
+                .unwrap_or_else(|| format!("{} {}", q.title, q.authors));
+            if !terms.trim().is_empty() {
+                let mut search = Url::parse("https://www.google.com/search").unwrap();
+                search
+                    .query_pairs_mut()
+                    .append_pair("q", &format!("{} site:books.google.com", terms.trim()));
+                if isbn.is_some() {
+                    search.query_pairs_mut().append_pair("nfpr", "1");
+                }
+                self.pace_search("google")?;
+                let page = parse_page(&self.get(search.clone())?, "Google")?;
+                let mut seen = HashSet::new();
+                for link in page.select(&sel("a[href]")) {
+                    let Some(href) = link.attr("href").and_then(|s| search.join(s).ok()) else {
+                        continue;
+                    };
+                    let dest = if href.path() == "/url" {
+                        href.query_pairs()
+                            .find(|(k, _)| k == "q")
+                            .and_then(|(_, v)| Url::parse(&v).ok())
+                    } else {
+                        Some(href)
+                    };
+                    let Some(dest) = dest.filter(|u| u.domain() == Some("books.google.com")) else {
+                        continue;
+                    };
+                    if let Some((_, id)) = dest.query_pairs().find(|(k, _)| k == "id")
+                        && seen.insert(id.to_string())
+                    {
+                        details.push(google_detail(&id));
+                    }
+                }
+            }
+        }
+        for url in details {
+            let bytes = self.get(url)?;
+            if let Some((m, _, thumb)) = google_entries(&bytes)?
+                .into_iter()
+                .find(|(m, _, _)| m.values.contains_key("title"))
+            {
+                if let Some(id) = m.identifiers.get("google") {
+                    let mut cover = Url::parse("https://books.google.com/books").unwrap();
+                    cover
+                        .query_pairs_mut()
+                        .append_pair("id", id)
+                        .append_pair("printsec", "frontcover")
+                        .append_pair("img", "1");
+                    self.remember_cover(
+                        "Google",
+                        id,
+                        m.identifiers.get("isbn"),
+                        if thumb { cover.as_str() } else { "" },
+                    )?;
+                }
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn amazon_id(&self, q: &Lookup, prefs: &Value) -> (String, Option<String>) {
+        let configured = prefs["domain"]
+            .as_str()
+            .filter(|r| amazon_suffix(r).is_some())
+            .unwrap_or("com");
+        for (key, value) in &q.identifiers {
+            let Some(id) = asin(value) else { continue };
+            let lower = key.to_ascii_lowercase();
+            if matches!(lower.as_str(), "amazon" | "asin") {
+                return ("com".into(), Some(id.into()));
+            }
+            if let Some(region) = lower.strip_prefix("amazon_")
+                && amazon_suffix(region).is_some()
+            {
+                return (region.into(), Some(id.into()));
+            }
+        }
+        let id = prefs["use_mobi_asin"]
+            .as_bool()
+            .unwrap_or(false)
+            .then(|| q.identifiers.get("mobi-asin").and_then(|s| asin(s)))
+            .flatten()
+            .map(str::to_owned);
+        (configured.into(), id)
+    }
+
+    fn amazon_details(
+        &self,
+        url: Url,
+        id: &str,
+        region: &str,
+    ) -> Result<Option<BookMetadata>, FetchError> {
+        let bytes = self.get(url.clone())?;
+        let doc = parse_page(&bytes, url.domain().unwrap_or_default())?;
+        let root = doc.root_element();
+        let title = first(
+            root,
+            "#productTitle, #ebooksProductTitle, h1#title, #btAsinTitle",
+        );
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let mut m = BookMetadata::default();
+        m.insert("title", title);
+        let mut seen = HashSet::new();
+        let authors = root
+            .select(&sel(
+                "#byline .author a, #bylineInfo .author a, #bylineInfo > a.a-link-normal",
+            ))
+            .map(text)
+            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+            .collect::<Vec<_>>();
+        m.insert("authors", authors.join(" & "));
+        m.insert("comments",first(root,"#bookDescription_feature_div .a-expander-content, #bookDescription_feature_div, #productDescription"));
+        m.insert(
+            "publisher",
+            first(
+                root,
+                "#rpi-attribute-book_details-publisher .rpi-attribute-value",
+            ),
+        );
+        m.insert(
+            "languages",
+            first(root, "#rpi-attribute-language .rpi-attribute-value"),
+        );
+        for item in root.select(&sel("#detailBullets_feature_div li, #productDetailsTable li, #productDetails_detailBullets_sections1 tr")){
+            let s=text(item).replace(['\u{200e}','\u{200f}'],""); let lower=s.to_lowercase();
+            if lower.starts_with("isbn") && let Some(id)=s.split(':').next_back().and_then(isbn){m.identifiers.insert("isbn".into(),id);}
+            if lower.starts_with("publisher") && let Some((_,v))=s.split_once(':'){m.insert("publisher",v.trim().to_owned());}
+        }
+        let source = if region == "com" {
+            "amazon".into()
+        } else {
+            format!("amazon_{region}")
+        };
+        m.identifiers.insert(source, id.into());
+        let cn = attr(root, "link[rel=canonical]", "href");
+        if dp_asin(&cn).is_some_and(|found| found != id) {
+            return Ok(None);
+        }
+        let img = root
+            .select(&sel(
+                "#imgBlkFront,#ebooksImgBlkFront,#main-image,#landingImage",
+            ))
+            .next();
+        let image = img
+            .and_then(|e| {
+                e.attr("data-old-hires")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| e.attr("src"))
+            })
+            .and_then(|s| url.join(s).ok())
+            .filter(public_web_url);
+        self.remember_cover(
+            "Amazon.com",
+            id,
+            m.identifiers.get("isbn"),
+            image.as_ref().map(Url::as_str).unwrap_or_default(),
+        )?;
+        Ok(Some(m))
+    }
+
+    fn amazon(&self, q: &Lookup) -> Result<Option<BookMetadata>, FetchError> {
+        let prefs = self.prefs(Path::new("metadata_sources/Amazon.com.json"));
+        let (region, id) = self.amazon_id(q, &prefs);
+        let suffix = amazon_suffix(&region).unwrap();
+        let base = Url::parse(&format!("https://www.amazon.{suffix}/")).unwrap();
+        if let Some(id) = &id {
+            match self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region) {
+                Ok(Some(m)) => return Ok(Some(m)),
+                Err(err @ FetchError::Refused(_)) => return Err(err),
+                Err(err) if !err.to_string().contains("HTTP 404") => return Err(err),
+                _ => {}
+            }
+        }
+        let title = format!("{} {}", q.title, q.authors).trim().to_owned();
+        let terms = id.or_else(|| q.identifiers.get("isbn").and_then(|s| isbn(s)));
+        let mut queries = Vec::new();
+        if let Some(s) = terms {
+            queries.push(s);
+        }
+        if !title.is_empty() && !queries.contains(&title) {
+            queries.push(title);
+        }
+        for term in queries {
+            let mut url = base.join("s/").unwrap();
+            let section = match region.as_str() {
+                "br" => "digital-text",
+                "nl" => "aps",
+                _ => "stripbooks",
+            };
+            url.query_pairs_mut()
+                .append_pair("i", section)
+                .append_pair("k", &term);
+            let page = parse_page(&self.get(url)?, base.domain().unwrap())?;
+            let mut seen = HashSet::new();
+            let selector = sel("[data-component-type='s-search-result'][data-asin]");
+            let ids = page
+                .select(&selector)
+                .filter_map(|row| asin(row.attr("data-asin")?))
+                .filter(|id| seen.insert(*id))
+                .take(5);
+            for id in ids {
+                if let Some(m) =
+                    self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region)?
+                {
+                    return Ok(Some(m));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn cached_cover(
+        &self,
+        source: &str,
+        identifiers: &BTreeMap<String, String>,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        let db = self.db()?;
+        let id = if source == "Google" {
+            identifiers.get("google").cloned()
+        } else {
+            identifiers
+                .iter()
+                .find(|(k, _)| {
+                    k.as_str() == "amazon" || k.as_str() == "asin" || k.starts_with("amazon_")
+                })
+                .map(|(_, v)| v.clone())
+        };
+        let id = match (id, identifiers.get("isbn")) {
+            (Some(id), _) => Some(id),
+            (None, Some(isbn)) => db
+                .query_row(
+                    "SELECT identifier FROM provider_isbns WHERE source=?1 AND isbn=?2",
+                    params![source, isbn],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?,
+            _ => None,
+        };
+        let Some(id) = id else { return Ok(None) };
+        let url: Option<String> = db
+            .query_row(
+                "SELECT url FROM provider_covers WHERE source=?1 AND identifier=?2",
+                params![source, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(url) = url else { return Ok(None) };
+        let url = Url::parse(&url).map_err(|e| e.to_string())?;
+        if source == "Amazon.com" {
+            (self.sleep)(Duration::from_secs(1));
+            let data = self.get(url)?;
+            return Ok((!data.is_empty()).then_some(data));
+        }
+        for zoom in ["0", "1"] {
+            let mut candidate = url.clone();
+            candidate.query_pairs_mut().append_pair("zoom", zoom);
+            let data = self.get(candidate)?;
+            if !data.is_empty()
+                && !matches!(
+                    format!("{:x}", md5::compute(&data)).as_str(),
+                    "0de4383ebad0adad5eeb8975cd796657" | "a64fa89d7ebc97075c1d363fc5fea71f"
+                )
+            {
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn lookup(&self, q: &Lookup) -> Result<BookMetadata, String> {
+        self.lookup_with_cover(q, true)
+    }
+
+    pub fn lookup_with_cover(
+        &self,
+        q: &Lookup,
+        download_cover: bool,
+    ) -> Result<BookMetadata, String> {
+        let config = self.prefs(Path::new("customize.py.json"));
+        let contains = |key: &str, name: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_array().or_else(|| v["__value__"].as_array()))
+                .is_some_and(|list| list.iter().any(|entry| entry == name))
+        };
+        let enabled = |name: &str| {
+            (q.sources.is_empty() || q.sources.iter().any(|s| s == name))
+                && (contains("enabled_plugins", name)
+                    || (!contains("disabled_plugins", name) && name != "Google Images"))
+        };
+        let mut out = BookMetadata::default();
+        for source in ["Google", "Amazon.com"] {
+            if !enabled(source) {
+                continue;
+            }
+            let result = if source == "Google" {
+                self.google(q)
+            } else {
+                self.amazon(q)
+            };
+            match result {
+                Ok(Some(m)) => out.merge(m),
+                Ok(None) => {}
+                Err(err) => out.notices.push(format!("{source}: {err}")),
+            }
+        }
+        if out.values.is_empty() {
+            return Err(if out.notices.is_empty() {
+                "No matching metadata found.".into()
+            } else {
+                out.notices.join("\n")
+            });
+        }
+        if download_cover {
+            let prefs = self.prefs(Path::new("metadata_sources/global.json"));
+            let mut selected: Option<(i64, std::cmp::Reverse<u64>, Vec<u8>)> = None;
+            let mut consider = |source: &str, data: Vec<u8>| {
+                if data.is_empty() {
+                    return;
+                }
+                let priority = prefs["cover_priorities"][source]
+                    .as_i64()
+                    .unwrap_or(if source == "Amazon.com" { 1 } else { 2 });
+                let dimensions = image::ImageReader::new(std::io::Cursor::new(&data))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok());
+                let area = dimensions.map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+                let rank = (priority, std::cmp::Reverse(area));
+                if selected.as_ref().is_none_or(|(p, a, _)| rank < (*p, *a)) {
+                    selected = Some((rank.0, rank.1, data));
+                }
+            };
+            let mut ids = q.identifiers.clone();
+            ids.extend(out.identifiers.clone());
+            if enabled("Amazon.com") {
+                match self.cached_cover("Amazon.com", &ids) {
+                    Ok(Some(data)) => consider("Amazon.com", data),
+                    Err(err) => out.notices.push(err.to_string()),
+                    _ => {}
+                }
+            }
+            if enabled("Open Library")
+                && let Some(isbn) = ids.get("isbn").and_then(|s| isbn(s))
+            {
+                let url = Url::parse(&format!(
+                    "https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg?default=false"
+                ))
+                .unwrap();
+                match self.get(url) {
+                    Ok(data) => consider("Open Library", data),
+                    Err(err) => out.notices.push(err.to_string()),
+                }
+            }
+            if enabled("Google Images") {
+                match self.image_covers(q, true) {
+                    Ok(images) => {
+                        for data in images {
+                            consider("Google Images", data);
+                        }
+                    }
+                    Err(err) => out.notices.push(err),
+                }
+            }
+            out.cover = selected.map(|(_, _, data)| data);
+        }
+        out.insert(
+            "identifiers",
+            out.identifiers
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        Ok(out)
+    }
+
+    pub fn image_covers(&self, q: &Lookup, best: bool) -> Result<Vec<Vec<u8>>, String> {
+        let prefs = self.prefs(Path::new("metadata_sources/Google Images.json"));
+        let size = prefs["size"].as_str().unwrap_or("svga");
+        let limit = if best {
+            1
+        } else {
+            prefs["max_covers"].as_u64().unwrap_or(5) as usize
+        };
+        let mut url = Url::parse("https://www.google.com/search").unwrap();
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("as_st", "y")
+                .append_pair("udm", "2")
+                .append_pair("as_q", format!("{} {}", q.title, q.authors).trim())
+                .append_pair("safe", "images")
+                .append_pair("imgar", "t|xt");
+            if size != "any" {
+                pairs.append_pair("imgsz", size);
+            }
+        }
+        let raw = self.get(url).map_err(|e| e.to_string())?;
+        let doc = parse_page(&raw, "Google Images").map_err(|e| e.to_string())?;
+        let html = String::from_utf8_lossy(&raw);
+        let mut urls = Vec::new();
+        for node in doc.select(&sel("[data-tbnid], [data-docid]")) {
+            let Some(id) = node.attr("data-tbnid").or_else(|| node.attr("data-docid")) else {
+                continue;
+            };
+            let needle = format!("[{},", serde_json::to_string(id).unwrap());
+            let Some(at) = html.find(&needle) else {
+                continue;
+            };
+            let mut decoder = serde_json::Deserializer::from_str(&html[at..]).into_iter::<Value>();
+            let Some(Ok(Value::Array(array))) = decoder.next() else {
+                continue;
+            };
+            if let Some(url) = array
+                .iter()
+                .filter_map(|v| v.as_array())
+                .filter_map(|a| a.first()?.as_str())
+                .filter_map(|s| Url::parse(s).ok())
+                .filter(public_web_url)
+                .nth(1)
+                && ![
+                    "instagram.com",
+                    "cdninstagram.com",
+                    "facebook.com",
+                    "fbsbx.com",
+                    "fbcdn.net",
+                ]
+                .iter()
+                .any(|h| {
+                    url.domain()
+                        .is_some_and(|d| d == *h || d.ends_with(&format!(".{h}")))
+                })
+                && !urls.contains(&url)
+            {
+                urls.push(url);
+            }
+        }
+        let mut out = Vec::new();
+        for url in urls.into_iter().take(limit) {
+            match self.get(url) {
+                Ok(data) if !data.is_empty() => out.push(data),
+                Err(err @ FetchError::Refused(_)) => return Err(err.to_string()),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}

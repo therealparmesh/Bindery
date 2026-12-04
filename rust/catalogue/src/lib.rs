@@ -1,0 +1,198 @@
+//! Catalogue writes use the calibre on-disk schema and a recoverable book-directory swap.
+#![forbid(unsafe_code)]
+pub mod check;
+pub mod conversion;
+pub mod custom;
+mod journal;
+pub mod library;
+mod metadata;
+mod opf;
+pub use opf::standalone as standalone_opf;
+pub mod preferences;
+mod remote;
+pub mod search;
+pub mod server;
+pub use metadata::{
+    Import, add, add_checked, attach_format, edit, import_file, read_import, remove, removed,
+    restore_book, split_authors,
+};
+use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
+use std::{fs, path::Path};
+use uuid::Uuid;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub fn title_sort(title: &str) -> String {
+    let plain = title.trim();
+    for prefix in ["The ", "An ", "A "] {
+        if let Some(start) = plain.get(..prefix.len())
+            && start.eq_ignore_ascii_case(prefix)
+        {
+            return format!(
+                "{}, {}",
+                plain[prefix.len()..].trim_start(),
+                start.trim_end()
+            );
+        }
+    }
+    plain.into()
+}
+fn configure(db: &Connection) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    db.create_scalar_function(
+        "title_sort",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |c| Ok(title_sort(&c.get::<String>(0)?)),
+    )?;
+    db.create_scalar_function(
+        "uuid4",
+        0,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(Uuid::new_v4().to_string()),
+    )?;
+    Ok(())
+}
+fn connect(root: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        journal::path_inside(root, Path::new("metadata.db"))?,
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    configure(&db)?;
+    Ok(db)
+}
+pub fn create(root: &Path) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let _lock = journal::LibraryLock::take(root)?;
+    if fs::read_dir(root)?.any(|e| e.map_or(true, |e| e.file_name() != ".calibre-rune.lock")) {
+        return Err("Choose an empty folder for a new library.".into());
+    }
+    let temp = tempfile::NamedTempFile::new_in(root)?;
+    let mut db = Connection::open(temp.path())?;
+    configure(&db)?;
+    let tx = db.transaction()?;
+    tx.execute_batch(include_str!("../../../resources/metadata_sqlite.sql"))?;
+    tx.execute(
+        "INSERT INTO library_id(uuid) VALUES (?)",
+        [Uuid::new_v4().to_string()],
+    )?;
+    tx.commit()?;
+    drop(db);
+    temp.persist_noclobber(root.join("metadata.db"))?;
+    Ok(())
+}
+
+pub fn metadata(root: &Path, id: i64) -> Result<serde_json::Value> {
+    journal::recover(root)?;
+    let mut db = Connection::open_with_flags(
+        journal::path_inside(root, Path::new("metadata.db"))?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let tx = db.transaction()?;
+    let result = read_metadata(&tx, id)?;
+    tx.commit()?;
+    Ok(result)
+}
+pub fn metadata_for_books(
+    root: &Path,
+    ids: impl IntoIterator<Item = i64>,
+) -> Result<Vec<serde_json::Value>> {
+    journal::recover(root)?;
+    let mut db = Connection::open_with_flags(
+        journal::path_inside(root, Path::new("metadata.db"))?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let tx = db.transaction()?;
+    let result = ids
+        .into_iter()
+        .map(|id| read_metadata(&tx, id))
+        .collect::<Result<_>>()?;
+    tx.commit()?;
+    Ok(result)
+}
+pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Value> {
+    let mut data=db.query_row("SELECT b.title,b.uuid,b.path,b.author_sort,b.sort,b.series_index,b.timestamp,b.pubdate,b.last_modified,b.has_cover,coalesce(s.name,''),coalesce(p.name,''),coalesce(c.text,''),coalesce(r.rating,0) FROM books b LEFT JOIN books_series_link bs ON b.id=bs.book LEFT JOIN series s ON s.id=bs.series LEFT JOIN books_publishers_link bp ON bp.book=b.id LEFT JOIN publishers p ON p.id=bp.publisher LEFT JOIN comments c ON c.book=b.id LEFT JOIN books_ratings_link br ON br.book=b.id LEFT JOIN ratings r ON r.id=br.rating WHERE b.id=?", [id], |r|Ok(serde_json::json!({
+        "id":id,"title":r.get::<_,String>(0)?,"uuid":r.get::<_,Option<String>>(1)?,"path":r.get::<_,String>(2)?,"author_sort":r.get::<_,Option<String>>(3)?,"title_sort":r.get::<_,Option<String>>(4)?,"series_index":r.get::<_,f64>(5)?,
+        "timestamp":r.get::<_,Option<String>>(6)?,"pubdate":r.get::<_,Option<String>>(7)?,"last_modified":r.get::<_,Option<String>>(8)?,"has_cover":r.get::<_,bool>(9)?,"series":r.get::<_,String>(10)?,"publisher":r.get::<_,String>(11)?,"comments":r.get::<_,String>(12)?,"rating":f64::from(r.get::<_,i32>(13)?)/2.
+    })))?;
+    for (key, sql) in [
+        (
+            "authors",
+            "SELECT replace(a.name,'|',',') FROM authors a JOIN books_authors_link l ON l.author=a.id WHERE l.book=? ORDER BY l.id",
+        ),
+        (
+            "languages",
+            "SELECT a.lang_code FROM languages a JOIN books_languages_link l ON l.lang_code=a.id WHERE l.book=? ORDER BY l.item_order",
+        ),
+        (
+            "tags",
+            "SELECT a.name FROM tags a JOIN books_tags_link l ON l.tag=a.id WHERE l.book=? ORDER BY a.name",
+        ),
+        (
+            "formats",
+            "SELECT format FROM data WHERE book=? ORDER BY format",
+        ),
+    ] {
+        let mut stmt = db.prepare(sql)?;
+        data[key] = serde_json::to_value(
+            stmt.query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        )?;
+    }
+    let mut stmt = db.prepare("SELECT type,val FROM identifiers WHERE book=?")?;
+    data["identifiers"] = serde_json::to_value(
+        stmt.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?,
+    )?;
+    for col in custom::columns(db)? {
+        data[&col.key] = col.read(db, id)?.0;
+    }
+    Ok(data)
+}
+
+/// Refresh sidecars under the same writer lock used by native metadata edits.
+pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
+    journal::recover(root)?;
+    let _lock = journal::LibraryLock::take(root)?;
+    let mut db = connect(root)?;
+    let sql = if all {
+        "SELECT id FROM books ORDER BY id"
+    } else {
+        "SELECT b.id FROM books b JOIN metadata_dirtied d ON d.book=b.id ORDER BY b.id"
+    };
+    let ids: Vec<i64> = db
+        .prepare(sql)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut saved = Vec::new();
+    for id in ids {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (dir, title): (String, String) =
+            tx.query_row("SELECT path,title FROM books WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let dir = journal::path_inside(root, Path::new(&dir))?;
+        opf::save(&tx, id, &dir)?;
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        tx.execute("DELETE FROM metadata_dirtied WHERE book=?", [id])?;
+        tx.commit()?;
+        saved.push((id, title));
+    }
+    Ok(saved)
+}
+
+pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
+    journal::recover(root)?;
+    let mut db = Connection::open_with_flags(
+        journal::path_inside(root, Path::new("metadata.db"))?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let db = db.transaction()?;
+    let dir: String = db.query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))?;
+    opf::bytes(&db, id, &journal::path_inside(root, Path::new(&dir))?)
+}

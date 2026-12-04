@@ -1,0 +1,16 @@
+{
+  "schema": "rust-anything/front-door@1",
+  "name": "calibre-cli",
+  "commands": [
+    "calibre-complete",
+    "calibre-server",
+    "calibre-smtp",
+    "calibredb",
+    "ebook-convert",
+    "ebook-device",
+    "ebook-meta",
+    "fetch-ebook-metadata",
+    "markdown-calibre"
+  ],
+  "units": []
+}

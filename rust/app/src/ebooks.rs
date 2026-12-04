@@ -1,0 +1,182 @@
+use super::{Result, flag, pop_value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+const METADATA_OPTIONS: &[(&str, &[&str])] = &[
+    ("title", &["--title", "-t"]),
+    ("authors", &["--authors", "-a"]),
+    ("title_sort", &["--title-sort"]),
+    ("author_sort", &["--author-sort"]),
+    ("tags", &["--tags"]),
+    ("publisher", &["--publisher", "-p"]),
+    ("series", &["--series", "-s"]),
+    ("series_index", &["--index", "--series-index", "-i"]),
+    ("isbn", &["--isbn"]),
+    ("languages", &["--language", "-l"]),
+    ("pubdate", &["--date", "--pubdate", "-d"]),
+    ("comments", &["--comments", "-c"]),
+    ("rating", &["--rating", "-r"]),
+];
+pub struct Changes {
+    fields: BTreeMap<String, String>,
+    cover: Option<Option<Vec<u8>>>,
+}
+impl Changes {
+    fn read(args: &mut Vec<String>) -> Result<Self> {
+        let mut fields = BTreeMap::new();
+        for &(key, names) in METADATA_OPTIONS {
+            if let Some(mut value) = pop_value(args, names)? {
+                if key == "rating" {
+                    let rating: f64 = value.parse()?;
+                    if !(0.0..=5.0).contains(&rating) {
+                        return Err("Rating must be between 0 and 5".into());
+                    }
+                    value = (rating * 2.).round().to_string();
+                }
+                fields.insert(key.to_owned(), value);
+            }
+        }
+        let mut identifiers = vec![];
+        while let Some(v) = pop_value(args, &["--identifier"])? {
+            identifiers.push(v);
+        }
+        if !identifiers.is_empty() {
+            fields.insert("identifiers".into(), identifiers.join(","));
+        }
+        let cover = pop_value(args, &["--cover"])?
+            .map(|p| {
+                if p.is_empty() {
+                    Ok(None)
+                } else {
+                    fs::read(p).map(Some)
+                }
+            })
+            .transpose()?;
+        Ok(Self { fields, cover })
+    }
+    fn empty(&self) -> bool {
+        self.fields.is_empty() && self.cover.is_none()
+    }
+    fn apply(&self, path: &Path) -> Result<()> {
+        calibre_formats::edit_epub(
+            path,
+            &self.fields,
+            self.cover.as_ref().map(|v| v.as_deref()),
+        )?;
+        Ok(())
+    }
+}
+pub fn convert(mut args: Vec<String>) -> Result<()> {
+    if args == ["--version"] {
+        println!("ebook-convert (calibre 9.20.0)\nCreated by: Kovid Goyal <kovid@kovidgoyal.net>");
+        return Ok(());
+    }
+    if flag(&mut args, &["--help", "-h"]) {
+        println!(
+            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}",
+            calibre_formats::OUTPUT_FORMATS.join(", ")
+        );
+        return Ok(());
+    }
+    let changes = Changes::read(&mut args)?;
+    if args.len() != 2 {
+        return Err("Usage: ebook-convert INPUT OUTPUT [metadata options]".into());
+    }
+    let src = Path::new(&args[0]);
+    if !src.is_file() {
+        println!("Cannot read from {}", std::path::absolute(src)?.display());
+        std::process::exit(1);
+    }
+    let out = if let Some(ext) = args[1]
+        .strip_prefix('.')
+        .filter(|s| !s.is_empty() && s.chars().all(char::is_alphanumeric))
+    {
+        src.with_extension(ext)
+    } else {
+        PathBuf::from(&args[1])
+    };
+    if changes.empty() {
+        calibre_formats::convert(src, &out)?;
+    } else {
+        let temp = tempfile::tempdir()?;
+        let intermediate = temp.path().join("metadata.epub");
+        calibre_formats::convert(src, &intermediate)?;
+        changes.apply(&intermediate)?;
+        calibre_formats::convert(&intermediate, &out)?;
+    }
+    Ok(())
+}
+pub fn metadata(mut args: Vec<String>) -> Result<()> {
+    if flag(&mut args, &["--help", "-h"]) {
+        println!(
+            "Usage: ebook-meta FILE [--title TITLE] [--authors AUTHORS] [--cover IMAGE] [--get-cover FILE]\nEmbedded metadata editing is available for EPUB and KEPUB."
+        );
+        return Ok(());
+    }
+    let artwork = pop_value(&mut args, &["--get-cover"])?;
+    let to_opf = pop_value(&mut args, &["--to-opf"])?;
+    let from_opf = pop_value(&mut args, &["--from-opf"])?;
+    let mut changes = Changes::read(&mut args)?;
+    if let Some(file) = from_opf {
+        let (mut fields, cover) =
+            calibre_catalogue::Import::from(calibre_formats::read_opf_metadata(Path::new(&file))?)
+                .into_edit();
+        if let Some(r) = fields.get_mut("rating") {
+            *r = (r.parse::<f64>()? * 2.).to_string();
+        }
+        fields.extend(changes.fields);
+        changes.fields = fields;
+        if changes.cover.is_none() {
+            changes.cover = cover.map(Some);
+        }
+    }
+    if args.len() != 1 {
+        return Err("Expected one book file and supported metadata options".into());
+    }
+    let path = Path::new(&args[0]);
+    for output in [&artwork, &to_opf].into_iter().flatten() {
+        if Path::new(output).exists() && fs::canonicalize(output)? == path.canonicalize()? {
+            return Err("Choose an output distinct from the input book".into());
+        }
+    }
+    if !changes.empty() {
+        changes.apply(path)?;
+    }
+    let m = calibre_formats::read_metadata(path)?;
+    if let Some(dest) = to_opf {
+        let art = artwork
+            .as_ref()
+            .and_then(|name| Path::new(name).file_name())
+            .and_then(|n| n.to_str());
+        fs::write(dest, calibre_catalogue::standalone_opf(&m, art))?;
+    }
+    if let Some(dest) = artwork {
+        fs::write(dest, m.cover.as_ref().ok_or("Book has no embedded cover")?)?;
+    }
+    println!(
+        "{:<20}: {}\n{:<20}: {}",
+        "Title",
+        m.title,
+        "Author(s)",
+        m.authors.join(" & ")
+    );
+    for (k, v) in [
+        ("Publisher", m.publisher),
+        ("Series", m.series),
+        ("Published", m.pubdate),
+        ("Tags", (!m.tags.is_empty()).then(|| m.tags.join(", "))),
+        (
+            "Languages",
+            (!m.languages.is_empty()).then(|| m.languages.join(", ")),
+        ),
+        ("Comments", m.comments),
+    ] {
+        if let Some(v) = v {
+            println!("{k:<20}: {v}");
+        }
+    }
+    Ok(())
+}

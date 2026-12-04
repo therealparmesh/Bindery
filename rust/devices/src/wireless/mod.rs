@@ -1,0 +1,354 @@
+//! calibre SmartDevice protocol version 1. TCP carries control frames and book
+//! streams. UDP discovery and DNS-SD advertise the same listening port.
+mod peer;
+use crate::{DeviceBook, TransferBook};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
+use peer::Peer;
+use std::{
+    io,
+    net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Clone, Debug)]
+pub struct LibraryIdentity {
+    pub name: String,
+    pub uuid: String,
+}
+
+pub struct Options {
+    pub bind: Ipv4Addr,
+    pub port: u16,
+    pub password: String,
+    pub library: LibraryIdentity,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Connected {
+        name: String,
+        formats: Vec<String>,
+        books: Vec<DeviceBook>,
+    },
+    Books(Vec<DeviceBook>),
+    Disconnected(String),
+}
+
+enum Operation {
+    Refresh,
+    Send(TransferBook),
+    Download(String, PathBuf),
+    Delete(String),
+    Eject,
+}
+struct Request {
+    operation: Operation,
+    reply: SyncSender<io::Result<()>>,
+}
+
+#[derive(Clone)]
+pub struct Connection(Sender<Request>);
+impl Connection {
+    fn run(&self, operation: Operation) -> io::Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0
+            .send(Request {
+                operation,
+                reply: tx,
+            })
+            .map_err(|_| io::Error::other("Wireless service stopped"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("Wireless connection ended"))?
+    }
+    pub fn refresh(&self) -> io::Result<()> {
+        self.run(Operation::Refresh)
+    }
+    pub fn send(&self, book: TransferBook) -> io::Result<()> {
+        self.run(Operation::Send(book))
+    }
+    pub fn download(&self, path: String, output: PathBuf) -> io::Result<()> {
+        self.run(Operation::Download(path, output))
+    }
+    pub fn delete(&self, path: String) -> io::Result<()> {
+        self.run(Operation::Delete(path))
+    }
+    pub fn eject(&self) -> io::Result<()> {
+        self.run(Operation::Eject)
+    }
+}
+
+pub struct Wireless {
+    pub port: u16,
+    pub addresses: Vec<Ipv4Addr>,
+    pub udp_port: Option<u16>,
+    pub advertisement_warning: Option<String>,
+    pub events: Receiver<Event>,
+    pub connection: Connection,
+    stop: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<TcpStream>>>,
+    daemon: Option<(ServiceDaemon, String)>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+fn mdns(host: &str, options: &Options, port: u16) -> io::Result<(ServiceDaemon, String)> {
+    let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
+    let service = (|| {
+        daemon.set_service_name_len_max(24)?;
+        let suffix = format!(" port {port})");
+        let prefix = format!("calibre smart device client (on {host}");
+        let instance = format!(
+            "{}{suffix}",
+            &prefix[..prefix.floor_char_boundary((63 - suffix.len()).min(prefix.len()))]
+        );
+        let hostlabel: String = host
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(60)
+            .collect();
+        let hostname = format!(
+            "{}.local.",
+            if hostlabel.is_empty() {
+                "calibre"
+            } else {
+                &hostlabel
+            }
+        );
+        let mut info = ServiceInfo::new(
+            "_calibresmartdeviceapp._tcp.local.",
+            &instance,
+            &hostname,
+            if options.bind.is_unspecified() {
+                String::new()
+            } else {
+                options.bind.to_string()
+            },
+            port,
+            None,
+        )?;
+        if options.bind.is_unspecified() {
+            info = info.enable_addr_auto();
+            info.set_interfaces(vec![IfKind::IPv4]);
+        } else {
+            daemon.disable_interface(IfKind::All)?;
+            let interface = IfKind::Addr(options.bind.into());
+            daemon.enable_interface(interface.clone())?;
+            info.set_interfaces(vec![interface]);
+        }
+        let name = info.get_fullname().to_owned();
+        daemon.register(info)?;
+        Ok::<_, mdns_sd::Error>(name)
+    })();
+    match service {
+        Ok(name) => Ok((daemon, name)),
+        Err(e) => {
+            let _ = daemon.shutdown();
+            Err(io::Error::other(e))
+        }
+    }
+}
+
+impl Wireless {
+    pub fn start(options: Options, wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let listener = TcpListener::bind(SocketAddrV4::new(options.bind, options.port))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let hostname = hostname::get().unwrap_or_default();
+        let host = hostname
+            .to_string_lossy()
+            .split('.')
+            .next()
+            .unwrap_or("calibre")
+            .to_owned();
+        let advertise = mdns(&host, &options, port);
+        let udp = [54982, 48123, 39001, 44044, 59678]
+            .iter()
+            .find_map(|p| UdpSocket::bind((options.bind, *p)).ok());
+        let udp_port = udp
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port());
+        let mut warnings = Vec::new();
+        let daemon = match advertise {
+            Ok(d) => Some(d),
+            Err(e) => {
+                warnings.push(format!("Bonjour unavailable: {e}"));
+                None
+            }
+        };
+        if udp.is_none() {
+            warnings.push("UDP discovery ports are in use".into());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(Mutex::new(None));
+        let (request, rx) = mpsc::channel();
+        let (events, event_rx) = mpsc::channel();
+        let stopped = stop.clone();
+        let socket = active.clone();
+        let addresses = if options.bind.is_unspecified() {
+            if_addrs::get_if_addrs()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|i| match i.ip() {
+                    std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            vec![options.bind]
+        };
+        let worker = thread::spawn(move || {
+            let discovery = udp.map(|s| {
+                let stop = stopped.clone();
+                let message = format!("calibre wireless device client (on {host});,{port}");
+                thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut packet = [0u8; 100];
+                    while !stop.load(Ordering::Acquire) {
+                        if let Ok((_, remote)) = s.recv_from(&mut packet) {
+                            let _ = s.send_to(message.as_bytes(), remote);
+                        }
+                    }
+                })
+            });
+            let report = |ev| {
+                let _ = events.send(ev);
+                wake();
+            };
+            let mut peer: Option<Peer> = None;
+            let mut cache = peer::BookCache::default();
+            let mut heartbeat = Instant::now();
+            while !stopped.load(Ordering::Acquire) {
+                if let Ok((mut incoming, _)) = listener.accept() {
+                    if let Some(p) = &peer {
+                        use std::io::Write;
+                        let bytes =
+                            serde_json::to_vec(&(18, serde_json::json!({"otherDevice":p.name})))
+                                .unwrap_or_default();
+                        let _ = incoming.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = write!(incoming, "{}", bytes.len())
+                            .and_then(|()| incoming.write_all(&bytes));
+                    } else {
+                        *socket.lock().unwrap() = incoming.try_clone().ok();
+                        if stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match Peer::open(incoming, &options.library, &options.password).and_then(
+                            |mut p| {
+                                let books = p.books(&mut cache)?;
+                                Ok((p, books))
+                            },
+                        ) {
+                            Ok((p, books)) => {
+                                report(Event::Connected {
+                                    name: p.name.clone(),
+                                    formats: p.formats.clone(),
+                                    books,
+                                });
+                                peer = Some(p);
+                                heartbeat = Instant::now();
+                            }
+                            Err(e) => {
+                                socket.lock().unwrap().take();
+                                report(Event::Disconnected(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                match rx.recv_timeout(Duration::from_millis(65)) {
+                    Ok(Request { operation, reply }) => {
+                        let Some(p) = peer.as_mut() else {
+                            let _ =
+                                reply.send(Err(io::Error::other("No wireless reader connected")));
+                            continue;
+                        };
+                        let mut eject = false;
+                        let result = match operation {
+                            Operation::Refresh => {
+                                p.books(&mut cache).map(|books| report(Event::Books(books)))
+                            }
+                            Operation::Send(book) => p
+                                .upload(book)
+                                .and_then(|_| p.books(&mut cache))
+                                .map(|books| report(Event::Books(books))),
+                            Operation::Download(path, to) => p.download(&path, &to),
+                            Operation::Delete(path) => p
+                                .delete(&path)
+                                .and_then(|()| p.books(&mut cache))
+                                .map(|books| report(Event::Books(books))),
+                            Operation::Eject => {
+                                eject = true;
+                                Ok(())
+                            }
+                        };
+                        if result.is_err() || eject {
+                            if let Some(stream) = socket.lock().unwrap().take() {
+                                let _ = stream.shutdown(Shutdown::Both);
+                            }
+                            peer = None;
+                            report(Event::Disconnected(
+                                result
+                                    .as_ref()
+                                    .err()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "Reader ejected".into()),
+                            ));
+                        }
+                        let _ = reply.send(result);
+                        heartbeat = Instant::now();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if heartbeat.elapsed() > Duration::from_secs(2) {
+                    if let Some(p) = &mut peer
+                        && let Err(e) = p.keepalive()
+                    {
+                        socket.lock().unwrap().take();
+                        peer = None;
+                        report(Event::Disconnected(e.to_string()));
+                    }
+                    heartbeat = Instant::now();
+                }
+            }
+            stopped.store(true, Ordering::Release);
+            if let Some(worker) = discovery {
+                let _ = worker.join();
+            }
+        });
+        Ok(Self {
+            port,
+            addresses,
+            udp_port,
+            advertisement_warning: (!warnings.is_empty()).then(|| warnings.join(". ")),
+            events: event_rx,
+            connection: Connection(request),
+            stop,
+            active,
+            daemon,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Wireless {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(s) = self.active.lock().unwrap().as_ref() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        if let Some((daemon, name)) = self.daemon.take() {
+            let _ = daemon.unregister(&name);
+            let _ = daemon.shutdown();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}

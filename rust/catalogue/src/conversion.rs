@@ -1,0 +1,113 @@
+//! Apply current library metadata to a converted copy, leaving attached originals intact.
+use crate::{Result, metadata};
+use std::{collections::BTreeMap, fs, path::Path};
+
+pub fn is_epub(path: &Path) -> bool {
+    path.extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub") || ext.eq_ignore_ascii_case("kepub"))
+}
+pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
+    let m = metadata(root, id)?;
+    let book_dir = Path::new(m["path"].as_str().ok_or("Missing book path")?);
+    write_metadata(&m, &crate::journal::path_inside(root, book_dir)?, path)
+}
+
+fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> {
+    let mut fields = BTreeMap::new();
+    for key in [
+        "title",
+        "publisher",
+        "series",
+        "pubdate",
+        "comments",
+        "title_sort",
+        "author_sort",
+    ] {
+        fields.insert(key.into(), m[key].as_str().unwrap_or_default().to_owned());
+    }
+    for key in ["authors", "tags", "languages"] {
+        fields.insert(
+            key.into(),
+            m[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .map(|v| {
+                    if key == "authors" {
+                        v.replace('&', "&&")
+                    } else {
+                        v.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(if key == "authors" { " & " } else { ", " }),
+        );
+    }
+    fields.insert("series_index".into(), m["series_index"].to_string());
+    fields.insert(
+        "rating".into(),
+        (2. * m["rating"].as_f64().unwrap_or_default()).to_string(),
+    );
+    let ids = m["identifiers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
+        .collect::<Vec<_>>();
+    fields.insert("identifiers".into(), ids.join(", "));
+    let cover = if m["has_cover"] == true {
+        Some(fs::read(crate::journal::path_inside(
+            dir,
+            Path::new("cover.jpg"),
+        )?)?)
+    } else {
+        None
+    };
+    calibre_formats::edit_epub(path, &fields, Some(cover.as_deref()))?;
+    Ok(())
+}
+pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let meta = tmp.path().join("book.epub");
+    calibre_formats::convert(source, &meta)?;
+    embed(root, id, &meta)?;
+    calibre_formats::convert(&meta, dest)?;
+    Ok(())
+}
+
+/// Commit updated book payloads and catalogue sizes together.
+pub fn embed_attached(root: &Path, id: i64, formats: &[String]) -> Result<usize> {
+    crate::journal::write_book(root, |db, next| {
+        let metadata = crate::read_metadata(db, id)?;
+        let dir = std::path::PathBuf::from(metadata["path"].as_str().ok_or("Missing book path")?);
+        crate::journal::stage(root, &dir, next)?;
+        let mut stmt = db.prepare(
+            "SELECT format, name FROM data WHERE book=? AND upper(format) IN ('EPUB','KEPUB')",
+        )?;
+        let files = stmt
+            .query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut count = 0;
+        for (format, stem) in files {
+            if !formats.is_empty() && !formats.iter().any(|f| f.eq_ignore_ascii_case(&format)) {
+                continue;
+            }
+            let leaf = format!("{stem}.{}", format.to_lowercase());
+            if Path::new(&leaf).file_name() != Some(leaf.as_ref()) {
+                return Err("Invalid format path".into());
+            }
+            let path = crate::journal::path_inside(next, Path::new(&leaf))?;
+            write_metadata(&metadata, next, &path)?;
+            db.execute(
+                "UPDATE data SET uncompressed_size=? WHERE book=? AND format=?",
+                rusqlite::params![i64::try_from(path.metadata()?.len())?, id, format],
+            )?;
+            count += 1;
+        }
+        Ok((count, Some(dir.clone()), dir))
+    })
+}

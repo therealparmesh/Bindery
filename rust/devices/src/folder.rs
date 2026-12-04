@@ -1,0 +1,801 @@
+use crate::{DeviceBook, EXTENSIONS, preferred_format};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+fn db_error(e: rusqlite::Error) -> io::Error {
+    io::Error::other(e)
+}
+
+pub fn library_uuid(root: &Path) -> io::Result<String> {
+    let db =
+        Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+    db.query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| r.get(0))
+        .map_err(db_error)
+}
+
+#[derive(Clone, Debug)]
+pub struct TransferBook {
+    pub file: PathBuf,
+    pub metadata: Value,
+    pub format: String,
+}
+
+pub(crate) struct PreparedBook {
+    pub path: PathBuf,
+    _temporary: Option<tempfile::TempDir>,
+}
+impl TransferBook {
+    /// DeviceManager writes the library's current metadata into a disposable
+    /// book before invoking any transport. The library format itself stays intact.
+    pub(crate) fn prepared(&self) -> io::Result<PreparedBook> {
+        let original = || PreparedBook {
+            path: self.file.clone(),
+            _temporary: None,
+        };
+        if !matches!(self.format.as_str(), "epub" | "kepub") {
+            return Ok(original());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("book.{}", self.format));
+        fs::copy(&self.file, &path)?;
+        let mut fields = BTreeMap::new();
+        for key in [
+            "title",
+            "publisher",
+            "comments",
+            "pubdate",
+            "series",
+            "series_index",
+            "title_sort",
+            "author_sort",
+            "rating",
+        ] {
+            if let Some(v) = self.metadata.get(key) {
+                fields.insert(
+                    key.into(),
+                    if v.is_null() {
+                        String::new()
+                    } else {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    },
+                );
+            }
+        }
+        for (key, delimiter) in [("authors", " & "), ("tags", ","), ("languages", ",")] {
+            if let Some(v) = self.metadata[key].as_array() {
+                fields.insert(
+                    key.into(),
+                    v.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(delimiter),
+                );
+            }
+        }
+        if let Some(ids) = self.metadata["identifiers"].as_object() {
+            fields.insert(
+                "identifiers".into(),
+                ids.iter()
+                    .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        let cover = self.file.with_file_name("cover.jpg");
+        let cover = if cover
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            Some(fs::read(cover)?)
+        } else {
+            None
+        };
+        match calibre_formats::edit_epub(&path, &fields, Some(cover.as_deref())) {
+            Ok(()) => Ok(PreparedBook {
+                path,
+                _temporary: Some(dir),
+            }),
+            Err(err) if err.contains("digital signatures") => Ok(original()),
+            Err(err) => Err(io::Error::other(err)),
+        }
+    }
+
+    pub fn from_library(root: &Path, id: i64, accepted: &[String]) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let mut db =
+            Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_error)?;
+        let db = db.transaction().map_err(db_error)?;
+        let (directory, mut m) = db.query_row("SELECT path,title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",[id],|r| {
+            let get = |i| r.get::<_, Option<String>>(i);
+            Ok((r.get::<_,String>(0)?,json!({"title":get(1)?, "uuid":get(2)?, "author_sort":get(3)?, "title_sort":get(4)?,
+                "timestamp":get(5)?.map(|s|s.replace(' ',"T")), "pubdate":get(6)?.map(|s|s.replace(' ',"T")), "last_modified":get(7)?.map(|s|s.replace(' ',"T")), "series_index":r.get::<_,Option<f64>>(8)?, "application_id":id, "db_id":null, "thumbnail":null, "cover":null, "user_metadata":{}, "user_categories":{}, "link_maps":{}})))
+        }).map_err(db_error)?;
+        let query = |sql: &str| -> io::Result<Vec<String>> {
+            let mut stmt = db.prepare(sql).map_err(db_error)?;
+            stmt.query_map([id], |r| r.get(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)
+        };
+        let authors = query(
+            "SELECT a.name FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? ORDER BY l.id",
+        )?;
+        m["authors"] = json!(
+            authors
+                .iter()
+                .map(|s| s.replace('|', ","))
+                .collect::<Vec<_>>()
+        );
+        m["rating"]=db.query_row("SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",[id],|row|row.get::<_,Option<i64>>(0)).map_err(db_error)?.map_or(Value::Null,|v|json!(v));
+        m["tags"] = json!(query(
+            "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
+        )?);
+        m["languages"] = json!(query(
+            "SELECT a.lang_code FROM languages a JOIN books_languages_link l ON a.id=l.lang_code WHERE l.book=? ORDER BY l.item_order"
+        )?);
+        m["series"]=json!(query("SELECT s.name FROM series s JOIN books_series_link l ON s.id=l.series WHERE l.book=?")?.first());
+        if m["series"].is_null() {
+            m["series_index"] = Value::Null;
+        }
+        m["publisher"]=json!(query("SELECT p.name FROM publishers p JOIN books_publishers_link l ON p.id=l.publisher WHERE l.book=?")?.first());
+        m["comments"] = json!(query("SELECT text FROM comments WHERE book=?")?.first());
+        let mut identifiers = db
+            .prepare("SELECT type,val FROM identifiers WHERE book=?")
+            .map_err(db_error)?;
+        m["identifiers"] = json!(
+            identifiers
+                .query_map([id], |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                )))
+                .map_err(db_error)?
+                .collect::<Result<BTreeMap<_, _>, _>>()
+                .map_err(db_error)?
+        );
+        let formats = query("SELECT format FROM data WHERE book=?")?;
+        let format = preferred_format(accepted, &formats)
+            .ok_or_else(|| io::Error::other("No book format accepted by this reader"))?
+            .to_lowercase();
+        let stem: String = db
+            .query_row(
+                "SELECT name FROM data WHERE book=? AND format=? COLLATE NOCASE",
+                rusqlite::params![id, format],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let rel = Path::new(&directory).join(format!("{stem}.{format}"));
+        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(io::Error::other("Invalid library book path"));
+        }
+        let file = root.join(rel).canonicalize()?;
+        if !file.starts_with(&root) {
+            return Err(io::Error::other("Book file is outside the library"));
+        }
+        m["size"] = json!(file.metadata()?.len());
+        m["mime"] = json!(
+            mime_guess::from_path(&file)
+                .first_or_octet_stream()
+                .essence_str()
+        );
+        Ok(Self {
+            file,
+            metadata: m,
+            format,
+        })
+    }
+
+    pub fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
+        let m = &self.metadata;
+        let authors = m["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let clean = |v: &str| {
+            deunicode::deunicode(v)
+                .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+                .replace(|c: char| c.is_control(), "")
+                .trim_matches([' ', '.'])
+                .to_string()
+        };
+        let mut parts = Vec::new();
+        for part in template.split('/') {
+            let mut rendered = String::new();
+            let mut rest = part;
+            while let Some((prefix, suffix)) = rest.split_once('{') {
+                rendered.push_str(prefix);
+                let (key, tail) = suffix
+                    .split_once('}')
+                    .ok_or_else(|| io::Error::other("Invalid device save template"))?;
+                let val = match key {
+                    "authors" => authors.clone(),
+                    "id" => m["application_id"].to_string(),
+                    "title" | "author_sort" | "series" | "title_sort" => {
+                        m[key].as_str().unwrap_or_default().to_owned()
+                    }
+                    _ => {
+                        return Err(io::Error::other(format!(
+                            "Unsupported device template field: {key}"
+                        )));
+                    }
+                };
+                rendered.push_str(&clean(&val));
+                rest = tail;
+            }
+            rendered.push_str(rest);
+            let part = clean(&rendered);
+            if !part.is_empty() {
+                parts.push(part.chars().take(160).collect::<String>());
+            }
+        }
+        let name = if use_subdirs {
+            parts.join("/")
+        } else {
+            parts.pop().unwrap_or_default()
+        };
+        if name.is_empty() {
+            return Err(io::Error::other("Device template produced an empty path"));
+        }
+        Ok(format!("{name}.{}", self.format))
+    }
+}
+
+const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
+
+pub fn default_name(book: &TransferBook) -> io::Result<String> {
+    book.relative_name(TEMPLATE, true)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Profile {
+    #[serde(default)]
+    pub usb_product: u16,
+    #[serde(skip)]
+    pub main_storage: Option<PathBuf>,
+    pub main: Vec<String>,
+    pub card_a: Vec<String>,
+    pub card_b: Vec<String>,
+    pub scan_main: Vec<String>,
+    pub scan_card_a: Vec<String>,
+    pub scan_card_b: Vec<String>,
+    pub model_rules: bool,
+    pub formats: Vec<String>,
+    pub cache: String,
+    pub subdirs: bool,
+    pub supports_subdirs: bool,
+    pub recursive: bool,
+    pub scan_root: bool,
+    pub template: String,
+    pub config: String,
+    pub overrides: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Storage {
+    Main,
+    CardA,
+    CardB,
+}
+
+impl Profile {
+    pub fn kobo(&self) -> bool {
+        matches!(self.config.as_str(), "KOBO" | "KOBOTOUCH")
+    }
+    pub fn reader_catalogue(&self) -> bool {
+        matches!(self.config.as_str(), "KOBO" | "KOBOTOUCH" | "PRST1")
+    }
+    pub fn standalone(&self) -> bool {
+        self.overrides.is_empty() || self.model_rules
+    }
+    pub fn apply_usb_revision(&mut self, product: u16, revision: u16) {
+        self.usb_product = product;
+        match self.config.as_str() {
+            "TOLINO"
+                if matches!(product, 0x6033 | 0x6052 | 0x6053)
+                    || (product == 0x1688 && revision == 0x0226) =>
+            {
+                self.main = vec!["Books".into()]
+            }
+            "NOOK_COLOR" if product >= 0x0b => {
+                let folder = if product >= 0x0d {
+                    "NOOK/Books"
+                } else {
+                    "NOOK/My Files"
+                };
+                self.main = vec![folder.into()];
+                self.card_a = self.main.clone();
+                self.scan_main = self.main.clone();
+            }
+            _ => {}
+        }
+    }
+    fn configured(&self, settings: &Value) -> Self {
+        let mut profile = self.clone();
+        let csv = |v: &str| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        match self.config.as_str() {
+            "ANDROID" => {
+                if let Some(v) = settings["extra_customization"][0].as_str() {
+                    profile.main = csv(v);
+                    profile.scan_main = profile
+                        .main
+                        .iter()
+                        .map(|p| {
+                            if p == "eBooks/import" {
+                                "eBooks".into()
+                            } else {
+                                p.clone()
+                            }
+                        })
+                        .collect();
+                }
+                if let Some(v) = settings["extra_customization"][1].as_str() {
+                    profile.card_a = csv(v);
+                    profile.card_b = profile.card_a.clone();
+                }
+            }
+            "PRS505" => {
+                profile.scan_root = settings["extra_customization"][4].as_bool().unwrap_or(true);
+            }
+            "USER_DEFINED" => {
+                let extras = &settings["extra_customization"];
+                if let Some(dir) = extras[8].as_str() {
+                    profile.main = vec![dir.into()];
+                    profile.scan_main = profile.main.clone();
+                }
+                if let Some(dir) = extras[9].as_str() {
+                    profile.card_a = vec![dir.into()];
+                    profile.scan_card_a = profile.card_a.clone();
+                }
+            }
+            "ORIZON" => {
+                if let Some(dir) = settings["extra_customization"][0].as_str() {
+                    profile.card_a = vec![dir.into()];
+                }
+            }
+            "BOOX" => {
+                if let Some(v) = settings["extra_customization"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                {
+                    profile.main = csv(v);
+                    profile.scan_main = profile.main.clone();
+                }
+            }
+            _ => {}
+        }
+        profile
+    }
+    fn scan_dirs(&self, storage: Storage) -> &[String] {
+        match storage {
+            Storage::Main => &self.scan_main,
+            Storage::CardA => &self.scan_card_a,
+            Storage::CardB => &self.scan_card_b,
+        }
+    }
+    pub fn book_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
+        let name = book.relative_name(
+            settings["save_template"].as_str().unwrap_or(&self.template),
+            self.supports_subdirs && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
+        )?;
+        if self.config == "PRS505"
+            && let Some(id) = book.metadata["application_id"].as_i64()
+            && let Some((base, ext)) = name.rsplit_once('.')
+        {
+            return Ok(if base.ends_with(&format!("_{id}")) {
+                name
+            } else {
+                format!("{base}_{id}.{ext}")
+            });
+        }
+        if self.kobo() {
+            let mut name = name.replace(
+                ['?', '%', '*', ':', ';', '|', '"', '\'', '>', '<', '$', '!'],
+                "_",
+            );
+            if name.ends_with(".kepub") {
+                name.push_str(".epub")
+            }
+            return Ok(name);
+        }
+        if self.config == "NOOK" {
+            return Ok(name.replace(['#', '%'], "_"));
+        }
+        if self.config == "NOOK_COLOR" {
+            let section = if book.metadata["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| t == "News"))
+            {
+                "Magazines"
+            } else {
+                "Books"
+            };
+            return Ok(format!("{section}/{}", name.replace(['#', '%'], "_")));
+        }
+        Ok(name)
+    }
+    fn dirs(&self, storage: Storage) -> &[String] {
+        match storage {
+            Storage::Main => &self.main,
+            Storage::CardA => &self.card_a,
+            Storage::CardB => &self.card_b,
+        }
+    }
+    fn folder() -> Self {
+        Self {
+            usb_product: 0,
+            main_storage: None,
+            main: vec![String::new()],
+            card_a: vec![],
+            card_b: vec![],
+            scan_main: vec![String::new()],
+            scan_card_a: vec![],
+            scan_card_b: vec![],
+            model_rules: false,
+            formats: EXTENSIONS.clone(),
+            cache: ".metadata.calibre".into(),
+            subdirs: true,
+            supports_subdirs: true,
+            recursive: true,
+            scan_root: true,
+            template: TEMPLATE.into(),
+            config: "FOLDER_DEVICE".into(),
+            overrides: vec![],
+        }
+    }
+}
+
+fn metadata_cache(root: &Path, cache_name: &str) -> io::Result<Vec<Value>> {
+    match fs::read(root.join(cache_name)) {
+        Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_root(root: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    if !root.is_dir() || root.join("metadata.db").is_file() {
+        return Err(io::Error::other(
+            "Select a device folder outside the library",
+        ));
+    }
+    Ok(root)
+}
+
+pub fn folder_books(root: &Path) -> io::Result<Vec<DeviceBook>> {
+    mounted_books(root, &Profile::folder(), Storage::Main)
+}
+
+pub fn mounted_books(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+) -> io::Result<Vec<DeviceBook>> {
+    if !profile.standalone() {
+        return Err(io::Error::other(
+            "This device requires a model-specific reader database or transfer routine",
+        ));
+    }
+    let root = check_root(root)?;
+    let profile = profile.configured(&config_file(&format!(
+        "device_drivers_{}.py.json",
+        profile.config
+    ))?);
+    let cached: BTreeMap<_, _> = metadata_cache(&root, &profile.cache)?
+        .iter()
+        .map(DeviceBook::from_metadata)
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|b| (b.path.clone(), b))
+        .collect();
+    let mut books = if profile.kobo()
+        && storage == Storage::CardA
+        && let Some(main) = &profile.main_storage
+    {
+        crate::device_db::kobo_card(main, &root)?
+    } else if profile.config == "PRS505" {
+        crate::sony::xml_books(&root, storage)?
+    } else if profile.config == "PRST1"
+        || (profile.kobo()
+            && storage == Storage::Main
+            && root.join(".kobo/KoboReader.sqlite").is_file())
+    {
+        crate::device_db::books(&root, &profile.config)?
+    } else {
+        Vec::new()
+    };
+    let indexed = books
+        .iter()
+        .map(|b| b.path.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut stack = if profile.scan_root {
+        vec![root.clone()]
+    } else {
+        profile
+            .scan_dirs(storage)
+            .iter()
+            .map(|d| root.join(d))
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    stack.retain(|p| p.canonicalize().is_ok_and(|c| c.starts_with(&root)));
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let typ = entry.file_type()?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if typ.is_dir() {
+                if profile.config.starts_with("KINDLE")
+                    && path.extension().is_some_and(|e| e == "sdr")
+                {
+                    continue;
+                }
+                if profile.recursive {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !typ.is_file()
+                || !path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                    (crate::kindle::newer(&profile.config)
+                        && (s.eq_ignore_ascii_case("azw3") || s.eq_ignore_ascii_case("kfx")))
+                        || profile
+                            .formats
+                            .iter()
+                            .any(|ext| ext.eq_ignore_ascii_case(s))
+                })
+            {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if indexed.contains(&rel) {
+                continue;
+            }
+            books.push(cached.get(&rel).cloned().unwrap_or_else(|| {
+                if let Ok(metadata) = calibre_formats::read_metadata(&path)
+                    && !metadata.title.is_empty()
+                {
+                    return DeviceBook {
+                        collections: vec![],
+                        title: metadata.title,
+                        authors: metadata.authors,
+                        path: rel,
+                    };
+                }
+                DeviceBook {
+                    collections: vec![],
+                    title: path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into(),
+                    authors: vec![],
+                    path: rel,
+                }
+            }));
+        }
+    }
+    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
+        crate::kindle::collections(&root, &mut books);
+    }
+    books.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(books)
+}
+
+pub fn open_mounted(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+) -> io::Result<Vec<DeviceBook>> {
+    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
+        crate::kindle::restore(&check_root(root)?)?;
+    }
+    mounted_books(root, profile, storage)
+}
+
+pub fn send_to_folder(root: &Path, library: &Path, id: i64) -> io::Result<DeviceBook> {
+    send_mounted(root, library, id, &Profile::folder(), Storage::Main)
+}
+
+pub fn send_mounted(
+    root: &Path,
+    library: &Path,
+    id: i64,
+    profile: &Profile,
+    storage: Storage,
+) -> io::Result<DeviceBook> {
+    if !profile.standalone() {
+        return Err(io::Error::other(
+            "This device requires a model-specific reader database or transfer routine",
+        ));
+    }
+    let root = check_root(root)?;
+    let library = library.canonicalize()?;
+    if root.starts_with(&library) || library.starts_with(&root) {
+        return Err(io::Error::other(
+            "Library and device directories must be separate",
+        ));
+    }
+    let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
+    let formats: Vec<String> = serde_json::from_value(settings["format_map"].clone())
+        .unwrap_or_else(|_| profile.formats.clone());
+    let mut book = TransferBook::from_library(&library, id, &formats)?;
+    let profile = profile.configured(&settings);
+    let prepared = book.prepared()?;
+    let mut name = profile.book_name(&book, &settings)?;
+    let convert_kepub = profile.config == "KOBOTOUCH"
+        && book.format == "epub"
+        && settings["kepubify"].as_bool().unwrap_or(true)
+        && !matches!(profile.usb_product, 0x5237..=0x5239);
+    let converted = if convert_kepub {
+        if settings["template_for_kepubify"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(io::Error::other(
+                "The conditional Kobo conversion template requires a format decision. Send a library KEPUB or turn off the conditional template.",
+            ));
+        }
+        let temp = tempfile::tempdir()?;
+        let output = temp.path().join("send.kepub");
+        calibre_formats::convert(&prepared.path, &output).map_err(io::Error::other)?;
+        name.truncate(name.len() - ".epub".len());
+        name.push_str(".kepub.epub");
+        book.file = output;
+        book.metadata["size"] = json!(book.file.metadata()?.len());
+        Some(temp)
+    } else {
+        None
+    };
+    let choices = profile.dirs(storage);
+    let directory = choices
+        .iter()
+        .find(|d| root.join(d).is_dir())
+        .or_else(|| choices.first());
+    let name = if let Some(directory) = directory.filter(|d| !d.is_empty()) {
+        format!("{directory}/{name}")
+    } else {
+        name
+    };
+    let rel = Path::new(&name);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(io::Error::other("Invalid relative device path"));
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .create(true)
+        .open(root.join(".rune-device.lock"))?;
+    lock.lock()?;
+    let mut records = metadata_cache(&root, &profile.cache)?;
+    let mut dest = root.clone();
+    for c in rel.parent().unwrap_or(Path::new("")).components() {
+        let Component::Normal(c) = c else {
+            return Err(io::Error::other("Unsafe device path"));
+        };
+        dest.push(c);
+        if !dest.exists() {
+            fs::create_dir(&dest)?;
+        }
+        if !dest.canonicalize()?.starts_with(&root) {
+            return Err(io::Error::other(
+                "Device path points outside the mounted folder",
+            ));
+        }
+    }
+    let mut file = NamedTempFile::new_in(&dest)?;
+    let payload = if converted.is_some() {
+        &book.file
+    } else {
+        &prepared.path
+    };
+    book.metadata["size"] = json!(payload.metadata()?.len());
+    io::copy(&mut File::open(payload)?, &mut file)?;
+    file.as_file().sync_all()?;
+    book.metadata["lpath"] = json!(name);
+    let record = DeviceBook::from_metadata(&book.metadata)?;
+    records.retain(|v| v["lpath"] != name);
+    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
+        crate::kindle::upload(
+            &root,
+            &profile.config,
+            profile.usb_product,
+            rel,
+            &book,
+            &settings,
+        )?;
+    }
+    crate::reader_covers::write(&root, rel, &book, &profile.config)?;
+    records.push(book.metadata.clone());
+    let mut cache = NamedTempFile::new_in(&root)?;
+    serde_json::to_writer_pretty(&mut cache, &records)?;
+    cache.flush()?;
+    cache.as_file().sync_all()?;
+    let target = root.join(rel);
+    if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+        let previous = if target.exists() {
+            let backup = NamedTempFile::new_in(&dest)?;
+            fs::copy(&target, backup.path())?;
+            Some(backup)
+        } else {
+            None
+        };
+        file.persist(&target)?;
+        let index = if profile.config == "PRST1" {
+            crate::sony::t1(&root, rel, storage, &book, &settings)
+        } else {
+            crate::sony::xml_send(
+                &root,
+                profile.main_storage.as_deref(),
+                rel,
+                storage,
+                &book,
+                &settings,
+            )
+        };
+        if let Err(e) = index {
+            if let Some(backup) = previous {
+                backup.persist(&target)?;
+            } else {
+                fs::remove_file(target)?;
+            }
+            return Err(e);
+        }
+    } else {
+        file.persist(&target)?;
+    }
+    cache.persist(root.join(&profile.cache))?;
+    drop(converted);
+    Ok(record)
+}
+
+pub fn config_file(name: &str) -> io::Result<Value> {
+    let dir = std::env::var_os("CALIBRE_CONFIG_DIRECTORY")
+        .map(PathBuf::from)
+        .or_else(|| {
+            if cfg!(target_os = "macos") {
+                std::env::var_os("HOME")
+                    .map(|v| PathBuf::from(v).join("Library/Preferences/calibre"))
+            } else if cfg!(windows) {
+                std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("calibre"))
+            } else {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
+                    .map(|v| v.join("calibre"))
+            }
+        });
+    let Some(dir) = dir else {
+        return Ok(Value::Null);
+    };
+    match fs::read(dir.join(name)) {
+        Ok(v) => serde_json::from_slice(&v).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e),
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "calibre-formats"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+rustextile = { path = "vendor/rustextile" }
+libchm = "=0.3.1"
+rars = {version="=0.13.2",default-features=false}
+sevenz-rust2 = {version="=0.27.0",default-features=false,features=["bzip2","ppmd"]}
+djvu-bzz = "=0.46.0"
+unicode-segmentation = "1"
+bzip2 = "0.6"
+flate2 = "1"
+calibre-palmdoc = { path = "../palmdoc" }
+encoding_rs = "0.8"
+boko = { version = "=0.6.0", default-features = false }
+cosmic-text = "0.19"
+ebook-rs = { version = "=0.20.0", default-features = false, features = ["pdf"] }
+isolang = "2"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+percent-encoding = "2"
+roxmltree = "0.21"
+tempfile = "3"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }

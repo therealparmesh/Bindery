@@ -1,5 +1,5 @@
-//! Cover edits are staged outside the library. The editor commits them through calibre.
-use crate::actions::{Result, checked};
+//! Cover edits are staged outside the library. The editor commits them with the native catalogue.
+use crate::actions::Result;
 use image::{
     DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader,
     codecs::jpeg::JpegEncoder,
@@ -98,34 +98,8 @@ pub fn crop(
 }
 
 pub fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {
-    // Pass metadata as literal arguments. This uses the same type, preferences,
-    // typography and non-AI generator as calibre's Edit metadata dialog.
-    const GENERATE: &str = r#"import sys
-from pathlib import Path
-from calibre.ebooks.covers import generate_cover
-from calibre.ebooks.metadata.book.base import Metadata
-from calibre.ebooks.metadata import string_to_authors
-Path(sys.argv[1]).write_bytes(generate_cover(Metadata(sys.argv[2], string_to_authors(sys.argv[3]))))
-"#;
-    let format = ImageFormat::from_path(destination).map_err(|e| e.to_string())?;
-    let stage = tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| e.to_string())?
-        .into_temp_path();
-    checked(
-        calibre_compat::command("calibre-debug")
-            .map_err(|e| e.to_string())?
-            .args(["-c", GENERATE, "--"])
-            .arg(&stage)
-            .arg(title)
-            .arg(authors),
-    )?;
-    if format == ImageFormat::Jpeg {
-        // generate_cover uses calibre's JPEG quality setting. Keep those original bytes.
-        stage.persist(destination).map_err(|e| e.to_string())?;
-        Ok(())
-    } else {
-        save(&load(&stage)?, destination)
-    }
+    let image = calibre_formats::cover::generate(title, authors)?;
+    save(&DynamicImage::ImageRgb8(image), destination)
 }
 
 #[cfg(test)]
@@ -150,12 +124,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a matching calibre runtime"]
-    fn generates_a_cover_with_calibre() {
+    fn generates_a_native_cover() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("generated.jpg");
         generate("Atlas – première édition", "Ada North", &file).unwrap();
         let (w, h) = dimensions(&file).unwrap();
-        assert!(w > 200 && h > w);
+        assert_eq!((w, h), (1200, 1600));
     }
 }

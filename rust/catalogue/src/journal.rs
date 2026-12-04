@@ -1,0 +1,279 @@
+//! Stage a whole book in the library filesystem. The SQLite transaction records
+//! which tree won, so an interrupted rename can be resolved on the next open.
+use crate::{Result, connect};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+
+const PENDING: &str = ".calibre-rune-pending";
+#[derive(Serialize, Deserialize)]
+struct Change {
+    id: String,
+    old: Option<PathBuf>,
+    dest: PathBuf,
+}
+
+pub(crate) fn path_inside(root: &Path, rel: &Path) -> Result<PathBuf> {
+    if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err("Invalid relative book path".into());
+    }
+    let mut path = root.to_owned();
+    for part in rel {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("Symbolic link in book path: {}", path.display()).into());
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+    }
+    Ok(path)
+}
+
+fn duplicate(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir(dst)?;
+    for f in fs::read_dir(src)? {
+        let f = f?;
+        let path = dst.join(f.file_name());
+        let ty = f.file_type()?;
+        if ty.is_dir() {
+            duplicate(&f.path(), &path)?;
+        } else if ty.is_file() {
+            if fs::hard_link(f.path(), &path).is_err() {
+                fs::copy(f.path(), path)?;
+            }
+        } else {
+            return Err(format!("Cannot safely stage {}", f.path().display()).into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct LibraryLock(fs::File);
+impl LibraryLock {
+    pub fn take(root: &Path) -> Result<Self> {
+        let path = path_inside(root, Path::new(".calibre-rune.lock"))?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        f.lock()?;
+        Ok(Self(f))
+    }
+}
+impl Drop for LibraryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn sync_directory(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+fn sync_tree(path: &Path) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
+        } else {
+            #[cfg(unix)]
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    sync_directory(path)
+}
+fn restore(root: &Path, db: &Connection) -> Result<()> {
+    let dir = path_inside(root, Path::new(PENDING))?;
+    if !dir.exists() {
+        return Ok(());
+    }
+    let manifest = dir.join("change.json");
+    if manifest.is_file() {
+        let change: Change = serde_json::from_slice(&fs::read(manifest)?)?;
+        let committed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rune_file_commits WHERE id=?1)",
+            [&change.id],
+            |r| r.get(0),
+        )?;
+        if committed {
+            if let Some(old) = change.old.as_deref()
+                && let Some(author) = old.parent()
+                && author.components().count() == 1
+                && Some(author) != change.dest.parent()
+            {
+                // A renamed or removed last book can leave an empty author directory.
+                let _ = fs::remove_dir(path_inside(root, author)?);
+            }
+        } else {
+            let dest = path_inside(root, &change.dest)?;
+            if !dir.join("next").exists() && dest.exists() {
+                fs::rename(&dest, dir.join("next"))?;
+            }
+            if let Some(old) = &change.old
+                && dir.join("previous").exists()
+            {
+                fs::rename(dir.join("previous"), path_inside(root, old)?)?;
+            }
+        }
+    }
+    // Rename the finished journal out of the way before recursive removal.
+    // A crash halfway through removing the backup cannot make it replayable.
+    let garbage = root.join(format!(".calibre-rune-finished-{}", Uuid::new_v4()));
+    fs::rename(&dir, &garbage)?;
+    fs::remove_dir_all(garbage)?;
+    db.execute("DELETE FROM rune_file_commits", [])?;
+    Ok(())
+}
+
+pub fn recover(root: &Path) -> Result<()> {
+    if root.join(PENDING).exists() {
+        let _lock = LibraryLock::take(root)?;
+        restore(root, &connect(root)?)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_book<T>(
+    root: &Path,
+    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+) -> Result<T> {
+    let root = root.canonicalize()?;
+    let _lock = LibraryLock::take(&root)?;
+    let mut db = connect(&root)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS rune_file_commits(id TEXT PRIMARY KEY)")?;
+    restore(&root, &db)?;
+    let dir = root.join(PENDING);
+    fs::create_dir(&dir)?;
+    let result = (|| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (value, old, dest) = work(&tx, &dir.join("next"))?;
+        let target = path_inside(&root, &dest)?;
+        let current = old.as_ref().map(|p| path_inside(&root, p)).transpose()?;
+        if target.exists()
+            && current
+                .as_ref()
+                .is_none_or(|p| !same_file::is_same_file(p, &target).unwrap_or(false))
+        {
+            return Err(format!("Another book already uses {}", target.display()).into());
+        }
+        sync_tree(&dir.join("next"))?;
+        let change = Change {
+            id: Uuid::new_v4().to_string(),
+            old,
+            dest,
+        };
+        let mut file = fs::File::create_new(dir.join("change.tmp"))?;
+        file.write_all(&serde_json::to_vec(&change)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(dir.join("change.tmp"), dir.join("change.json"))?;
+        sync_directory(&dir)?;
+        sync_directory(&root)?;
+        tx.execute("INSERT INTO rune_file_commits VALUES (?)", [&change.id])?;
+        fs::create_dir_all(target.parent().ok_or("Book path has no parent")?)?;
+        if let Some(p) = &current {
+            fs::rename(p, dir.join("previous"))?;
+        }
+        fs::rename(dir.join("next"), &target)?;
+        sync_directory(&dir)?;
+        let mut parent = target.parent();
+        while let Some(path) = parent {
+            sync_directory(path)?;
+            if path == root {
+                break;
+            }
+            parent = path.parent();
+        }
+        if let Some(old) = current.as_ref().and_then(|p| p.parent()) {
+            sync_directory(old)?;
+        }
+
+        tx.commit()?;
+        Ok(value)
+    })();
+    match result {
+        Ok(value) => {
+            // A committed request has already succeeded. Any remaining journal can be
+            // cleaned on the next open without inviting a duplicate user retry.
+            let _ = restore(&root, &db);
+            Ok(value)
+        }
+        Err(e) => {
+            restore(&root, &db)?;
+            Err(e)
+        }
+    }
+}
+
+pub(crate) fn stage(root: &Path, old: &Path, next: &Path) -> Result<()> {
+    duplicate(&path_inside(root, old)?, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopen_recovers_a_moved_book_on_either_side_of_database_commit() {
+        for committed in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path();
+            crate::create(root).unwrap();
+            let db = crate::connect(root).unwrap();
+            db.execute_batch("CREATE TABLE rune_file_commits(id TEXT PRIMARY KEY)")
+                .unwrap();
+            let old = PathBuf::from("Author/Old (1)");
+            let dest = PathBuf::from("Author/New (1)");
+            fs::create_dir_all(root.join(&old)).unwrap();
+            fs::write(root.join(&old).join("book.epub"), b"before").unwrap();
+            let dir = root.join(PENDING);
+            fs::create_dir(&dir).unwrap();
+            let change = Change {
+                id: "example".into(),
+                old: Some(old.clone()),
+                dest: dest.clone(),
+            };
+            fs::write(
+                dir.join("change.json"),
+                serde_json::to_vec(&change).unwrap(),
+            )
+            .unwrap();
+            fs::rename(root.join(&old), dir.join("previous")).unwrap();
+            fs::create_dir(root.join(&dest)).unwrap();
+            fs::write(root.join(&dest).join("book.epub"), b"after").unwrap();
+            if committed {
+                db.execute("INSERT INTO rune_file_commits VALUES('example')", [])
+                    .unwrap();
+            }
+            drop(db);
+            recover(root).unwrap();
+            recover(root).unwrap();
+            assert_eq!(root.join(&dest).exists(), committed);
+            assert_eq!(root.join(&old).exists(), !committed);
+            let path = root
+                .join(if committed { dest } else { old })
+                .join("book.epub");
+            assert_eq!(
+                fs::read(path).unwrap().as_slice(),
+                if committed {
+                    &b"after"[..]
+                } else {
+                    &b"before"[..]
+                }
+            );
+            assert!(!dir.exists());
+        }
+    }
+}

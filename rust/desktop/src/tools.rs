@@ -1,0 +1,311 @@
+//! Library-wide editing and creation of custom metadata columns.
+use crate::{
+    State, Update,
+    ui::{button, heading, muted, section},
+};
+use rune::{
+    El, TextEdit, col, row, text_input,
+    tok::{Theme, type_},
+};
+
+pub struct Tools {
+    label: TextEdit,
+    name: TextEdit,
+    kind: TextEdit,
+    multiple: bool,
+    field: TextEdit,
+    value: TextEdit,
+    confirm: Option<(Vec<i64>, String, String)>,
+    tab: Tab,
+    removed: Vec<i64>,
+}
+#[derive(PartialEq)]
+enum Tab {
+    Library,
+    Columns,
+    Bulk,
+}
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            label: TextEdit::new(""),
+            name: TextEdit::new(""),
+            kind: TextEdit::new("text"),
+            multiple: false,
+            field: TextEdit::new("publisher"),
+            value: TextEdit::new(""),
+            confirm: None,
+            tab: Tab::Library,
+            removed: vec![],
+        }
+    }
+}
+impl State {
+    pub(crate) fn open_tools(&mut self) {
+        self.tools_visible = true;
+        self.bookstores.visible = false;
+        self.devices.visible = false;
+        self.tools.confirm = None;
+        self.message.clear();
+        self.refresh_trash();
+    }
+    pub(crate) fn refresh_trash(&mut self) {
+        if let Some(root) = self.root() {
+            match calibre_catalogue::removed(&root) {
+                Ok(ids) => self.tools.removed = ids,
+                Err(e) => self.message = e.to_string(),
+            }
+        }
+    }
+    fn create_column(&mut self) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        let (label, name, kind, multiple) = (
+            self.tools.label.text.clone(),
+            self.tools.name.text.clone(),
+            self.tools.kind.text.clone(),
+            self.tools.multiple,
+        );
+        self.run("Adding custom column…", move || {
+            calibre_catalogue::custom::create(
+                &root,
+                &label,
+                &name,
+                &kind,
+                multiple,
+                serde_json::json!({}),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                format!("Added {name}. Open a book’s metadata to edit it."),
+            ))
+        });
+    }
+    fn preview_bulk(&mut self) {
+        let Some(lib) = &self.library else {
+            return;
+        };
+        let field = self.tools.field.text.trim();
+        if field.is_empty() {
+            self.message = "Enter a metadata field.".into();
+            return;
+        }
+        let ids = self.matches.iter().map(|&i| lib.books[i].id).collect();
+        self.tools.confirm = Some((ids, field.to_string(), self.tools.value.text.clone()));
+    }
+    fn apply_bulk(&mut self) {
+        let (Some(root), Some((ids, field, value))) = (self.root(), self.tools.confirm.take())
+        else {
+            return;
+        };
+        self.run("Updating books…", move || {
+            let values = std::collections::BTreeMap::from([(field, value)]);
+            let mut message = format!("Updated {} books", ids.len());
+            for (n, id) in ids.into_iter().enumerate() {
+                if let Err(e) = calibre_catalogue::edit(&root, id, &values, None) {
+                    message = format!("Updated {n} books. Stopped at book {id}: {e}");
+                    break;
+                }
+            }
+            Ok(Update::Catalogue(crate::Library::open(&root)?, message))
+        });
+    }
+}
+fn input(label: &str, edit: &TextEdit, field: fn(&mut State) -> &mut TextEdit, t: Theme) -> El {
+    col().gap(4.).child(section(label, t)).child(
+        text_input(edit, type_::BODY)
+            .key(format!("tools-{label}"))
+            .single_line()
+            .label(label.to_owned())
+            .color(t.text)
+            .w_full()
+            .h(34.)
+            .px(8.)
+            .fill(t.card)
+            .border(1., t.card_border)
+            .on_edit(field),
+    )
+}
+pub fn view(s: &State, t: Theme) -> El {
+    let ready = !s.busy;
+    let mut panel = col()
+        .grow(1.)
+        .gap(10.)
+        .child(heading("Library tools", 26., t))
+        .child(button(
+            "email-settings",
+            "Email settings…",
+            t,
+            ready,
+            |s, _| s.edit_account(None),
+        ));
+    if s.library.is_none() {
+        return panel.child(button(
+            "create-library",
+            "Create library…",
+            t,
+            ready,
+            |s, tx| s.open(tx, true),
+        ));
+    }
+    let nav = row()
+        .gap(5.)
+        .child(button("library-settings", "Library", t, ready, |s, _| {
+            s.tools.tab = Tab::Library
+        }))
+        .child(button(
+            "custom-columns",
+            "Custom columns",
+            t,
+            ready,
+            |s, _| s.tools.tab = Tab::Columns,
+        ))
+        .child(button(
+            "bulk-edit",
+            "Bulk metadata edit",
+            t,
+            ready,
+            |s, _| {
+                s.tools.confirm = None;
+                s.tools.tab = Tab::Bulk;
+            },
+        ));
+    panel = panel.child(nav);
+    match s.tools.tab {
+        Tab::Library => {
+            let label = if s.sharing.is_some() {
+                "Stop sharing"
+            } else {
+                "Share library on local network"
+            };
+            panel = panel
+                .child(button(
+                    "create-library",
+                    "Create library…",
+                    t,
+                    ready,
+                    |s, tx| s.open(tx, true),
+                ))
+                .child(button("sharing", label, t, ready, |s, _| {
+                    s.toggle_sharing()
+                }))
+                .child(muted(
+                    "Sharing lets anyone on this network browse and download books.",
+                    t,
+                ));
+            panel = panel.child(button(
+                "backup-library-metadata",
+                "Back up all book metadata",
+                t,
+                ready,
+                |s, _| {
+                    if let Some(root) = s.root() {
+                        s.run("Writing book metadata backups…", move || {
+                            let saved = calibre_catalogue::backup_metadata(&root, true)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::Catalogue(
+                                crate::Library::open(&root)?,
+                                format!("Wrote {} metadata backups", saved.len()),
+                            ))
+                        });
+                    }
+                },
+            ));
+            for &id in &s.tools.removed {
+                panel = panel.child(button(
+                    &format!("restore-{id}"),
+                    &format!("Restore book {id}"),
+                    t,
+                    ready,
+                    move |s, _| s.restore_removed(id),
+                ));
+            }
+        }
+        Tab::Columns => {
+            panel = panel
+                .child(input(
+                    "Column title",
+                    &s.tools.name,
+                    |s| &mut s.tools.name,
+                    t,
+                ))
+                .child(input(
+                    "Lookup name (lowercase)",
+                    &s.tools.label,
+                    |s| &mut s.tools.label,
+                    t,
+                ))
+                .child(input("Type", &s.tools.kind, |s| &mut s.tools.kind, t))
+                .child(muted(
+                    "Choose text, int, float, bool, datetime, comments, rating or series.",
+                    t,
+                ))
+                .child(button(
+                    "multiple-values",
+                    if s.tools.multiple {
+                        "Multiple values enabled"
+                    } else {
+                        "Allow multiple text values"
+                    },
+                    t,
+                    ready,
+                    |s, _| s.tools.multiple = !s.tools.multiple,
+                ))
+                .child(button(
+                    "save-column",
+                    "Create column",
+                    t,
+                    ready && !s.tools.name.text.is_empty() && !s.tools.label.text.is_empty(),
+                    |s, _| s.create_column(),
+                ));
+        }
+        Tab::Bulk => {
+            if let Some((ids, field, value)) = &s.tools.confirm {
+                panel = panel
+                    .child(muted(
+                        format!("Set {field} to “{value}” for {} books?", ids.len()),
+                        t,
+                    ))
+                    .child(button(
+                        "apply-bulk",
+                        "Apply to these books",
+                        t,
+                        ready,
+                        |s, _| s.apply_bulk(),
+                    ))
+                    .child(button("cancel-bulk", "Cancel", t, ready, |s, _| {
+                        s.tools.confirm = None
+                    }));
+            } else {
+                let scope = if s.query.text.is_empty() {
+                    "Entire library".to_owned()
+                } else {
+                    format!("Library search “{}”", s.query.text)
+                };
+                panel = panel
+                    .child(muted(format!("{scope} · {} books", s.matches.len()), t))
+                    .child(input("Field", &s.tools.field, |s| &mut s.tools.field, t))
+                    .child(muted(
+                        "Use publisher, series, tags, rating, languages or a custom #lookup name.",
+                        t,
+                    ))
+                    .child(input(
+                        "New value",
+                        &s.tools.value,
+                        |s| &mut s.tools.value,
+                        t,
+                    ))
+                    .child(button(
+                        "review-bulk",
+                        "Review changes",
+                        t,
+                        ready && !s.matches.is_empty(),
+                        |s, _| s.preview_bulk(),
+                    ));
+            }
+        }
+    }
+    panel
+}

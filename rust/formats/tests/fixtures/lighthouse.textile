@@ -1,0 +1,14 @@
+h1. The lighthouse at dusk
+
+Ada left a *bright lantern* beside the _harbour steps_.
+
+* Café on the quay
+* 港の灯り
+
+|_. Port|_. Signal|
+|Brest|Two lights|
+|Oslo|One light|
+
+bq. Always check the tide.
+
+Read the "logbook":https://example.org/lighthouse for the complete account.

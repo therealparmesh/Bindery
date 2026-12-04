@@ -1,13 +1,24 @@
-//! Device settings and folder transfers through the user's calibre runtime.
+//! Native calibre device protocols and mounted folder transfers.
 #![forbid(unsafe_code)]
 
+mod covers;
+mod device_db;
+pub mod folder;
+mod kindle;
+pub mod kobo_shelves;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod mounts;
+pub mod mtp;
+mod reader_covers;
 pub mod scanner;
+mod sony;
+pub mod wireless;
+pub use folder::{TransferBook, folder_books, send_to_folder};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::ffi::OsStr;
-use std::io::{self, Error, ErrorKind};
-use std::path::Path;
-use std::process::Command;
+use nusb::MaybeFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{io, sync::LazyLock};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Driver {
@@ -16,26 +27,165 @@ pub struct Driver {
     pub enabled: bool,
     pub transport: String,
     pub origin: String,
-    /// Models explicitly advertised for "Connect to folder as device".
     pub models: Vec<String>,
+    pub platforms: Vec<String>,
+    pub profile: Option<folder::Profile>,
+    vendor: Value,
+    product: Value,
+    bcd: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DeviceBook {
     pub title: String,
     pub authors: Vec<String>,
-    /// Driver-relative path on the selected device.
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct Formats {
-    available: Vec<String>,
-    preferred: Vec<String>,
+impl DeviceBook {
+    pub(crate) fn from_metadata(v: &Value) -> io::Result<Self> {
+        Ok(Self {
+            collections: serde_json::from_value(v["device_collections"].clone())
+                .unwrap_or_default(),
+            title: v["title"].as_str().unwrap_or("Unknown").into(),
+            authors: v["authors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            path: v["lpath"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Reader metadata omitted lpath"))?
+                .into(),
+        })
+    }
 }
 
-/// The first driver-preferred format available in the library, preserving driver order.
-/// Matches BooksModel.get_preferred_formats_from_ids for existing book formats.
+pub static EXTENSIONS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/extensions.json")).expect("calibre format inventory")
+});
+pub static DRIVERS: LazyLock<Vec<Driver>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/drivers.json")).expect("calibre driver inventory")
+});
+
+pub fn drivers() -> Vec<Driver> {
+    let os = if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        std::env::consts::OS
+    };
+    DRIVERS
+        .iter()
+        .filter(|d| d.platforms.iter().any(|p| p == os))
+        .cloned()
+        .collect()
+}
+
+fn contains(value: &Value, number: u16) -> bool {
+    value.as_u64() == Some(number.into())
+        || value
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_u64() == Some(number.into())))
+}
+
+impl Driver {
+    /// A descriptor match is a candidate. Model probes and device-specific hooks
+    /// still determine the actual physical driver in calibre.
+    pub fn candidate(&self, vendor: u16, product: u16, revision: u16) -> bool {
+        if let Some(vendors) = self.vendor.as_object() {
+            let Some(revisions) = vendors
+                .get(&vendor.to_string())
+                .and_then(|v| v.get(product.to_string()))
+            else {
+                return false;
+            };
+            return revisions.is_null()
+                || revisions.as_array().is_some_and(Vec::is_empty)
+                || contains(revisions, revision);
+        }
+        contains(&self.vendor, vendor)
+            && contains(&self.product, product)
+            && (self.bcd.is_null()
+                || self.bcd.as_array().is_some_and(Vec::is_empty)
+                || contains(&self.bcd, revision))
+    }
+}
+
+#[derive(Clone)]
+pub struct UsbReader {
+    pub label: String,
+    pub candidates: Vec<Driver>,
+    pub mounts: Vec<std::path::PathBuf>,
+}
+
+pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
+    let mut registry = drivers();
+    if let Some(driver) = registry
+        .iter_mut()
+        .find(|d| d.class.ends_with(".USER_DEFINED"))
+    {
+        let settings = folder::config_file("device_drivers_USER_DEFINED.py.json")?;
+        let extras = &settings["extra_customization"];
+        let parse = |index: usize| {
+            extras[index].as_str().and_then(|s| {
+                u16::from_str_radix(
+                    s.trim().trim_start_matches("0x").trim_start_matches("0X"),
+                    16,
+                )
+                .ok()
+            })
+        };
+        if let (Some(vendor), Some(product), Some(bcd)) = (parse(0), parse(1), parse(2)) {
+            driver.vendor = vendor.into();
+            driver.product = product.into();
+            driver.bcd = bcd.into();
+        }
+    }
+    Ok(nusb::list_devices()
+        .wait()
+        .map_err(io::Error::other)?
+        .filter_map(|d| {
+            let mut candidates = registry
+                .iter()
+                .filter(|driver| {
+                    driver.candidate(d.vendor_id(), d.product_id(), d.device_version())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for driver in &mut candidates {
+                if let Some(profile) = &mut driver.profile {
+                    profile.apply_usb_revision(d.product_id(), d.device_version());
+                }
+            }
+            let mtp = d.interfaces().any(|i| {
+                (i.class(), i.subclass(), i.protocol()) == (6, 1, 1)
+                    || i.interface_string()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("MTP"))
+            });
+            if candidates.is_empty() && !mtp {
+                return None;
+            }
+            Some(UsbReader {
+                label: format!(
+                    "{} ({:04x}:{:04x})",
+                    d.product_string().unwrap_or("USB device"),
+                    d.vendor_id(),
+                    d.product_id()
+                ),
+                #[cfg(target_os = "linux")]
+                mounts: mounts::mounted(d.sysfs_path()),
+                #[cfg(not(target_os = "linux"))]
+                mounts: vec![],
+                candidates,
+            })
+        })
+        .collect())
+}
+
 pub fn preferred_format<'a>(preferred: &'a [String], available: &[String]) -> Option<&'a str> {
     preferred
         .iter()
@@ -45,96 +195,4 @@ pub fn preferred_format<'a>(preferred: &'a [String], available: &[String]) -> Op
                 .any(|other| other.eq_ignore_ascii_case(fmt))
         })
         .map(String::as_str)
-}
-
-fn bridge<T: DeserializeOwned>(
-    mut debug: Command,
-    operation: &str,
-    args: &[&OsStr],
-) -> io::Result<T> {
-    let result = debug
-        .env("CALIBRE_RUNE_BUILTINS_ONLY", "1")
-        .env("CALIBRE_IGNORE_CUSTOM_PLUGINS", "1")
-        .args([
-            "-c",
-            "import sys; exec(sys.argv.pop(1), {'__name__': '__main__'})",
-            "--",
-            include_str!("bridge.py"),
-            operation,
-        ])
-        .args(args)
-        .output()?;
-    if !result.status.success() {
-        let detail = String::from_utf8_lossy(&result.stderr);
-        return Err(Error::other(format!(
-            "calibre {operation} failed ({}): {}",
-            result.status,
-            detail.trim()
-        )));
-    }
-    // Plugins can print diagnostics during import and shutdown.
-    let payload = result
-        .stdout
-        .split(|b| *b == b'\n')
-        .rev()
-        .find_map(|line| line.strip_prefix(b"CALIBRE_DEVICE_RESULT "))
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing calibre device result"))?;
-    serde_json::from_slice(payload).map_err(|error| Error::new(ErrorKind::InvalidData, error))
-}
-
-pub fn drivers(debug: Command) -> io::Result<Vec<Driver>> {
-    bridge(debug, "drivers", &[])
-}
-
-fn with_folder<T>(folder: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-    let folder = folder.canonicalize()?;
-    if !folder.is_dir() {
-        return Err(Error::new(ErrorKind::NotADirectory, "select a folder"));
-    }
-    if folder.join("metadata.db").is_file() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "select a device folder outside the calibre library",
-        ));
-    }
-    f(&folder)
-}
-
-pub fn folder_books(debug: Command, folder: &Path) -> io::Result<Vec<DeviceBook>> {
-    with_folder(folder, |path| bridge(debug, "books", &[path.as_os_str()]))
-}
-
-pub fn send_to_folder(
-    debug: impl Fn() -> io::Result<Command>,
-    folder: &Path,
-    library: &Path,
-    book_id: i64,
-) -> io::Result<DeviceBook> {
-    let library = library.canonicalize()?;
-    if !library.join("metadata.db").is_file() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "select an existing calibre library",
-        ));
-    }
-    let destination = folder.canonicalize()?;
-    if destination.starts_with(&library) || library.starts_with(&destination) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "the device folder and library must be separate directories",
-        ));
-    }
-    let id = book_id.to_string();
-    with_folder(&destination, |folder| {
-        let args = [folder.as_os_str(), library.as_os_str(), OsStr::new(&id)];
-        let formats: Formats = bridge(debug()?, "formats", &args)?;
-        let fmt = preferred_format(&formats.preferred, &formats.available).ok_or_else(|| {
-            Error::new(ErrorKind::InvalidInput, "the book has no format enabled for this device; convert the book or change the device's format settings")
-        })?;
-        bridge(
-            debug()?,
-            "send",
-            &[args[0], args[1], args[2], OsStr::new(fmt)],
-        )
-    })
 }

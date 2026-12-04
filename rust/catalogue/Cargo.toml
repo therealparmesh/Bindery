@@ -1,0 +1,21 @@
+[package]
+name = "calibre-catalogue"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+rusqlite = { version = "0.38", features = ["bundled", "functions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+deunicode = "1.6"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","gif","tiff","bmp"] }
+isolang = "2"
+tiny_http = "0.12"
+url = "2"
+calibre-formats = { path = "../formats" }
+roxmltree = "0.21"
+same-file = "1"
+percent-encoding = "2"

@@ -1,49 +1,136 @@
-"""Check the Rune device controls with an isolated library and recording launcher on Unix."""
+"""Click Rune's native wireless controls and transfer a book to an independent loopback reader."""
+import base64
+import io
 import json
 import os
 from pathlib import Path
-import shlex
+import socket
 import subprocess
+import sqlite3
+import sys
+import zipfile
+from xml.etree import ElementTree as ET
 import tempfile
+import time
+
+from wireless import Reader
+
+
+def assert_embedded(source,payload,source_cover,metadata,body):
+    assert source.read_bytes()==payload
+    assert metadata['title']=='Edited title' and metadata['authors']==['Edited Author']
+    with zipfile.ZipFile(io.BytesIO(body)) as received:
+        data=ET.fromstring(received.read('OEBPS/book.opf'))
+        dc='{http://purl.org/dc/elements/1.1/}'
+        assert data.find('.//'+dc+'title').text=='Edited title'
+        assert [n.text for n in data.findall('.//'+dc+'creator')]==['Edited Author']
+        assert {n.text for n in data.findall('.//'+dc+'subject')}=={'Travel','Urban'}
+        assert data.find('.//*[@id="retain"]').text=='Unrelated series metadata'
+        assert received.read('OEBPS/other-resource.dat')==b'Preserved resource'
+        assert any(received.read(n)==source_cover for n in received.namelist())
+    print('Independent reader opened updated title, authors, tags and original-resolution cover; unrelated OPF nodes and resources survived and the stored library EPUB remained byte-identical.')
 
 
 def exercise():
-    if os.name != 'posix':
-        raise SystemExit('This launch recorder requires a Unix shell.')
     repo = Path(__file__).resolve().parents[3]
-    runtime = Path(os.environ['CALIBRE_BIN_DIR']).resolve()
-    desktop = Path(os.environ.get('CALIBRE_RUNE_DESKTOP', repo / 'rust/desktop/target/debug/calibre-rune'))
+    suffix = '.exe' if os.name == 'nt' else ''
+    ui = Path(os.environ.get('CALIBRE_RUNE_DESKTOP', repo / ('rust/desktop/target/debug/calibre-rune' + suffix)))
+    cli = Path(os.environ.get('CALIBRE_RUNE_CLI', repo / ('rust/app/target/debug/calibre-cli' + suffix)))
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch).resolve()
-        bin_dir = root / 'bin'
-        bin_dir.mkdir()
         config = root / 'config'
         config.mkdir()
         library = root / 'Fixture Library'
-        env = dict(os.environ, CALIBRE_BIN_DIR=str(bin_dir), CALIBRE_CONFIG_DIRECTORY=str(config),
-                   CALIBRE_CACHE_DIRECTORY=str(root / 'cache'),
-                   CALIBRE_DEVELOP_FROM=os.environ.get('CALIBRE_DEVELOP_FROM', str(repo / 'src')),
-                   CALIBRE_IGNORE_CUSTOM_PLUGINS='1', CALIBRE_RUNE_BUILTINS_ONLY='1')
-        subprocess.run([runtime / 'calibre-debug', '-c',
-                        'from calibre.db.legacy import LibraryDatabase; import sys; LibraryDatabase(sys.argv[1]).close()',
-                        '--', library], check=True, env=env)
-        # Use the real device registry. Record only GUI launches, so an existing
-        # user's calibre instance cannot receive either of the test messages.
-        debug = bin_dir / 'calibre-debug'
-        debug.write_text('#!/bin/sh\nexec ' + shlex.quote(str(runtime / 'calibre-debug')) + ' "$@"\n')
-        debug.chmod(0o755)
-        log = root / 'launches'
-        gui = bin_dir / 'calibre'
-        gui.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> ' + shlex.quote(str(log)) + '\n')
-        gui.chmod(0o755)
+        env = dict(os.environ, CALIBRE_BIN_DIR=str(root / 'absent-runtime'),
+                   CALIBRE_CONFIG_DIRECTORY=str(config), CALIBRE_CACHE_DIRECTORY=str(root / 'cache'))
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            port = reservation.getsockname()[1]
+        prefs = [None] * 12
+        prefs[2], prefs[4], prefs[5], prefs[11] = 'wire-test', True, str(port), '127.0.0.1'
+        (config / 'device_drivers_SMART_DEVICE_APP.py.json').write_text(json.dumps({'extra_customization': prefs}))
+        inp = root / 'Fixture.txt'
+        payload = ('Standalone Rune book.\n' * 8192).encode()
+        inp.write_bytes(payload)
+        epub='--epub' in sys.argv
+        if epub:
+            inp=root/'Fixture.epub'
+            with zipfile.ZipFile(inp,'w') as archive:
+                archive.writestr('mimetype','application/epub+zip')
+                archive.writestr('META-INF/container.xml','<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                archive.writestr('OEBPS/book.opf','<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0" unique-identifier="id"><metadata><dc:identifier id="id">urn:uuid:6ec69ad9-030f-4ada-b348-1bc03fb94573</dc:identifier><dc:title>Original</dc:title><dc:creator>Original Author</dc:creator><dc:language>en</dc:language><meta property="belongs-to-collection" id="retain">Unrelated series metadata</meta></metadata><manifest><item id="ch" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch"/></spine></package>')
+                archive.writestr('OEBPS/chapter.xhtml',b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title></head><body><p>Preserved text.</p></body></html>')
+                archive.writestr('OEBPS/other-resource.dat',b'Preserved resource')
+            payload=inp.read_bytes()
+        def db(*args):
+            return subprocess.check_output([cli, 'calibredb', *args, '--with-library', library], env=env)
+        db('create')
+        db('add', inp)
+        if epub:
+            artwork=root/'cover.png'
+            artwork.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'))
+            db('set_metadata','1','--field','title:Edited title','--field','authors:Edited Author','--field','tags:Travel,Urban','--field','cover:'+str(artwork))
+            with sqlite3.connect(library/'metadata.db') as dbfile:
+                [folder,stem]=dbfile.execute('SELECT b.path,d.name FROM books b JOIN data d ON b.id=d.book WHERE b.id=1').fetchone()
+            source=library/folder/(stem+'.epub')
+            source_cover=(library/folder/'cover.jpg').read_bytes()
+            assert source.read_bytes()==payload
+        if '--protocol' in sys.argv:
+            assert epub
+            crate=repo/'rust/devices'
+            subprocess.run(['cargo','build','--quiet','--manifest-path',crate/'Cargo.toml','--example','wireless_fixture'],check=True)
+            cfg=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1','--manifest-path',crate/'Cargo.toml']))
+            fixture=Path(cfg['target_directory'])/'debug/examples'/('wireless_fixture'+suffix)
+            with subprocess.Popen([fixture,root],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env=env) as proc:
+                def ask(command):
+                    proc.stdin.write(json.dumps({'op':command})+'\n');proc.stdin.flush()
+                    return json.loads(proc.stdout.readline())
+                service=json.loads(proc.stdout.readline())
+                reader=Reader()
+                reader.connect(('127.0.0.1',service['port']),'wire-test')
+                assert ask('event')['connected']=='Fixture Reader'
+                sent=ask('send_library'); assert sent is True,sent
+                assert len(ask('event')['books'])==1
+                [(metadata,body)]=reader.store.values()
+                assert_embedded(source,payload,source_cover,metadata,body)
+                assert ask('eject') is True
+                reader.join()
+                proc.stdin.close()
+            return
         script = root / 'navigation.json'
-        script.write_text(json.dumps([{'t': t, 'type': 'click', 'key': key} for t, key in
-                                      [(0.15, 'devices'), (5.0, 'wireless-device'), (5.5, 'physical')]]))
-        subprocess.run([desktop, '--library', library, '--script', script, '--tree', root / 'tree.json',
-                        '--at', '6', '--realtime', '--fps', '20'], env=env, check=True, timeout=45)
-        launches = log.read_text().splitlines()
-        assert launches == ['--with-library', str(library), 'calibre://rune-wireless', '--with-library', str(library)], launches
-        print('Rune wireless and physical device controls launched the selected fixture library.')
+        script.write_text(json.dumps([{'t': t, 'type': 'click', 'key': key} for t, key in [
+            (.2, 'devices'), (.8, 'wireless-device'), (3.5, 'send-wireless'), (5., 'reader-book-0'),
+            (5.6, 'wireless-import'), (7.5, 'wireless-eject'), (8.5, 'stop-wireless')]]))
+        tree = root / 'tree.json'
+        reader = Reader()
+        proc = subprocess.Popen([ui, '--library', library, '--script', script, '--tree', tree,
+                                 '--at', '9', '--realtime', '--fps', '20'], env=env)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and proc.poll() is None:
+                reader.failure = None
+                reader.connect(('127.0.0.1', port), 'wire-test')
+                reader.worker.join(.1)
+                if not isinstance(reader.failure, ConnectionRefusedError):
+                    break
+                time.sleep(.02)
+            proc.wait(timeout=30)
+            assert proc.returncode == 0 and tree.exists(), proc.returncode
+            reader.join()
+            assert reader.library and reader.library['libraryName'] == library.name, tree.read_text()[-3000:]
+            assert len(reader.store) == 1 and reader.metadata_updates == 1, (reader.opcodes, tree.read_text()[-3000:])
+            [(metadata, body)] = reader.store.values()
+            if epub:
+                assert_embedded(source,payload,source_cover,metadata,body)
+            else:
+                assert body == payload, metadata
+            assert 14 in reader.opcodes, ('no download requested', reader.opcodes)
+            assert len(json.loads(db('list', '--for-machine'))) == 2, 'Reader book was not imported'
+            print('Rune started a loopback reader service, paired, sent the selected book, imported the byte-exact copy, ejected and stopped.')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
 
 if __name__ == '__main__':

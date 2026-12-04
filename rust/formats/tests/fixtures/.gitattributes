@@ -1,0 +1,2 @@
+# Stock calibre's text output ends with blank lines.
+harbour.txt -text whitespace=-blank-at-eof

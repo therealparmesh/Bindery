@@ -1,0 +1,330 @@
+//! USB Kindle cover restoration, read-only collections and MOBI page maps.
+mod kfx;
+use crate::{DeviceBook, TransferBook, covers};
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+pub(crate) fn newer(model: &str) -> bool {
+    matches!(model, "KINDLE2" | "KINDLE_DX" | "KINDLE_FIRE")
+}
+
+// A reader-supplied directory must stay inside the storage selected by the user.
+pub(crate) fn subdir(root: &Path, rel: &Path, create: bool) -> io::Result<Option<PathBuf>> {
+    let mut path = root.to_owned();
+    for comp in rel.components() {
+        let std::path::Component::Normal(name) = comp else {
+            return Err(io::Error::other("Invalid Kindle directory"));
+        };
+        path.push(name);
+        match path.symlink_metadata() {
+            Ok(m) if m.file_type().is_dir() => (),
+            Ok(_) => return Err(io::Error::other("Unexpected Kindle storage entry")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => fs::create_dir(&path)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(path))
+}
+
+pub(crate) fn write_at(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut out = NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| io::Error::other("Missing Kindle destination"))?,
+    )?;
+    out.write_all(data)?;
+    out.as_file().sync_all()?;
+    out.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn restore(root: &Path) -> io::Result<()> {
+    let Some(cache) = subdir(root, Path::new("amazon-cover-bug"), false)? else {
+        return Ok(());
+    };
+    let Some(dest) = subdir(root, Path::new("system/thumbnails"), false)? else {
+        return Ok(());
+    };
+    for e in fs::read_dir(cache)? {
+        let e = e?;
+        if !e.file_type()?.is_file() {
+            continue;
+        }
+        let dst = dest.join(e.file_name());
+        if dst.symlink_metadata().is_ok_and(|m| {
+            m.file_type().is_file() && m.len() == e.metadata().map(|m| m.len()).unwrap_or(u64::MAX)
+        }) {
+            continue;
+        }
+        let mut tmp = NamedTempFile::new_in(&dest)?;
+        io::copy(&mut File::open(e.path())?, &mut tmp)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dst)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn collections(root: &Path, books: &mut [DeviceBook]) {
+    let Ok(Some(system)) = subdir(root, Path::new("system"), false) else {
+        return;
+    };
+    let file = system.join("collections.json");
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+    {
+        return;
+    }
+    let Some(data) = File::open(file)
+        .ok()
+        .and_then(|f| serde_json::from_reader::<_, BTreeMap<String, Value>>(f).ok())
+    else {
+        return;
+    };
+    let mut items: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, collection) in data {
+        let name = name.split('@').next().unwrap_or(&name);
+        for item in collection["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if let Some(key) = item.get(item.len().saturating_sub(40)..) {
+                items
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(name.to_string())
+            }
+        }
+    }
+    for b in books {
+        let hash = format!("{:x}", Sha1::digest(format!("/mnt/us/{}", b.path)));
+        b.collections = items.remove(&hash).unwrap_or_default();
+        b.collections.sort();
+        b.collections.dedup();
+    }
+}
+
+pub(crate) struct Mobi {
+    pub(crate) length: u32,
+    version: u32,
+    acr: String,
+    asin: String,
+    cde: String,
+}
+
+fn word(data: &[u8], i: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        data.get(i..i.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn cover_filename(id: &str, cde: &str) -> Option<String> {
+    [id, cde]
+        .iter()
+        .all(|v| {
+            !v.is_empty()
+                && v.len() <= 150
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        })
+        .then(|| format!("thumbnail_{id}_{cde}_portrait.jpg"))
+}
+
+pub(crate) fn cover_for(book: &TransferBook, mobi: Option<&Mobi>) -> io::Result<Option<String>> {
+    if book.format.eq_ignore_ascii_case("kfx") {
+        return kfx::cover(&book.file);
+    }
+    Ok(mobi.and_then(|m| cover_filename(&m.asin, &m.cde)))
+}
+
+impl Mobi {
+    pub(crate) fn read(path: &Path) -> io::Result<Option<Self>> {
+        let mut f = File::open(path)?;
+        let mut header = [0; 94];
+        if f.read_exact(&mut header).is_err()
+            || &header[60..68] != b"BOOKMOBI"
+            || u16::from_be_bytes([header[76], header[77]]) < 2
+        {
+            return Ok(None);
+        }
+        let start = word(&header, 78).unwrap();
+        let end = word(&header, 86).unwrap();
+        let Some(len) = end
+            .checked_sub(start)
+            .filter(|n| (20..=16_777_216).contains(n))
+        else {
+            return Ok(None);
+        };
+        let mut first = vec![0; len as usize];
+        f.seek(SeekFrom::Start(start.into()))?;
+        f.read_exact(&mut first)?;
+        if &first[16..20] != b"MOBI" {
+            return Ok(None);
+        }
+        let mut book = Self {
+            length: word(&first, 4).unwrap(),
+            version: word(&first, 0x68).unwrap_or(1),
+            acr: String::from_utf8_lossy(
+                header[..32].split(|c| *c == 0).next().unwrap_or_default(),
+            )
+            .into(),
+            asin: String::new(),
+            cde: String::new(),
+        };
+        if word(&first, 0x80).unwrap_or_default() & 0x40 != 0
+            && let Some(pos) = word(&first, 20).and_then(|n| (n as usize).checked_add(16))
+            && let Some(exth) = first.get(pos..).filter(|v| v.starts_with(b"EXTH"))
+        {
+            let mut at = 12;
+            for _ in 0..word(exth, 8).unwrap_or_default() {
+                let (Some(kind), Some(length)) = (word(exth, at), word(exth, at + 4)) else {
+                    break;
+                };
+                let Some(end) = at
+                    .checked_add(length as usize)
+                    .filter(|e| *e >= at + 8 && *e <= exth.len())
+                else {
+                    break;
+                };
+                let value = &exth[at + 8..end];
+                if let Some(v) = std::str::from_utf8(value).ok().filter(|v| v.is_ascii()) {
+                    match kind {
+                        113 => book.asin = v.into(),
+                        501 => book.cde = v.into(),
+                        _ => (),
+                    }
+                }
+                at = end;
+            }
+        }
+        Ok(Some(book))
+    }
+
+    pub(crate) fn apnx(&self) -> io::Result<Vec<u8>> {
+        let pages = self.length.div_ceil(2300);
+        let count = u16::try_from(pages)
+            .map_err(|_| io::Error::other("Kindle page count exceeds APNX capacity"))?;
+        let guid = uuid::Uuid::new_v4().simple().to_string();
+        let cde = if self.cde.is_empty() {
+            "EBOK"
+        } else {
+            &self.cde
+        };
+        let q = |s: &str| serde_json::to_string(s).unwrap();
+        let extra = if self.version == 8 {
+            format!(
+                ",\"format\":\"MOBI_8\",\"fileRevisionId\":\"1\",\"acr\":{}",
+                q(&self.acr)
+            )
+        } else {
+            ",\"fileRevisionId\":\"1\"".into()
+        };
+        let content = format!(
+            "{{\"contentGuid\":{},\"asin\":{},\"cdeType\":{}{extra}}}",
+            q(&guid[..8]),
+            q(&self.asin),
+            q(cde)
+        );
+        let header = format!("{{\"asin\":{},\"pageMap\":\"(1,a,1)\"}}", q(&self.asin));
+        let header_len =
+            u16::try_from(header.len()).map_err(|_| io::Error::other("Kindle ASIN is too long"))?;
+        let mut result = Vec::new();
+        for v in [65537, 12 + content.len() as u32, content.len() as u32] {
+            result.extend(v.to_be_bytes())
+        }
+        result.extend(content.as_bytes());
+        for v in [1, header_len, count, 32] {
+            result.extend(v.to_be_bytes())
+        }
+        result.extend(header.as_bytes());
+        for i in 0..pages {
+            result.extend((2300 * i).to_be_bytes())
+        }
+        Ok(result)
+    }
+}
+
+fn has_sidecars(root: &Path) -> io::Result<bool> {
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if entry.path().extension().is_some_and(|ext| ext == "sdr") {
+                    return Ok(true);
+                }
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn upload(
+    root: &Path,
+    model: &str,
+    product: u16,
+    rel: &Path,
+    book: &TransferBook,
+    settings: &Value,
+) -> io::Result<()> {
+    if !matches!(
+        book.format.as_str(),
+        "mobi" | "azw3" | "azw" | "prc" | "kfx"
+    ) {
+        return Ok(());
+    }
+    let mobi = Mobi::read(&book.file)?;
+    if model == "KINDLE2"
+        && let Some(name) = cover_for(book, mobi.as_ref())?
+        && let Some(dir) = subdir(root, Path::new("system/thumbnails"), false)?
+        && let Some(cover) = covers::thumbnail(&book.file, None, 500, 75)?
+    {
+        let cache = subdir(root, Path::new("amazon-cover-bug"), true)?.unwrap();
+        write_at(&cache.join(&name), &cover.jpeg)?;
+        write_at(&dir.join(&name), &cover.jpeg)?;
+    }
+    let Some(mobi) = mobi else {
+        return Ok(());
+    };
+    let opts = &settings["extra_customization"];
+    let make_pages = opts[0].as_bool().unwrap_or(true) && mobi.length > 0;
+    if make_pages
+        && (opts[1].as_str().is_some_and(|s| s != "fast")
+            || [2, 3]
+                .iter()
+                .any(|i| opts[*i].as_str().is_some_and(|s| !s.is_empty())))
+    {
+        return Err(io::Error::other(
+            "This Kindle's configured APNX method requires accurate, pagebreak or custom-column processing",
+        ));
+    }
+    if make_pages {
+        let mut dir = rel.parent().unwrap_or(Path::new("")).to_owned();
+        let stem = rel
+            .file_stem()
+            .ok_or_else(|| io::Error::other("Invalid Kindle filename"))?;
+        if product > 3 && has_sidecars(root)? {
+            let mut name = stem.to_os_string();
+            name.push(".sdr");
+            dir.push(name);
+        }
+        let dest = subdir(root, &dir, true)?
+            .unwrap()
+            .join(stem)
+            .with_added_extension("apnx");
+        if opts[4].as_bool().unwrap_or(true) || !dest.exists() {
+            write_at(&dest, &mobi.apnx()?)?;
+        }
+    }
+    Ok(())
+}

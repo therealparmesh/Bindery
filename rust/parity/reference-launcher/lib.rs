@@ -87,7 +87,7 @@ fn bundle_resources() -> Option<PathBuf> {
 }
 
 fn builtin_command(file: PathBuf, resources: Option<&Path>) -> io::Result<Command> {
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src");
     let source = env::var_os("CALIBRE_DEVELOP_FROM")
         .map(PathBuf::from)
         .or_else(|| {

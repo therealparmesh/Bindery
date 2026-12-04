@@ -1,0 +1,519 @@
+//! Read EPUB 2/3 container and package metadata without expanding the book to disk.
+use percent_encoding::percent_decode_str;
+use roxmltree::{Document, Node};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use zip::ZipArchive;
+
+#[derive(Clone, Debug, Default)]
+pub struct BookMetadata {
+    pub title: String,
+    pub authors: Vec<String>,
+    pub author_sort: Option<String>,
+    pub title_sort: Option<String>,
+    /// Calibre’s embedded 0–10 rating.
+    pub rating: Option<f64>,
+    pub tags: Vec<String>,
+    pub languages: Vec<String>,
+    pub publisher: Option<String>,
+    pub comments: Option<String>,
+    pub pubdate: Option<String>,
+    pub series: Option<String>,
+    pub series_index: Option<f64>,
+    pub identifiers: BTreeMap<String, String>,
+    /// Original encoded image. The catalogue can transcode it to its cover.jpg.
+    pub cover: Option<Vec<u8>>,
+}
+
+pub(crate) const DC: &str = "http://purl.org/dc/elements/1.1/";
+pub(crate) const OPF: &str = "http://www.idpf.org/2007/opf";
+const XML_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let file = z.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+    if file.size() > limit {
+        return Err(format!("Book resource exceeds the size limit: {name}"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("Book resource exceeds the size limit: {name}"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) struct XmlEncoding {
+    codec: &'static encoding_rs::Encoding,
+    bom: usize,
+}
+
+impl XmlEncoding {
+    pub(crate) fn encode(&self, text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.codec == encoding_rs::UTF_16LE || self.codec == encoding_rs::UTF_16BE {
+            let little = self.codec == encoding_rs::UTF_16LE;
+            for unit in (self.bom != 0)
+                .then_some(0xfeff)
+                .into_iter()
+                .chain(text.encode_utf16())
+            {
+                out.extend(if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+        } else {
+            if self.bom != 0 {
+                out.extend([0xef, 0xbb, 0xbf]);
+            }
+            out.extend_from_slice(&self.codec.encode(text).0);
+        }
+        out
+    }
+}
+
+pub(crate) fn xml_source(
+    z: &mut ZipArchive<File>,
+    name: &str,
+) -> Result<(String, XmlEncoding), String> {
+    let bytes = entry(z, name, XML_LIMIT)?;
+    decode_xml(&bytes, name)
+}
+
+fn decode_xml(bytes: &[u8], name: &str) -> Result<(String, XmlEncoding), String> {
+    let (codec, bom) = match encoding_rs::Encoding::for_bom(bytes) {
+        Some(pair) => pair,
+        None if bytes.starts_with(&[b'<', 0]) => (encoding_rs::UTF_16LE, 0),
+        None if bytes.starts_with(&[0, b'<']) => (encoding_rs::UTF_16BE, 0),
+        None => {
+            let mut codec = encoding_rs::UTF_8;
+            if bytes.starts_with(b"<?xml")
+                && let Some(end) = bytes.windows(2).position(|p| p == b"?>")
+            {
+                let header = std::str::from_utf8(&bytes[..end]).map_err(|e| e.to_string())?;
+                if let Some((_, rest)) = header.split_once("encoding") {
+                    let value = rest
+                        .trim_start()
+                        .strip_prefix('=')
+                        .ok_or("Invalid XML encoding declaration")?
+                        .trim_start();
+                    let quote = value
+                        .chars()
+                        .next()
+                        .filter(|c| *c == '\'' || *c == '"')
+                        .ok_or("Invalid XML encoding quotes")?;
+                    let label = value[1..].split(quote).next().unwrap_or("");
+                    codec = encoding_rs::Encoding::for_label(label.as_bytes())
+                        .ok_or_else(|| format!("Unsupported XML encoding: {label}"))?;
+                }
+            }
+            (codec, 0)
+        }
+    };
+    let (text, malformed) = codec.decode_without_bom_handling(&bytes[bom..]);
+    if malformed {
+        return Err(format!("Invalid {} text in {name}", codec.name()));
+    }
+    Ok((text.into_owned(), XmlEncoding { codec, bom }))
+}
+
+pub(crate) fn xml(z: &mut ZipArchive<File>, name: &str) -> Result<String, String> {
+    Ok(xml_source(z, name)?.0)
+}
+
+/// Resolve a manifest URI against the containing entry in the ZIP namespace.
+pub(crate) fn resolve(base: &str, href: &str) -> Option<String> {
+    let path = percent_decode_str(href.split(['#', '?']).next()?)
+        .decode_utf8()
+        .ok()?;
+    if path.is_empty() || path.starts_with('/') || path.contains([':', '\\', '\0']) {
+        return None;
+    }
+    let mut parts: Vec<_> = base.split('/').collect();
+    parts.pop();
+    for item in path.split('/') {
+        match item {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(item),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    n.attribute((OPF, name)).or_else(|| n.attribute(name))
+}
+
+fn value(node: Node<'_, '_>) -> String {
+    node.descendants()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn refined<'a>(
+    metadata: Node<'a, 'a>,
+    target: Node<'a, 'a>,
+    property: &str,
+) -> Option<String> {
+    let id = target.attribute("id")?;
+    metadata
+        .children()
+        .find(|n| {
+            n.attribute("property") == Some(property)
+                && n.attribute("refines").and_then(|v| v.strip_prefix('#')) == Some(id)
+        })
+        .map(value)
+}
+
+fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
+    let urn = val
+        .get(..4)
+        .filter(|s| s.eq_ignore_ascii_case("urn:"))
+        .and_then(|_| val[4..].split_once(':'));
+    let (key, v) = urn
+        .or_else(|| scheme.map(|s| (s, val)))
+        .unwrap_or(("uri", val));
+    if !key.is_empty()
+        && !v.is_empty()
+        && !matches!(key.to_ascii_lowercase().as_str(), "uuid" | "calibre")
+    {
+        result
+            .entry(key.to_ascii_lowercase())
+            .or_insert_with(|| v.to_owned());
+    }
+}
+
+fn language(code: &str) -> String {
+    let primary = code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(code)
+        .to_ascii_lowercase();
+    isolang::Language::from_639_1(&primary)
+        .or_else(|| isolang::Language::from_639_3(&primary))
+        .or_else(|| isolang::Language::from_name(code))
+        .map(|l| l.to_639_3().to_owned())
+        .unwrap_or_else(|| code.to_owned())
+}
+
+fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
+    let mut m = BookMetadata::default();
+    for n in node.children().filter(Node::is_element) {
+        let val = value(n);
+        if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
+            match n.tag_name().name() {
+                "title" if m.title.is_empty() => {
+                    m.title = val;
+                    if m.title_sort.is_none() {
+                        m.title_sort = attr(n, "file-as")
+                            .map(str::to_owned)
+                            .or_else(|| refined(node, n, "file-as"));
+                    }
+                }
+                "creator"
+                    if attr(n, "role").is_none_or(|r| r == "aut")
+                        && refined(node, n, "role").is_none_or(|r| r == "aut") =>
+                {
+                    if m.author_sort.is_none() {
+                        m.author_sort = attr(n, "file-as")
+                            .map(str::to_owned)
+                            .or_else(|| refined(node, n, "file-as"));
+                    }
+                    m.authors.push(val)
+                }
+                "subject" => m.tags.push(val),
+                "language" => m.languages.push(language(&val)),
+                "publisher" if m.publisher.is_none() => m.publisher = Some(val),
+                "description" if m.comments.is_none() => m.comments = Some(val),
+                "date" if m.pubdate.is_none() => m.pubdate = Some(val),
+                "identifier" => identifier(&mut m.identifiers, attr(n, "scheme"), &val),
+                _ => {}
+            }
+        } else if n.tag_name().name() == "meta" {
+            match n.attribute("name") {
+                Some("calibre:rating") => {
+                    m.rating = n
+                        .attribute("content")
+                        .and_then(|v| v.parse().ok())
+                        .filter(|v| (0.0..=10.0).contains(v))
+                }
+                Some("calibre:title_sort") => {
+                    m.title_sort = n.attribute("content").map(str::to_owned)
+                }
+                Some("calibre:author_sort") => {
+                    m.author_sort = n.attribute("content").map(str::to_owned)
+                }
+                Some("calibre:series") => m.series = n.attribute("content").map(str::to_owned),
+                Some("calibre:series_index") => {
+                    m.series_index = n.attribute("content").and_then(|i| i.parse().ok())
+                }
+                _ if n.attribute("property") == Some("belongs-to-collection")
+                    && m.series.is_none()
+                    && refined(node, n, "collection-type").as_deref() == Some("series") =>
+                {
+                    m.series = Some(val);
+                    m.series_index =
+                        refined(node, n, "group-position").and_then(|i| i.parse().ok());
+                }
+                _ => {}
+            }
+        }
+    }
+    m
+}
+
+pub(crate) fn cover_resource(
+    z: &mut ZipArchive<File>,
+    doc: &Document<'_>,
+    package: &str,
+) -> Option<String> {
+    find_cover_resource(doc, package, |path| entry(z, path, 64 * 1024 * 1024).ok())
+}
+
+fn find_cover_resource(
+    doc: &Document<'_>,
+    package: &str,
+    mut load: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let mut items = doc.descendants().filter(|n| n.tag_name().name() == "item");
+    let cover_id = doc
+        .descendants()
+        .find(|n| n.attribute("name") == Some("cover"))
+        .and_then(|n| n.attribute("content"));
+    let item = items
+        .clone()
+        .find(|n| {
+            n.attribute("properties")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|p| p == "cover-image")
+        })
+        .or_else(|| items.find(|n| cover_id.is_some() && n.attribute("id") == cover_id))
+        .or_else(|| {
+            doc.descendants().find(|n| {
+                n.tag_name().name() == "reference" && n.attribute("type") == Some("cover")
+            })
+        })?;
+    let path = resolve(package, item.attribute("href")?)?;
+    if item
+        .attribute("media-type")
+        .is_some_and(|m| m.starts_with("image/") && m != "image/svg+xml")
+    {
+        return Some(path);
+    }
+    let bytes = load(&path)?;
+    if image::guess_format(&bytes).is_err() {
+        let html = ebook_rs::decode_bytes_with_encoding(&bytes, None);
+        let document = Document::parse(&html).ok()?;
+        let node = document
+            .descendants()
+            .find(|n| matches!(n.tag_name().name(), "image" | "img"))?;
+        let src = node.attribute("src").or_else(|| {
+            node.attributes()
+                .find(|a| a.name() == "href")
+                .map(|a| a.value())
+        })?;
+        return resolve(&path, src);
+    }
+    Some(path)
+}
+
+pub(crate) fn check_epub_content(path: &Path) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut z = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if z.index_for_name("META-INF/encryption.xml").is_none() {
+        return Ok(());
+    }
+    let source = xml(&mut z, "META-INF/encryption.xml")?;
+    let doc = Document::parse(&source).map_err(|e| e.to_string())?;
+    for node in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "EncryptedData")
+    {
+        let algorithm = node
+            .descendants()
+            .find(|n| n.tag_name().name() == "EncryptionMethod")
+            .and_then(|n| n.attribute("Algorithm"));
+        if !matches!(
+            algorithm,
+            Some("http://ns.adobe.com/pdf/enc#RC" | "http://www.idpf.org/2008/embedding")
+        ) {
+            return Err("This EPUB has encrypted content and cannot be converted.".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn package_path(archive: &mut ZipArchive<File>) -> Result<String, String> {
+    let container = xml(archive, "META-INF/container.xml")?;
+    let root = Document::parse(&container).map_err(|e| e.to_string())?;
+    let mut roots = root
+        .descendants()
+        .filter(|n| n.tag_name().name() == "rootfile");
+    let path = roots
+        .clone()
+        .find(|n| n.attribute("media-type") == Some("application/oebps-package+xml"))
+        .or_else(|| roots.next())
+        .and_then(|n| n.attribute("full-path"))
+        .and_then(|p| resolve("", p))
+        .ok_or("Missing EPUB package path")?;
+    Ok(path)
+}
+
+pub(crate) fn epub(path: &Path) -> Result<BookMetadata, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let path = package_path(&mut archive)?;
+    let package = xml(&mut archive, &path)?;
+    let doc = Document::parse(&package).map_err(|e| e.to_string())?;
+    let node = doc
+        .root_element()
+        .children()
+        .find(|n| n.tag_name().name() == "metadata")
+        .ok_or("Missing EPUB metadata")?;
+    let mut data = opf_metadata(node);
+    data.cover = cover_resource(&mut archive, &doc, &path)
+        .and_then(|cover| entry(&mut archive, &cover, 64 * 1024 * 1024).ok());
+    Ok(data)
+}
+
+fn html_languages(book: &ebook_rs::Book) -> Vec<String> {
+    let Some(section) = book.sections().first() else {
+        return vec![];
+    };
+    let dom = ebook_rs::EbookDomTree::parse(&section.raw_html);
+    let mut nodes: Vec<_> = dom.root_nodes.iter().rev().collect();
+    let mut declared = Vec::new();
+    let mut root_language = None;
+    while let Some(n) = nodes.pop() {
+        let ebook_rs::DomNode::Element {
+            tag_name,
+            attributes,
+            children,
+        } = n
+        else {
+            continue;
+        };
+        let attr = |key: &str| {
+            attributes
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        };
+        match tag_name.to_ascii_lowercase().as_str() {
+            "html" => root_language = attr("lang").or_else(|| attr("xml:lang")),
+            "meta" => {
+                let is_language = ["name", "property", "http-equiv"]
+                    .iter()
+                    .filter_map(|key| attr(key))
+                    .any(|key| {
+                        matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "language" | "dc.language" | "dcterms.language" | "content-language"
+                        )
+                    });
+                if is_language && let Some(content) = attr("content") {
+                    for v in content
+                        .split([',', ';'])
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let code = language(v);
+                        if !declared.contains(&code) {
+                            declared.push(code);
+                        }
+                    }
+                }
+            }
+            "body" => continue,
+            _ => {}
+        }
+        nodes.extend(children.iter().rev());
+    }
+    if declared.is_empty()
+        && let Some(value) = root_language.filter(|v| !v.trim().is_empty())
+    {
+        declared.push(language(value.trim()));
+    }
+    declared
+}
+
+/// Read a standalone OPF, including metadata-only recovery files without a spine or manifest.
+pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(XML_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > XML_LIMIT {
+        return Err("OPF is too large".into());
+    }
+    let source = decode_xml(&bytes, "OPF")?.0;
+    let doc = Document::parse(&source).map_err(|e| e.to_string())?;
+    let node = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "metadata")
+        .ok_or("Missing OPF metadata")?;
+    let mut data = opf_metadata(node);
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let local = |name: &str| {
+        let path = directory.join(name).canonicalize().ok()?;
+        if !path.starts_with(&directory) || !path.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let file = File::open(path).ok()?;
+        if file.metadata().ok()?.len() > LIMIT {
+            return None;
+        }
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= LIMIT).then_some(bytes)
+    };
+    data.cover = find_cover_resource(&doc, "metadata.opf", local).and_then(|name| local(&name));
+    Ok(data)
+}
+
+pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
+    let ext = super::format(path)?;
+    if ext == "opf" {
+        return read_opf_metadata(path);
+    }
+    if matches!(ext.as_str(), "epub" | "kepub") {
+        return epub(path);
+    }
+    let book = super::open_book(path, &ext)?;
+    let source = book.metadata();
+    let mut identifiers = BTreeMap::new();
+    if let Some(id) = &source.identifier {
+        identifier(&mut identifiers, None, id);
+    }
+    Ok(BookMetadata {
+        title: source.title.clone(),
+        authors: source.creators.clone(),
+        tags: source.subjects.clone(),
+        languages: match ext.as_str() {
+            "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => html_languages(&book),
+            _ => source.languages.iter().map(|code| language(code)).collect(),
+        },
+        publisher: source.publisher().map(str::to_owned),
+        comments: source.description.clone(),
+        pubdate: source.pub_date.clone(),
+        identifiers,
+        cover: book.cover_image().map(|(bytes, _)| bytes),
+        ..Default::default()
+    })
+}

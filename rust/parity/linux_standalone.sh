@@ -1,0 +1,74 @@
+#!/bin/sh
+# Run in a disposable Debian ARM64 container with the archive as the only app input.
+set -eu
+artifact=${1:?Specify the standalone Linux archive}
+work=$(mktemp -d)
+trap 'test -z "${server_pid:-}" || kill "$server_pid" 2>/dev/null || :; rm -rf "$work"' EXIT
+tar -xzf "$artifact" -C "$work"
+pkg=$(find "$work" -mindepth 1 -maxdepth 1 -type d)
+export PATH="$pkg:/usr/bin:/bin" HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/session"
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+for banned in calibre calibre-debug python python3; do
+    if command -v "$banned" >/dev/null; then echo "Unexpected reference/runtime command: $banned" >&2; exit 1; fi
+done
+if command -v dpkg-query >/dev/null; then
+    packages=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n')
+    if printf '%s\n' "$packages" | grep -E '^ii +(calibre(-bin)?$|python([0-9.]*)(-minimal)?$|libpython[0-9.]|libqt[5-9])'; then
+        echo 'Unexpected reference-application or interpreter packages in the runtime image' >&2
+        exit 1
+    fi
+fi
+test -s "$pkg/Third-party notices.txt"
+for binary in "$pkg/calibre-rune" "$pkg/calibre-cli"; do
+    dependencies=$(ldd -r "$binary")
+    if echo "$dependencies" | grep -Eqi 'not found|undefined symbol|libpython|libQt|libcalibre'; then echo "$dependencies" >&2; exit 1; fi
+done
+calibre-cli --list-tools | grep -qx 'ebook-convert'
+fetch-ebook-metadata --version | grep -q '9.20'
+calibre-smtp --version | grep -q '9.20'
+if calibre-smtp --relay 127.0.0.1 --port 1 -e NONE --timeout 2 --outbox "$work/outbox" 'test@example.test' 'reader@example.test' 'Local failure fixture' 2>"$work/mail-error"; then
+    echo 'Expected a local delivery failure' >&2; exit 1
+fi
+test "$(find "$work/outbox/new" -type f | wc -l)" -eq 1
+printf '%s\n' 'Night Harbor. Two boats at sunrise.' >"$work/book.txt"
+ebook-convert "$work/book.txt" "$work/book.epub"
+test -s "$work/book.epub"
+ebook-convert "$work/book.epub" "$work/export.txt"
+grep -q 'Two boats at sunrise' "$work/export.txt"
+calibredb create --with-library "$work/library"
+calibredb add "$work/book.epub" --with-library "$work/library"
+calibredb list --for-machine --with-library "$work/library" | grep -q 'book'
+calibredb set_metadata 1 --field tags:linux-check --with-library "$work/library"
+calibredb search 'tags:linux-check' --with-library "$work/library" | grep -qw 1
+ebook-device devices >/dev/null
+mkdir "$work/reader" "$work/card"
+ebook-device --mount "$work/reader" cp "$work/book.epub" dev:/received.epub
+ebook-device --mount "$work/reader" cp dev:/received.epub "$work/from-reader.epub"
+cmp "$work/book.epub" "$work/from-reader.epub"
+ebook-device --mount "$work/reader" --card-a "$work/card" cp "$work/book.epub" dev:carda:/reader.epub
+cmp "$work/book.epub" "$work/card/reader.epub"
+calibre-server --listen-on 127.0.0.1 --port 47283 "$work/library" >"$work/server.log" 2>&1 &
+server_pid=$!
+for wait in $(seq 1 100); do
+    if curl -fsS http://127.0.0.1:47283/opds >"$work/feed" 2>/dev/null; then break; fi
+    sleep .1
+done
+grep -q '<feed' "$work/feed"
+curl -fsS http://127.0.0.1:47283/get/EPUB/1 -o "$work/received.epub"
+cmp "$work/book.epub" "$work/received.epub"
+kill "$server_pid"; wait "$server_pid" || :; server_pid=
+xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $work" sh -ec '
+    "$1/calibre-rune" >"$2/window.log" 2>&1 &
+    desktop=$!
+    trap "kill $desktop 2>/dev/null || :" EXIT
+    for attempt in $(seq 1 120); do
+        if win=$(xdotool search --onlyvisible --pid "$desktop" 2>/dev/null) &&
+           xdotool getwindowname "$win" | grep -qi calibre &&
+           od -An -v -tx4 -w4 -j 65536 "$2/Xvfb_screen0" | awk "NF && !seen[\$0]++ && ++n >= 16 {ok=1; exit} END {exit !ok}"; then
+            exit 0
+        fi
+        kill -0 "$desktop" 2>/dev/null || { cat "$2/window.log"; exit 1; }
+        sleep .25
+    done
+    cat "$2/window.log"; exit 1' sh "$pkg" "$work"
+echo 'Verified native binaries, conversion, catalogue, OPDS, device discovery and folder transfers, local SMTP failure and a visible X11 desktop window.'

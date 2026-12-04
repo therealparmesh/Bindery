@@ -1,0 +1,515 @@
+//! Targeted Sony firmware catalogue updates. Retain unrelated rows, playlists and position data.
+use crate::{
+    DeviceBook, TransferBook, covers,
+    folder::Storage,
+    kindle::{subdir, write_at},
+};
+use calibre_formats::xml::{Document, Node};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+const MEDIA: &str = "database/cache/media.xml";
+const CARD: &str = "Sony Reader/database/cache.xml";
+const CARD_TEMPLATE: &str = r#"<cache xmlns="http://www.kinoma.com/FskCache/1"></cache>"#;
+const EXT_TEMPLATE: &str =
+    r#"<cacheExt xmlns="http://www.sony.com/xmlns/product/prs/device/1"></cacheExt>"#;
+
+fn names(book: &TransferBook, settings: &Value) -> Vec<String> {
+    let mut result = Vec::new();
+    for field in settings["extra_customization"][0]
+        .as_str()
+        .unwrap_or("series, tags")
+        .split(',')
+        .map(str::trim)
+    {
+        match &book.metadata[field] {
+            Value::Array(list) => {
+                result.extend(list.iter().filter_map(Value::as_str).map(str::to_owned))
+            }
+            Value::String(s) if !s.is_empty() => result.push(s.clone()),
+            _ => (),
+        }
+    }
+    result.sort();
+    result.dedup();
+    result
+}
+
+fn author(book: &TransferBook, settings: &Value, t1: bool) -> String {
+    if settings["use_author_sort"].as_bool() == Some(true) {
+        return book.metadata["author_sort"]
+            .as_str()
+            .unwrap_or("Unknown")
+            .into();
+    }
+    let list = book.metadata["authors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if t1 && settings["extra_customization"][4].as_bool() == Some(true) {
+        return list.first().unwrap_or(&"Unknown").to_string();
+    }
+    list.join(" & ")
+}
+
+pub(crate) fn t1(
+    root: &Path,
+    rel: &Path,
+    storage: Storage,
+    book: &TransferBook,
+    settings: &Value,
+) -> io::Result<()> {
+    let store = if storage == Storage::Main { 0i64 } else { 1 };
+    let file = root.join("Sony_Reader/database/books.db").canonicalize()?;
+    if !file.starts_with(root) {
+        return Err(io::Error::other(
+            "Sony database points outside the selected reader",
+        ));
+    }
+    let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(io::Error::other)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    let lpath = rel.to_string_lossy().replace('\\', "/");
+    let title = book.metadata["title"].as_str().unwrap_or("Unknown");
+    let author = author(book, settings, true);
+    let now = chrono::Utc::now().timestamp_millis();
+    let size = book.metadata["size"].as_i64().unwrap_or(0);
+    let existing = tx
+        .query_row("SELECT _id FROM books WHERE file_path=?", [&lpath], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()
+        .map_err(io::Error::other)?;
+    let first_id = if storage == Storage::Main {
+        1
+    } else {
+        4_294_967_297i64
+    };
+    let id = if let Some(id) = existing {
+        tx.execute(
+            "UPDATE books SET title=?,author=?,modified_date=?,file_size=? WHERE _id=?",
+            params![title, author, now, size, id],
+        )
+        .map_err(io::Error::other)?;
+        id
+    } else {
+        let id: i64 = tx
+            .query_row(
+                "SELECT max(coalesce(max(_id),0)+1,?) FROM books",
+                [first_id],
+                |r| r.get(0),
+            )
+            .map_err(io::Error::other)?;
+        tx.execute("INSERT INTO books (_id,title,author,source_id,added_date,modified_date,file_path,file_name,file_size,mime_type,corrupted,prevent_delete) VALUES(?,?,?,?,?,?,?,?,?,?,0,0)",params![id,title,author,store,now,now,lpath,rel.file_name().unwrap().to_string_lossy(),size,book.metadata["mime"].as_str()]).map_err(io::Error::other)?;
+        id
+    };
+    for name in names(book, settings) {
+        let group = tx
+            .query_row("SELECT _id FROM collection WHERE title=?", [&name], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(io::Error::other)?;
+        let group = if let Some(g) = group {
+            g
+        } else {
+            let g: i64 = tx
+                .query_row(
+                    "SELECT max(coalesce(max(_id),0)+1,?) FROM collection",
+                    [first_id],
+                    |r| r.get(0),
+                )
+                .map_err(io::Error::other)?;
+            tx.execute(
+                "INSERT INTO collection(_id,title,source_id) VALUES(?,?,?)",
+                params![g, name, store],
+            )
+            .map_err(io::Error::other)?;
+            g
+        };
+        tx.execute("INSERT INTO collections(collection_id,content_id,added_order) SELECT ?1,?2,coalesce((SELECT max(added_order)+1 FROM collections WHERE collection_id=?1),0) WHERE NOT EXISTS(SELECT 1 FROM collections WHERE collection_id=?1 AND content_id=?2)",params![group,id]).map_err(io::Error::other)?;
+    }
+    let opts = &settings["extra_customization"];
+    if opts[1].as_bool().unwrap_or(true)
+        && (existing.is_none() || opts[2].as_bool().unwrap_or(false))
+        && let Some(cover) = covers::thumbnail(
+            &book.file,
+            (!opts[3].as_bool().unwrap_or(true)).then_some(108),
+            144,
+            75,
+        )?
+    {
+        let sub = format!("Sony_Reader/database/cache/books/{id}/thumbnail");
+        let dir = subdir(root, Path::new(&sub), true)?.unwrap();
+        write_at(&dir.join("main_thumbnail.jpg"), &cover.jpeg)?;
+        tx.execute(
+            "UPDATE books SET thumbnail=? WHERE _id=?",
+            params![format!("{sub}/main_thumbnail.jpg"), id],
+        )
+        .map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+fn xml_path(root: &Path, rel: &str, create_dirs: bool) -> io::Result<PathBuf> {
+    let rel = Path::new(rel);
+    let parent = rel.parent().unwrap();
+    let dir = subdir(root, parent, create_dirs)?.unwrap_or_else(|| root.join(parent));
+    let path = dir.join(rel.file_name().unwrap());
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| !m.file_type().is_file())
+    {
+        return Err(io::Error::other("Unexpected Sony cache file"));
+    }
+    Ok(path)
+}
+fn source(root: &Path, storage: Storage) -> io::Result<(PathBuf, String)> {
+    let path = xml_path(
+        root,
+        if storage == Storage::Main {
+            MEDIA
+        } else {
+            CARD
+        },
+        false,
+    )?;
+    match fs::read_to_string(&path) {
+        Ok(s) => Ok((path, s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && storage != Storage::Main => {
+            Ok((path, CARD_TEMPLATE.into()))
+        }
+        Err(e) => Err(e),
+    }
+}
+fn records<'a>(doc: &'a Document<'a>, storage: Storage) -> io::Result<Node<'a, 'a>> {
+    if storage != Storage::Main {
+        return Ok(doc.root_element());
+    }
+    doc.descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "records")
+        .ok_or_else(|| io::Error::other("Sony media.xml lacks records"))
+}
+pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceBook>> {
+    let (_, raw) = source(root, storage)?;
+    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let records = records(&doc, storage)?;
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for playlist in records
+        .children()
+        .filter(|n| n.tag_name().name() == "playlist")
+    {
+        for item in playlist.children().filter(|n| n.is_element()) {
+            if let (Some(id), Some(name)) = (item.attribute("id"), playlist.attribute("title")) {
+                groups.entry(id.into()).or_default().push(name.into());
+            }
+        }
+    }
+    let mut books = Vec::new();
+    for text in records.children().filter(|n| n.tag_name().name() == "text") {
+        let Some(path) = text.attribute("path") else {
+            continue;
+        };
+        if Path::new(path).is_absolute()
+            || !root
+                .join(path)
+                .canonicalize()
+                .is_ok_and(|p| p.starts_with(root) && p.is_file())
+        {
+            continue;
+        }
+        books.push(DeviceBook {
+            path: path.into(),
+            title: text.attribute("title").unwrap_or("Unknown").into(),
+            authors: text
+                .attribute("author")
+                .unwrap_or("Unknown")
+                .split(" & ")
+                .map(str::to_owned)
+                .collect(),
+            collections: groups
+                .remove(text.attribute("id").unwrap_or_default())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(books)
+}
+type Edits = Vec<(Range<usize>, String)>;
+fn qname<'a>(src: &'a str, node: Node<'_, '_>) -> &'a str {
+    let src = &src[node.range().start + 1..];
+    &src[..src
+        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .unwrap_or(src.len())]
+}
+fn set_attr(raw: &str, edits: &mut Edits, node: Node<'_, '_>, key: &str, value: &str) {
+    let value = xml_escape(value);
+    if let Some(at) = node.attribute_node(key) {
+        edits.push((at.range_value(), value))
+    } else {
+        let pos = node.range().start + 1 + qname(raw, node).len();
+        edits.push((pos..pos, format!(" {key}=\"{value}\"")));
+    }
+}
+fn append(raw: &str, edits: &mut Edits, node: Node<'_, '_>, body: String) -> io::Result<()> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    let range = node.range();
+    let content = &raw[range.clone()];
+    if content.ends_with("/>") {
+        let name = qname(raw, node);
+        edits.push((range.end - 2..range.end, format!(">{body}</{name}>")));
+    } else {
+        let pos = range.start
+            + content
+                .rfind("</")
+                .ok_or_else(|| io::Error::other("Malformed Sony XML record"))?;
+        edits.push((pos..pos, body));
+    }
+    Ok(())
+}
+fn finish(mut src: String, mut edits: Edits) -> io::Result<String> {
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    for (range, text) in edits {
+        src.replace_range(range, &text)
+    }
+    Document::parse(&src).map_err(io::Error::other)?;
+    Ok(src)
+}
+fn next_id(doc: &Document<'_>) -> u64 {
+    let max = doc
+        .descendants()
+        .filter_map(|n| n.attribute("id").and_then(|s| s.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(1);
+    max.saturating_add(1).max(
+        doc.root_element()
+            .attribute("nextID")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2),
+    )
+}
+fn reserve(n: &mut u64) -> io::Result<u64> {
+    let prev = *n;
+    *n = n
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Sony ID counter is full"))?;
+    Ok(prev)
+}
+
+pub(crate) fn xml_send(
+    root: &Path,
+    main: Option<&Path>,
+    rel: &Path,
+    storage: Storage,
+    book: &TransferBook,
+    settings: &Value,
+) -> io::Result<()> {
+    let (target, raw) = source(root, storage)?;
+    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let parent = records(&doc, storage)?;
+    let main = if storage == Storage::Main {
+        None
+    } else {
+        Some(
+            main.ok_or_else(|| {
+                io::Error::other("Select the Sony main volume to allocate storage-card record IDs")
+            })?
+            .canonicalize()?,
+        )
+    };
+    let _main_lock = if let Some(main) = &main {
+        if main == root {
+            return Err(io::Error::other("Choose distinct main and card volumes"));
+        }
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(main.join(".rune-device.lock"))?;
+        f.lock()?;
+        Some(f)
+    } else {
+        None
+    };
+    let master = main
+        .as_deref()
+        .map(|p| source(p, Storage::Main))
+        .transpose()?;
+    let mut next = next_id(&doc);
+    if let Some((_, s)) = &master {
+        next = next.max(next_id(&Document::parse(s).map_err(io::Error::other)?))
+    }
+    let ns = parent
+        .children()
+        .filter(|n| n.is_element())
+        .find_map(|n| n.tag_name().namespace())
+        .or(parent.tag_name().namespace())
+        .unwrap_or("http://www.kinoma.com/FskCache/1");
+    let ns = xml_escape(ns);
+    let path = rel.to_string_lossy().replace('\\', "/");
+    let existing = parent
+        .children()
+        .find(|n| n.tag_name().name() == "text" && n.attribute("path") == Some(&path));
+    let sid = if storage == Storage::Main {
+        1
+    } else if let Some(id) = parent
+        .children()
+        .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse::<u64>().ok()))
+    {
+        id
+    } else {
+        reserve(&mut next)?
+    };
+    let id = if let Some(node) = existing {
+        node.attribute("id")
+            .ok_or_else(|| io::Error::other("Sony book lacks a record ID"))?
+            .to_string()
+    } else {
+        reserve(&mut next)?.to_string()
+    };
+    let title = book.metadata["title"].as_str().unwrap_or("Unknown");
+    let author = author(book, settings, false);
+    let date = chrono::Utc::now()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let size = book.metadata["size"]
+        .as_u64()
+        .unwrap_or_default()
+        .to_string();
+    let mime = if matches!(book.format.as_str(), "lrf" | "lrx") {
+        "application/x-sony-bbeb"
+    } else {
+        book.metadata["mime"]
+            .as_str()
+            .unwrap_or("application/octet-stream")
+    };
+    let attrs = [
+        ("title", title),
+        ("author", &author),
+        ("mime", mime),
+        ("size", &size),
+        ("date", &date),
+    ];
+    let mut edits = Edits::new();
+    let mut added = String::new();
+    if let Some(node) = existing {
+        for (k, v) in attrs {
+            set_attr(&raw, &mut edits, node, k, v)
+        }
+    } else {
+        added = format!(
+            "<text xmlns=\"{ns}\" id=\"{id}\" sourceid=\"{sid}\" path=\"{}\" page=\"0\" part=\"0\" pageOffset=\"0\" scale=\"0\"",
+            xml_escape(&path)
+        );
+        for (k, v) in attrs {
+            added.push_str(&format!(" {k}=\"{}\"", xml_escape(v)))
+        }
+        added.push_str("/>");
+    }
+    for name in names(book, settings) {
+        let item = format!("<item xmlns=\"{ns}\" id=\"{id}\"/>");
+        if let Some(pl) = parent
+            .children()
+            .find(|n| n.tag_name().name() == "playlist" && n.attribute("title") == Some(&name))
+        {
+            if !pl.children().any(|n| n.attribute("id") == Some(&id)) {
+                append(&raw, &mut edits, pl, item)?
+            }
+        } else {
+            let pid = reserve(&mut next)?;
+            let psid = if storage == Storage::Main { 0 } else { sid };
+            added.push_str(&format!("<playlist xmlns=\"{ns}\" id=\"{pid}\" sourceid=\"{psid}\" title=\"{}\">{item}</playlist>",xml_escape(&name)))
+        }
+    }
+    append(&raw, &mut edits, parent, added)?;
+    if let Some((path, master)) = master {
+        let master_doc = Document::parse(&master).map_err(io::Error::other)?;
+        let mut bump = Edits::new();
+        set_attr(
+            &master,
+            &mut bump,
+            master_doc.root_element(),
+            "nextID",
+            &next.to_string(),
+        );
+        write_at(&path, finish(master, bump)?.as_bytes())?;
+    } else {
+        set_attr(
+            &raw,
+            &mut edits,
+            doc.root_element(),
+            "nextID",
+            &next.to_string(),
+        )
+    }
+    let xml = finish(raw, edits)?;
+    let opts = &settings["extra_customization"];
+    if opts[1].as_bool().unwrap_or(false)
+        && let Some(t) = covers::thumbnail(
+            &book.file,
+            (!opts[3].as_bool().unwrap_or(true)).then_some(168),
+            217,
+            75,
+        )?
+    {
+        let relative = if storage == Storage::Main {
+            "database/thumbnail"
+        } else {
+            "Sony Reader/thumbnail"
+        };
+        let dir = subdir(root, &Path::new(relative).join(rel), true)?.unwrap();
+        write_at(&dir.join("main_thumbnail.jpg"), &t.jpeg)?;
+        let ext = xml_path(
+            root,
+            if storage == Storage::Main {
+                "database/cache/cacheExt.xml"
+            } else {
+                "Sony Reader/database/cacheExt.xml"
+            },
+            true,
+        )?;
+        let mut ex = match fs::read_to_string(&ext) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => EXT_TEMPLATE.into(),
+            Err(e) => return Err(e),
+        };
+        let d = Document::parse(&ex).map_err(io::Error::other)?;
+        let mut items = Edits::new();
+        if !d.descendants().any(|n| n.attribute("path") == Some(&path)) {
+            append(
+                &ex,
+                &mut items,
+                d.root_element(),
+                format!(
+                    "<text path=\"{}\"><thumbnail width=\"{}\" height=\"{}\">main_thumbnail.jpg</thumbnail></text>",
+                    xml_escape(&path),
+                    t.width,
+                    t.height
+                ),
+            )?;
+            ex = finish(ex, items)?;
+            write_at(&ext, ex.as_bytes())?;
+        }
+    }
+    if storage != Storage::Main {
+        subdir(root, Path::new(CARD).parent().unwrap(), true)?;
+    }
+    write_at(&target, xml.as_bytes())
+}

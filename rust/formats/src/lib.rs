@@ -1,0 +1,221 @@
+//! Native conversion and metadata APIs shared by the catalogue and desktop.
+#![forbid(unsafe_code)]
+
+pub mod cover;
+/// Read Kindle device-side metadata using the same native Ion decoder.
+pub use ebook_rs::kfx::ion as kfx_ion;
+/// XML document parser shared by ebook packages and device catalogues.
+pub use roxmltree as xml;
+mod archives;
+mod chm;
+mod comics;
+mod djvu;
+mod edit;
+pub use edit::{edit_epub, split_authors};
+mod haodoo;
+mod kepub;
+mod legacy;
+mod legacy_content;
+mod lrf;
+mod lrf_input;
+mod metadata;
+mod snb;
+mod textile;
+pub use metadata::{BookMetadata, read_metadata, read_opf_metadata};
+
+use ebook_rs::Book;
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
+
+pub const OUTPUT_FORMATS: &[&str] = &[
+    "azw3", "docx", "epub", "fb2", "htmlz", "kepub", "lit", "lrf", "mobi", "oeb", "pdb", "pdf",
+    "pmlz", "rb", "rtf", "snb", "tcr", "txt", "txtz", "zip",
+];
+pub const INPUT_FORMATS: &[&str] = &[
+    "azw", "azw3", "azw4", "cb7", "cbc", "cbr", "cbz", "chm", "djv", "djvu", "docm", "docx",
+    "epub", "fb2", "fbz", "htm", "html", "htmlz", "kepub", "lit", "lrf", "markdown", "md", "mobi",
+    "odt", "opf", "pdb", "pdf", "pml", "pmlz", "pobi", "prc", "rar", "rb", "rtf", "snb", "shtm",
+    "shtml", "tcr", "text", "textile", "txt", "txtz", "updb", "xhtm", "xhtml", "zip",
+];
+
+fn format(path: &Path) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.ends_with(".kepub.epub") {
+        return Ok("kepub".to_owned());
+    }
+    path.extension()
+        .and_then(|v| v.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Choose a filename with a book format extension.".to_owned())
+}
+
+fn open_book(path: &Path, format: &str) -> Result<Book, String> {
+    if !INPUT_FORMATS.contains(&format) {
+        return Err(format!("Unsupported input format: {format}"));
+    }
+    let name = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or("Unknown");
+    let result = match format {
+        "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => {
+            ebook_rs::formats::parse_html(&fs::read(path).map_err(|e| e.to_string())?, name)
+        }
+        "textile" => return textile::open(path, name),
+        "txt" | "text" | "md" | "markdown" => ebook_rs::TxtBook::parse(
+            &fs::read(path).map_err(|e| e.to_string())?,
+            name,
+            matches!(format, "md" | "markdown"),
+        ),
+        "pdb" | "updb" => {
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            if matches!(bytes.get(60..68), Some(b"BOOKMTIT" | b"BOOKMTIU")) {
+                return haodoo::read(&bytes);
+            }
+            if bytes.get(60..68) == Some(b"TEXtREAd") {
+                return legacy::read_pdb(&bytes);
+            }
+            Book::from_bytes_with_title(&bytes, name)
+        }
+        "cb7" | "cbr" | "cbz" => return comics::single(path, name),
+        "rar" => return archives::rar_book(path, name),
+        "chm" => return chm::open(path, name),
+        "cbc" => return comics::open(path, name),
+        "djv" | "djvu" => return djvu::open(path, name),
+        "pml" => return legacy::open_pml(path, name),
+        "lrf" => return lrf_input::read(&fs::read(path).map_err(|e| e.to_string())?),
+        "snb" => return snb::decode(&fs::read(path).map_err(|e| e.to_string())?),
+        "opf" => return open_opf(path),
+        _ => Book::from_file(path),
+    };
+    result.map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
+/// Import only the entries declared by the package manifest. Keep filesystem
+/// resolution inside the selected package, including when a resource is a symlink.
+fn open_opf(path: &Path) -> Result<Book, String> {
+    let root = path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or("Invalid OPF filename")?;
+    let package = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let doc = roxmltree::Document::parse(&package).map_err(|e| e.to_string())?;
+    let mut archive = ebook_rs::EpubArchive::empty();
+    for item in doc.descendants().filter(|n| n.tag_name().name() == "item") {
+        let href = item
+            .attribute("href")
+            .and_then(|v| metadata::resolve(name, v))
+            .ok_or("Invalid OPF resource path")?;
+        let resource = root
+            .join(&href)
+            .canonicalize()
+            .map_err(|e| format!("{href}: {e}"))?;
+        if !resource.starts_with(&root) {
+            return Err(format!("OPF resource outside the book directory: {href}"));
+        }
+        archive.insert(&href, fs::read(resource).map_err(|e| e.to_string())?);
+    }
+    let escaped = name
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    archive.insert(name, package.into_bytes());
+    archive.insert("META-INF/container.xml", format!("<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"{escaped}\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>").into_bytes());
+    Book::from_archive_with_passphrase(archive, None).map_err(|e| e.to_string())
+}
+
+fn kindle_format(ext: &str) -> Option<boko::Format> {
+    use boko::Format;
+    match ext {
+        "epub" | "kepub" => Some(Format::Epub),
+        "azw3" => Some(Format::Azw3),
+        "azw" | "pobi" | "prc" | "mobi" => Some(Format::Mobi),
+        _ => None,
+    }
+}
+
+/// Convert to a sibling temporary file and replace the destination only after
+/// the entire book has been encoded and flushed.
+pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
+    let input = format(source)?;
+    let output = format(destination)?;
+    if !OUTPUT_FORMATS.contains(&output.as_str()) {
+        return Err(format!("Unsupported output format: {output}"));
+    }
+    if !INPUT_FORMATS.contains(&input.as_str()) {
+        return Err(format!("Unsupported input format: {input}"));
+    }
+    if input != output && matches!(input.as_str(), "epub" | "kepub") {
+        metadata::check_epub_content(source)?;
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if output == "oeb" {
+        let book = open_book(source, &input)?;
+        let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+        let staged = dir.path().join("book");
+        book.export_oeb_dir(&staged).map_err(|e| e.to_string())?;
+        fs::rename(staged, destination)
+            .map_err(|e| format!("Could not save OEB directory: {e}"))?;
+        return Ok(());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    if input == output {
+        io::copy(
+            &mut fs::File::open(source).map_err(|e| e.to_string())?,
+            tmp.as_file_mut(),
+        )
+        .map_err(|e| e.to_string())?;
+    } else if input == "epub" && output == "kepub" {
+        kepub::write(source, tmp.as_file_mut())?;
+    } else if let (Some(src), Some(dst)) = (kindle_format(&input), kindle_format(&output))
+        && matches!(output.as_str(), "epub" | "azw3")
+    {
+        boko::Book::open_format(source, src)
+            .and_then(|book| book.export(dst, tmp.as_file_mut()))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let mut book = open_book(source, &input)?;
+        if input == "pdf"
+            && book
+                .sections()
+                .iter()
+                .all(|s| s.plain_text.trim().is_empty())
+        {
+            return Err(
+                "This PDF has no extractable text. Scanned pages require OCR for text conversion."
+                    .into(),
+            );
+        }
+        let bytes = match output.as_str() {
+            "txt" => legacy::plain_text(&book)?.into_bytes(),
+            "pdb" => legacy::write_pdb(&book)?,
+            "pmlz" => legacy::pmlz(&book)?,
+            "rb" => legacy::rocket_book(&mut book)?,
+            "snb" => snb::encode(&book)?,
+            "lrf" => lrf::encode(&book)?,
+            _ => book
+                .export_format_bytes(&output)
+                .map_err(|e| e.to_string())?,
+        };
+        tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    tmp.flush().map_err(|e| e.to_string())?;
+    tmp.persist(destination).map_err(|e| e.to_string())?;
+    Ok(())
+}

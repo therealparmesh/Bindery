@@ -1,0 +1,7365 @@
+[
+ {
+  "bcd": [
+   786
+  ],
+  "class": "calibre.devices.hanlin.driver.HANLINV3",
+  "enabled": true,
+  "models": [
+   "Hanlin - V3"
+  ],
+  "name": "Hanlin V3 driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   34819,
+   26627
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "HANLINV3",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "lit",
+    "prc",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   793
+  ],
+  "class": "calibre.devices.hanlin.driver.HANLINV5",
+  "enabled": true,
+  "models": [
+   "Hanlin - V5"
+  ],
+  "name": "Hanlin V5 driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   34835
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "HANLINV5",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "lit",
+    "prc",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1170
+  ]
+ },
+ {
+  "bcd": [
+   512,
+   263,
+   528,
+   513,
+   529,
+   544,
+   562
+  ],
+  "class": "calibre.devices.blackberry.driver.BLACKBERRY",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Blackberry"
+  ],
+  "name": "Blackberry Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   32772,
+   4
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "BLACKBERRY",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "prc"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   4042
+  ]
+ },
+ {
+  "bcd": [
+   1
+  ],
+  "class": "calibre.devices.blackberry.driver.PLAYBOOK",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Playbook"
+  ],
+  "name": "Blackberry Playbook Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   32784
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PLAYBOOK",
+   "extra": null,
+   "formats": [
+    "epub"
+   ],
+   "main": [
+    "media/books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "media/books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   4042
+  ]
+ },
+ {
+  "bcd": [
+   272,
+   306
+  ],
+  "class": "calibre.devices.cybook.driver.CYBOOK",
+  "enabled": true,
+  "models": [
+   "Cybook - Gen 3/Opus"
+  ],
+  "name": "Cybook Gen 3 / Opus Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1795,
+   6037
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "CYBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "html",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "eBooks"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   3034,
+   12340
+  ]
+ },
+ {
+  "bcd": [
+   793
+  ],
+  "class": "calibre.devices.cybook.driver.ORIZON",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Orizon"
+  ],
+  "name": "Cybook Orizon Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1795,
+   6037
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Digital Editions"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ORIZON",
+   "extra": [
+    "Digital Editions"
+   ],
+   "formats": [
+    "epub",
+    "html",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    "Digital Editions"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "get_carda_ebook_dir"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Digital Editions"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   3034,
+   12340
+  ]
+ },
+ {
+  "bcd": [
+   560
+  ],
+  "class": "calibre.devices.cybook.driver.MUSE",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Muse"
+  ],
+  "name": "Cybook Muse Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "MUSE",
+   "extra": null,
+   "formats": [
+    "epub",
+    "html",
+    "fb2",
+    "txt",
+    "pdf",
+    "djvu"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "eBooks"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.cybook.driver.DIVA",
+  "enabled": true,
+  "models": [
+   "Diva - HD"
+  ],
+  "name": "Bookeen Diva HD Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   260
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "DIVA",
+   "extra": null,
+   "formats": [
+    "epub",
+    "html",
+    "fb2",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "eBooks"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7531
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.iliad.driver.ILIAD",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - ILIAD"
+  ],
+  "name": "IRex Iliad Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   6756
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ILIAD",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "prc",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1228
+  ]
+ },
+ {
+  "bcd": [
+   802
+  ],
+  "class": "calibre.devices.irexdr.driver.IREXDR1000",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - IREXDR1000"
+  ],
+  "name": "IRex Digital Reader 1000 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "IREXDR1000",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "html",
+    "pdf",
+    "djvu",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7787
+  ]
+ },
+ {
+  "bcd": [
+   802
+  ],
+  "class": "calibre.devices.irexdr.driver.IREXDR800",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - IREXDR800"
+  ],
+  "name": "IRex Digital Reader 800 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   2
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "IREXDR800",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdb",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7787
+  ]
+ },
+ {
+  "bcd": [
+   788
+  ],
+  "class": "calibre.devices.jetbook.driver.JETBOOK",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - JETBOOK"
+  ],
+  "name": "Ectaco JetBook Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Books"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "JETBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "txt",
+    "rtf",
+    "pdf"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "filename_callback"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "Books"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.jetbook.driver.JETBOOK_MINI",
+  "enabled": true,
+  "models": [
+   "JetBook - Mini"
+  ],
+  "name": "JetBook Mini Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1287
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "JETBOOK_MINI",
+   "extra": null,
+   "formats": [
+    "fb2",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1208
+  ]
+ },
+ {
+  "bcd": [
+   0
+  ],
+  "class": "calibre.devices.jetbook.driver.JETBOOK_COLOR",
+  "enabled": true,
+  "models": [
+   "JetBook - Color"
+  ],
+  "name": "JetBook Color Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5643
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "JETBOOK_COLOR",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "rtf",
+    "txt",
+    "pdf",
+    "djvu"
+   ],
+   "main": [
+    "My Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "My Books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   2385
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.SHINEBOOK",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - ShineBook"
+  ],
+  "name": "ShineBook device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SHINEBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "prc",
+    "rtf",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK360",
+  "enabled": true,
+  "models": [
+   "PocketBook - 360"
+  ],
+  "name": "PocketBook 360 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768,
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK360",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069,
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   306
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK301",
+  "enabled": true,
+  "models": [
+   "PocketBook - 301"
+  ],
+  "name": "PocketBook 301 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   769
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK301",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1
+  ]
+ },
+ {
+  "bcd": [
+   804,
+   816,
+   921
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK602",
+  "enabled": true,
+  "models": [
+   "PocketBook - Pro"
+  ],
+  "name": "PocketBook Pro 602/902 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK602",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "doc",
+    "tcr",
+    "txt"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   548
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK701",
+  "enabled": true,
+  "models": [
+   "PocketBook - 701"
+  ],
+  "name": "PocketBook 701 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   40964
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK701",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "doc",
+    "tcr",
+    "txt"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   803
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK360P",
+  "enabled": true,
+  "models": [
+   "PocketBook - 360+"
+  ],
+  "name": "PocketBook 360+ Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK360P",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "doc",
+    "tcr",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   806
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK622",
+  "enabled": true,
+  "models": [
+   "PocketBook - 622"
+  ],
+  "name": "PocketBook 622 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   57607,
+   53233
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK622",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "doc",
+    "tcr",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1161
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.PI2",
+  "enabled": true,
+  "models": [
+   "Infibeam - Pi2"
+  ],
+  "name": "Infibeam Pi2 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PI2",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "html",
+    "htm",
+    "doc",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   39321
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOKHD",
+  "enabled": true,
+  "models": [
+   "PocketBook - HD"
+  ],
+  "name": "Pocket Touch HD Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   27202
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOKHD",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "docx",
+    "doc",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   257
+  ],
+  "class": "calibre.devices.eb600.driver.POCKETBOOK740",
+  "enabled": true,
+  "models": [
+   "PocketBook - 740"
+  ],
+  "name": "PocketBook 740 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK740",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "prc",
+    "mobi",
+    "pdf",
+    "djvu",
+    "rtf",
+    "chm",
+    "doc",
+    "tcr",
+    "txt"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   921
+  ],
+  "class": "calibre.devices.kindle.driver.KINDLE",
+  "enabled": true,
+  "models": [
+   "Amazon - Kindle Keyboard"
+  ],
+  "name": "Kindle Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "documents"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KINDLE",
+   "extra": null,
+   "formats": [
+    "azw",
+    "mobi",
+    "prc",
+    "azw1",
+    "tpz",
+    "txt"
+   ],
+   "main": [
+    "documents"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "is_allowed_book_file"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "documents"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "documents"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6473
+  ]
+ },
+ {
+  "bcd": [
+   256,
+   784,
+   1025,
+   1033
+  ],
+  "class": "calibre.devices.kindle.driver.KINDLE2",
+  "enabled": true,
+  "models": [
+   "Amazon - Kindle"
+  ],
+  "name": "Kindle 2/3/4/Touch/PaperWhite/Voyage Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   2,
+   4,
+   804
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "documents"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KINDLE2",
+   "extra": [
+    true,
+    "fast",
+    "",
+    "",
+    true
+   ],
+   "formats": [
+    "azw",
+    "mobi",
+    "azw3",
+    "prc",
+    "azw1",
+    "tpz",
+    "azw4",
+    "kfx",
+    "pobi",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "documents"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "books",
+    "formats_to_scan_for",
+    "is_allowed_book_file"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "documents"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "documents"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6473
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.kindle.driver.KINDLE_DX",
+  "enabled": true,
+  "models": [
+   "Amazon - Kindle DX"
+  ],
+  "name": "Kindle DX Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   3
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "documents"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KINDLE_DX",
+   "extra": [
+    true,
+    "fast",
+    "",
+    "",
+    true
+   ],
+   "formats": [
+    "azw",
+    "mobi",
+    "prc",
+    "azw1",
+    "tpz",
+    "azw4",
+    "pobi",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "documents"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "books",
+    "formats_to_scan_for",
+    "is_allowed_book_file"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "documents"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "documents"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6473
+  ]
+ },
+ {
+  "bcd": [
+   534,
+   256
+  ],
+  "class": "calibre.devices.kindle.driver.KINDLE_FIRE",
+  "enabled": true,
+  "models": [
+   "Amazon - Kindle Fire"
+  ],
+  "name": "Kindle Fire Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   6
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "documents"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KINDLE_FIRE",
+   "extra": [
+    true,
+    "fast",
+    "",
+    "",
+    true
+   ],
+   "formats": [
+    "azw3",
+    "azw",
+    "mobi",
+    "prc",
+    "azw1",
+    "tpz",
+    "azw4",
+    "kfx",
+    "pobi",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "Documents"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "books",
+    "formats_to_scan_for",
+    "is_allowed_book_file"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "documents"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Documents"
+   ],
+   "scan_root": true,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6473
+  ]
+ },
+ {
+  "bcd": [
+   802
+  ],
+  "class": "calibre.devices.nook.driver.NOOK",
+  "enabled": true,
+  "models": [
+   "B&N - Nook"
+  ],
+  "name": "Nook Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   1
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "NOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdb",
+    "pdf"
+   ],
+   "main": [
+    "my documents"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover",
+    "sanitize_path_components"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "my documents"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8320,
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   534,
+   39321,
+   1033,
+   1088
+  ],
+  "class": "calibre.devices.nook.driver.NOOK_COLOR",
+  "enabled": true,
+  "models": [
+   "B&N - Nook Color"
+  ],
+  "name": "Nook Color Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   2,
+   3,
+   4,
+   5,
+   7,
+   11,
+   12,
+   13,
+   14
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "My Files"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "NOOK_COLOR",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdb",
+    "pdf"
+   ],
+   "main": [
+    "My Files"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "get_carda_ebook_dir",
+    "create_upload_path",
+    "sanitize_path_components"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "My Files"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8320,
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   553,
+   4096,
+   554,
+   794
+  ],
+  "class": "calibre.devices.prs505.driver.PRS505",
+  "enabled": true,
+  "models": [
+   "SONY - PRS-500"
+  ],
+  "name": "SONY Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   798
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PRS505",
+   "extra": [
+    "series, tags",
+    false,
+    false,
+    true,
+    true
+   ],
+   "formats": [
+    "epub",
+    "lrf",
+    "lrx",
+    "rtf",
+    "pdf",
+    "txt",
+    "zbf"
+   ],
+   "main": [
+    "database/media/books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "filename_callback",
+    "sync_booklists",
+    "booklist_class",
+    "books"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "database/media/books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1356
+  ]
+ },
+ {
+  "bcd": [
+   550
+  ],
+  "class": "calibre.devices.prst1.driver.PRST1",
+  "enabled": true,
+  "models": [
+   "SONY - PRS-T1"
+  ],
+  "name": "SONY PRST1 and newer Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1474
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Sony_Reader/media/books"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PRST1",
+   "extra": [
+    "series, tags",
+    true,
+    false,
+    true,
+    false
+   ],
+   "formats": [
+    "epub",
+    "pdf",
+    "txt",
+    "book",
+    "zbf"
+   ],
+   "main": [
+    "Sony_Reader/media/books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "get_main_ebook_dir",
+    "get_carda_ebook_dir",
+    "sync_booklists",
+    "booklist_class",
+    "books"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1356
+  ]
+ },
+ {
+  "bcd": null,
+  "class": "calibre.devices.android.driver.ANDROID",
+  "enabled": true,
+  "models": [
+   "Android - phone"
+  ],
+  "name": "Android driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": 0,
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ANDROID",
+   "extra": [
+    "eBooks/import, wordplayer/calibretransfer, Books, sdcard/ebooks",
+    ""
+   ],
+   "formats": [
+    "epub",
+    "pdf"
+   ],
+   "main": [
+    "eBooks/import",
+    "wordplayer/calibretransfer",
+    "Books",
+    "sdcard/ebooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "get_main_ebook_dir",
+    "get_carda_ebook_dir",
+    "get_cardb_ebook_dir"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks",
+    "wordplayer/calibretransfer",
+    "Books",
+    "sdcard/ebooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": {
+   "1032": {
+    "954": [
+     265
+    ]
+   },
+   "1037": {
+    "2129": [
+     1
+    ],
+    "34064": [
+     1
+    ]
+   },
+   "1161": {
+    "34817": [
+     550,
+     551
+    ],
+    "49152": [
+     550
+    ],
+    "49153": [
+     550
+    ],
+    "49156": [
+     550
+    ],
+    "57621": [
+     534
+    ]
+   },
+   "1256": {
+    "4660": [
+     1024
+    ],
+    "26176": [
+     256
+    ],
+    "26652": [
+     546,
+     547,
+     548,
+     1024
+    ],
+    "26653": [
+     546,
+     547,
+     548,
+     1024
+    ],
+    "26715": [
+     1024,
+     550
+    ],
+    "26718": [
+     1024,
+     550
+    ],
+    "26720": [
+     1024
+    ],
+    "26723": [
+     550
+    ],
+    "26743": [
+     1024
+    ],
+    "26782": [
+     1024
+    ],
+    "57069": [
+     546
+    ]
+   },
+   "1282": {
+    "12803": [
+     256,
+     548
+    ]
+   },
+   "1478": {
+    "36888": [
+     550
+    ]
+   },
+   "2389": {
+    "28928": [
+     39321
+    ]
+   },
+   "2992": {
+    "10795": [
+     550,
+     551
+    ]
+   },
+   "2996": {
+    "1": [
+     597
+    ],
+    "3073": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3074": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3206": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3207": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3213": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3217": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3218": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3223": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3225": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3234": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3235": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3236": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3241": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3244": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3258": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3279": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3286": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3301": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3308": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3317": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3703": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "4089": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "10512": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ]
+   },
+   "3705": {
+    "5120": [
+     546,
+     534
+    ],
+    "5128": [
+     546,
+     534
+    ],
+    "5137": [
+     534
+    ],
+    "5143": [
+     534
+    ],
+    "5145": [
+     534
+    ],
+    "5152": [
+     534
+    ],
+    "5154": [
+     534
+    ]
+   },
+   "4046": {
+    "24911": [
+     550,
+     256
+    ],
+    "24918": [
+     550,
+     256
+    ],
+    "41331": [
+     534
+    ],
+    "53550": [
+     256
+    ],
+    "57679": [
+     550
+    ],
+    "57686": [
+     550
+    ],
+    "57693": [
+     550
+    ]
+   },
+   "4100": {
+    "24974": [
+     550,
+     551,
+     39321,
+     256
+    ],
+    "25029": [
+     256,
+     550,
+     551,
+     553,
+     39321
+    ],
+    "25036": [
+     550,
+     551,
+     39321,
+     256
+    ],
+    "25038": [
+     550,
+     551,
+     39321,
+     256
+    ],
+    "25093": [
+     550,
+     551,
+     39321,
+     256
+    ],
+    "25140": [
+     561
+    ]
+   },
+   "4265": {
+    "24656": [
+     551
+    ]
+   },
+   "5075": {
+    "13060": [
+     1,
+     2
+    ]
+   },
+   "5538": {
+    "3073": [
+     550
+    ]
+   },
+   "6127": {
+    "29723": [
+     39321
+    ],
+    "29729": [
+     534
+    ],
+    "30272": [
+     597
+    ]
+   },
+   "6353": {
+    "1": [
+     546,
+     547,
+     560,
+     597,
+     39321
+    ],
+    "2": [
+     39321
+    ],
+    "3": [
+     560,
+     39321
+    ],
+    "3217": [
+     256,
+     546,
+     548,
+     550,
+     551,
+     552,
+     553,
+     561,
+     39321
+    ],
+    "3329": [
+     39321
+    ],
+    "3330": [
+     39321
+    ],
+    "4089": [
+     550
+    ],
+    "11521": [
+     39321
+    ],
+    "19985": [
+     256,
+     550,
+     551
+    ],
+    "19986": [
+     256,
+     550,
+     551
+    ],
+    "20001": [
+     256,
+     550,
+     551,
+     561
+    ],
+    "20002": [
+     256,
+     550,
+     551,
+     561
+    ],
+    "45144": [
+     546,
+     550,
+     551
+    ],
+    "56797": [
+     534
+    ],
+    "57069": [
+     561,
+     550
+    ]
+   },
+   "6610": {
+    "4945": [
+     551
+    ],
+    "4947": [
+     550
+    ]
+   },
+   "7784": {
+    "98": [
+     546
+    ],
+    "106": [
+     561
+    ]
+   },
+   "8711": {
+    "0": [
+     546
+    ],
+    "16": [
+     546
+    ]
+   },
+   "8759": {
+    "8712": [
+     550
+    ]
+   },
+   "8888": {
+    "11617": [
+     256
+    ],
+    "11623": [
+     256
+    ],
+    "11752": [
+     553
+    ],
+    "16857": [
+     534
+    ],
+    "16859": [
+     534
+    ],
+    "17029": [
+     534
+    ],
+    "17030": [
+     534
+    ],
+    "17059": [
+     534
+    ],
+    "17075": [
+     534
+    ],
+    "17076": [
+     534
+    ],
+    "17092": [
+     534
+    ],
+    "17110": [
+     534
+    ],
+    "17111": [
+     534
+    ],
+    "17143": [
+     534
+    ],
+    "17174": [
+     534
+    ],
+    "17175": [
+     534
+    ],
+    "17253": [
+     534
+    ],
+    "17254": [
+     534
+    ],
+    "17265": [
+     534
+    ],
+    "28806": [
+     550
+    ],
+    "28840": [
+     39321
+    ],
+    "28870": [
+     550
+    ],
+    "28871": [
+     550
+    ]
+   },
+   "8921": {
+    "10088": [
+     552
+    ]
+   },
+   "16700": {
+    "45063": [
+     256,
+     548,
+     550
+    ]
+   }
+  }
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.android.driver.S60",
+  "enabled": true,
+  "models": [
+   "S60 - phone"
+  ],
+  "name": "S60 driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   342
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "S60",
+   "extra": null,
+   "formats": [
+    "fb2"
+   ],
+   "main": [
+    "FB2 Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "FB2 Books"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1057
+  ]
+ },
+ {
+  "bcd": [
+   807
+  ],
+  "class": "calibre.devices.android.driver.WEBOS",
+  "enabled": true,
+  "models": [
+   "WebOS - Tablet"
+  ],
+  "name": "WebOS driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   32884,
+   32882
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "WEBOS",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "azw",
+    "prc"
+   ],
+   "main": [
+    ".palmkindle"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ".palmkindle"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   2096
+  ]
+ },
+ {
+  "bcd": [
+   776
+  ],
+  "class": "calibre.devices.nokia.driver.N770",
+  "enabled": true,
+  "models": [
+   "Nokia - 770"
+  ],
+  "name": "Nokia 770 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   1073
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "N770",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "prc",
+    "epub",
+    "pdf",
+    "html",
+    "zip",
+    "fb2",
+    "chm",
+    "pdb",
+    "tcr",
+    "txt",
+    "rtf"
+   ],
+   "main": [
+    "My Ebooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "My Ebooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1057
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.nokia.driver.E71X",
+  "enabled": true,
+  "models": [
+   "Nokia - E71X"
+  ],
+  "name": "Nokia E71X device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   416
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "E71X",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "prc"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1057
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.nokia.driver.E52",
+  "enabled": true,
+  "models": [
+   "Nokia - E52"
+  ],
+  "name": "Nokia E52 device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   461,
+   627,
+   170
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "E52",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "mobi",
+    "prc",
+    "txt"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1057
+  ]
+ },
+ {
+  "bcd": [
+   790
+  ],
+  "class": "calibre.devices.nokia.driver.N810",
+  "enabled": true,
+  "models": [
+   "Nokia - N800/N810/N900/N950/N9"
+  ],
+  "name": "Nokia N800/N810/N900/N950/N9 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   1219,
+   150,
+   455,
+   977,
+   1304
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "N810",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "prc",
+    "epub",
+    "pdf",
+    "html",
+    "zip",
+    "fb2",
+    "chm",
+    "pdb",
+    "tcr",
+    "txt",
+    "rtf"
+   ],
+   "main": [
+    "My Ebooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "My Ebooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1057
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.COOL_ER",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Cool-er"
+  ],
+  "name": "Cool-er device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "COOL_ER",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "my docs"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "my docs"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eslick.driver.ESLICK",
+  "enabled": true,
+  "models": [
+   "Foxit - ESlick"
+  ],
+  "name": "ESlick Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   6756
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ESLICK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdb",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1228
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eslick.driver.EBK52",
+  "enabled": true,
+  "models": [
+   "Sigmatek - EBK"
+  ],
+  "name": "EBK-52 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   6756
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "EBK52",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1228
+  ]
+ },
+ {
+  "bcd": [
+   792
+  ],
+  "class": "calibre.devices.nuut2.driver.NUUT2",
+  "enabled": true,
+  "models": [
+   "NeoLux - Nuut2"
+  ],
+  "name": "Nuut2 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   45141
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "NUUT2",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   5134
+  ]
+ },
+ {
+  "bcd": [
+   803,
+   806,
+   550
+  ],
+  "class": "calibre.devices.iriver.driver.IRIVER_STORY",
+  "enabled": true,
+  "models": [
+   "Iriver - Story"
+  ],
+  "name": "Iriver Story Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   16419,
+   16420,
+   16421,
+   16436,
+   16439
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "IRIVER_STORY",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf",
+    "djvu",
+    "txt"
+   ],
+   "main": [
+    "Book"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Book"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   4102
+  ]
+ },
+ {
+  "bcd": [
+   306
+  ],
+  "class": "calibre.devices.eb600.driver.GER2",
+  "enabled": true,
+  "models": [
+   "Ganaxa - GeR2"
+  ],
+  "name": "Ganaxa GeR2 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   6037
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "GER2",
+   "extra": null,
+   "formats": [
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   12340
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.ITALICA",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Italica"
+  ],
+  "name": "Italica Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ITALICA",
+   "extra": null,
+   "formats": [
+    "epub",
+    "rtf",
+    "fb2",
+    "html",
+    "prc",
+    "mobi",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.ECLICTO",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - eClicto"
+  ],
+  "name": "eClicto Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ECLICTO",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "htm",
+    "html",
+    "txt"
+   ],
+   "main": [
+    "Text"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Text"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.DBOOK",
+  "enabled": true,
+  "models": [
+   "Airis - Dbook"
+  ],
+  "name": "Airis Dbook Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "DBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "html",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   272,
+   803
+  ],
+  "class": "calibre.devices.eb600.driver.INVESBOOK",
+  "enabled": true,
+  "models": [
+   "Inves - Book 600"
+  ],
+  "name": "Inves Book Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "INVESBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "html",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   802,
+   803,
+   806
+  ],
+  "class": "calibre.devices.hanlin.driver.BOOX",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - BOOX"
+  ],
+  "name": "BOOX driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": ".metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "BOOX",
+   "extra": "MyBooks",
+   "formats": [
+    "epub",
+    "fb2",
+    "djvu",
+    "pdf",
+    "html",
+    "txt",
+    "rtf",
+    "mobi",
+    "prc",
+    "chm",
+    "doc"
+   ],
+   "main": [
+    "MyBooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "MyBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.BOOQ",
+  "enabled": true,
+  "models": [
+   "Bq - Reader"
+  ],
+  "name": "Booq Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "BOOQ",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "pdf",
+    "doc",
+    "rtf",
+    "txt",
+    "html"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.EB600",
+  "enabled": true,
+  "models": [
+   "Netronix - EB600"
+  ],
+  "name": "Netronix EB600 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "EB600",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "chm",
+    "djvu",
+    "html",
+    "rtf",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   550,
+   39321
+  ],
+  "class": "calibre.devices.eb600.driver.TOLINO",
+  "enabled": true,
+  "models": [
+   "Tolino - Shine"
+  ],
+  "name": "Tolino Shine Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768,
+   24627,
+   24658,
+   24659,
+   32768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "TOLINO",
+   "extra": [
+    true
+   ],
+   "formats": [
+    "epub",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "get_main_ebook_dir"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069,
+   16755
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.binatone.driver.README",
+  "enabled": true,
+  "models": [
+   "Binatone - Readme"
+  ],
+  "name": "Binatone Readme Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   21859
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "README",
+   "extra": null,
+   "formats": [
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1276
+  ]
+ },
+ {
+  "bcd": [
+   803,
+   806,
+   807
+  ],
+  "class": "calibre.devices.hanvon.driver.N516",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - N516"
+  ],
+  "name": "N516 driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "N516",
+   "extra": null,
+   "formats": [
+    "epub",
+    "prc",
+    "mobi",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "e_book"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "e_book"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   803
+  ],
+  "class": "calibre.devices.hanvon.driver.KIBANO",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Kibano"
+  ],
+  "name": "Kibano driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KIBANO",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "e_book"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "e_book"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   921
+  ],
+  "class": "calibre.devices.hanvon.driver.THEBOOK",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Book"
+  ],
+  "name": "The Book driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "THEBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "prc",
+    "mobi",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "My books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "My books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   921
+  ],
+  "class": "calibre.devices.hanvon.driver.LIBREAIR",
+  "enabled": true,
+  "models": [
+   "Libre - Air"
+  ],
+  "name": "Libre Air Driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "LIBREAIR",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "rtf",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   0
+  ],
+  "class": "calibre.devices.hanvon.driver.EB511",
+  "enabled": true,
+  "models": [
+   "EB - 511"
+  ],
+  "name": "Elonex EB 511 driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   65535
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "EB511",
+   "extra": null,
+   "formats": [
+    "epub",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "e_book"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "e_book"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1118
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.ELONEX",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Elonex"
+  ],
+  "name": "Elonex 600EB",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ELONEX",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "txt",
+    "html"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.TECLAST_K3",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - K3/K5"
+  ],
+  "name": "Teclast K3/K5 Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "TECLAST_K3",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "doc",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.NEWSMY",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Newsmy"
+  ],
+  "name": "Newsmy device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "NEWSMY",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdb",
+    "html",
+    "pdf",
+    "txt",
+    "skt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.PICO",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Pico"
+  ],
+  "name": "Pico device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PICO",
+   "extra": null,
+   "formats": [
+    "EPUB",
+    "FB2",
+    "TXT",
+    "LRC",
+    "PDB",
+    "PDF",
+    "HTML",
+    "WTXT"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.SUNSTECH_EB700",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - EB700"
+  ],
+  "name": "Sunstech EB700 device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SUNSTECH_EB700",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf",
+    "pdb",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.ARCHOS7O",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Archos"
+  ],
+  "name": "Archos 7O device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ARCHOS7O",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "rtf",
+    "ap",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.SOVOS",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Sovos"
+  ],
+  "name": "Sovos device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SOVOS",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.STASH",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Stash"
+  ],
+  "name": "Stash device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "STASH",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "lrc",
+    "pdb",
+    "html",
+    "fb2",
+    "wtxt",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.WEXLER",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Wexler"
+  ],
+  "name": "Wexler device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "WEXLER",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   0,
+   256
+  ],
+  "class": "calibre.devices.teclast.driver.IPAPYRUS",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - iPapyrus"
+  ],
+  "name": "iPapyrus device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   12803
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "IPAPYRUS",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1819
+  ]
+ },
+ {
+  "bcd": [
+   547
+  ],
+  "class": "calibre.devices.edge.driver.EDGE",
+  "enabled": true,
+  "models": [
+   "Entourage - Edge"
+  ],
+  "name": "Edge Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   3074
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "EDGE",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf"
+   ],
+   "main": [
+    "download"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "download"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   2996
+  ]
+ },
+ {
+  "bcd": [
+   803
+  ],
+  "class": "calibre.devices.sne.driver.SNE",
+  "enabled": true,
+  "models": [
+   "Samsung - SNE"
+  ],
+  "name": "Samsung SNE Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   8273,
+   8275,
+   8276
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Books"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SNE",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    "Books"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1256
+  ]
+ },
+ {
+  "bcd": [
+   803,
+   806,
+   807
+  ],
+  "class": "calibre.devices.hanvon.driver.ALEX",
+  "enabled": true,
+  "models": [
+   "SpringDesign - Alex"
+  ],
+  "name": "Alex driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ALEX",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   790
+  ],
+  "class": "calibre.devices.hanvon.driver.ODYSSEY",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Odyssey"
+  ],
+  "name": "Cybook Odyssey driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ODYSSEY",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "html",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "Digital Editions"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "get_main_ebook_dir"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   790
+  ],
+  "class": "calibre.devices.misc.PALMPRE",
+  "enabled": true,
+  "models": [
+   "Palm - Pre"
+  ],
+  "name": "Palm Pre Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   32772,
+   32770,
+   257,
+   32834
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PALMPRE",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "pdb",
+    "txt"
+   ],
+   "main": [
+    "E-books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "E-books"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   2096
+  ]
+ },
+ {
+  "bcd": [
+   272,
+   803,
+   806
+  ],
+  "class": "calibre.devices.kobo.driver.KOBO",
+  "enabled": true,
+  "models": [
+   "Kobo - eReader"
+  ],
+  "name": "Kobo Reader Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   16741,
+   16737,
+   16738
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KOBO",
+   "extra": [
+    "tags",
+    true,
+    true,
+    true,
+    false,
+    false,
+    false
+   ],
+   "formats": [
+    "kepub",
+    "epub",
+    "pdf",
+    "txt",
+    "cbz",
+    "cbr"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_cover",
+    "filename_callback",
+    "sanitize_path_components",
+    "add_books_to_metadata",
+    "sync_booklists",
+    "booklist_class",
+    "books",
+    "book_from_path"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8759
+  ]
+ },
+ {
+  "bcd": [
+   272,
+   806,
+   1025,
+   1033
+  ],
+  "class": "calibre.devices.kobo.driver.KOBOTOUCH",
+  "enabled": true,
+  "models": [
+   "Kobo - Aura",
+   "Kobo - Aura Edition 2",
+   "Kobo - Aura HD",
+   "Kobo - Aura H2O",
+   "Kobo - Aura H2O Edition 2",
+   "Kobo - Aura One",
+   "Kobo - Clara HD",
+   "Kobo - Clara 2E",
+   "Kobo - Clara BW",
+   "Kobo - Clara Colour",
+   "Kobo - Elipsa",
+   "Kobo - Elipsa 2E",
+   "Kobo - Forma",
+   "Kobo - Glo",
+   "Kobo - Glo HD",
+   "Kobo - Libra H2O",
+   "Kobo - Libra 2",
+   "Kobo - Libra Colour",
+   "Kobo - Mini",
+   "Kobo - Nia",
+   "Kobo - Sage",
+   "Kobo - Touch",
+   "Kobo - Touch 2",
+   "Tolino - Shine 5",
+   "Tolino - Shine Color",
+   "Tolino - Vision Color"
+  ],
+  "name": "KoboTouch",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   16899,
+   16934,
+   16787,
+   16915,
+   16935,
+   16755,
+   16931,
+   16771,
+   16739,
+   16932,
+   16933,
+   16936,
+   16937,
+   16946,
+   16944,
+   16947,
+   16945,
+   16948,
+   16949,
+   16950,
+   16951,
+   16952,
+   16953,
+   21047,
+   21048,
+   21049
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "KOBOTOUCH",
+   "extra": [],
+   "formats": [
+    "kepub",
+    "epub",
+    "pdf",
+    "txt",
+    "cbz",
+    "cbr"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": true,
+   "overrides": [
+    "post_open_callback",
+    "upload_books",
+    "upload_cover",
+    "filename_callback",
+    "sanitize_path_components",
+    "add_books_to_metadata",
+    "sync_booklists",
+    "booklist_class",
+    "books",
+    "book_from_path"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8759
+  ]
+ },
+ {
+  "bcd": [
+   803,
+   806,
+   807
+  ],
+  "class": "calibre.devices.hanvon.driver.AZBOOKA",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Azbooka"
+  ],
+  "name": "Azbooka driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "AZBOOKA",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   65535
+  ],
+  "class": "calibre.devices.folder_device.driver.FOLDER_DEVICE_FOR_CONFIG",
+  "enabled": true,
+  "models": [
+   "Folder - Device"
+  ],
+  "name": "Folder Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   65535
+  ],
+  "transport": "folder",
+  "vendor": [
+   65535
+  ]
+ },
+ {
+  "bcd": [
+   793
+  ],
+  "class": "calibre.devices.misc.AVANT",
+  "enabled": true,
+  "models": [
+   "Bq - Avant"
+  ],
+  "name": "Booq Avant Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "AVANT",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "html",
+    "rtf",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.misc.CERVANTES",
+  "enabled": true,
+  "models": [
+   "Bq - Cervantes"
+  ],
+  "name": "Bq Cervantes Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   44409,
+   44408,
+   44407,
+   44405
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "CERVANTES",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "mobi",
+    "doc",
+    "rtf",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   10823
+  ]
+ },
+ {
+  "bcd": [
+   272
+  ],
+  "class": "calibre.devices.eb600.driver.MENTOR",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Mentor"
+  ],
+  "name": "Astak Mentor EB600",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   5768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "MENTOR",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "mobi",
+    "prc",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8069
+  ]
+ },
+ {
+  "bcd": [
+   793,
+   272,
+   805
+  ],
+  "class": "calibre.devices.misc.SWEEX",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Sweex/Kogan/Q600/Wink"
+  ],
+  "name": "Sweex Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149,
+   768
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SWEEX",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "html",
+    "rtf",
+    "chm",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317,
+   6015
+  ]
+ },
+ {
+  "bcd": [
+   548
+  ],
+  "class": "calibre.devices.misc.PDNOVEL",
+  "enabled": true,
+  "models": [
+   "PD - Novel"
+  ],
+  "name": "Pandigital Novel device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   45060,
+   40964
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PDNOVEL",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": false,
+   "scan_card_a": [
+    "eBooks"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   786
+  ],
+  "class": "calibre.devices.hanlin.driver.SPECTRA",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Spectra"
+  ],
+  "name": "Spectra",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SPECTRA",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "lit",
+    "prc",
+    "chm",
+    "djvu",
+    "pdf",
+    "rtf",
+    "txt"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1317
+  ]
+ },
+ {
+  "bcd": null,
+  "class": "calibre.devices.misc.GEMEI",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - GM2000"
+  ],
+  "name": "Gemei Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   42149
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "GEMEI",
+   "extra": null,
+   "formats": [
+    "epub",
+    "chm",
+    "html",
+    "pdb",
+    "pdf",
+    "txt"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1988
+  ]
+ },
+ {
+  "bcd": [
+   548
+  ],
+  "class": "calibre.devices.misc.VELOCITYMICRO",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - VelocityMicro"
+  ],
+  "name": "VelocityMicro device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   45077
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "VELOCITYMICRO",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdb",
+    "txt",
+    "html",
+    "pdf"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   546
+  ],
+  "class": "calibre.devices.misc.PDNOVEL_KOBO",
+  "enabled": true,
+  "models": [
+   "PD - Novel (Kobo)"
+  ],
+  "name": "Pandigital Kobo device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "linux",
+   "osx"
+  ],
+  "product": [
+   45060,
+   40964
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "PDNOVEL_KOBO",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": false,
+   "scan_card_a": [
+    "eBooks"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   6353
+  ]
+ },
+ {
+  "bcd": [
+   803
+  ],
+  "class": "calibre.devices.misc.LUMIREAD",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Lumiread"
+  ],
+  "name": "Acer Lumiread Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1165
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "books"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "LUMIREAD",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "mobi",
+    "chm",
+    "txt",
+    "doc",
+    "docx",
+    "rtf"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "upload_cover"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    "books"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   4133
+  ]
+ },
+ {
+  "bcd": [
+   2
+  ],
+  "class": "calibre.devices.misc.ALURATEK_COLOR",
+  "enabled": true,
+  "models": [
+   "Aluratek - Color"
+  ],
+  "name": "Aluratek Color Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   4096
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "books"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ALURATEK_COLOR",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    "books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    "books"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "books"
+   ],
+   "scan_root": true,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7994
+  ]
+ },
+ {
+  "bcd": [
+   2,
+   256,
+   546,
+   2
+  ],
+  "class": "calibre.devices.misc.TREKSTOR",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Trekstor"
+  ],
+  "name": "Trekstor E-book player device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   65,
+   66,
+   82,
+   78,
+   86,
+   103,
+   111,
+   62,
+   92,
+   108,
+   109,
+   115
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "TREKSTOR",
+   "extra": null,
+   "formats": [
+    "epub",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    "Ebooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Ebooks"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7784
+  ]
+ },
+ {
+  "bcd": [
+   793
+  ],
+  "class": "calibre.devices.misc.EEEREADER",
+  "enabled": true,
+  "models": [
+   "EEE - Reader"
+  ],
+  "name": "Asus EEE Reader device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   6031,
+   6049
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Book"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "EEEREADER",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    "Book"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": false,
+   "scan_card_a": [
+    "Book"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Book"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   2821
+  ]
+ },
+ {
+  "bcd": [
+   538
+  ],
+  "class": "calibre.devices.misc.NEXTBOOK",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Nextbook"
+  ],
+  "name": "Nextbook device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1830
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "NEXTBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "fb2",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1507
+  ]
+ },
+ {
+  "bcd": [
+   39321
+  ],
+  "class": "calibre.devices.misc.ADAM",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Adam"
+  ],
+  "name": "Notion Ink Adam device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   28928
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "ADAM",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "doc"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   2389
+  ]
+ },
+ {
+  "bcd": [
+   2
+  ],
+  "class": "calibre.devices.misc.MOOVYBOOK",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Moovybook"
+  ],
+  "name": "Moovybook device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   39688
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "MOOVYBOOK",
+   "extra": null,
+   "formats": [
+    "epub",
+    "txt",
+    "pdf"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "get_main_ebook_dir"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7342
+  ]
+ },
+ {
+  "bcd": [
+   2
+  ],
+  "class": "calibre.devices.misc.COBY",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - COBY"
+  ],
+  "name": "COBY MP977 device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   28961
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "COBY",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": true,
+   "overrides": [
+    "get_carda_ebook_dir"
+   ],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   7796
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.misc.EX124G",
+  "enabled": true,
+  "models": [
+   "Miscellaneous - Ex124G"
+  ],
+  "name": "Motorola Ex124G device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   2
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "eBooks"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "EX124G",
+   "extra": null,
+   "formats": [
+    "mobi",
+    "prc",
+    "azw"
+   ],
+   "main": [
+    "eBooks"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "get_carda_ebook_dir"
+   ],
+   "recursive": false,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "eBooks"
+   ],
+   "scan_root": false,
+   "subdirs": false,
+   "supports_subdirs": false,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   3725
+  ]
+ },
+ {
+  "bcd": [
+   546
+  ],
+  "class": "calibre.devices.misc.WAYTEQ",
+  "enabled": true,
+  "models": [],
+  "name": "WayteQ device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1830,
+   1832
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Documents"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "WAYTEQ",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "prc",
+    "fb2",
+    "txt",
+    "pdf",
+    "html",
+    "rtf",
+    "chm",
+    "djvu",
+    "doc"
+   ],
+   "main": [
+    "Documents"
+   ],
+   "model_rules": true,
+   "overrides": [
+    "get_carda_ebook_dir"
+   ],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Documents"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1507,
+   1512
+  ]
+ },
+ {
+  "bcd": [
+   256
+  ],
+  "class": "calibre.devices.misc.WOXTER",
+  "enabled": true,
+  "models": [
+   "Woxter - Scriba"
+  ],
+  "name": "Woxter Scriba device interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   10264
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "WOXTER",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "txt",
+    "pdf",
+    "html",
+    "rtf",
+    "djvu",
+    "doc"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   8711
+  ]
+ },
+ {
+  "bcd": [
+   560,
+   257
+  ],
+  "class": "calibre.devices.misc.POCKETBOOK626",
+  "enabled": true,
+  "models": [
+   "PocketBook - Touch Lux 2"
+  ],
+  "name": "PocketBook Touch Lux 2",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "POCKETBOOK626",
+   "extra": null,
+   "formats": [
+    "epub",
+    "pdf",
+    "fb2",
+    "txt",
+    "pdf",
+    "html",
+    "djvu",
+    "doc",
+    "docx",
+    "rtf",
+    "chm"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   65534
+  ]
+ },
+ {
+  "bcd": [
+   550
+  ],
+  "class": "calibre.devices.misc.SONYDPTS1",
+  "enabled": true,
+  "models": [
+   "SONY - DPT"
+  ],
+  "name": "SONY DPT-S1",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   2132
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "SONYDPTS1",
+   "extra": null,
+   "formats": [
+    "pdf"
+   ],
+   "main": [
+    "Books"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Books"
+   ],
+   "scan_root": true,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   1356
+  ]
+ },
+ {
+  "bcd": null,
+  "class": "calibre.devices.boeye.driver.BOEYE_BEX",
+  "enabled": true,
+  "models": [
+   "BOEYE - BEX"
+  ],
+  "name": "BOEYE BEX reader driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   1536
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "BOEYE_BEX",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "lit",
+    "prc",
+    "pdf",
+    "rtf",
+    "txt",
+    "djvu",
+    "doc",
+    "chm",
+    "html",
+    "zip",
+    "pdb"
+   ],
+   "main": [
+    "Documents"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Documents"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   133
+  ]
+ },
+ {
+  "bcd": null,
+  "class": "calibre.devices.boeye.driver.BOEYE_BDX",
+  "enabled": true,
+  "models": [
+   "BOEYE - BDX"
+  ],
+  "name": "BOEYE BDX reader driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   2048
+  ],
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    "Documents"
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "BOEYE_BDX",
+   "extra": null,
+   "formats": [
+    "epub",
+    "mobi",
+    "fb2",
+    "lit",
+    "prc",
+    "pdf",
+    "rtf",
+    "txt",
+    "djvu",
+    "doc",
+    "chm",
+    "html",
+    "zip",
+    "pdb"
+   ],
+   "main": [
+    "Documents"
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    "Documents"
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    "Documents"
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": [
+   133
+  ]
+ },
+ {
+  "bcd": null,
+  "class": "calibre.devices.mtp.driver.MTP_DEVICE",
+  "enabled": true,
+  "models": [],
+  "name": "MTP Device Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "freebsd",
+   "linux",
+   "osx"
+  ],
+  "product": 0,
+  "transport": "MTP",
+  "vendor": 0
+ },
+ {
+  "bcd": [
+   65535
+  ],
+  "class": "calibre.devices.smart_device_app.driver.SMART_DEVICE_APP",
+  "enabled": true,
+  "models": [],
+  "name": "SmartDevice App Interface",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": [
+   65535
+  ],
+  "transport": "wireless",
+  "vendor": [
+   65535
+  ]
+ },
+ {
+  "bcd": [
+   65535
+  ],
+  "class": "calibre.devices.user_defined.driver.USER_DEFINED",
+  "enabled": true,
+  "models": [
+   "User - Defined USB Device"
+  ],
+  "name": "User Defined USB driver",
+  "origin": "BUILTIN",
+  "platforms": [
+   "windows",
+   "osx",
+   "linux"
+  ],
+  "product": 65535,
+  "profile": {
+   "cache": "metadata.calibre",
+   "card_a": [
+    ""
+   ],
+   "card_b": [
+    ""
+   ],
+   "config": "USER_DEFINED",
+   "extra": [
+    "0xffff",
+    "0xffff",
+    "0xffff",
+    null,
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    false
+   ],
+   "formats": [
+    "epub",
+    "mobi",
+    "pdf"
+   ],
+   "main": [
+    ""
+   ],
+   "model_rules": false,
+   "overrides": [],
+   "recursive": true,
+   "scan_card_a": [
+    ""
+   ],
+   "scan_card_b": [
+    ""
+   ],
+   "scan_main": [
+    ""
+   ],
+   "scan_root": false,
+   "subdirs": true,
+   "supports_subdirs": true,
+   "template": "{author_sort}/{title} - {authors}"
+  },
+  "transport": "USB mass storage",
+  "vendor": 65535
+ }
+]

@@ -1,0 +1,249 @@
+//! Keep calibre's recovery sidecar in sync while retaining custom metadata and extensions.
+use crate::{Result, read_metadata};
+use roxmltree::{Document, Node};
+use rusqlite::Connection;
+use serde_json::Value;
+use std::{fs, io::Write, path::Path};
+
+const DC: &str = "http://purl.org/dc/elements/1.1/";
+const OPF: &str = "http://www.idpf.org/2007/opf";
+const EMPTY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="2.0"><metadata></metadata><guide></guide></package>"#;
+
+fn escaped(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            matches!(*c, '\t' | '\n' | '\r')
+                || (*c >= ' ' && !matches!(*c, '\u{fffe}' | '\u{ffff}'))
+        })
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+fn string<'a>(m: &'a Value, key: &str) -> &'a str {
+    m[key].as_str().unwrap_or_default()
+}
+
+fn fields(m: &Value) -> String {
+    let mut out = String::new();
+    let mut put = |tag: &str, attributes: &str, value: &str| {
+        if !value.is_empty() {
+            out += &format!(
+                "\n<dc:{tag} xmlns:dc=\"{DC}\" xmlns:opf=\"{OPF}\"{attributes}>{}</dc:{tag}>",
+                escaped(value)
+            );
+        }
+    };
+    if let Some(id) = m["id"].as_i64() {
+        put(
+            "identifier",
+            " opf:scheme=\"calibre\" id=\"calibre_id\"",
+            &id.to_string(),
+        );
+    }
+    put(
+        "identifier",
+        " opf:scheme=\"uuid\" id=\"uuid_id\"",
+        string(m, "uuid"),
+    );
+    put("title", "", string(m, "title"));
+    let sort = format!(
+        " opf:role=\"aut\" opf:file-as=\"{}\"",
+        escaped(string(m, "author_sort"))
+    );
+    for (key, tag, attrs) in [
+        ("authors", "creator", sort.as_str()),
+        ("tags", "subject", ""),
+        ("languages", "language", ""),
+    ] {
+        for item in m[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            put(tag, attrs, item);
+        }
+    }
+    for (key, tag) in [
+        ("comments", "description"),
+        ("pubdate", "date"),
+        ("publisher", "publisher"),
+    ] {
+        put(tag, "", string(m, key));
+    }
+    for (kind, val) in m["identifiers"].as_object().into_iter().flatten() {
+        put(
+            "identifier",
+            &format!(" opf:scheme=\"{}\"", escaped(&kind.to_uppercase())),
+            val.as_str().unwrap_or(""),
+        );
+    }
+    for (key, value) in [
+        ("series", string(m, "series").to_owned()),
+        ("series_index", m["series_index"].to_string()),
+        (
+            "rating",
+            (m["rating"].as_f64().unwrap_or(0.) * 2.).to_string(),
+        ),
+        ("timestamp", string(m, "timestamp").replace(' ', "T")),
+        ("title_sort", string(m, "title_sort").to_owned()),
+    ] {
+        if !value.is_empty() {
+            out += &format!(
+                "\n<meta xmlns=\"{OPF}\" name=\"calibre:{key}\" content=\"{}\"/>",
+                escaped(&value)
+            );
+        }
+    }
+    out
+}
+fn managed(n: Node<'_, '_>) -> bool {
+    if n.tag_name().namespace() == Some(DC) {
+        return match n.tag_name().name() {
+            "creator" => n.attribute((OPF, "role")).is_none_or(|v| v == "aut"),
+            "title" | "identifier" | "subject" | "publisher" | "language" | "description"
+            | "date" => true,
+            _ => false,
+        };
+    }
+    n.tag_name().name() == "meta"
+        && matches!(
+            n.attribute("name"),
+            Some(
+                "calibre:series"
+                    | "calibre:series_index"
+                    | "calibre:rating"
+                    | "calibre:timestamp"
+                    | "calibre:title_sort"
+            )
+        )
+}
+fn replace_children(
+    xml: &str,
+    node: Node<'_, '_>,
+    content: &str,
+    managed: impl Fn(Node<'_, '_>) -> bool,
+) -> Result<String> {
+    let range = node.range();
+    let mut body = xml[range.clone()].to_owned();
+    for child in node
+        .children()
+        .filter(|c| c.is_element() && managed(*c))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let r = child.range();
+        body.replace_range(r.start - range.start..r.end - range.start, "");
+    }
+    if body.ends_with("/>") {
+        let name = body[1..]
+            .split([' ', '\n', '\t', '\r', '/'])
+            .next()
+            .ok_or("Invalid OPF element")?
+            .to_owned();
+        body.truncate(body.len() - 2);
+        body += &format!(">{content}</{name}>");
+    } else {
+        let end = body.rfind("</").ok_or("Missing OPF closing tag")?;
+        body.insert_str(end, content);
+    }
+    Ok(body)
+}
+pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
+    let info = read_metadata(db, id)?;
+    let path = crate::journal::path_inside(dir, Path::new("metadata.opf"))?;
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMPTY.into(),
+        Err(e) => return Err(e.into()),
+    };
+    let doc = Document::parse(&source)?;
+    let root = doc.root_element();
+    let metadata = root
+        .children()
+        .find(|n| n.tag_name().name() == "metadata")
+        .ok_or("Missing OPF metadata")?;
+    let mut contents = fields(&info);
+    let mut custom_names = Vec::new();
+    for c in crate::custom::columns(db)? {
+        if c.kind == "composite" {
+            continue;
+        }
+        let (value, index) = c.read(db, id)?;
+        let name = format!("calibre:user_metadata:{}", c.key);
+        let json = c.opf(value, index);
+        contents += &format!(
+            "<meta xmlns=\"{OPF}\" name=\"{}\" content=\"{}\"/>",
+            escaped(&name),
+            escaped(&serde_json::to_string(&json)?)
+        );
+        custom_names.push(name);
+    }
+    let mut edits = vec![(
+        metadata.range(),
+        replace_children(&source, metadata, &contents, |n| {
+            managed(n)
+                || n.attribute("name")
+                    .is_some_and(|v| custom_names.iter().any(|key| key == v))
+        })?,
+    )];
+    let cover = if dir.join("cover.jpg").is_file() {
+        format!("<reference xmlns=\"{OPF}\" type=\"cover\" title=\"Cover\" href=\"cover.jpg\"/>")
+    } else {
+        String::new()
+    };
+    if let Some(guide) = root.children().find(|n| n.tag_name().name() == "guide") {
+        edits.push((
+            guide.range(),
+            replace_children(&source, guide, &cover, |n| {
+                n.tag_name().name() == "reference" && n.attribute("type") == Some("cover")
+            })?,
+        ));
+    } else if !cover.is_empty() {
+        let end = source[..root.range().end]
+            .rfind("</")
+            .ok_or("Invalid OPF package")?;
+        edits.push((end..end, format!("<guide xmlns=\"{OPF}\">{cover}</guide>")));
+    }
+    let mut result = source.clone();
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    for (range, text) in edits {
+        result.replace_range(range, &text);
+    }
+    Ok(result.into_bytes())
+}
+pub(crate) fn save(db: &Connection, id: i64, dir: &Path) -> Result<()> {
+    let mut fresh = tempfile::NamedTempFile::new_in(dir)?;
+    fresh.write_all(&bytes(db, id, dir)?)?;
+    fresh.as_file().sync_all()?;
+    fresh.persist(dir.join("metadata.opf"))?;
+    Ok(())
+}
+
+pub fn standalone(m: &calibre_formats::BookMetadata, art: Option<&str>) -> String {
+    let uuid = m
+        .identifiers
+        .get("uuid")
+        .cloned()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut ids = m.identifiers.clone();
+    ids.remove("uuid");
+    let data = serde_json::json!({"uuid":uuid,"title":m.title,"authors":m.authors,"author_sort":m.author_sort,"tags":m.tags,
+        "title_sort":m.title_sort,"languages":m.languages,"pubdate":m.pubdate,"comments":m.comments,"publisher":m.publisher,
+        "rating":m.rating.unwrap_or_default()/2.,"series":m.series,"series_index":m.series_index.unwrap_or(1.),"identifiers":ids});
+    let guide = art
+        .map(|name| {
+            format!(
+                "<reference type=\"cover\" title=\"Cover\" href=\"{}\"/>",
+                escaped(name)
+            )
+        })
+        .unwrap_or_default();
+    EMPTY
+        .replace("</metadata>", &format!("{}</metadata>", fields(&data)))
+        .replace("</guide>", &format!("{guide}</guide>"))
+}

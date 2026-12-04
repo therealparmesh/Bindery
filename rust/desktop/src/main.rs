@@ -1,25 +1,33 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 #![forbid(unsafe_code)]
 mod actions;
 mod bookstores;
 mod cover;
 mod device;
 mod library;
+mod mail;
 mod metadata;
 mod preferences;
+mod tools;
 mod ui;
 
 use actions::Result;
 use library::{Book, Library};
 use rune::{AppSpec, FileDialogOptions, Latest, TextEdit, Tx};
-use std::{
-    ffi::OsStr,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 40;
 enum Update {
-    Drivers(Vec<calibre_devices::Driver>),
-    Folder(PathBuf, Vec<calibre_devices::DeviceBook>, String),
+    Mtp(device::mtp::Response),
+    Folder(
+        PathBuf,
+        Vec<calibre_devices::DeviceBook>,
+        Option<device::Mounted>,
+        String,
+    ),
     Catalogue(Library, String),
     Notice(String),
     Stores(bookstores::Response),
@@ -27,6 +35,11 @@ enum Update {
 }
 
 struct State {
+    mail_settings: Option<std::sync::Arc<calibre_mail::Settings>>,
+    mail_editor: Option<mail::Editor>,
+    tools_visible: bool,
+    tools: tools::Tools,
+    sharing: Option<calibre_catalogue::server::Sharing>,
     devices: device::Devices,
     bookstores: bookstores::Bookstores,
     images: Option<rune::ImageCache>,
@@ -35,7 +48,9 @@ struct State {
     selected: Option<i64>,
     confirming_removal: bool,
     format: usize,
+    conversion_visible: bool,
     query: TextEdit,
+    order: usize,
     editor: Option<metadata::Editor>,
     page: usize,
     matches: Vec<usize>,
@@ -47,6 +62,11 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            mail_settings: None,
+            mail_editor: None,
+            tools_visible: false,
+            tools: Default::default(),
+            sharing: None,
             devices: Default::default(),
             bookstores: Default::default(),
             images: None,
@@ -55,7 +75,9 @@ impl Default for State {
             selected: None,
             confirming_removal: false,
             format: 0,
+            conversion_visible: false,
             query: TextEdit::new(""),
+            order: 0,
             editor: None,
             page: 0,
             matches: Vec::new(),
@@ -85,10 +107,15 @@ impl State {
 
     fn set_library(&mut self, lib: Library) {
         if self.root().as_deref() != Some(&lib.root) {
+            self.devices.disconnect();
+            self.sharing = None;
             self.selected = None;
             self.query = TextEdit::new("");
         }
         self.library = Some(lib);
+        if self.tools_visible {
+            self.refresh_trash();
+        }
         self.editor = None;
         self.filter();
     }
@@ -104,9 +131,11 @@ impl State {
 
     fn select(&mut self, id: Option<i64>) {
         self.selected = id;
+        self.mail_settings = None;
         self.confirming_removal = false;
         self.load_cover();
         self.format = 0;
+        self.conversion_visible = false;
         self.editor = None;
     }
 
@@ -129,14 +158,35 @@ impl State {
 
     fn filter(&mut self) {
         let Some(lib) = &self.library else { return };
-        let query = self.query.text.trim().to_lowercase();
+        let query = calibre_catalogue::search::Search::parse(&self.query.text);
         self.matches = lib
             .books
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.matches(&query))
+            .filter(|(_, b)| query.matches(b))
             .map(|(i, _)| i)
             .collect();
+        match self.order {
+            1 => self
+                .matches
+                .sort_by_cached_key(|&i| lib.books[i].authors.join(" & ").to_lowercase()),
+            2 => self.matches.sort_by_cached_key(|&i| {
+                (
+                    lib.books[i].series.as_deref().unwrap_or("").to_lowercase(),
+                    lib.books[i].title.to_lowercase(),
+                )
+            }),
+            3 => self.matches.sort_by_cached_key(|&i| {
+                std::cmp::Reverse(
+                    lib.books[i]
+                        .extra
+                        .get("date")
+                        .and_then(|v| v.first())
+                        .cloned(),
+                )
+            }),
+            _ => (),
+        }
         let pos = self
             .matches
             .iter()
@@ -239,39 +289,57 @@ impl State {
         }
     }
 
-    fn launch(&mut self, tool: &str, args: &[&OsStr]) {
-        self.message = match actions::launch(tool, args) {
-            Ok(()) => format!("Opened {tool}"),
-            Err(e) => e,
+    fn toggle_sharing(&mut self) {
+        if self.sharing.take().is_some() {
+            self.message = "Library sharing stopped".into();
+            return;
+        }
+        if let Some(root) = self.root() {
+            match calibre_catalogue::server::Sharing::start(&root, ([0, 0, 0, 0], 8080).into()) {
+                Ok(server) => {
+                    self.sharing = Some(server);
+                    self.message="Sharing this library on port 8080. Readers can open /opds at this computer’s network address.".into();
+                }
+                Err(e) => self.message = e.to_string(),
+            }
+        }
+    }
+    fn restore_removed(&mut self, id: i64) {
+        if let Some(root) = self.root() {
+            self.run("Restoring book…", move || {
+                calibre_catalogue::restore_book(&root, id).map_err(|e| e.to_string())?;
+                Ok(Update::Catalogue(
+                    Library::open(&root)?,
+                    "Book restored".into(),
+                ))
+            })
+        }
+    }
+
+    fn attach_format(&mut self, tx: &mut Tx) {
+        let (Some(root), Some(id)) = (self.root(), self.selected) else {
+            return;
         };
+        tx.open_file(
+            dialog("Add another format to this book"),
+            move |state: &mut State, answer, _| {
+                if let Some(path) = state.picked(answer) {
+                    state.run("Adding format…", move || {
+                        calibre_catalogue::attach_format(&root, id, &path, false)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Update::Catalogue(
+                            Library::open(&root)?,
+                            "Format added".into(),
+                        ))
+                    });
+                }
+            },
+        );
     }
-
-    fn tools_action(&mut self, action: &str) {
-        let url = format!("calibre://{action}");
-        if let Some(path) = self.root() {
-            self.launch(
-                "calibre",
-                &[
-                    OsStr::new("--with-library"),
-                    path.as_os_str(),
-                    OsStr::new(&url),
-                ],
-            );
-        } else {
-            self.launch("calibre", &[OsStr::new(&url)]);
-        }
-    }
-
-    fn full_calibre(&mut self) {
-        if let Some(path) = self.root() {
-            self.launch("calibre", &[OsStr::new("--with-library"), path.as_os_str()]);
-        } else {
-            self.launch("calibre", &[]);
-        }
-    }
-
     fn export_copy(&mut self, tx: &mut Tx) {
-        let (Some(root), Some(src)) = (self.root(), self.selected_path()) else {
+        let (Some(root), Some(id), Some(src)) =
+            (self.root(), self.book().map(|b| b.id), self.selected_path())
+        else {
             return;
         };
         let options = FileDialogOptions {
@@ -281,7 +349,7 @@ impl State {
         tx.save_file(options, move |s: &mut State, answer, _| {
             if let Some(out) = s.picked(answer) {
                 s.run("Saving a copy…", move || {
-                    actions::export_copy(&root, &src, &out)?;
+                    actions::export_copy(&root, id, &src, &out)?;
                     Ok(Update::Notice(format!("Saved {}", out.display())))
                 });
             }
@@ -297,7 +365,7 @@ impl State {
         };
         self.confirming_removal = false;
         self.run("Removing book…", move || {
-            actions::checked(actions::database(&root, "remove")?.arg(id.to_string()))?;
+            calibre_catalogue::remove(&root, id).map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 Library::open(&root)?,
                 "Book removed".into(),
@@ -305,8 +373,28 @@ impl State {
         });
     }
 
+    fn attach_conversion(&mut self, ext: &'static str) {
+        let (Some(root), Some(id), Some(source)) =
+            (self.root(), self.selected, self.selected_path())
+        else {
+            return;
+        };
+        self.conversion_visible = false;
+        self.run("Converting for the library…", move || {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let out = temp.path().join(format!("book.{ext}"));
+            calibre_catalogue::conversion::convert(&root, id, &source, &out)
+                .map_err(|e| e.to_string())?;
+            calibre_catalogue::attach_format(&root, id, &out, false).map_err(|e| e.to_string())?;
+            Ok(Update::Catalogue(
+                Library::open(&root)?,
+                format!("Added {} to this book", ext.to_uppercase()),
+            ))
+        });
+    }
     fn convert(&mut self, tx: &mut Tx) {
-        let (Some(root), Some(src)) = (self.root(), self.selected_path()) else {
+        let (Some(root), Some(id), Some(src)) = (self.root(), self.selected, self.selected_path())
+        else {
             return;
         };
         let options = FileDialogOptions {
@@ -319,7 +407,7 @@ impl State {
         tx.save_file(options, move |s: &mut State, answer, _| {
             if let Some(out) = s.picked(answer) {
                 s.run("Converting book…", move || {
-                    actions::convert(&root, &src, &out)?;
+                    actions::convert(&root, id, &src, &out)?;
                     Ok(Update::Notice(format!("Saved {}", out.display())))
                 });
             }
@@ -338,13 +426,15 @@ fn main() {
     let spec = AppSpec {
         min_size: Some((780.0, 520.0)),
         setup: Some(|s: &mut State, w| {
+            s.devices.waker = Some(w.clone());
             s.job.set_waker(w.clone());
             s.images = Some(rune::ImageCache::new(w));
             s.load_cover();
         }),
         poll: Some(|s: &mut State, _, _| {
+            let wireless_changed = s.poll_devices();
             let Some(res) = s.job.take() else {
-                return false;
+                return wireless_changed;
             };
             s.busy = false;
             match res {
@@ -352,11 +442,10 @@ fn main() {
                     s.set_library(lib);
                     s.message = message;
                 }
-                Ok(Update::Drivers(drivers)) => {
-                    s.devices.drivers = drivers;
-                    s.message.clear();
-                }
-                Ok(Update::Folder(dir, books, msg)) => {
+                Ok(Update::Mtp(response)) => s.apply_mtp(response),
+                Ok(Update::Folder(dir, books, model, msg)) => {
+                    s.devices.mounted_selected = None;
+                    s.devices.model = model;
                     s.devices.folder = Some(dir);
                     s.devices.books = books;
                     s.message = msg;

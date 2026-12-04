@@ -5,7 +5,6 @@ use crate::{
     cover, dialog,
     ui::{button, heading, muted, section},
 };
-use calibre_compat::command;
 use rune::{
     El, ScrollSpec, TextEdit, col, el, row, text_input,
     tok::{Theme, type_},
@@ -34,6 +33,7 @@ type Values = BTreeMap<String, String>;
 
 pub(crate) struct Editor {
     original: Values,
+    custom: Vec<(String, String, String, TextEdit)>,
     fields: Vec<TextEdit>,
     cover_path: Option<PathBuf>,
     original_cover: Option<PathBuf>,
@@ -55,6 +55,7 @@ pub(crate) struct LookupQuery {
 pub(crate) struct Downloaded {
     values: Values,
     cover: Option<PathBuf>,
+    notices: Vec<String>,
 }
 
 fn details(root: &Path, book: &Book) -> Result<Values> {
@@ -127,7 +128,16 @@ impl Editor {
             .and_then(|path| cover::dimensions(path).ok())
             .map(|(w, h)| format!("0, 0, {w}, {h}"))
             .unwrap_or_default();
+        let custom = calibre_catalogue::custom::editable_fields(root, book.id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(key, name, value)| {
+                let draft = TextEdit::new(&value);
+                (key, name, value, draft)
+            })
+            .collect();
         Ok(Self {
+            custom,
             fields,
             original,
             cover_path: original_cover.clone(),
@@ -184,6 +194,11 @@ impl Editor {
             }
             changes.push(OsString::from(format!("{key}:{}", field.text)));
         }
+        for (key, _, original, draft) in &self.custom {
+            if original != &draft.text {
+                changes.push(OsString::from(format!("{key}:{}", draft.text)));
+            }
+        }
         if self.cover_path != self.original_cover {
             let mut arg = OsString::from("cover:");
             if let Some(ref path) = self.cover_path {
@@ -196,51 +211,33 @@ impl Editor {
 }
 
 fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
-    let mut fetch = command("fetch-ebook-metadata").map_err(|e| e.to_string())?;
-    let image = dir.join("download.jpg");
-    // Use the original CLI so identifiers, timeouts, source preferences and cover ranking
-    // follow the same code path as a command-line lookup.
-    fetch
-        .arg("--opf")
-        .arg("--cover")
-        .arg(&image)
-        .arg("--title")
-        .arg(&query.title)
-        .arg("--authors")
-        .arg(&query.authors);
-    for id in query
+    let providers = calibre_providers::Providers::new()?;
+    let identifiers = query
         .identifiers
         .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        fetch.arg("--identifier").arg(id);
-    }
-    if let Some(source) = query.source {
-        fetch.arg("--allowed-plugin").arg(source);
-    }
-    let opf = actions::checked(&mut fetch)?;
-    let path = dir.join("result.opf");
-    std::fs::write(&path, opf).map_err(|e| e.to_string())?;
-    let decode = r#"import sys, json
-from calibre.ebooks.metadata.opf import get_metadata
-from calibre.ebooks.metadata import authors_to_string
-with open(sys.argv[1], 'rb') as f: m = get_metadata(f)[0]
-data = dict(title=m.title,authors=authors_to_string(m.authors),tags=', '.join(m.tags or ()),series=m.series,publisher=m.publisher,comments=m.comments,languages=', '.join(m.languages or ()),identifiers=', '.join(k+':'+v for k,v in m.identifiers.items()))
-if m.series and m.series_index is not None: data['series_index']=str(m.series_index)
-print(json.dumps({k:v for k,v in data.items() if v}))"#;
-    let json = actions::checked(
-        command("calibre-debug")
-            .map_err(|e| e.to_string())?
-            .arg("-c")
-            .arg(decode)
-            .arg("--")
-            .arg(path),
-    )?;
-    let values = serde_json::from_str(json.trim()).map_err(|e| e.to_string())?;
+        .filter_map(|s| s.trim().split_once(':'))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
+        .collect();
+    let request = calibre_providers::Lookup {
+        title: query.title.clone(),
+        authors: query.authors.clone(),
+        identifiers,
+        sources: query.source.into_iter().map(str::to_owned).collect(),
+    };
+    let result = providers.lookup(&request)?;
+    let cover = if let Some(data) = result.cover {
+        let image = dir.join("download.jpg");
+        let decoded =
+            image::load_from_memory(&data).map_err(|e| format!("Invalid retailer cover: {e}"))?;
+        decoded.to_rgb8().save(&image).map_err(|e| e.to_string())?;
+        Some(image)
+    } else {
+        None
+    };
     Ok(Downloaded {
-        values,
-        cover: image.is_file().then_some(image),
+        values: result.values,
+        notices: result.notices,
+        cover,
     })
 }
 
@@ -391,7 +388,14 @@ impl State {
         if let Some(image) = result.cover {
             self.set_cover_draft(Some(image))
         }
-        self.message = "Review the downloaded metadata and cover, then save.".into();
+        self.message = if result.notices.is_empty() {
+            "Review the downloaded metadata and cover, then save.".into()
+        } else {
+            format!(
+                "Review the downloaded metadata. {}",
+                result.notices.join(" ")
+            )
+        };
     }
 }
 
@@ -416,6 +420,22 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
             input = input.single_line();
         }
         fields = fields.child(section(label, t)).child(input);
+    }
+    for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
+        let input = text_input(draft, type_::BODY)
+            .key(format!("custom-{key}"))
+            .label(name.clone())
+            .disabled(!ready)
+            .color(t.text)
+            .w_full()
+            .min_h(34.)
+            .px(8.)
+            .py(5.)
+            .radius(4.)
+            .fill(t.card)
+            .border(1., t.card_border)
+            .on_edit(move |s: &mut State| &mut s.editor.as_mut().unwrap().custom[i].3);
+        fields = fields.child(section(name, t)).child(input);
     }
     let mut art = col().w(285.).gap(9.).child(heading("Cover", 17., t));
     if let Some(img) = &editor.preview {

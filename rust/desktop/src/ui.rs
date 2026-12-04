@@ -48,7 +48,11 @@ pub(crate) fn section(value: &str, t: Theme) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(cx.system_dark());
-    if !s.bookstores.visible
+    if let Some(editor) = &s.mail_editor {
+        return crate::mail::editor(s, editor, t);
+    }
+    if !s.tools_visible
+        && !s.bookstores.visible
         && !s.devices.visible
         && let Some(editor) = &s.editor
     {
@@ -62,14 +66,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(heading("calibre", 24., t))
         .child(el().w(12.))
         .child(button("library", "Library", t, ready, |s, _| {
+            s.tools_visible = false;
             s.bookstores.visible = false;
             s.devices.visible = false
         }))
         .child(button("devices", "Devices", t, ready, |s, _| {
+            s.tools_visible = false;
             s.bookstores.visible = false;
             s.show_devices()
         }))
         .child(button("bookstores", "Bookstores", t, ready, |s, _| {
+            s.tools_visible = false;
             s.show_bookstores()
         }))
         .child(el().grow(1.));
@@ -79,12 +86,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }));
     }
     toolbar = toolbar.child(button("all-tools", "Library tools", t, ready, |s, _| {
-        s.full_calibre()
+        s.open_tools()
     }));
-    let content = if s.bookstores.visible {
+    let content = if s.tools_visible {
+        crate::tools::view(s, t)
+    } else if s.bookstores.visible {
         crate::bookstores::view(s, t)
     } else if s.devices.visible {
-        devices(s, t)
+        crate::device::view(s, t)
     } else if let Some(lib) = &s.library {
         let name = lib.root.file_name().unwrap_or_default().to_string_lossy();
         col()
@@ -249,6 +258,21 @@ fn catalogue(s: &State, t: Theme) -> El {
                 .on_edit(|s: &mut State| &mut s.query)
                 .on_input_change(|s: &mut State, _| s.filter()),
         )
+        .child(button(
+            "sort-library",
+            [
+                "Sort by title",
+                "Sort by author",
+                "Sort by series",
+                "Sort by date added",
+            ][s.order],
+            t,
+            !s.busy,
+            |s, _| {
+                s.order = (s.order + 1) % 4;
+                s.filter();
+            },
+        ))
         .child(list)
         .child(
             row()
@@ -310,6 +334,7 @@ fn details(s: &State, t: Theme) -> El {
             .child(section("Tags", t))
             .child(muted(book.tags.join(", "), t));
     }
+    panel = panel.child(crate::mail::controls(s, t));
     if !book.formats.is_empty() {
         panel = panel.child(section("Format", t));
         let mut formats = row().w_full().gap(4.).flex_wrap();
@@ -329,9 +354,43 @@ fn details(s: &State, t: Theme) -> El {
             !s.busy,
             |s, tx| s.convert(tx),
         ));
+        panel = panel.child(button(
+            "convert-library",
+            "Convert and add a format…",
+            t,
+            !s.busy,
+            |s, _| s.conversion_visible = !s.conversion_visible,
+        ));
+        if s.conversion_visible {
+            let mut choices = row().w_full().gap(4.).flex_wrap();
+            for &ext in calibre_formats::OUTPUT_FORMATS {
+                if ext != "oeb"
+                    && !book
+                        .formats
+                        .iter()
+                        .any(|f| f.name.eq_ignore_ascii_case(ext))
+                {
+                    choices = choices.child(button(
+                        &format!("convert-{ext}"),
+                        &ext.to_uppercase(),
+                        t,
+                        !s.busy,
+                        move |s, _| s.attach_conversion(ext),
+                    ));
+                }
+            }
+            panel = panel.child(choices);
+        }
     } else {
         panel = panel.child(muted("No ebook formats attached.", t));
     }
+    panel = panel.child(button(
+        "attach-format",
+        "Add format to this book…",
+        t,
+        !s.busy,
+        |s, tx| s.attach_format(tx),
+    ));
     panel = panel.child(button(
         "metadata",
         "Edit metadata and cover",
@@ -373,87 +432,4 @@ fn details(s: &State, t: Theme) -> El {
             |s, _| s.confirming_removal = true,
         ))
     }
-}
-
-fn devices(s: &State, t: Theme) -> El {
-    let mut page = col()
-        .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .gap(12.)
-        .child(heading("Devices", 26., t))
-        .child(
-            row()
-                .gap(8.)
-                .child(button(
-                    "physical",
-                    "Open device manager",
-                    t,
-                    !s.busy,
-                    |s, _| s.full_calibre(),
-                ))
-                .child(button(
-                    "connect-folder",
-                    "Connect folder",
-                    t,
-                    !s.busy,
-                    |s, tx| s.open_device_folder(tx),
-                )),
-        )
-        .child(muted(
-            "Manage USB, MTP and wireless readers in calibre’s device manager.",
-            t,
-        ));
-    page = page.child(button(
-        "wireless-device",
-        "Wireless device connection",
-        t,
-        !s.busy,
-        |s, _| s.tools_action("rune-wireless"),
-    ));
-    if let Some(folder) = &s.devices.folder {
-        page = page
-            .child(heading(folder.display().to_string(), 15., t).truncate())
-            .child(muted(
-                format!("{} books on device", s.devices.books.len()),
-                t,
-            ));
-        if let Some(book) = s.book() {
-            page = page.child(button(
-                "send",
-                &format!("Send “{}”", book.title),
-                t,
-                !s.busy,
-                |s, _| s.send_book(),
-            ));
-        }
-    }
-    let mut list = col().grow(1.).min_h(0.).gap(5.).scroll(ScrollSpec {
-        stick_bottom: false,
-    });
-    for book in &s.devices.books {
-        list = list.child(muted(format!("{} · {}", book.title, book.path), t));
-    }
-    list = list.child(heading(
-        format!("Built-in device drivers ({})", s.devices.drivers.len()),
-        16.,
-        t,
-    ));
-    for d in &s.devices.drivers {
-        let suffix = if d.enabled { "" } else { " · disabled" };
-        list = list.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    text(d.name.clone())
-                        .font(type_::BODY)
-                        .color(t.text)
-                        .grow(1.),
-                )
-                .child(muted(format!("{}{suffix}", d.transport), t)),
-        );
-    }
-    page.child(list)
 }

@@ -1,59 +1,689 @@
-use crate::{State, Update, dialog};
-use calibre_compat::command;
-use calibre_devices::{DeviceBook, Driver, drivers, folder_books, send_to_folder};
-use rune::Tx;
-use std::{io, path::PathBuf, process::Command};
+mod kobo;
+pub(crate) mod mtp;
+use crate::{
+    State, Update, dialog,
+    ui::{button, heading, muted, section},
+};
+use calibre_devices::{
+    DeviceBook, Driver, TransferBook, folder,
+    wireless::{Event, LibraryIdentity, Options, Wireless},
+};
+use rune::{
+    El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row, text_input,
+    tok::{Theme, type_},
+};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-#[derive(Default)]
+#[derive(Clone)]
+pub(crate) struct Mounted {
+    pub name: String,
+    pub profile: Box<folder::Profile>,
+    pub storage: folder::Storage,
+}
 pub(crate) struct Devices {
+    pub model: Option<Mounted>,
     pub visible: bool,
     pub drivers: Vec<Driver>,
     pub folder: Option<PathBuf>,
+    pub mounted_selected: Option<usize>,
+    kobo_shelf: TextEdit,
     pub books: Vec<DeviceBook>,
+    pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    wireless: Option<Wireless>,
+    reader: Option<String>,
+    accepted: Vec<String>,
+    remote: Vec<DeviceBook>,
+    selected: Option<usize>,
+    confirm_delete: bool,
+    password: TextEdit,
+    port: TextEdit,
+    bind: TextEdit,
+    status: String,
+    mtp: mtp::Panel,
+    inventory_visible: bool,
+    loaded: bool,
 }
 
-fn debugger() -> io::Result<Command> {
-    command("calibre-debug")
+impl Default for Devices {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            model: None,
+            drivers: vec![],
+            folder: None,
+            mounted_selected: None,
+            kobo_shelf: TextEdit::new(""),
+            books: vec![],
+            waker: None,
+            wireless: None,
+            reader: None,
+            accepted: vec![],
+            remote: vec![],
+            selected: None,
+            confirm_delete: false,
+            password: TextEdit::new("").secure(),
+            port: TextEdit::new("9090"),
+            bind: TextEdit::new("0.0.0.0"),
+            status: String::new(),
+            mtp: Default::default(),
+            inventory_visible: false,
+            loaded: false,
+        }
+    }
 }
-
+impl Devices {
+    pub(crate) fn disconnect(&mut self) {
+        self.wireless.take();
+        self.reader = None;
+        self.remote.clear();
+        self.selected = None;
+        self.confirm_delete = false;
+        self.status.clear();
+    }
+}
 impl State {
     pub fn show_devices(&mut self) {
         self.devices.visible = true;
-        self.run("Loading device drivers…", || {
-            let plugins = debugger().and_then(drivers).map_err(|e| e.to_string())?;
-            Ok(Update::Drivers(plugins))
-        });
+        self.message.clear();
+        if self.devices.loaded {
+            return;
+        }
+        self.devices.drivers = calibre_devices::drivers();
+        if let Ok(v) = folder::config_file("device_drivers_SMART_DEVICE_APP.py.json") {
+            let prefs = &v["extra_customization"];
+            if let Some(p) = prefs.get(2).and_then(|v| v.as_str()) {
+                self.devices.password = TextEdit::new(p).secure();
+            }
+            if prefs.get(4).and_then(|v| v.as_bool()) == Some(true)
+                && let Some(p) = prefs.get(5).and_then(|v| v.as_str())
+            {
+                self.devices.port = TextEdit::new(p);
+            }
+            if let Some(p) = prefs
+                .get(11)
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.is_empty())
+            {
+                self.devices.bind = TextEdit::new(p);
+            }
+        }
+        self.devices.loaded = true;
     }
-
+    pub fn poll_devices(&mut self) -> bool {
+        let Some(w) = &self.devices.wireless else {
+            return false;
+        };
+        let events: Vec<_> = w.events.try_iter().collect();
+        let changed = !events.is_empty();
+        for e in events {
+            self.devices.confirm_delete = false;
+            match e {
+                Event::Connected {
+                    name,
+                    formats,
+                    books,
+                } => {
+                    self.devices.reader = Some(name);
+                    self.devices.accepted = formats;
+                    self.devices.selected = None;
+                    self.devices.remote = books;
+                    self.devices.status.clear();
+                }
+                Event::Books(books) => {
+                    self.devices.selected = None;
+                    self.devices.remote = books;
+                }
+                Event::Disconnected(reason) => {
+                    self.devices.reader = None;
+                    self.devices.remote.clear();
+                    self.devices.selected = None;
+                    self.devices.status = reason;
+                }
+            }
+        }
+        changed
+    }
+    fn start_wireless(&mut self) -> Result<(), String> {
+        let bind = self
+            .devices
+            .bind
+            .text
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "Enter a local IPv4 address or 0.0.0.0")?;
+        let port = self
+            .devices
+            .port
+            .text
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "Enter a port between 0 and 65535")?;
+        let root = self
+            .root()
+            .ok_or("Open a calibre library before connecting a wireless reader")?;
+        let library = LibraryIdentity {
+            name: root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            uuid: folder::library_uuid(&root).map_err(|e| e.to_string())?,
+        };
+        let service = Wireless::start(
+            Options {
+                bind,
+                port,
+                password: self.devices.password.text.clone(),
+                library,
+            },
+            self.devices
+                .waker
+                .clone()
+                .unwrap_or_else(|| Arc::new(|| {})),
+        )
+        .map_err(|e| e.to_string())?;
+        self.devices.status.clear();
+        self.devices.wireless = Some(service);
+        Ok(())
+    }
     pub fn open_device_folder(&mut self, tx: &mut Tx) {
+        self.open_mounted(None, tx);
+    }
+    fn open_mounted(&mut self, model: Option<Mounted>, tx: &mut Tx) {
         tx.open_folder(
-            dialog("Connect a folder as a device"),
-            |s: &mut State, res, _| {
-                if let Some(dir) = s.picked(res) {
-                    s.run("Reading device library…", move || {
-                        let books = debugger()
-                            .and_then(|cmd| folder_books(cmd, &dir))
-                            .map_err(|e| e.to_string())?;
-                        Ok(Update::Folder(dir, books, String::new()))
-                    });
+            dialog("Select the mounted reader storage"),
+            move |s: &mut State, answer, tx| {
+                let model = model.clone();
+                if let Some(dir) = s.picked(answer) {
+                    s.choose_storage(dir, model, tx);
                 }
             },
         );
     }
-
-    pub fn send_book(&mut self) {
-        if let (Some(dir), Some(root), Some(id)) =
-            (self.devices.folder.clone(), self.root(), self.selected)
+    pub(super) fn choose_storage(&mut self, dir: PathBuf, model: Option<Mounted>, tx: &mut Tx) {
+        if let Some(m) = model
+            .as_ref()
+            .filter(|m| m.profile.config == "PRS505" && m.storage != folder::Storage::Main)
         {
-            self.run("Sending book to device…", move || {
-                let sent = send_to_folder(debugger, &dir, &root, id).map_err(|e| e.to_string())?;
-                let books = debugger()
-                    .and_then(|cmd| folder_books(cmd, &dir))
-                    .map_err(|e| {
-                        format!("Sent {}, but could not refresh device: {e}", sent.title)
-                    })?;
-                Ok(Update::Folder(dir, books, format!("Sent {}", sent.title)))
-            });
+            let model = m.clone();
+            tx.open_folder(
+                dialog("Choose the Sony main volume for its shared record IDs"),
+                move |s: &mut State, answer, _| {
+                    if let Some(main) = s.picked(answer) {
+                        let mut model = model.clone();
+                        model.profile.main_storage = Some(main);
+                        s.read_mounted(dir.clone(), Some(model));
+                    }
+                },
+            );
+        } else {
+            self.read_mounted(dir, model);
         }
     }
+    pub(super) fn read_mounted(&mut self, dir: PathBuf, model: Option<Mounted>) {
+        self.run("Reading reader storage…", move || {
+            let books = match &model {
+                Some(m) => folder::open_mounted(&dir, &m.profile, m.storage),
+                None => folder::folder_books(&dir),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(Update::Folder(dir, books, model, String::new()))
+        });
+    }
+    fn send_folder(&mut self) {
+        let (Some(dir), Some(lib), Some(id)) =
+            (self.devices.folder.clone(), self.root(), self.selected)
+        else {
+            return;
+        };
+        let model = self.devices.model.clone();
+        self.run("Sending book to reader storage…", move || {
+            let (sent, books) = if let Some(m) = &model {
+                let sent = folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
+                    .map_err(|e| e.to_string())?;
+                (sent, folder::mounted_books(&dir, &m.profile, m.storage))
+            } else {
+                let sent = folder::send_to_folder(&dir, &lib, id).map_err(|e| e.to_string())?;
+                (sent, folder::folder_books(&dir))
+            };
+            Ok(Update::Folder(
+                dir,
+                books.map_err(|e| e.to_string())?,
+                model,
+                format!("Sent {}", sent.title),
+            ))
+        });
+    }
+    fn receive_mounted(&mut self, tx: &mut Tx, import: bool) {
+        let (Some(folder), Some(book)) = (
+            &self.devices.folder,
+            self.devices
+                .mounted_selected
+                .and_then(|i| self.devices.books.get(i)),
+        ) else {
+            return;
+        };
+        let Ok(root) = folder.canonicalize() else {
+            self.message = "Reader storage disconnected".into();
+            return;
+        };
+        let Ok(source) = root.join(&book.path).canonicalize() else {
+            self.message = "Reader book is unavailable".into();
+            return;
+        };
+        if !source.starts_with(root) || !source.is_file() {
+            self.message = "Invalid reader book path".into();
+            return;
+        }
+        let mut name = source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if book.path.starts_with(".kobo/kepub/") && source.extension().is_none() {
+            name.push_str(".kepub.epub");
+        }
+        if import {
+            let Some(library) = self.root() else { return };
+            let title = book.title.clone();
+            self.run("Adding mounted reader book…", move || {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let local = temp.path().join(name);
+                std::fs::copy(&source, &local).map_err(|e| e.to_string())?;
+                let (_, warning) =
+                    calibre_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
+                Ok(Update::Catalogue(
+                    crate::Library::open(&library)?,
+                    warning.unwrap_or_else(|| format!("Added {title}")),
+                ))
+            });
+        } else {
+            tx.save_file(
+                FileDialogOptions {
+                    file_name: Some(name),
+                    ..dialog("Save reader book")
+                },
+                move |s: &mut State, answer, _| {
+                    if let Some(dest) = s.picked(answer) {
+                        let source = source.clone();
+                        s.run("Saving reader book…", move || {
+                            let parent = dest.parent().ok_or("Select a destination file")?;
+                            let mut tmp = tempfile::NamedTempFile::new_in(parent)
+                                .map_err(|e| e.to_string())?;
+                            let mut file =
+                                std::fs::File::open(&source).map_err(|e| e.to_string())?;
+                            std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
+                            tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+                            tmp.persist(&dest).map_err(|e| e.to_string())?;
+                            Ok(Update::Notice(format!("Saved {}", dest.display())))
+                        });
+                    }
+                },
+            );
+        }
+    }
+    fn send_wireless(&mut self) {
+        let (Some(w), Some(root), Some(id)) = (&self.devices.wireless, self.root(), self.selected)
+        else {
+            return;
+        };
+        let formats = self.devices.accepted.clone();
+        let connection = w.connection.clone();
+        self.run("Sending book to reader…", move || {
+            let book =
+                TransferBook::from_library(&root, id, &formats).map_err(|e| e.to_string())?;
+            connection.send(book).map_err(|e| e.to_string())?;
+            Ok(Update::Notice("Sent book to wireless reader".into()))
+        });
+    }
+    fn delete_wireless(&mut self) {
+        if !self.devices.confirm_delete {
+            return;
+        }
+        self.devices.confirm_delete = false;
+        let Some(book) = self
+            .devices
+            .selected
+            .and_then(|i| self.devices.remote.get(i))
+        else {
+            return;
+        };
+        let Some(w) = &self.devices.wireless else {
+            return;
+        };
+        let connection = w.connection.clone();
+        let path = book.path.clone();
+        self.run("Deleting selected book from reader…", move || {
+            connection.delete(path).map_err(|e| e.to_string())?;
+            Ok(Update::Notice("Deleted selected book from reader".into()))
+        });
+    }
+    fn receive_wireless(&mut self, tx: &mut Tx, import: bool) {
+        let Some(book) = self
+            .devices
+            .selected
+            .and_then(|i| self.devices.remote.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(w) = &self.devices.wireless else {
+            return;
+        };
+        let connection = w.connection.clone();
+        let name = Path::new(&book.path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if import {
+            let Some(root) = self.root() else { return };
+            self.run("Adding book from reader…", move || {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let local = temp.path().join(name);
+                connection
+                    .download(book.path, local.clone())
+                    .map_err(|e| e.to_string())?;
+                let (_, warning) =
+                    calibre_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
+                Ok(Update::Catalogue(
+                    crate::Library::open(&root)?,
+                    warning.unwrap_or_else(|| format!("Added {}", book.title)),
+                ))
+            });
+        } else {
+            tx.save_file(
+                FileDialogOptions {
+                    file_name: Some(name),
+                    ..dialog("Save a book from your reader")
+                },
+                move |s: &mut State, answer, _| {
+                    if let Some(to) = s.picked(answer) {
+                        let connection = connection.clone();
+                        let remote = book.path.clone();
+                        s.run("Receiving book…", move || {
+                            connection
+                                .download(remote, to.clone())
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::Notice(format!("Saved {}", to.display())))
+                        })
+                    }
+                },
+            );
+        }
+    }
+}
+pub(crate) fn view(s: &State, t: Theme) -> El {
+    let d = &s.devices;
+    let mut page = col()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(10.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(heading("Devices", 26., t))
+        .child(section("WIRELESS READER", t));
+    if let Some(w) = &d.wireless {
+        let addresses = w
+            .addresses
+            .iter()
+            .map(|ip| format!("{ip}:{}", w.port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        page = page.child(muted(format!("Connect from your reader to {addresses}"), t));
+        if let Some(warning) = &w.advertisement_warning {
+            page = page.child(muted(warning, t));
+        }
+        if let Some(name) = &d.reader {
+            page = page.child(heading(
+                format!("{} · {} books", name, d.remote.len()),
+                18.,
+                t,
+            ));
+            let mut actions = row()
+                .gap(6.)
+                .child(button(
+                    "send-wireless",
+                    "Send selected library book",
+                    t,
+                    !s.busy && s.selected.is_some(),
+                    |s, _| s.send_wireless(),
+                ))
+                .child(button("wireless-refresh", "Refresh", t, !s.busy, |s, _| {
+                    let c = s.devices.wireless.as_ref().unwrap().connection.clone();
+                    s.run("Refreshing reader…", move || {
+                        c.refresh().map_err(|e| e.to_string())?;
+                        Ok(Update::Notice("Reader refreshed".into()))
+                    })
+                }));
+            if d.selected.is_some() {
+                actions = actions
+                    .child(button(
+                        "wireless-download",
+                        "Save copy",
+                        t,
+                        !s.busy,
+                        |s, tx| s.receive_wireless(tx, false),
+                    ))
+                    .child(button(
+                        "wireless-import",
+                        "Add to library",
+                        t,
+                        !s.busy,
+                        |s, tx| s.receive_wireless(tx, true),
+                    ));
+            }
+            page = page.child(actions);
+            let mut manage = row().gap(6.).child(button(
+                "wireless-eject",
+                "Eject reader",
+                t,
+                !s.busy,
+                |s, _| {
+                    let Some(w) = &s.devices.wireless else { return };
+                    let connection = w.connection.clone();
+                    s.run("Ejecting reader…", move || {
+                        connection.eject().map_err(|e| e.to_string())?;
+                        Ok(Update::Notice("Reader ejected".into()))
+                    });
+                },
+            ));
+            if let Some(book) = d.selected.and_then(|i| d.remote.get(i)) {
+                if d.confirm_delete {
+                    manage = manage
+                        .child(button(
+                            "wireless-confirm-delete",
+                            &format!("Delete “{}” from reader?", book.title),
+                            t,
+                            !s.busy,
+                            |s, _| s.delete_wireless(),
+                        ))
+                        .child(button(
+                            "wireless-cancel-delete",
+                            "Cancel",
+                            t,
+                            true,
+                            |s, _| s.devices.confirm_delete = false,
+                        ));
+                } else {
+                    manage = manage.child(button(
+                        "wireless-delete",
+                        "Delete from reader…",
+                        t,
+                        !s.busy,
+                        |s, _| s.devices.confirm_delete = true,
+                    ));
+                }
+            }
+            page = page.child(manage);
+            for (i, b) in d.remote.iter().enumerate() {
+                page = page.child(button(
+                    &format!("reader-book-{i}"),
+                    &format!("{} · {}", b.title, b.authors.join(", ")),
+                    t,
+                    d.selected != Some(i),
+                    move |s, _| {
+                        s.devices.selected = Some(i);
+                        s.devices.confirm_delete = false;
+                    },
+                ));
+            }
+        } else {
+            page = page.child(muted("Waiting for your reader", t));
+        }
+        page = page.child(button(
+            "stop-wireless",
+            "Stop wireless connection",
+            t,
+            !s.busy,
+            |s, _| s.devices.disconnect(),
+        ));
+    } else {
+        let input = |edit: &TextEdit, key: &str, label: &str| {
+            text_input(edit, type_::BODY)
+                .key(key.to_string())
+                .label(label.to_string())
+                .single_line()
+                .color(t.text)
+                .w(154.)
+                .h(32.)
+                .px(7.)
+                .fill(t.card)
+        };
+        page = page
+            .child(
+                row()
+                    .gap(9.)
+                    .center_y()
+                    .child(muted("Listen address", t))
+                    .child(
+                        input(&d.bind, "wireless-bind", "Listen address")
+                            .on_edit(|s: &mut State| &mut s.devices.bind),
+                    )
+                    .child(muted("TCP port", t))
+                    .child(
+                        input(&d.port, "wireless-port", "TCP port")
+                            .on_edit(|s: &mut State| &mut s.devices.port),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(9.)
+                    .center_y()
+                    .child(muted("Password (optional)", t))
+                    .child(
+                        input(
+                            &d.password,
+                            "wireless-password",
+                            "Wireless pairing password",
+                        )
+                        .on_edit(|s: &mut State| &mut s.devices.password),
+                    )
+                    .child(button(
+                        "wireless-device",
+                        "Start wireless connection",
+                        t,
+                        !s.busy && s.library.is_some(),
+                        |s, _| {
+                            if let Err(e) = s.start_wireless() {
+                                s.message = e
+                            }
+                        },
+                    )),
+            );
+    }
+    if !d.status.is_empty() {
+        page = page.child(muted(&d.status, t));
+    }
+    page = page.child(section("MOUNTED FOLDER", t)).child(button(
+        "connect-folder",
+        "Connect folder",
+        t,
+        !s.busy,
+        |s, tx| s.open_device_folder(tx),
+    ));
+    if let Some(folder) = &d.folder {
+        page = page.child(muted(
+            format!(
+                "{}{} · {} books",
+                d.model
+                    .as_ref()
+                    .map(|m| format!("{} · ", m.name))
+                    .unwrap_or_default(),
+                folder.display(),
+                d.books.len()
+            ),
+            t,
+        ));
+        if d.model.as_ref().is_some_and(|m| m.profile.kobo()) {
+            page = page.child(muted(
+                "The reader indexes new files after disconnect. Reconnect to manage their shelves.",
+                t,
+            ));
+        }
+        if d.model.as_ref().is_none_or(|m| m.profile.standalone())
+            && let Some(b) = s.book()
+        {
+            page = page.child(button(
+                "send",
+                &format!("Send “{}” to folder", b.title),
+                t,
+                !s.busy,
+                |s, _| s.send_folder(),
+            ));
+        }
+        if d.mounted_selected.is_some() {
+            page = page.child(
+                row()
+                    .gap(6.)
+                    .child(button("mounted-save", "Save copy", t, !s.busy, |s, tx| {
+                        s.receive_mounted(tx, false)
+                    }))
+                    .child(button(
+                        "mounted-import",
+                        "Add to library",
+                        t,
+                        !s.busy && s.library.is_some(),
+                        |s, tx| s.receive_mounted(tx, true),
+                    )),
+            );
+        }
+        if let Some(controls) = kobo::view(s, t) {
+            page = page.child(controls);
+        }
+        for (i, b) in d.books.iter().enumerate() {
+            let groups = if b.collections.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", b.collections.join(", "))
+            };
+            page = page.child(button(
+                &format!("mounted-book-{i}"),
+                &format!("{} · {}{groups}", b.title, b.path),
+                t,
+                d.mounted_selected != Some(i),
+                move |s, _| s.devices.mounted_selected = Some(i),
+            ));
+        }
+    }
+    page = page.child(mtp::view(s, t));
+    page = page.child(button(
+        "driver-inventory",
+        &format!("calibre driver inventory ({})", d.drivers.len()),
+        t,
+        true,
+        |s, _| s.devices.inventory_visible = !s.devices.inventory_visible,
+    ));
+    if d.inventory_visible {
+        for driver in &d.drivers {
+            page = page.child(muted(format!("{} · {}", driver.name, driver.transport), t));
+        }
+    }
+    page
 }

@@ -1,14 +1,17 @@
 [package]
 name = "calibre-rune"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+calibre-mail = { path = "../mail" }
+calibre-providers = { path = "../providers" }
+calibre-formats = { path = "../formats" }
+calibre-catalogue = { path = "../catalogue" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", features = ["native-file-dialog"] }
 calibre-devices = { path = "../devices" }
-calibre-compat = { path = "../app" }
 tempfile = "3"
 serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }

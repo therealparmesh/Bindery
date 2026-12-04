@@ -1,41 +1,40 @@
 # Calibre Rune
 
-Calibre Rune is a Rust desktop application for existing calibre libraries. It uses the native Rune interface from the OpenCode Rune project and the calibre 9.20.0 file formats and device protocols.
+Calibre Rune is a standalone Rust desktop application for calibre libraries. Its Rune interface, catalogue, format conversion, metadata providers, content sharing and reader transports run locally. A library is the familiar folder containing `metadata.db`. Close other library managers before writing to the same folder. Use a copy of an existing library while evaluating this development release.
 
-## Open a library
+## Open the application
 
-On macOS, open **Calibre Rune.app** from `rust/dist`. Select the folder containing `metadata.db` if your library does not open automatically. The application remembers the last library you selected. Choose **Create library** on the opening screen to start with an empty folder.
+On macOS, open **Calibre Rune.app** from `rust/dist/Standalone/macOS`. Choose **Create library** for a new collection or **Open library** to select an existing folder. The app remembers the last library. Platform build and verification instructions are available for [Linux](LINUX.md) and [Windows](WINDOWS.md).
 
-Select a book and choose **Edit metadata and cover** to edit its title, authors, series, series number, tags, publisher, identifiers, languages, rating and comments. Choose an image, crop or rotate the cover, generate one, or preview downloaded metadata and artwork. **Save changes** writes the draft. **Cancel** discards it. The **Library tools** window provides bulk edits, custom columns and the remaining calibre library operations. Calibre grants one process write access at a time. While the device manager owns the library, you can edit metadata in that window. Close it to resume writing from Rune.
+## Manage books
+
+- **Add books** imports book files and embedded metadata and cover art. **Add format to this book** attaches another format to the selected record. **Save a copy** exports the selected file with current metadata and cover art for EPUB and KEPUB.
+- **Edit metadata and cover** edits bibliographic fields and existing editable custom columns. Choose, generate, rotate or crop a cover. Review downloaded details before saving. Renaming a book preserves its UUID, attached files and extra book data.
+- **Library tools** creates custom metadata columns, applies a field change to the current search results after review, restores removed books and shares the library. Use **Back up all book metadata** to regenerate the OPF files. The `calibredb check_library` command reports missing books, extra files and missing artwork. The local catalogue, OPF backups and original file formats can be opened by calibre.
+- **Convert to file** saves a separate copy. Library tools can also convert a book and attach the new format to its record. Use `ebook-meta` for an external EPUB or KEPUB. Use `calibredb embed_metadata` to write current library fields and covers into attached EPUB and KEPUB files. The format report lists tested inputs, outputs, layout coverage and known differences. [Format support](formats/README.md)
+- **Share library on local network** serves an OPDS catalogue and browser downloads. The desktop share is read-only and accessible to anyone on that network. The CLI also supports explicit loopback-only writes via calibre's JSON library endpoints.
 
 ## Connect a reader
 
-Choose **Devices → Wireless device connection** to start the calibre wireless listener and select its password and port. Pair the reader's calibre-compatible client. Choose **Open device manager** for transfers, storage cards, model-specific settings and ejection. **Connect folder** opens a folder through calibre's built-in folder driver. The Content server offers OPDS and book downloads for clients that use those services. [Device compatibility and protocol checks](devices/README.md)
+Open **Devices** to discover USB readers, choose mounted storage, connect through MTP or start a wireless connection. Pair a compatible client on the same network. Wireless transfers, password negotiation, reconnection and discovery have independent protocol tests. The device matrix tracks default storage paths, transports, device databases and model-specific operations. Matching a model's USB ID establishes recognition. Actual hardware coverage is tracked separately. [Device compatibility](devices/README.md)
 
-## Look up a book
+Use **Email to reader** to send the selected book and its current EPUB metadata to a configured recipient. Configure an address, relay and preferred formats through **Email settings** in Library tools. [Email delivery](mail/README.md)
 
-The metadata editor offers Amazon and Google Books lookup by identifiers, title and authors. **Bookstores** searches a selected regional Kindle store, Google Books or Barnes & Noble. Google offer details load on demand. Barnes & Noble's inherited listing route returned HTTP 404 during verification. The application offers its current website search when the listing route fails. Retailers control quotas and availability. [Provider requests, throttling and test evidence](providers/README.md)
+## Look up books
 
-## Build
+The metadata editor searches the built-in Amazon and Google Books sources. **Bookstores** searches regional Kindle stores, Google Books and Barnes & Noble. Repeated work uses caches and providers' retry deadlines. The Barnes & Noble legacy listing endpoint returned HTTP 404 in the live check. The app also offers the current website search. [Provider behavior and live checks](providers/README.md)
 
-The macOS packager takes an original calibre **9.20.0** application bundle, a Rust toolchain and Python 3. From the checkout root, run the following command using the path to the original app.
+## Build and verify
 
-```sh
-python3 rust/package_macos.py /path/to/calibre.app
-```
-
-The resulting locally signed application includes the Rune executable, native Rust helpers, the matching compatibility runtime and the edition's source changes. The packaged app can run without another calibre installation. To run the desktop from the checkout, set the executable directory and the source directory:
+From the checkout root on macOS, build the app with Cargo and the macOS developer tools. Python runs the packaging script during development. The shipped executables and bundled resources are native.
 
 ```sh
-export CALIBRE_BIN_DIR=/path/to/calibre/binaries
-export CALIBRE_DEVELOP_FROM="$PWD/src"
-cargo run --locked --manifest-path rust/desktop/Cargo.toml -- --library "/path/to/library"
+python3 rust/package_macos.py
+cargo run --locked --manifest-path rust/desktop/Cargo.toml -- --library "/path/to/Library"
+cargo run --locked --manifest-path rust/app/Cargo.toml -- --list-tools
+python3 rust/parity/standalone.py "rust/dist/Standalone/macOS/Calibre Rune.app/Contents/MacOS/calibre-cli"
 ```
 
-The Linux packager takes an unpacked calibre 9.20.0 distribution for the target architecture. Windows x64 builds use the matching installed runtime. [Linux instructions](LINUX.md) · [Windows instructions](WINDOWS.md)
+The standalone test creates temporary libraries and runs with an empty executable search path. Pass `--reference /path/to/calibre-debug` to check the saved catalogue, OPF backup, custom columns and book UUIDs using a separate stock calibre 9.20 process.
 
-## Migration status
-
-The catalogue, Rune desktop, cover transformations, PalmDOC compression, a Textile conversion step, and Linux USB descriptor scanning have Rust implementations. Most book conversion, database writes, retailer integrations, USB/MTP drivers and wireless sync still use bundled calibre code. The edition uses fixed built-ins. Third-party extension loading and installation, AI, social actions, ebook content editing, local reading, annotations and news/RSS are outside its product scope. The underlying compatibility runtime still contains upstream implementation files.
-
-The project records Rust Anything comparisons against the original and exercises actual library, converter, provider and wireless paths. Hardware-independent protocol checks cover discovery, authentication, transfer, synchronization and reconnection. Individual USB and wireless reader models still require physical testing. [Migration map and replay instructions](MAP.md)
+The edition has fixed built-ins. Its scope excludes installable plugins, local reading and annotations, editing book contents, news/RSS, social features and AI. Full retained-feature parity remains open. [Port status](MAP.md)

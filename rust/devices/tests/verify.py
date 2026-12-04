@@ -70,14 +70,20 @@ class ParityReader(USBMS):
         (root / 'registry.json').write_text(raw.strip().splitlines()[-1])
         marker = root / 'external-loaded'
         assert marker.exists(), 'Baseline must load the external test driver'
+        comparison = root / 'oracle-reader'
+        comparison.mkdir()
+        script = (crate / 'tests/reference_bridge.py').read_text()
+        result = run([debug, '-c', "import sys; exec(sys.argv.pop(1), {})", '--', script, 'send', comparison, library, '1', 'txt'], env)
+        recorded = next(line.partition('CALIBRE_DEVICE_RESULT ')[2] for line in result.splitlines() if line.startswith('CALIBRE_DEVICE_RESULT '))
+        (root / 'folder-reference.json').write_text(recorded)
         marker.unlink()
         run(['cargo', 'test', '--manifest-path', crate / 'Cargo.toml', '--test', 'runtime',
              '--', '--ignored', '--nocapture'], env)
         assert not marker.exists(), 'The Rune device bridge initialized an external driver'
-        run(['cargo', 'build', '--manifest-path', crate / 'Cargo.toml', '--release', '--bin', 'calibre-device-scan'], env)
+        run(['cargo', 'build', '--manifest-path', crate / 'Cargo.toml', '--bin', 'calibre-device-scan'], env)
         target = Path(json.loads(run(['cargo', 'metadata', '--format-version', '1', '--no-deps',
                                       '--manifest-path', crate / 'Cargo.toml'], env))['target_directory'])
-        native = target / 'release' / ('calibre-device-scan' + extension)
+        native = target / 'debug' / ('calibre-device-scan' + extension)
         base = root / 'sys' / 'bus' / 'usb' / 'devices'
         base.mkdir(parents=True)
         complete = dict(bDeviceClass=b'00\n', idVendor=b'1949', idProduct=b'0001', bcdDevice=b'2_00',

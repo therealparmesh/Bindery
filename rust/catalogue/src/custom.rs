@@ -1,0 +1,303 @@
+//! Read and write registered calibre custom columns using their existing schema.
+use crate::Result;
+use rusqlite::{Connection, OptionalExtension, params, types::Value as Sql};
+use serde_json::{Value, json};
+
+pub struct Column {
+    id: i64,
+    pub key: String,
+    pub name: String,
+    pub kind: String,
+    multiple: bool,
+    normalized: bool,
+    pub editable: bool,
+    display: Value,
+}
+pub(crate) fn columns(db: &Connection) -> Result<Vec<Column>> {
+    let mut q=db.prepare("SELECT id,label,name,datatype,is_multiple,normalized,editable,display FROM custom_columns WHERE mark_for_delete=0 ORDER BY id")?;
+    Ok(q.query_map([], |r| {
+        let kind: String = r.get(3)?;
+        Ok(Column {
+            id: r.get(0)?,
+            key: format!("#{}", r.get::<_, String>(1)?),
+            name: r.get(2)?,
+            editable: r.get::<_, bool>(6)? && kind != "composite",
+            kind,
+            multiple: r.get(4)?,
+            normalized: r.get(5)?,
+            display: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({})),
+        })
+    })?
+    .collect::<rusqlite::Result<_>>()?)
+}
+fn from_sql(value: Sql) -> Value {
+    match value {
+        Sql::Text(v) => v.into(),
+        Sql::Integer(v) => v.into(),
+        Sql::Real(v) => v.into(),
+        _ => Value::Null,
+    }
+}
+impl Column {
+    fn separator(&self) -> &str {
+        if self.display["is_names"] == true {
+            " & "
+        } else {
+            ", "
+        }
+    }
+    pub fn text(&self, value: &Value) -> String {
+        match value {
+            Value::Array(v) => v
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(self.separator()),
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            v => v.to_string(),
+        }
+    }
+    pub(crate) fn search_rows_sql(&self) -> String {
+        let table = format!("custom_column_{}", self.id);
+        if self.normalized {
+            format!(
+                "SELECT l.book,cast(t.value AS TEXT) FROM {table} t JOIN books_{table}_link l ON t.id=l.value ORDER BY l.id"
+            )
+        } else {
+            format!("SELECT book,cast(value AS TEXT) FROM {table}")
+        }
+    }
+    pub(crate) fn read(&self, db: &Connection, book: i64) -> Result<(Value, Value)> {
+        let table = format!("custom_column_{}", self.id);
+        let extra = if self.kind == "series" {
+            "l.extra"
+        } else {
+            "NULL"
+        };
+        let sql = if self.normalized {
+            format!(
+                "SELECT t.value, {extra} FROM {table} t JOIN books_{table}_link l ON t.id=l.value WHERE l.book=? ORDER BY l.id"
+            )
+        } else {
+            format!("SELECT value, NULL FROM {table} WHERE book=?")
+        };
+        let mut q = db.prepare(&sql)?;
+        let mut v = Vec::new();
+        let mut index = Value::Null;
+        for row in q.query_map([book], |r| Ok((r.get::<_, Sql>(0)?, r.get::<_, Sql>(1)?)))? {
+            let (value, i) = row?;
+            index = from_sql(i);
+            v.push(match (&self.kind[..], value) {
+                ("bool", Sql::Integer(n)) => Value::Bool(n != 0),
+                (_, value) => from_sql(value),
+            });
+        }
+        Ok((
+            if self.multiple {
+                Value::Array(v)
+            } else {
+                v.into_iter().next().unwrap_or_default()
+            },
+            index,
+        ))
+    }
+    pub(crate) fn opf(&self, value: Value, index: Value) -> Value {
+        let seps = if self.multiple {
+            json!({"ui_to_list":self.separator().trim(),"list_to_ui":self.separator(),"cache_to_list":"|"})
+        } else {
+            json!({})
+        };
+        json!({"table":format!("custom_column_{}",self.id),"column":"value","datatype":self.kind,
+            "is_multiple":self.multiple.then_some("|"),"is_multiple2":seps,"kind":"field","name":self.name,"label":self.key.trim_start_matches('#'),
+            "colnum":self.id,"display":self.display,"is_custom":true,"is_category":self.normalized,"search_terms":[self.key],
+            "link_column":"value","category_sort":"value","is_csp":false,"is_editable":self.editable,"#value#":value,"#extra#":index})
+    }
+    fn parse(&self, db: &Connection, v: &str) -> Result<Sql> {
+        Ok(match self.kind.as_str() {
+            "int" => Sql::Integer(v.parse()?),
+            "float" => {
+                let n: f64 = v.parse()?;
+                if !n.is_finite() {
+                    return Err("Invalid number".into());
+                }
+                Sql::Real(n)
+            }
+            "rating" => {
+                let n: i64 = v.parse()?;
+                if !(0..=10).contains(&n) {
+                    return Err("Custom rating must be between 0 and 10".into());
+                }
+                Sql::Integer(n)
+            }
+            "bool" => Sql::Integer(match v.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" => 1,
+                "false" | "no" | "0" => 0,
+                _ => return Err("Enter true or false".into()),
+            }),
+            "datetime" => {
+                let valid: bool =
+                    db.query_row("SELECT julianday(?) IS NOT NULL", [v], |r| r.get(0))?;
+                if !valid {
+                    return Err("Enter an ISO date or timestamp".into());
+                }
+                Sql::Text(v.into())
+            }
+            "enumeration" => {
+                if !self.display["enum_values"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|s| s == v))
+                {
+                    return Err(format!("Invalid value for {}", self.name).into());
+                }
+                Sql::Text(v.into())
+            }
+            "text" | "comments" | "series" => Sql::Text(v.into()),
+            _ => return Err(format!("Cannot edit custom column type {}", self.kind).into()),
+        })
+    }
+    pub(crate) fn set(&self, db: &Connection, book: i64, input: &str) -> Result<()> {
+        if !self.editable {
+            return Err(format!("{} is read-only", self.name).into());
+        }
+        let input = input.trim();
+        let table = format!("custom_column_{}", self.id);
+        if self.normalized {
+            let links = format!("books_{table}_link");
+            let index = if self.kind == "series" {
+                db.query_row(
+                    &format!("SELECT extra FROM {links} WHERE book=?"),
+                    [book],
+                    |r| r.get::<_, Option<f64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or(1.)
+            } else {
+                1.
+            };
+            db.execute(&format!("DELETE FROM {links} WHERE book=?"), [book])?;
+            let values: Vec<_> = if self.multiple {
+                input
+                    .split(self.separator().trim())
+                    .map(str::trim)
+                    .collect()
+            } else {
+                vec![input]
+            };
+            for s in values.into_iter().filter(|s| !s.is_empty()) {
+                let v = self.parse(db, s)?;
+                db.execute(
+                    &format!("INSERT OR IGNORE INTO {table}(value) VALUES(?)"),
+                    [&v],
+                )?;
+                let target: i64 = db.query_row(
+                    &format!("SELECT id FROM {table} WHERE value=?"),
+                    [&v],
+                    |r| r.get(0),
+                )?;
+                if self.kind == "series" {
+                    db.execute(
+                        &format!("INSERT INTO {links}(book,value,extra) VALUES(?,?,?)"),
+                        params![book, target, index],
+                    )?;
+                } else {
+                    db.execute(
+                        &format!("INSERT OR IGNORE INTO {links}(book,value) VALUES(?,?)"),
+                        params![book, target],
+                    )?;
+                }
+            }
+        } else {
+            db.execute(&format!("DELETE FROM {table} WHERE book=?"), [book])?;
+            if !input.is_empty() {
+                db.execute(
+                    &format!("INSERT INTO {table}(book,value) VALUES(?,?)"),
+                    params![book, self.parse(db, input)?],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+pub fn editable_fields(root: &std::path::Path, book: i64) -> Result<Vec<(String, String, String)>> {
+    let db = Connection::open_with_flags(
+        root.join("metadata.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut fields = vec![];
+    for c in columns(&db)?.into_iter().filter(|c| c.editable) {
+        let value = c.text(&c.read(&db, book)?.0);
+        fields.push((c.key, c.name, value));
+    }
+    Ok(fields)
+}
+
+pub fn create(
+    root: &std::path::Path,
+    label: &str,
+    name: &str,
+    kind: &str,
+    multiple: bool,
+    display: Value,
+) -> Result<i64> {
+    if !label.chars().next().is_some_and(|c| c.is_lowercase())
+        || !label
+            .chars()
+            .all(|c| c.is_lowercase() || c.is_numeric() || c == '_')
+    {
+        return Err("Column label must start with a lowercase letter and use lowercase letters, digits or underscores".into());
+    }
+    if name.trim().is_empty() || !display.is_object() {
+        return Err("Provide a column name and display options object".into());
+    }
+    let (datatype, linked) = match kind {
+        "text" | "series" | "enumeration" => ("TEXT", true),
+        "composite" | "comments" => ("TEXT", false),
+        "int" => ("INT", false),
+        "rating" => ("INT", true),
+        "float" => ("REAL", false),
+        "datetime" => ("timestamp", false),
+        "bool" => ("BOOL", false),
+        _ => return Err(format!("Unknown custom column type {kind}").into()),
+    };
+    crate::journal::recover(root)?;
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut db = crate::connect(root)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
+    let id = tx.last_insert_rowid();
+    let table = format!("custom_column_{id}");
+    let sql = if linked {
+        include_str!("custom_linked.sql")
+    } else {
+        include_str!("custom_plain.sql")
+    };
+    let sql = sql
+        .replace("{lt}", &format!("books_{table}_link"))
+        .replace("{table}", &table)
+        .replace("{dt}", datatype)
+        .replace(
+            "{collate}",
+            if datatype == "TEXT" {
+                "COLLATE NOCASE"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "{s_index}",
+            if kind == "series" { "extra REAL," } else { "" },
+        );
+    tx.execute_batch(&sql)?;
+    tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
+    tx.commit()?;
+    Ok(id)
+}
+pub fn descriptions(root: &std::path::Path) -> Result<Vec<Value>> {
+    let db = Connection::open_with_flags(
+        root.join("metadata.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    Ok(columns(&db)?.into_iter().map(|c|json!({"label":c.key,"name":c.name,"datatype":c.kind,"is_multiple":c.multiple,"editable":c.editable})).collect())
+}

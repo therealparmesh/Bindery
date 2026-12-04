@@ -49,6 +49,7 @@ class Reader:
         self.library = None
         self.password_errors = 0
         self.metadata_updates = 0
+        self.ack = True
         self.use_cache = False
         self.cache_requests = []
         self.disconnect_during_download = False
@@ -75,7 +76,7 @@ class Reader:
                         assert bool(challenge) == bool(password)
                         packet(stream, dict(versionOK=True, maxBookContentPacketLen=4096,
                                             canStreamBooks=True, canStreamMetadata=True, canReceiveBookBinary=True,
-                                            canDeleteMultipleBooks=True, canSendOkToSendbook=True,
+                                            canDeleteMultipleBooks=True, canSendOkToSendbook=self.ack, coverHeight=20, coverWidth=10,
                                             canAcceptLibraryInfo=True, canUseCachedMetadata=self.use_cache, cacheUsesLpaths=True, acceptedExtensions=['epub', 'txt'],
                                             passwordHash=hashlib.sha1((password + challenge).encode()).hexdigest() if password else '',
                                             deviceName='Fixture Reader', appName='Loopback reader'))
@@ -103,10 +104,11 @@ class Reader:
                             else:
                                 packet(stream, metadata)
                     elif opcode == 8:
-                        assert data['willStreamBinary'] and data['wantsSendOkToSendbook']
+                        assert data['willStreamBinary'] and data['wantsSendOkToSendbook'] == self.ack
                         path = data['lpath']
-                        packet(stream, {'lpath': path})
-                        stream.flush()
+                        if self.ack:
+                            packet(stream, {'lpath': path})
+                            stream.flush()
                         body = stream.read(data['length'])
                         assert len(body) == data['length']
                         self.store[path] = [data['metadata'], body]
