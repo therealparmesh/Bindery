@@ -2,9 +2,12 @@
 mod cli;
 mod edelweiss;
 mod http;
+mod kindle_covers;
+pub use kindle_covers::{KINDLE_COVERS, KindleCover, KindleCovers};
 mod listings;
 mod metadata;
 mod nook;
+pub mod repair;
 
 pub use cli::metadata_cli;
 pub use http::Providers;

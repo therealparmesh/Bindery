@@ -148,7 +148,7 @@ impl Providers {
         Ok(conn)
     }
 
-    fn seconds(&self) -> f64 {
+    pub(crate) fn seconds(&self) -> f64 {
         (self.now)()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -185,12 +185,21 @@ impl Providers {
     pub(crate) fn get(&self, url: Url) -> Result<Vec<u8>, FetchError> {
         self.request(url, None)
     }
-    pub(crate) fn request(
+    pub(crate) fn request(&self, url: Url, form: Option<&str>) -> Result<Vec<u8>, FetchError> {
+        self.request_final(url, form, None).map(|(_, bytes)| bytes)
+    }
+    pub(crate) fn request_final(
         &self,
         mut url: Url,
         mut form: Option<&str>,
-    ) -> Result<Vec<u8>, FetchError> {
+        scope: Option<fn(&Url) -> bool>,
+    ) -> Result<(Url, Vec<u8>), FetchError> {
         for _ in 0..=5 {
+            if scope.is_some_and(|allowed| !allowed(&url)) {
+                return Err(FetchError::Refused(
+                    "Provider redirected outside its public service.".into(),
+                ));
+            }
             if !public_web_url(&url) {
                 return Err(format!("Invalid retailer URL: {url}").into());
             }
@@ -275,7 +284,7 @@ impl Providers {
             if !(200..300).contains(&reply.status) {
                 return Err(format!("{host} returned HTTP {}.", reply.status).into());
             }
-            return Ok(reply.bytes);
+            return Ok((url, reply.bytes));
         }
         Err("Too many retailer redirects.".to_owned().into())
     }

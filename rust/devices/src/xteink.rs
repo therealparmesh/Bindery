@@ -1,0 +1,253 @@
+//! Embedded driver for the XTEINK X4 stock firmware file manager.
+//! The X4 Pro uses the separate SmartDevice listener.
+mod transport;
+use crate::{TransferBook, folder};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+pub use transport::{Entry, Reader, address, filename, folder_path};
+
+const SETTINGS: &str = "plugins/xteink_wifi.json";
+
+fn json_read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e),
+    }
+}
+fn config() -> io::Result<PathBuf> {
+    folder::config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub endpoint: String,
+    pub directory: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            directory: "/".into(),
+        }
+    }
+}
+impl Settings {
+    pub fn load() -> io::Result<Self> {
+        json_read(&config()?.join(SETTINGS))
+    }
+    pub fn save(&self) -> io::Result<Self> {
+        let endpoint = self.endpoint.trim();
+        if !endpoint.is_empty() {
+            address(endpoint)?;
+        }
+        let clean = Self {
+            endpoint: endpoint.into(),
+            directory: folder_path(&self.directory)?,
+        };
+        folder::save_json(&config()?.join(SETTINGS), &clean)?;
+        Ok(clean)
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Book {
+    pub path: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub uuid: Option<String>,
+    pub size: Option<u64>,
+}
+impl Book {
+    /// This driver never derives a database ID from a numeric filename suffix.
+    /// Match UUID first, then normalized title and author (or author sort), as
+    /// the original calibre DeviceManager does.
+    pub fn library_id(&self, root: &Path) -> io::Result<Option<i64>> {
+        use rusqlite::{Connection, OpenFlags, OptionalExtension};
+        let db =
+            Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(io::Error::other)?;
+        if let Some(uuid) = self.uuid.as_ref()
+            && let Some(id) = db
+                .query_row("SELECT id FROM books WHERE uuid=?", [uuid], |r| r.get(0))
+                .optional()
+                .map_err(io::Error::other)?
+        {
+            return Ok(Some(id));
+        }
+        fn clean(s: &str) -> String {
+            s.to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect()
+        }
+        let title = clean(&self.title);
+        let joined = clean(&self.authors.join(" & "));
+        let mut authors = vec![joined];
+        authors.extend(self.authors.iter().map(|a| clean(a)));
+        let mut stmt=db.prepare("SELECT b.id,b.title,b.author_sort,(SELECT group_concat(name, ' & ') FROM (SELECT a.name FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=b.id ORDER BY l.id)) FROM books b ORDER BY b.id DESC").map_err(io::Error::other)?;
+        let mut rows = stmt.query([]).map_err(io::Error::other)?;
+        while let Some(row) = rows.next().map_err(io::Error::other)? {
+            if clean(&row.get::<_, String>(1).map_err(io::Error::other)?) != title {
+                continue;
+            }
+            let sort = row
+                .get::<_, Option<String>>(2)
+                .map_err(io::Error::other)?
+                .unwrap_or_default();
+            let names = row
+                .get::<_, Option<String>>(3)
+                .map_err(io::Error::other)?
+                .unwrap_or_default();
+            if [names, sort]
+                .iter()
+                .map(|s| clean(s))
+                .any(|s| !s.is_empty() && authors.contains(&s))
+            {
+                return row.get(0).map(Some).map_err(io::Error::other);
+            }
+        }
+        Ok(None)
+    }
+}
+#[derive(Clone)]
+pub struct Session {
+    pub reader: Reader,
+    catalog: PathBuf,
+}
+impl Session {
+    pub fn open(endpoint: &str) -> io::Result<Self> {
+        let reader = Reader::find(endpoint)?;
+        let key: String = Sha256::digest(reader.identity.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let catalog = config()?
+            .join("plugins/xteink_wifi_books")
+            .join(format!("{key}.json"));
+        Ok(Self { reader, catalog })
+    }
+    pub fn books(&self) -> io::Result<Vec<Book>> {
+        self.reader.check(3)?;
+        let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
+        let mut dirs = vec![String::from("/")];
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(dir) = dirs.pop() {
+            for e in self.reader.files(&dir)? {
+                let path = transport::join(&dir, &e.name);
+                if e.folder {
+                    if !e.name.starts_with('.')
+                        && !matches!(
+                            path.to_ascii_lowercase().as_str(),
+                            "/xtcache" | "/system" | "/system volume information"
+                        )
+                    {
+                        dirs.push(path)
+                    }
+                    continue;
+                }
+                let Some((stem, ext)) = e.name.rsplit_once('.') else {
+                    continue;
+                };
+                if !(ext.eq_ignore_ascii_case("epub") || ext.eq_ignore_ascii_case("txt")) {
+                    continue;
+                }
+                let (title, authors) = stem.split_once(" - ").unwrap_or((stem, ""));
+                let mut book = Book {
+                    path: path.clone(),
+                    title: title.to_owned(),
+                    authors: if authors.is_empty() {
+                        vec!["Unknown".into()]
+                    } else {
+                        authors.split(" & ").map(String::from).collect()
+                    },
+                    size: e.size,
+                    uuid: None,
+                };
+                if let Some(c) = cache.get(&path)
+                    && c["size"].as_u64() == e.size
+                    && let Some(title) = c["title"].as_str()
+                    && let Ok(authors) = serde_json::from_value(c["authors"].clone())
+                    && c.get("uuid").is_some()
+                {
+                    book.title = title.into();
+                    book.authors = authors;
+                    book.uuid = c["uuid"].as_str().map(str::to_owned);
+                }
+                seen.insert(path);
+                result.push(book)
+            }
+        }
+        let old = cache.len();
+        cache.retain(|path, _| seen.contains(path));
+        if cache.len() != old {
+            folder::save_json(&self.catalog, &cache)?;
+        }
+        Ok(result)
+    }
+    pub fn send(&self, dir: &str, book: &TransferBook) -> io::Result<String> {
+        if !book.format.eq_ignore_ascii_case("epub") {
+            return Err(io::Error::other("Send an EPUB to this reader."));
+        }
+        self.reader.check(3)?;
+        let title = book.metadata["title"].as_str().unwrap_or("Untitled");
+        let authors: Vec<String> =
+            serde_json::from_value(book.metadata["authors"].clone()).map_err(io::Error::other)?;
+        let label = [title, &authors.join(" & ")]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" - ");
+        let leaf = filename(&label);
+        let path = transport::join(&folder_path(dir)?, &leaf);
+        let prepared = book.prepared()?;
+        let size = self.reader.upload(dir, &leaf, &prepared.path)?;
+        let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
+        cache.insert(path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":book.metadata["uuid"],"size":size}));
+        folder::save_json(&self.catalog, &cache)?;
+        Ok(path)
+    }
+    pub fn download(&self, remote: &str, dest: &Path) -> io::Result<()> {
+        self.reader.check(3)?;
+        let (dir, name) = split_file(remote)?;
+        let entry = self
+            .reader
+            .lookup(dir, name)?
+            .filter(|e| !e.folder)
+            .ok_or_else(|| io::Error::other(format!("Book no longer present at {remote}.")))?;
+        let mut tmp = NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
+        self.reader.download(remote, entry.size, &mut tmp)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dest)?;
+        Ok(())
+    }
+    pub fn remove(&self, dir: &str, entry: &Entry) -> io::Result<()> {
+        self.reader.check(3)?;
+        self.reader.delete(dir, entry)?;
+        let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
+        let path = transport::join(dir, &entry.name);
+        let prefix = format!("{path}/");
+        cache.retain(|p, _| *p != path && !p.starts_with(&prefix));
+        folder::save_json(&self.catalog, &cache)
+    }
+}
+pub fn split_file(path: &str) -> io::Result<(&str, &str)> {
+    let (dir, name) = path
+        .rsplit_once('/')
+        .filter(|_| path.starts_with('/'))
+        .ok_or_else(|| io::Error::other("Invalid reader file path"))?;
+    if !path[1..].split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && !part.bytes().any(|b| b < 0x20 || matches!(b, b'\\' | 0x7f))
+    }) {
+        return Err(io::Error::other("Invalid reader file path"));
+    }
+    Ok((if dir.is_empty() { "/" } else { dir }, name))
+}

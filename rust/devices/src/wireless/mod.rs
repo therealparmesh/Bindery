@@ -2,6 +2,7 @@
 //! streams. UDP discovery and DNS-SD advertise the same listening port.
 mod cache;
 mod peer;
+pub mod preferences;
 use crate::{DeviceBook, TransferBook};
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use peer::Peer;

@@ -1,9 +1,11 @@
 """Regenerate Rust's model facts with the pinned original calibre-debug executable."""
+import ast
 import json
 from pathlib import Path
 import sys
 from calibre.constants import numeric_version
-from calibre.customize.ui import device_plugins, is_disabled
+from calibre.customize.ui import builtin_plugins, device_plugins, is_disabled
+from calibre.devices.interface import DevicePlugin
 from calibre.devices.folder_device.driver import FOLDER_DEVICE_FOR_CONFIG
 from calibre.devices.mtp.driver import MTP_DEVICE
 from calibre.devices.smart_device_app.driver import SMART_DEVICE_APP
@@ -21,13 +23,28 @@ def func(cls,name):
     return getattr(f,'__func__',f)
 def array(v):
     return v if isinstance(v,list) else [v or '']
-for d in device_plugins(True):
-    if d.installation_type.name != 'BUILTIN':
-        continue
-    cls=type(d)
+def mtp_platforms():
+    # The same public driver inherits a different platform-specific class on
+    # Windows. Reading only the class loaded by this host drops the other OS.
+    base=Path(__file__).resolve().parents[3]/'src/calibre/devices/mtp'
+    result=[]
+    for backend in ('unix','windows'):
+        tree=ast.parse((base/backend/'driver.py').read_text())
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='MTP_DEVICE')
+        expr=next(n.value for n in cls.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='supported_platforms' for t in n.targets))
+        result.extend(ast.literal_eval(expr))
+    return list(dict.fromkeys(result))
+loaded={type(d):d for d in device_plugins(True) if d.installation_type.name=='BUILTIN'}
+classes=sorted((cls for cls in builtin_plugins if issubclass(cls,DevicePlugin)),key=lambda cls:cls.priority,reverse=True)
+for cls in classes:
+    # Windows-only mass-storage devices are registered in the upstream ordered
+    # list even when the host's plugin loader filters them out.
+    d=loaded[cls] if cls in loaded else cls(None)
     transport=next((s for typ,s in ((FOLDER_DEVICE_FOR_CONFIG,'folder'),(MTP_DEVICE,'MTP'),(SMART_DEVICE_APP,'wireless'),(USBMS,'USB mass storage')) if isinstance(d,typ)),'specialized')
     row=dict(name=d.name, enabled=not is_disabled(d),transport=transport, origin='BUILTIN',models=[m.settings_key for m in d.model_metadata()],platforms=d.supported_platforms, vendor=getattr(d,'VENDOR_ID',[]),product=getattr(d,'PRODUCT_ID',[]),bcd=getattr(d,'BCD',[]))
     row['class']=cls.__module__+'.'+cls.__qualname__
+    if transport=='MTP':
+        row['platforms']=mtp_platforms()
     if transport=='USB mass storage':
         if cls.__name__ in ('ANDROID','BOOX','TOLINO','NOOK_COLOR','ORIZON'):
             d.device_being_opened=(0,0,0,'','','')

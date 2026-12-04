@@ -28,6 +28,11 @@ mod snb;
 mod text_output;
 mod textile;
 pub use metadata::{BookMetadata, read_metadata, read_opf_metadata};
+
+/// Decode an ebook XML resource using its BOM and encoding declaration.
+pub fn decode_xml_text(bytes: &[u8], name: &str) -> Result<String, String> {
+    metadata::decode_xml(bytes, name).map(|(text, _)| text)
+}
 pub use text_output::{TextFormatting, TextOptions, convert_text};
 
 use ebook_rs::Book;

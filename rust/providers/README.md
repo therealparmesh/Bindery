@@ -6,6 +6,7 @@ Rune and the standalone `fetch-ebook-metadata` command call this Rust crate dire
 | --- | --- |
 | Amazon metadata | Accepts Amazon, ASIN and regional Amazon IDs and the optional MOBI-ASIN preference. Direct ID fetches one regional detail page. Empty detail and listing pages can fall back to ASIN then title/author search. All 14 metadata markets have URL fixtures. Recognized refusals end the current source's lookup. |
 | Amazon covers | Stores ISBN-to-ASIN and ASIN-to-cover mappings in SQLite. A cached cover takes one image GET after the inherited one-second pause. |
+| Kindle high-resolution covers | Searches stored US or regional ASINs and Goodreads editions, ranks cover candidates and offers individual editions in Rune. Seven independent HTTP recordings match the original 0.5.1 source. [Cover lookup details](tests/kindle/README.md) |
 | Kindle stores | Nine country-specific store URLs. The parser filters Kindle editions, deduplicates ASINs, extracts title, author, price, format and cover and constructs a regional detail link. |
 | Google Books metadata | A Google ID requests its Atom details directly. An ISBN lookup requests the feed then the matched entry. Empty feeds can use a site-restricted web search. Google Books identification has no registered independent cover worker. |
 | Google Books thumbnails and Google Images | Internal thumbnail handling checks zoom 0 before zoom 1 and rejects the known dummy hashes. The separate image-search source supports size, candidate count, best-cover mode and early refusal. It follows the user's enabled-source configuration. |
@@ -13,6 +14,7 @@ Rune and the standalone `fetch-ebook-metadata` command call this Rust crate dire
 | Barnes & Noble | A title, author or ISBN searches the retailer’s current featured NOOK collection with one GET. A pasted product link reads the selected ebook edition, author, price and cover from its product page. The website button opens the retailer’s full search. Direct `nook:PRODUCT_URL` metadata lookup reads publisher, date, comments, ISBN and an optional cover. |
 | Edelweiss | An explicitly enabled source looks up an existing Edelweiss SKU. The normal flow uses the upstream form POST, a details GET and an optional cached cover GET. Title-only or ISBN-only identification issues zero requests. |
 | Open Library | The default cover provider can request a large image by ISBN. Configured cover priority and image dimensions determine the selected cover. |
+| Edition repair | Nineteen original-source comparisons verify repair-specific Google, Kindle and NOOK record selection and batch request behaviour. [Repair provider details](tests/repair/README.md) |
 | Selection and output | Google-only identification creates zero cover requests. Amazon-only identification and cover work stay on Amazon. A metadata-only CLI lookup never fetches cover images. Text and OPF outputs, repeated identifier/source options, and the request timeout have native checks. |
 
 The default configured identification sources in the reference installation are Google and Amazon. The default cover sources are Amazon and Open Library. Existing source enable/disable settings, Amazon region and MOBI-ASIN opt-in, Google Images options, bookstore result count and cover priorities are read from the calibre configuration directory. Legacy browser-engine selection, arbitrary external sources and the full upstream metadata merging/ranking rule set are outside the native coverage.
@@ -23,7 +25,7 @@ A known 403, 429, 503, CAPTCHA or verification redirect ends that provider reque
 
 Rust Anything 5.1.1 replayed the nine Kindle markets, Google Books and the legacy B&N page against the original calibre 9.20 runtime. Ten of eleven outputs matched byte-for-byte. The sole difference was the absolute B&N fixture cover URL. Stock produced `https:https://img.example/cover.jpg` and the native parser returned the usable `https://img.example/cover.jpg`. The eleven [older recordings](recordings/) were taken with the maintained reference overlay and pass the native test suite.
 
-All 25 native provider tests passed. The [reference report](REFERENCE.md) records HTTP contracts, refusal handling and the live NOOK results. The old B&N search returned HTTP 404. The current public featured collection and ebook product page both returned HTTP 200 and were processed by the production parser. Full-store search opens in the browser. Amazon and Google results were exercised with fixtures.
+The Kindle release added five tests to the earlier 25 provider checks. The [reference report](REFERENCE.md) records HTTP contracts, refusal handling and the live NOOK results. The old B&N search returned HTTP 404. The current public featured collection and ebook product page both returned HTTP 200 and were processed by the production parser. Full-store search opens in the browser. Amazon and Google results were exercised with fixtures.
 
 Run from the repository root:
 

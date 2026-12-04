@@ -1,0 +1,141 @@
+{
+  "direct-regions": {
+    "identifiers": {
+      "asin": "B000000002",
+      "mobi-asin": "B000000001",
+      "amazon_uk": "B000000002",
+      "amazon_de": "B000000003",
+      "goodreads": "200",
+      "isbn": "9780743273565"
+    },
+    "title": "",
+    "authors": "",
+    "http": {
+      "https://ec2.images-amazon.com/images/P/B000000001.01.MAIN._SCRM_.jpg": {
+        "file": "cover-1.png"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000002.01.MAIN._SCRM_.jpg": {
+        "file": "cover-2.png"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000003.01.MAIN._SCRM_.jpg": {
+        "file": "cover-3.png"
+      }
+    }
+  },
+  "goodreads-id": {
+    "identifiers": {
+      "goodreads": "200"
+    },
+    "title": "",
+    "authors": "",
+    "http": {
+      "https://www.goodreads.com/book/show/200": {
+        "html": "<div class=\"otherEditionsLink\"><a href=\"/work/editions/999\">Editions</a></div>"
+      },
+      "https://www.goodreads.com/work/editions/999?expanded=true&filter_by_format=Kindle+Edition&per_page=100": {
+        "html": "<div class=\"dataValue\">  B000000001  </div><div class=\"dataValue\">B000000002</div><div class=\"dataValue\">B000000001</div><div class=\"dataValue\">9780743273565</div>"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000001.01.MAIN._SCRM_.jpg": {
+        "file": "cover-1.png"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000002.01.MAIN._SCRM_.jpg": {
+        "file": "cover-2.png"
+      }
+    }
+  },
+  "isbn-first-result": {
+    "identifiers": {
+      "isbn": "9780743273565",
+      "amazon": "1234567890"
+    },
+    "title": "ignored",
+    "authors": "unknown",
+    "http": {
+      "https://www.goodreads.com/search?q=9780743273565": {
+        "html": "<div itemtype=\"http://schema.org/Book\"><a itemprop=\"url\" href=\"/book/show/200\">Night Harbor</a></div>"
+      },
+      "https://www.goodreads.com/book/show/200": {
+        "html": "<div class=\"otherEditionsLink\"><a href=\"/work/editions/999\">Editions</a></div>"
+      },
+      "https://www.goodreads.com/work/editions/999?expanded=true&filter_by_format=Kindle+Edition&per_page=100": {
+        "html": "<div class=\"dataValue\">  B000000001  </div><div class=\"dataValue\">B000000002</div><div class=\"dataValue\">B000000001</div><div class=\"dataValue\">9780743273565</div>"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000001.01.MAIN._SCRM_.jpg": {
+        "file": "cover-1.png"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000002.01.MAIN._SCRM_.jpg": {
+        "file": "cover-2.png"
+      }
+    }
+  },
+  "title-first-author": {
+    "identifiers": {},
+    "title": "Night Harbor",
+    "authors": "A. Reader & B. Reader",
+    "http": {
+      "https://www.goodreads.com/search?q=Night+Harbor+A.+Reader": {
+        "html": "<div itemtype=\"http://schema.org/Book\"><a itemprop=\"url\" href=\"/book/show/200\">Night Harbor</a></div>"
+      },
+      "https://www.goodreads.com/book/show/200": {
+        "html": "<div class=\"otherEditionsLink\"><a href=\"/work/editions/999\">Editions</a></div>"
+      },
+      "https://www.goodreads.com/work/editions/999?expanded=true&filter_by_format=Kindle+Edition&per_page=100": {
+        "html": "<div class=\"dataValue\">  B000000001  </div><div class=\"dataValue\">B000000002</div><div class=\"dataValue\">B000000001</div><div class=\"dataValue\">9780743273565</div>"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000001.01.MAIN._SCRM_.jpg": {
+        "file": "cover-1.png"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000002.01.MAIN._SCRM_.jpg": {
+        "file": "cover-2.png"
+      }
+    }
+  },
+  "empty-editions": {
+    "identifiers": {
+      "goodreads": "200"
+    },
+    "title": "",
+    "authors": "",
+    "http": {
+      "https://www.goodreads.com/book/show/200": {
+        "html": "<p>Book</p>"
+      }
+    }
+  },
+  "no-identifiers-or-title": {
+    "identifiers": {
+      "asin": "12345"
+    },
+    "title": "",
+    "authors": "",
+    "http": {}
+  },
+  "goodreads-miss-then-isbn": {
+    "identifiers": {
+      "goodreads": "33",
+      "isbn": "9780743273565"
+    },
+    "title": "",
+    "authors": "",
+    "http": {
+      "https://www.goodreads.com/book/show/33": {
+        "html": "<p>Unknown</p>"
+      },
+      "https://www.goodreads.com/search?q=9780743273565": {
+        "html": "<div itemtype=\"http://schema.org/Book\"><a itemprop=\"url\" href=\"/book/show/200\">Night Harbor</a></div>"
+      },
+      "https://www.goodreads.com/book/show/200": {
+        "html": "<div class=\"otherEditionsLink\"><a href=\"/work/editions/999\">Editions</a></div>"
+      },
+      "https://www.goodreads.com/work/editions/999?expanded=true&filter_by_format=Kindle+Edition&per_page=100": {
+        "html": "<div class=\"dataValue\">  B000000001  </div><div class=\"dataValue\">B000000002</div><div class=\"dataValue\">B000000001</div><div class=\"dataValue\">9780743273565</div>"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000001.01.MAIN._SCRM_.jpg": {
+        "file": "cover-1.png"
+      },
+      "https://ec2.images-amazon.com/images/P/B000000002.01.MAIN._SCRM_.jpg": {
+        "file": "cover-2.png"
+      }
+    }
+  }
+}

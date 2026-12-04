@@ -14,6 +14,7 @@ mod reader_covers;
 pub mod scanner;
 mod sony;
 pub mod wireless;
+pub mod xteink;
 pub use folder::{TransferBook, folder_books, send_to_folder};
 
 use nusb::MaybeFuture;

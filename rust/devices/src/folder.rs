@@ -976,8 +976,20 @@ pub fn send_mounted(
     Ok(record)
 }
 
-pub fn config_file(name: &str) -> io::Result<Value> {
-    let dir = std::env::var_os("CALIBRE_CONFIG_DIRECTORY")
+pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing settings directory"))?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut tmp, data)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("CALIBRE_CONFIG_DIRECTORY")
         .map(PathBuf::from)
         .or_else(|| {
             if cfg!(target_os = "macos") {
@@ -991,8 +1003,10 @@ pub fn config_file(name: &str) -> io::Result<Value> {
                     .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
                     .map(|v| v.join("calibre"))
             }
-        });
-    let Some(dir) = dir else {
+        })
+}
+pub fn config_file(name: &str) -> io::Result<Value> {
+    let Some(dir) = config_dir() else {
         return Ok(Value::Null);
     };
     match fs::read(dir.join(name)) {

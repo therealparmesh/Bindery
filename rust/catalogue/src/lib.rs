@@ -15,8 +15,8 @@ pub mod saved;
 pub mod search;
 pub mod server;
 pub use metadata::{
-    Import, add, add_checked, attach_format, edit, import_file, read_import, remove, removed,
-    restore_book, split_authors,
+    Import, add, add_checked, attach_format, edit, edit_checked, import_file, read_import, remove, removed,
+    restore_book, sort_authors, split_authors,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};
@@ -206,3 +206,5 @@ pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
     let dir: String = db.query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))?;
     opf::bytes(&db, id, &journal::path_inside(root, Path::new(&dir))?)
 }
+
+pub mod protected;

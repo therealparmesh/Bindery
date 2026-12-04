@@ -1,5 +1,6 @@
 mod kobo;
 pub(crate) mod mtp;
+pub(crate) mod xteink;
 use crate::{
     State, Update, dialog,
     ui::{button, heading, muted, section},
@@ -35,6 +36,8 @@ pub(crate) struct Devices {
     pub books: Vec<DeviceBook>,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
+    wireless_autostart: bool,
+    startup_library: Option<PathBuf>,
     reader: Option<String>,
     accepted: Vec<String>,
     remote: Vec<DeviceBook>,
@@ -45,6 +48,7 @@ pub(crate) struct Devices {
     bind: TextEdit,
     status: String,
     mtp: mtp::Panel,
+    xteink: xteink::Panel,
     inventory_visible: bool,
     loaded: bool,
 }
@@ -62,6 +66,8 @@ impl Default for Devices {
             books: vec![],
             waker: None,
             wireless: None,
+            wireless_autostart: false,
+            startup_library: None,
             reader: None,
             accepted: vec![],
             remote: vec![],
@@ -72,6 +78,7 @@ impl Default for Devices {
             bind: TextEdit::new("0.0.0.0"),
             status: String::new(),
             mtp: Default::default(),
+            xteink: Default::default(),
             inventory_visible: false,
             loaded: false,
         }
@@ -91,12 +98,17 @@ impl State {
     pub fn show_devices(&mut self) {
         self.devices.visible = true;
         self.message.clear();
+        self.load_device_settings();
+    }
+    fn load_device_settings(&mut self) {
         if self.devices.loaded {
             return;
         }
         self.devices.drivers = calibre_devices::drivers();
-        if let Ok(v) = folder::config_file("device_drivers_SMART_DEVICE_APP.py.json") {
+        if let Ok(v) = folder::config_file(calibre_devices::wireless::preferences::FILE) {
             let prefs = &v["extra_customization"];
+            self.devices.wireless_autostart =
+                prefs.get(0).and_then(|v| v.as_bool()).unwrap_or(false);
             if let Some(p) = prefs.get(2).and_then(|v| v.as_str()) {
                 self.devices.password = TextEdit::new(p).secure();
             }
@@ -115,12 +127,45 @@ impl State {
         }
         self.devices.loaded = true;
     }
+    pub(crate) fn init_device_connections(&mut self) {
+        self.load_device_settings();
+        self.init_xteink();
+        self.library_device_connections();
+    }
+    pub(crate) fn library_device_connections(&mut self) {
+        if self.devices.waker.is_none() || !self.devices.wireless_autostart {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        if self.devices.startup_library.as_ref() == Some(&root) {
+            return;
+        }
+        self.devices.startup_library = Some(root);
+        if self.devices.wireless.is_none()
+            && let Err(e) = self.start_wireless()
+        {
+            self.devices.status = e;
+        }
+    }
+    fn toggle_wireless_startup(&mut self) {
+        let desired = !self.devices.wireless_autostart;
+        if let Err(e) = calibre_devices::wireless::preferences::set_autostart(desired) {
+            self.message = e.to_string();
+            return;
+        }
+        self.devices.wireless_autostart = desired;
+        self.devices.startup_library = None;
+        if desired {
+            self.library_device_connections();
+        }
+    }
     pub fn poll_devices(&mut self) -> bool {
+        let xteink_changed = self.poll_xteink();
         let Some(w) = &self.devices.wireless else {
-            return false;
+            return xteink_changed;
         };
         let events: Vec<_> = w.events.try_iter().collect();
-        let changed = !events.is_empty();
+        let changed = xteink_changed || !events.is_empty();
         for e in events {
             self.devices.confirm_delete = false;
             match e {
@@ -476,7 +521,19 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
             stick_bottom: false,
         })
         .child(heading("Devices", 26., t))
-        .child(section("WIRELESS READER", t));
+        .child(xteink::view(s, t))
+        .child(section("WIRELESS READER", t))
+        .child(button(
+            "wireless-autostart",
+            if d.wireless_autostart {
+                "Disable wireless connection at launch"
+            } else {
+                "Start wireless connection at launch"
+            },
+            t,
+            !s.busy,
+            |s, _| s.toggle_wireless_startup(),
+        ));
     if let Some(w) = &d.wireless {
         let addresses = w
             .addresses

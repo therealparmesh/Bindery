@@ -73,10 +73,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(button("devices", "Devices", t, ready, |s, _| {
             s.tools_visible = false;
             s.bookstores.visible = false;
+            s.protected.visible = false;
             s.show_devices()
         }))
         .child(button("bookstores", "Bookstores", t, ready, |s, _| {
             s.tools_visible = false;
+            s.protected.visible = false;
             s.show_bookstores()
         }))
         .child(el().grow(1.));
@@ -86,6 +88,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }));
     }
     toolbar = toolbar.child(button("all-tools", "Library tools", t, ready, |s, _| {
+        s.protected.visible = false;
         s.open_tools()
     }));
     let content = if s.tools_visible {
@@ -94,6 +97,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::bookstores::view(s, t)
     } else if s.devices.visible {
         crate::device::view(s, t)
+    } else if s.protected.visible && s.library.is_some() {
+        crate::protected::view(s, t)
     } else if let Some(lib) = &s.library {
         let name = lib.root.file_name().unwrap_or_default().to_string_lossy();
         col()
@@ -117,6 +122,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             },
                         );
                     }))
+                    .child(button(
+                        "purchased",
+                        "Import purchased books",
+                        t,
+                        ready,
+                        |s, _| s.open_protected(),
+                    ))
                     .child(button("refresh", "Refresh", t, ready, |s, _| s.refresh())),
             )
             .child(

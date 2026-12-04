@@ -58,12 +58,62 @@ fn directory(id: i64, title: &str, author: &str) -> PathBuf {
 fn basename(title: &str, author: &str) -> String {
     format!("{} - {}", component(title, 70), component(author, 70))
 }
-fn author_sort(s: &str) -> String {
-    if s.contains(',') {
-        return s.to_owned();
+/// Stock calibre's default comma sort. Preserve spelling of suffixes and corporate authors.
+fn author_sort(name: &str) -> String {
+    let mut brackets = [0usize; 3];
+    let mut stripped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '(' => brackets[0] += 1,
+            '[' => brackets[1] += 1,
+            '{' => brackets[2] += 1,
+            ')' => brackets[0] = brackets[0].saturating_sub(1),
+            ']' => brackets[1] = brackets[1].saturating_sub(1),
+            '}' => brackets[2] = brackets[2].saturating_sub(1),
+            _ if brackets == [0; 3] => stripped.push(ch),
+            _ => {}
+        }
     }
-    s.rsplit_once(' ')
-        .map_or_else(|| s.into(), |(first, last)| format!("{last}, {first}"))
+    let words: Vec<_> = stripped.split_whitespace().collect();
+    if stripped.contains(',') || words.len() < 2 {
+        return name.to_owned();
+    }
+    const COPY: &[&str] = &["agency", "corporation", "company", "co.", "council", "committee",
+        "inc.", "institute", "national", "society", "club", "team", "software", "games", "entertainment", "media", "studios"];
+    let lower: Vec<_> = words.iter().map(|s| s.to_lowercase()).collect();
+    if lower.iter().any(|s| COPY.contains(&s.as_str())) {
+        return name.to_owned();
+    }
+    const PREFIX: &[&str] = &["mr", "mrs", "ms", "dr", "prof"];
+    const SUFFIX: &[&str] = &["jr", "sr", "inc", "ph.d", "phd", "md", "m.d", "i", "ii", "iii", "iv", "junior", "senior"];
+    let listed = |word: &str, choices: &[&str]| choices.contains(&word.strip_suffix('.').unwrap_or(word));
+    let Some(first) = lower.iter().position(|s| !listed(s, PREFIX)) else { return name.to_owned() };
+    let Some(last) = (first..words.len()).rfind(|&i| !listed(&lower[i], SUFFIX)) else { return name.to_owned() };
+    let mut pieces = vec![words[last].to_owned()];
+    if last > first {
+        pieces[0].push(',');
+        pieces.extend(words[first..last].iter().map(|s| (*s).to_owned()));
+    }
+    pieces.extend(words[last+1..].iter().map(|s| (*s).to_owned()));
+    pieces.join(" ")
+}
+
+/// Use the calibre author record's sort override when it exists.
+pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
+    use rusqlite::OptionalExtension;
+    let db = Connection::open_with_flags(
+        journal::path_inside(root, Path::new("metadata.db"))?,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut stmt = db.prepare("SELECT sort FROM authors WHERE name=? COLLATE NOCASE")?;
+    let mut result = Vec::with_capacity(authors.len());
+    for name in authors {
+        let existing: Option<Option<String>> = stmt.query_row(
+            [name.replace(',', "|")], |r| r.get(0),
+        ).optional()?;
+        result.push(existing.flatten().filter(|s| !s.is_empty()).unwrap_or_else(|| author_sort(name)));
+    }
+    Ok(result.join(" & "))
 }
 pub use calibre_formats::split_authors;
 fn csv(s: &str) -> impl Iterator<Item = &str> {
@@ -411,12 +461,29 @@ pub fn edit(
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
 ) -> Result<()> {
+    edit_validated(root, id, fields, cover, |_, _| Ok(()))
+}
+
+/// Recheck the preview snapshot inside the same writer transaction that performs the edit.
+pub fn edit_checked(
+    root:&Path,id:i64,fields:&BTreeMap<String,String>,cover:Option<Option<&[u8]>>,
+    validate:impl FnOnce(&serde_json::Value,&Path)->Result<()>,
+)->Result<()> {
+    edit_validated(root, id, fields, cover, |db, directory| {
+        validate(&crate::read_metadata(db, id)?, &journal::path_inside(root, directory)?)
+    })
+}
+fn edit_validated(
+    root: &Path, id: i64, fields: &BTreeMap<String, String>, cover: Option<Option<&[u8]>>,
+    validate: impl FnOnce(&Connection, &Path) -> Result<()>,
+) -> Result<()> {
     journal::write_book(root, |db, next| {
         let old: PathBuf = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],
             |r| r.get(0),
         )?);
+        validate(db, &old)?;
         journal::stage(root, &old, next)?;
         apply(db, id, fields)?;
         if let Some(c) = cover {

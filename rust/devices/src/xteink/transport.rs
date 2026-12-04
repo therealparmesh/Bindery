@@ -1,0 +1,454 @@
+//! Stock X4 PC Transfer. Pin the address that identified the card and verify
+//! every completed upload by reading the entire file back from the reader.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, Write},
+    net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
+    path::Path,
+    time::Duration,
+};
+use unicase::UniCase;
+use unicode_normalization::UnicodeNormalization;
+
+const ADDRESS_ERROR: &str = "Enter the local address shown on the reader, for example 192.168.3.3.";
+pub fn address(input: &str) -> io::Result<(String, u16)> {
+    let input = input.trim();
+    let bare = match input.split_once("://") {
+        Some((scheme, authority)) if scheme.eq_ignore_ascii_case("http") => authority,
+        None => input,
+        _ => return Err(io::Error::other(ADDRESS_ERROR)),
+    };
+    let bare = bare.strip_suffix('/').unwrap_or(bare);
+    // A single root slash is permitted. Embedded paths, credentials, percent
+    // escapes, fragments and other schemes do not describe a PC Transfer host.
+    if input.ends_with("//")
+        || bare.is_empty()
+        || !bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-[]".contains(&b))
+    {
+        return Err(io::Error::other(ADDRESS_ERROR));
+    }
+    let authority: ureq::http::uri::Authority =
+        bare.parse().map_err(|_| io::Error::other(ADDRESS_ERROR))?;
+    let host = authority.host();
+    let port = match bare.strip_prefix(host).unwrap_or("") {
+        "" | ":" => 80,
+        p => p
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+            .ok_or_else(|| io::Error::other("Use a port between 1 and 65535."))?,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn valid_name(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && !s
+            .bytes()
+            .any(|b| b < 0x20 || matches!(b, b'/' | b'\\' | 0x7f))
+}
+pub fn folder_path(s: &str) -> io::Result<String> {
+    let s = s.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return Ok("/".into());
+    }
+    if !s.starts_with('/') || !s[1..].split('/').all(|x| valid_name(x) && !x.contains('"')) {
+        return Err(io::Error::other(
+            "Use an absolute folder path, for example /Books.",
+        ));
+    }
+    Ok(s.to_owned())
+}
+pub fn filename(s: &str) -> String {
+    let mut value: String = s
+        .nfc()
+        .map(|c| {
+            if c <= '\u{1f}' || "<>:\"/\\|?*\u{7f}".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut end = value.len().min(180);
+    while !value.is_char_boundary(end) {
+        end -= 1
+    }
+    value.truncate(end);
+    let v = value.trim().trim_end_matches(['.', ' ']);
+    let v = if v.is_empty() { "Untitled" } else { v };
+    let stem = v.split('.').next().unwrap_or(v).to_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|s| s.chars().count() == 1 && s.chars().all(char::is_numeric))
+        });
+    format!("{}{v}.epub", if reserved { "_" } else { "" })
+}
+pub(super) fn join(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+fn quote(s: &str, slash: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || (slash && b == b'/') {
+            out.push(b as char)
+        } else {
+            write!(out, "%{b:02X}").unwrap()
+        }
+    }
+    out
+}
+fn duration(secs: u64) -> Option<Duration> {
+    Some(Duration::from_secs(secs))
+}
+fn agent(seconds: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(duration(seconds))
+        .timeout_recv_response(duration(seconds))
+        .timeout_recv_body(duration(seconds))
+        .timeout_send_body(duration(seconds))
+        .build()
+        .into()
+}
+fn checked(
+    resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> io::Result<ureq::http::Response<ureq::Body>> {
+    let resp = resp.map_err(io::Error::other)?;
+    if resp.status().is_success() {
+        Ok(resp)
+    } else {
+        Err(io::Error::other(format!(
+            "Reader returned HTTP {}",
+            resp.status()
+        )))
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Reader {
+    pub peer: SocketAddr,
+    pub identity: String,
+    pub status: Value,
+}
+impl Reader {
+    pub fn find(endpoint: &str) -> io::Result<Self> {
+        if !endpoint.trim().is_empty() {
+            return Self::connect(endpoint);
+        }
+        if let Ok(reader) = Self::connect("e-paper.local") {
+            return Ok(reader);
+        }
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.connect("192.168.3.3:80")?;
+        if let IpAddr::V4(ip) = socket.local_addr()?.ip()
+            && ip.octets()[..3] == [192, 168, 3]
+        {
+            return Self::connect("192.168.3.3");
+        }
+        Err(io::Error::other(
+            "Open PC Transfer on the X4 and enter its address if discovery fails.",
+        ))
+    }
+    fn connect(endpoint: &str) -> io::Result<Self> {
+        let (host, port) = address(endpoint)?;
+        let mut err = io::Error::other(format!("No address found for {host}"));
+        for peer in (host.as_str(), port).to_socket_addrs()? {
+            let reader = Self {
+                peer,
+                identity: String::new(),
+                status: Value::Null,
+            };
+            match reader.identify(3) {
+                Ok((identity, status)) => {
+                    return Ok(Self {
+                        identity,
+                        status,
+                        ..reader
+                    });
+                }
+                Err(e) => err = e,
+            }
+        }
+        Err(err)
+    }
+    fn url(&self, route: &str) -> String {
+        format!("http://{}{route}", self.peer)
+    }
+    fn response(&self, method: &str, path: &str, timeout: u64) -> io::Result<Vec<u8>> {
+        let a = agent(timeout);
+        let req = if method == "DELETE" {
+            a.delete(self.url(path))
+        } else {
+            a.get(self.url(path))
+        };
+        let mut response = checked(req.call())?;
+        let mut data = vec![];
+        response
+            .body_mut()
+            .as_reader()
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() > 4 * 1024 * 1024 {
+            return Err(io::Error::other("Reader response exceeds 4 MiB."));
+        }
+        Ok(data)
+    }
+    fn identify(&self, timeout: u64) -> io::Result<(String, Value)> {
+        let status = self
+            .response("GET", "/status", timeout)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+            .filter(Value::is_object)
+            .unwrap_or_default();
+        if status.get("type").is_some()
+            && let Some(ok) = status.get("isOk")
+        {
+            if !(ok.as_bool() == Some(true)
+                || ok.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true")))
+            {
+                return Err(io::Error::other(
+                    "The reader reports that its storage is unavailable.",
+                ));
+            }
+            if let Some(id) = status.get("id").and_then(|v| match v {
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                Value::Number(n) if n.as_i64() != Some(0) => Some(n.to_string()),
+                _ => None,
+            }) {
+                return Ok((id, status));
+            }
+        }
+        let data = self.response("GET", "/Read_info", timeout)?;
+        let info = String::from_utf8_lossy(&data);
+        if info.contains("Version:") && info.contains("STA-MAC:") {
+            for (i, _) in info.match_indices("ID:") {
+                if info[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c == '_' || c.is_alphanumeric())
+                {
+                    continue;
+                }
+                let mut tail = info[i + 3..].trim_start();
+                for stop in ["STA-MAC:", "AP-MAC:", "Version:"] {
+                    tail = tail.split_once(stop).map_or(tail, |p| p.0)
+                }
+                let id = tail
+                    .split(|c: char| c == '<' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                if !id.is_empty() {
+                    return Ok((id.to_owned(), status));
+                }
+            }
+        }
+        Err(io::Error::other(
+            "This address did not identify a stock XTEINK file manager.",
+        ))
+    }
+    pub fn check(&self, timeout: u64) -> io::Result<()> {
+        if self.identify(timeout)?.0 != self.identity {
+            return Err(io::Error::other(
+                "The reader at this address changed. Reconnect before continuing.",
+            ));
+        }
+        Ok(())
+    }
+    pub fn files(&self, directory: &str) -> io::Result<Vec<Entry>> {
+        let route = format!("/list?dir={}", quote(&join(directory, ""), false));
+        let data = self.response("GET", &route, 12)?;
+        let values: Vec<Value> = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        values
+            .into_iter()
+            .map(|v| {
+                let name = v["name"]
+                    .as_str()
+                    .filter(|s| valid_name(s))
+                    .ok_or_else(|| {
+                        io::Error::other("The reader returned an unrecognized directory entry.")
+                    })?;
+                let folder = match v["type"].as_str() {
+                    Some("dir") => true,
+                    Some("file") => false,
+                    _ => return Err(io::Error::other("Unrecognized directory entry type.")),
+                };
+                let size = v["size"].as_u64().or_else(|| {
+                    v["size"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse().ok())
+                });
+                Ok(Entry {
+                    name: name.to_owned(),
+                    folder,
+                    size,
+                })
+            })
+            .collect()
+    }
+    pub fn lookup(&self, directory: &str, name: &str) -> io::Result<Option<Entry>> {
+        Ok(self
+            .files(directory)?
+            .into_iter()
+            .find(|v| UniCase::new(v.name.as_str()) == UniCase::new(name)))
+    }
+    pub fn download(
+        &self,
+        path: &str,
+        expected: Option<u64>,
+        out: &mut dyn Write,
+    ) -> io::Result<[u8; 32]> {
+        let mut resp = checked(agent(30).get(self.url(&quote(path, true))).call())?;
+        let content = resp.body().content_length();
+        let mut input = resp.body_mut().as_reader();
+        let mut hash = Sha256::new();
+        let mut buf = [0; 65536];
+        let mut n = 0u64;
+        loop {
+            let size = input.read(&mut buf)?;
+            if size == 0 {
+                break;
+            }
+            n += size as u64;
+            hash.update(&buf[..size]);
+            out.write_all(&buf[..size])?;
+        }
+        if expected.is_some_and(|v| n != v) || content.is_some_and(|v| n != v) {
+            return Err(io::Error::other(format!("Incomplete read of {path}.")));
+        }
+        Ok(hash.finalize().into())
+    }
+    pub fn upload(&self, directory: &str, name: &str, source: &Path) -> io::Result<u64> {
+        let dir = folder_path(directory)?;
+        if !valid_name(name) || name.contains('"') {
+            return Err(io::Error::other("Invalid destination filename."));
+        }
+        let mut file = File::open(source)?;
+        let size = file.metadata()?.len();
+        if size == 0 {
+            return Err(io::Error::other("The library file is empty."));
+        }
+        if let Some((parent, leaf)) = dir.rsplit_once('/').filter(|(_, n)| !n.is_empty())
+            && !self.lookup(parent, leaf)?.is_some_and(|e| e.folder)
+        {
+            return Err(io::Error::other(format!(
+                "Destination folder does not exist on the reader: {dir}"
+            )));
+        }
+        let path = join(&dir, name);
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        let digest: [u8; 32] = digest.finalize().into();
+        if let Some(existing) = self.lookup(&dir, name)? {
+            if !existing.folder
+                && existing.name == name
+                && existing.size.is_none_or(|s| s == size)
+                && self.download(&path, None, &mut io::sink())? == digest
+            {
+                return Ok(size);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{path} already exists. Remove the old copy on the reader before replacing it."
+                ),
+            ));
+        }
+        file.rewind()?;
+        let boundary = uuid::Uuid::new_v4().simple().to_string();
+        let head=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{path}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+        let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+        let length = size + head.len() as u64 + tail.len() as u64;
+        let mut body = io::Cursor::new(head)
+            .chain(file)
+            .chain(io::Cursor::new(tail));
+        checked(
+            agent(90)
+                .post(self.url("/edit"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("Content-Length", length.to_string())
+                .send(ureq::SendBody::from_reader(&mut body)),
+        )
+        .map_err(|e| {
+            io::Error::other(format!(
+                "Transfer to {path} failed. Check the reader before retrying. {e}"
+            ))
+        })?;
+        for delay in [0, 300, 800] {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay))
+            }
+            if let Some(entry) = self.lookup(&dir, name)?
+                && !entry.folder
+                && entry.size.is_none_or(|s| s == size)
+            {
+                if self.download(&path, Some(size), &mut io::sink())? == digest {
+                    return Ok(size);
+                }
+                break;
+            }
+        }
+        Err(io::Error::other(format!(
+            "Could not verify {path} on the reader. Check it before retrying."
+        )))
+    }
+    pub fn delete(&self, directory: &str, entry: &Entry) -> io::Result<()> {
+        // Post-order traversal also supports folders that exceed the call stack.
+        let mut pending = vec![(directory.to_string(), entry.clone(), false)];
+        while let Some((dir, e, visited)) = pending.pop() {
+            let path = join(&dir, &e.name);
+            if !visited {
+                if self.lookup(&dir, &e.name)?.as_ref() != Some(&e) {
+                    return Err(io::Error::other(format!(
+                        "{} has changed. Refresh before deleting.",
+                        e.name
+                    )));
+                }
+                if e.folder {
+                    pending.push((dir, e, true));
+                    let children = self.files(&path)?;
+                    pending.extend(
+                        children
+                            .into_iter()
+                            .rev()
+                            .map(|child| (path.clone(), child, false)),
+                    );
+                    continue;
+                }
+            }
+            self.response("DELETE", &format!("/edit?path={}", quote(&path, false)), 12)?;
+            if self.lookup(&dir, &e.name)?.is_some() {
+                return Err(io::Error::other(format!(
+                    "The reader still lists {path}. Deletion stopped."
+                )));
+            }
+        }
+        Ok(())
+    }
+}

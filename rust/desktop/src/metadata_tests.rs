@@ -174,6 +174,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     state.received_lookup(
         query.clone(),
         Downloaded {
+            kindle_editions: Vec::new(),
             values: Values::from([("identifiers".into(), "google:book123".into())]),
             cover: Some(picked),
             notices: Vec::new(),
@@ -285,4 +286,36 @@ fn saving_a_copy_embeds_current_metadata_and_leaves_the_attached_file_intact() {
         "Saved from Rune"
     );
     assert_eq!(std::fs::read(attached).unwrap(), original);
+}
+
+#[test]
+fn kindle_edition_covers_are_individually_selectable_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = include_bytes!("../../providers/tests/kindle/cover-1.png");
+    let b = include_bytes!("../../providers/tests/kindle/cover-2.png");
+    let mut metadata = calibre_providers::BookMetadata {
+        cover: Some(b.to_vec()),
+        ..Default::default()
+    };
+    for (asin, bytes, size) in [
+        ("B000000002", b.as_slice(), (48, 64)),
+        ("B000000001", a.as_slice(), (24, 32)),
+    ] {
+        metadata
+            .kindle_editions
+            .push(calibre_providers::KindleCover {
+                asin: asin.into(),
+                image: bytes.into(),
+                dimensions: size,
+            });
+    }
+    let staged = super::stage_download(metadata, dir.path()).unwrap();
+    assert_eq!(
+        image::image_dimensions(staged.cover.unwrap()).unwrap(),
+        (48, 64)
+    );
+    assert_eq!(staged.kindle_editions.len(), 2);
+    let (label, path) = &staged.kindle_editions[1];
+    assert!(label.contains("B000000001"));
+    assert_eq!(image::image_dimensions(path).unwrap(), (24, 32));
 }

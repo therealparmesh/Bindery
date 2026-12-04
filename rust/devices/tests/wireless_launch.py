@@ -117,12 +117,35 @@ db.close()
                 proc.stdin.close()
             return
         script = root / 'navigation.json'
-        script.write_text(json.dumps([{'t': t, 'type': 'click', 'key': key} for t, key in [
-            (.2, 'devices'), (.8, 'wireless-device'), (3.5, 'send-wireless'), (4.4,'wireless-update-metadata'), (5., 'reader-book-0'),
-            (5.6, 'wireless-import'), (7.5, 'wireless-eject'), (8.5, 'stop-wireless')]]))
+        open_later = '--open-later' in sys.argv
+        automatic = '--autostart' in sys.argv or open_later
+        if automatic:
+            # Enable the stock SmartDevice launch preference in the normal Wireless controls. The second process must start the listener on its own.
+            (config/'plugins').mkdir(exist_ok=True)
+            (config/'plugins/xteink_wifi.json').write_text(json.dumps({'endpoint':'127.0.0.1:1','directory':'/'}))
+            script.write_text(json.dumps([{'t':t,'type':'click','key':k} for t,k in
+                                         [(.2,'devices'),(.8,'wireless-autostart')]]))
+            first_tree=root/'first.json'
+            subprocess.run([ui,'--library',library,'--script',script,'--tree',first_tree,
+                            '--at','2','--realtime','--fps','20'],env=env,check=True,timeout=30)
+            saved=json.loads((config/'device_drivers_SMART_DEVICE_APP.py.json').read_text())['extra_customization']
+            assert saved[0] is True and saved[2]=='wire-test' and saved[11]=='127.0.0.1'
+            assert 'Waiting for your reader' in first_tree.read_text()
+        actions=[(.2,'open'),(.6,'devices')] if open_later else [(.2,'devices')]
+        if open_later:
+            (config/'calibre-rune.json').unlink(missing_ok=True)
+            env.pop('CALIBRE_RUNE_LIBRARY',None)
+        if automatic: actions.append((2.8,'wireless-autostart'))
+
+        if not automatic: actions.append((.8,'wireless-device'))
+        actions.extend([(3.5, 'send-wireless'), (4.4,'wireless-update-metadata'), (5., 'reader-book-0'),
+                        (5.6, 'wireless-import'), (7.5, 'wireless-eject'), (8.5, 'stop-wireless')])
+        events=[{'t':t,'type':'click','key':key} for t,key in actions]
+        if open_later: events.insert(1,dict(t=.38,type='file-dialog',path=str(library)))
+        script.write_text(json.dumps(events))
         tree = root / 'tree.json'
         reader = Reader()
-        proc = subprocess.Popen([ui, '--library', library, '--script', script, '--tree', tree,
+        proc = subprocess.Popen([ui, *([] if open_later else ['--library',library]), '--script', script, '--tree', tree,
                                  '--at', '9', '--realtime', '--fps', '20'], env=env)
         try:
             deadline = time.monotonic() + 15
@@ -134,8 +157,11 @@ db.close()
                     break
                 time.sleep(.02)
             proc.wait(timeout=30)
-            assert proc.returncode == 0 and tree.exists(), proc.returncode
+            assert proc.returncode == 0 and tree.exists(), (proc.returncode,reader.failure,reader.opcodes)
             reader.join()
+            if automatic:
+                prefs=json.loads((config/'device_drivers_SMART_DEVICE_APP.py.json').read_text())['extra_customization']
+                assert prefs[0] is False
             assert reader.library and reader.library['libraryName'] == library.name, tree.read_text()[-3000:]
             assert len(reader.store) == 1 and reader.metadata_updates == 2, (reader.opcodes, tree.read_text()[-3000:])
             [(metadata, body)] = reader.store.values()

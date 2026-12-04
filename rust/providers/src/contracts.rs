@@ -444,17 +444,18 @@ fn configured_workers_and_open_library() {
         ok(&fixture("amazon.html")),
         ok(b"image"),
         ok(b"open"),
+        response(404, b"", None),
     ]);
     let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
     q.sources.clear();
     let m = r.api.lookup(&q).unwrap();
     assert!(m.identifiers.contains_key("google") && m.identifiers.contains_key("amazon"));
-    assert_eq!(r.calls.lock().unwrap().len(), 4);
+    assert_eq!(r.calls.lock().unwrap().len(), 5);
     let r = run(vec![ok(&fixture("google.xml")), ok(b"open-library-cover")]);
     fs::create_dir_all(&r.api.config).unwrap();
     fs::write(
         r.api.config.join("customize.py.json"),
-        br#"{"disabled_plugins":{"__class__":"set","__value__":["Amazon.com"]}}"#,
+        br#"{"disabled_plugins":{"__class__":"set","__value__":["Amazon.com","Kindle hi-res covers"]}}"#,
     )
     .unwrap();
     let m = r.api.lookup(&q).unwrap();
@@ -617,4 +618,186 @@ fn nook_product_reads_only_requested_edition_and_optional_cover() {
             .is_err()
     );
     assert!(r.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn kindle_cover_recordings() {
+    use std::collections::HashMap;
+    struct HttpSnapshot {
+        root: PathBuf,
+        replies: HashMap<String, serde_json::Value>,
+        calls: Calls,
+    }
+    impl Wire for HttpSnapshot {
+        fn get(&self, url: &Url) -> Result<Reply, String> {
+            self.calls.lock().unwrap().push(url.clone());
+            let data = self
+                .replies
+                .get(url.as_str())
+                .unwrap_or_else(|| panic!("Unrecorded URL {url}"));
+            let bytes = if let Some(f) = data["file"].as_str() {
+                fs::read(self.root.join(f)).unwrap()
+            } else {
+                data["html"].as_str().unwrap().as_bytes().to_vec()
+            };
+            Ok(ok(&bytes))
+        }
+        fn form(&self, _: &Url, _: &str) -> Result<Reply, String> {
+            panic!("Unexpected form")
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/kindle");
+    let cases: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("cases.json")).unwrap()).unwrap();
+    let selected = std::env::var("PROVIDER_REPLAY_CASE").ok();
+    for (key, case) in cases.as_object().unwrap() {
+        if selected.as_ref().is_some_and(|s| s != key) {
+            continue;
+        }
+        let mut r = run(vec![]);
+        r.api.wire = Arc::new(HttpSnapshot {
+            root: root.clone(),
+            replies: serde_json::from_value(case["http"].clone()).unwrap(),
+            calls: r.calls.clone(),
+        });
+        let q = Lookup {
+            title: case["title"].as_str().unwrap().into(),
+            authors: case["authors"].as_str().unwrap().into(),
+            identifiers: serde_json::from_value(case["identifiers"].clone()).unwrap(),
+            sources: vec![crate::KINDLE_COVERS.into()],
+        };
+        let result = r.api.kindle_covers(&q).unwrap();
+        assert!(result.notices.is_empty(), "{key}: {:?}", result.notices);
+        let mut images: Vec<_> = result
+            .editions
+            .iter()
+            .map(|v| format!("{:x}", md5::compute(&v.image)))
+            .collect();
+        images.sort();
+        let mut requests: Vec<_> = r.calls.lock().unwrap().iter().map(Url::to_string).collect();
+        requests.sort();
+        let output = serde_json::json!({"images":images,"requests":requests});
+        if selected.is_some() {
+            println!("PROVIDER_RESULT {output}");
+        } else {
+            let golden = fs::read(root.join("recordings").join(format!("{key}.stdout"))).unwrap();
+            assert_eq!(
+                output,
+                serde_json::from_slice::<serde_json::Value>(&golden).unwrap(),
+                "{key}"
+            );
+        }
+    }
+}
+
+fn kindle_png(rank: usize) -> Vec<u8> {
+    fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/kindle/cover-{rank}.png")),
+    )
+    .unwrap()
+}
+
+#[test]
+fn kindle_selection_cache_and_explicit_limit() {
+    let q = query(
+        crate::KINDLE_COVERS,
+        &[("amazon_uk", "B000000001"), ("mobi-asin", "B000000002")],
+    );
+    let r = run(vec![ok(&kindle_png(1)), ok(&kindle_png(2))]);
+    let book = r.api.lookup(&q).unwrap();
+    assert_eq!(book.cover.unwrap(), kindle_png(2));
+    assert_eq!(
+        book.kindle_editions
+            .iter()
+            .map(|k| k.asin.as_str())
+            .collect::<Vec<_>>(),
+        ["B000000002", "B000000001"]
+    );
+    let fresh = r.api.clone();
+    assert_eq!(fresh.kindle_covers(&q).unwrap().editions.len(), 2);
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+    assert_eq!(*r.waits.lock().unwrap(), [Duration::from_secs(2)]);
+    fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r.api
+            .config
+            .join("metadata_sources/Kindle hi-res covers.json"),
+        br#"{"max_covers":1}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        fresh.kindle_covers(&q).unwrap().editions[0].asin,
+        "B000000001"
+    );
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn kindle_refusals_and_private_redirects_stop() {
+    let q = query(
+        crate::KINDLE_COVERS,
+        &[("asin", "B000000001"), ("mobi-asin", "B000000002")],
+    );
+    let r = run(vec![response(429, b"", Some("15"))]);
+    for _ in 0..2 {
+        assert!(r.api.kindle_covers(&q).unwrap().notices[0].contains("429"));
+    }
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+    let q = query(crate::KINDLE_COVERS, &[("goodreads", "113")]);
+    let r = run(vec![response(403, b"", None)]);
+    assert!(r.api.kindle_covers(&q).unwrap_err().contains("403"));
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+    let r = run(vec![Reply {
+        status: 302,
+        location: Some("https://example.com/private".into()),
+        retry_after: None,
+        bytes: vec![],
+    }]);
+    assert!(
+        r.api
+            .kindle_covers(&q)
+            .unwrap_err()
+            .contains("redirected outside")
+    );
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn kindle_cover_priority_respects_configured_sources() {
+    for priority in [0, 5] {
+        let r = run(vec![
+            ok(&fixture("amazon.html")),
+            ok(&kindle_png(1)),
+            ok(&kindle_png(2)),
+        ]);
+        fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+        fs::write(r.api.config.join("metadata_sources/global.json"),serde_json::to_vec(&serde_json::json!({"cover_priorities":{"Amazon.com":1,crate::KINDLE_COVERS:priority}})).unwrap()).unwrap();
+        let mut q = query("Amazon.com", &[("asin", "B012345678")]);
+        q.sources.push(crate::KINDLE_COVERS.into());
+        let m = r.api.lookup(&q).unwrap();
+        assert_eq!(
+            m.cover.unwrap(),
+            kindle_png(if priority == 0 { 2 } else { 1 })
+        );
+    }
+}
+
+#[test]
+fn kindle_perfect_goodreads_match_reuses_redirected_detail() {
+    let q = query(crate::KINDLE_COVERS, &[("isbn", "9780743273565")]);
+    let r = run(vec![
+        Reply {
+            status: 302,
+            location: Some("/book/show/200".into()),
+            retry_after: None,
+            bytes: vec![],
+        },
+        ok(br#"<a href="/work/editions/99">All editions</a>"#),
+        ok(br#"<div class="dataValue">B000000001</div>"#),
+        ok(&kindle_png(1)),
+    ]);
+    assert_eq!(r.api.kindle_covers(&q).unwrap().editions.len(), 1);
+    assert_eq!(r.calls.lock().unwrap().len(), 4);
+    r.api.kindle_covers(&q).unwrap();
+    assert_eq!(r.calls.lock().unwrap().len(), 4);
 }

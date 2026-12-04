@@ -1,0 +1,338 @@
+//! Native port of the upstream Ebook Metadata Repair plugin.
+#![forbid(unsafe_code)]
+mod casefold;
+mod command;
+mod covers;
+pub mod edition;
+mod plan;
+mod sort;
+pub use calibre_providers::repair::{Batch, Edition};
+pub use command::cli;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
+};
+pub trait Sources {
+    fn lookup(&mut self, store: &str, key: &str, by_isbn: bool) -> Result<Vec<Edition>, String>;
+    fn download(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, String>;
+}
+impl Sources for Batch {
+    fn lookup(&mut self, s: &str, k: &str, b: bool) -> Result<Vec<Edition>, String> {
+        Batch::lookup(self, s, k, b)
+    }
+    fn download(&mut self, u: &str, l: usize) -> Result<Vec<u8>, String> {
+        Batch::download(self, u, l)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Merge,
+    Wipe,
+}
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    fields: Value,
+    files: BTreeMap<String, (u64, SystemTime)>,
+    cover_digest: Vec<u8>,
+}
+fn capture(fields: Value, dir: &Path) -> Result<(Snapshot, Vec<u8>), String> {
+    let mut files = BTreeMap::new();
+    let formats = plan::strings(&fields["formats"])
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut cover = vec![];
+    for entry in fs::read_dir(dir).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != "cover.jpg"
+            && !p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| formats.contains(&s.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        if !entry.file_type().map_err(err)?.is_file() {
+            return Err(format!("Unexpected library file type for {name}"));
+        }
+        if name == "cover.jpg" {
+            cover = fs::read(&p).map_err(err)?;
+        } else {
+            let meta = entry.metadata().map_err(err)?;
+            files.insert(name, (meta.len(), meta.modified().map_err(err)?));
+        }
+    }
+    Ok((
+        Snapshot {
+            fields,
+            files,
+            cover_digest: Sha256::digest(&cover).to_vec(),
+        },
+        cover,
+    ))
+}
+#[derive(Debug)]
+pub struct Preview {
+    pub id: i64,
+    pub title: String,
+    pub changes: plan::Fields,
+    pub notes: Vec<String>,
+    pub replacement: Option<Vec<u8>>,
+    pub skipped: Option<String>,
+    root: PathBuf,
+    original: Option<Snapshot>,
+}
+impl Preview {
+    pub fn actionable(&self) -> bool {
+        self.skipped.is_none() && (!self.changes.is_empty() || self.replacement.is_some())
+    }
+    pub fn descriptions(&self) -> Vec<String> {
+        let mut values = self
+            .changes
+            .iter()
+            .map(|(k, v)| {
+                let before = self
+                    .original
+                    .as_ref()
+                    .map(|s| plan::previous(&s.fields, k))
+                    .unwrap_or_default();
+                format!(
+                    "{}: {} → {}",
+                    k.replace('_', " "),
+                    if before.is_empty() {
+                        "(empty)"
+                    } else {
+                        &before
+                    },
+                    if v.is_empty() { "(empty)" } else { v }
+                )
+            })
+            .collect::<Vec<_>>();
+        if self.replacement.is_some() {
+            values.push("Replace the library cover".into());
+        }
+        values
+    }
+    pub fn apply(&self, root: &Path) -> Result<bool, String> {
+        if !self.actionable() {
+            return Ok(false);
+        }
+        if self.root != root.canonicalize().map_err(err)? {
+            return Err("Library changed during lookup; skipped".into());
+        }
+        let expected = self.original.as_ref().ok_or("Missing original snapshot")?;
+        calibre_catalogue::edit_checked(
+            root,
+            self.id,
+            &self.changes,
+            self.replacement.as_deref().map(Some),
+            |fields, dir| {
+                let (state, _) = capture(fields.clone(), dir)?;
+                if state != *expected {
+                    return Err("book changed during lookup; skipped".into());
+                }
+                Ok(())
+            },
+        )
+        .map_err(err)?;
+        Ok(true)
+    }
+}
+fn prepare(
+    root: &Path,
+    book: &calibre_catalogue::library::Book,
+    preview: &mut Preview,
+    mode: Mode,
+    stop: &AtomicBool,
+    sources: &mut impl Sources,
+) -> Result<(), String> {
+    let fields = calibre_catalogue::metadata(root, book.id).map_err(err)?;
+    let folder = book.directory.clone();
+    if !folder
+        .components()
+        .all(|p| matches!(p, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid book directory".into());
+    }
+    let directory = root.join(folder).canonicalize().map_err(err)?;
+    if !directory.starts_with(root) {
+        return Err("Book directory lies outside the library".into());
+    }
+    let (origin, cover) = capture(fields, &directory)?;
+    let mut evidence = edition::Evidence::default();
+    for format in ["EPUB", "KEPUB", "AZW3", "AZW", "MOBI"] {
+        let Some(f) = book
+            .formats
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(format))
+        else {
+            continue;
+        };
+        let e = edition::read(&book.file(root, f).map_err(err)?)?;
+        if !plan::identity(&e.title, &e.authors, &evidence.title, &evidence.authors) {
+            return Err(format!("{format} conflicts with another library format"));
+        }
+        if edition::known(&e.title)
+            && (!edition::known(&evidence.title)
+                || e.title.chars().count() > evidence.title.chars().count())
+        {
+            evidence.title = e.title;
+        }
+        if !evidence.authors.iter().any(|v| edition::known(v)) {
+            evidence.authors = e.authors;
+        }
+        evidence.labelled.extend(e.labelled);
+        evidence.isbns.extend(e.isbns);
+        evidence.asins.extend(e.asins);
+        if evidence.cover.is_empty() {
+            evidence.cover = e.cover;
+        }
+    }
+    evidence.add_ids(
+        &origin.fields["identifiers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect(),
+    );
+    let (mut changes, rows) = plan::fields(
+        &origin.fields,
+        &evidence,
+        mode == Mode::Wipe,
+        stop,
+        &mut preview.notes,
+        sources,
+    )?;
+    let authors = changes
+        .get("authors")
+        .map(|s| calibre_catalogue::split_authors(s))
+        .unwrap_or_else(|| plan::strings(&origin.fields["authors"]));
+    let author_sort = calibre_catalogue::sort_authors(root, &authors).map_err(err)?;
+    if plan::previous(&origin.fields, "author_sort") != author_sort
+        || changes.contains_key("authors")
+    {
+        changes.insert("author_sort".into(), author_sort);
+    }
+    let artwork = covers::choose(
+        cover,
+        evidence.cover,
+        &rows,
+        stop,
+        &mut preview.notes,
+        sources,
+    );
+    if stop.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    preview.original = Some(origin);
+    preview.changes = changes;
+    preview.replacement = artwork;
+    Ok(())
+}
+pub fn preview_with(
+    root: &Path,
+    ids: &[i64],
+    mode: Mode,
+    stop: &AtomicBool,
+    sources: &mut impl Sources,
+) -> Result<Vec<Preview>, String> {
+    let root = root.canonicalize().map_err(err)?;
+    let lib = calibre_catalogue::library::Library::open(&root)?;
+    let mut results = vec![];
+    let mut seen = BTreeSet::new();
+    for &id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let book = lib.books.iter().find(|b| b.id == id);
+        let mut p = Preview {
+            id,
+            title: book
+                .map(|b| b.title.clone())
+                .unwrap_or_else(|| format!("Book {id}")),
+            changes: BTreeMap::new(),
+            replacement: None,
+            notes: vec![],
+            skipped: None,
+            root: root.clone(),
+            original: None,
+        };
+        if let Err(e) = book
+            .ok_or_else(|| "book was removed".to_owned())
+            .and_then(|b| prepare(&root, b, &mut p, mode, stop, sources))
+        {
+            p.skipped = Some(e);
+        }
+        results.push(p);
+    }
+    Ok(results)
+}
+pub fn preview(
+    root: &Path,
+    ids: &[i64],
+    mode: Mode,
+    stop: &AtomicBool,
+) -> Result<Vec<Preview>, String> {
+    preview_with(root, ids, mode, stop, &mut Batch::default())
+}
+/// Offline replay fixture. The app path uses retailer evidence from the active batch.
+#[derive(Serialize, Deserialize)]
+pub struct Case {
+    pub original: Value,
+    pub evidence: edition::Evidence,
+    pub mode: String,
+    pub rows: BTreeMap<String, Vec<Edition>>,
+    pub failures: BTreeSet<String>,
+}
+pub fn replay(case: Case) -> Value {
+    struct Recorded {
+        rows: BTreeMap<String, Vec<Edition>>,
+        fail: BTreeSet<String>,
+    }
+    impl Sources for Recorded {
+        fn lookup(&mut self, s: &str, k: &str, _: bool) -> Result<Vec<Edition>, String> {
+            let key = format!("{s}|{k}");
+            if self.fail.contains(&key) {
+                return Err("fixture offline".into());
+            }
+            Ok(self.rows.get(&key).cloned().unwrap_or_default())
+        }
+        fn download(&mut self, _: &str, _: usize) -> Result<Vec<u8>, String> {
+            Err("offline".into())
+        }
+    }
+    let mut notes = vec![];
+    let mut source = Recorded {
+        rows: case.rows,
+        fail: case.failures,
+    };
+    match plan::fields(
+        &case.original,
+        &case.evidence,
+        case.mode == "wipe",
+        &AtomicBool::new(false),
+        &mut notes,
+        &mut source,
+    ) {
+        Ok((changes, _)) => serde_json::json!({"changes":changes}),
+        Err(e) => serde_json::json!({"error":e}),
+    }
+}
+
+/// Choose verified art from a batch of exact retailer editions.
+pub use covers::choose as choose_cover;

@@ -36,6 +36,7 @@ pub(crate) struct Editor {
     custom: Vec<(String, String, String, TextEdit)>,
     fields: Vec<TextEdit>,
     cover_path: Option<PathBuf>,
+    kindle_editions: Vec<(String, PathBuf)>,
     original_cover: Option<PathBuf>,
     preview: Option<rune::Image>,
     crop_box: TextEdit,
@@ -56,6 +57,7 @@ pub(crate) struct Downloaded {
     values: Values,
     cover: Option<PathBuf>,
     notices: Vec<String>,
+    kindle_editions: Vec<(String, PathBuf)>,
 }
 
 fn details(root: &Path, book: &Book) -> Result<Values> {
@@ -142,6 +144,7 @@ impl Editor {
             original,
             cover_path: original_cover.clone(),
             original_cover,
+            kindle_editions: Vec::new(),
             preview,
             crop_box: TextEdit::new(crop_box),
             generation: 0,
@@ -224,18 +227,36 @@ fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
         identifiers,
         sources: query.source.into_iter().map(str::to_owned).collect(),
     };
-    let result = providers.lookup(&request)?;
-    let cover = if let Some(data) = result.cover {
-        let image = dir.join("download.jpg");
+    stage_download(providers.lookup(&request)?, &dir)
+}
+
+fn stage_download(result: calibre_providers::BookMetadata, dir: &Path) -> Result<Downloaded> {
+    let stage_image = |data: &[u8], path: PathBuf| -> Result<PathBuf> {
         let decoded =
-            image::load_from_memory(&data).map_err(|e| format!("Invalid retailer cover: {e}"))?;
-        decoded.to_rgb8().save(&image).map_err(|e| e.to_string())?;
-        Some(image)
-    } else {
-        None
+            image::load_from_memory(data).map_err(|e| format!("Invalid retailer cover: {e}"))?;
+        decoded.to_rgb8().save(&path).map_err(|e| e.to_string())?;
+        Ok(path)
     };
+    let cover = result
+        .cover
+        .as_deref()
+        .map(|data| stage_image(data, dir.join("download.jpg")))
+        .transpose()?;
+    let mut kindle_editions = Vec::new();
+    for edition in result.kindle_editions {
+        let path = stage_image(
+            &edition.image,
+            dir.join(format!("kindle-{}.jpg", edition.asin)),
+        )?;
+        let label = format!(
+            "{} · {} × {}",
+            edition.asin, edition.dimensions.0, edition.dimensions.1
+        );
+        kindle_editions.push((label, path));
+    }
     Ok(Downloaded {
         values: result.values,
+        kindle_editions,
         notices: result.notices,
         cover,
     })
@@ -385,6 +406,7 @@ impl State {
                 }
             }
         }
+        e.kindle_editions = result.kindle_editions;
         if let Some(image) = result.cover {
             self.set_cover_draft(Some(image))
         }
@@ -471,6 +493,19 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
                 s.change_cover("generate")
             })),
     );
+    if editor.kindle_editions.len() > 1 {
+        art = art.child(section("Kindle editions", t));
+        for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
+            let selected = path.clone();
+            art = art.child(button(
+                &format!("kindle-edition-{i}"),
+                label,
+                t,
+                ready,
+                move |s, _| s.set_cover_draft(Some(selected.clone())),
+            ));
+        }
+    }
     if editor.cover_path.is_some() {
         art = art
             .child(
@@ -526,6 +561,13 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
                     s.download_metadata(Some("Google"))
                 })),
         )
+        .child(button(
+            "lookup-kindle-hires",
+            "Download Kindle covers",
+            t,
+            ready,
+            |s, _| s.download_metadata(Some(calibre_providers::KINDLE_COVERS)),
+        ))
         .child(button(
             "stores",
             "Search bookstores…",

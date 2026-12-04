@@ -15,7 +15,7 @@ from package_notices import write_notices
 
 RUST = Path(__file__).resolve().parent
 COMMANDS = ('calibredb', 'ebook-convert', 'ebook-meta', 'fetch-ebook-metadata',
-            'calibre-server', 'calibre-smtp', 'ebook-device', 'markdown-calibre', 'calibre-complete')
+            'calibre-server', 'calibre-smtp', 'calibre-import', 'calibre-repair', 'ebook-device', 'markdown-calibre', 'calibre-complete')
 PROGRAMS = {'calibre-rune': 'desktop', 'calibre-cli': 'app'}
 MACHINES = {'aarch64': 183, 'x86_64': 62}
 

@@ -4,6 +4,7 @@ mod device;
 mod ebooks;
 mod list;
 mod remote;
+mod protected;
 mod server_cli;
 use calibre_catalogue::{Result, library::Library};
 use std::{
@@ -20,6 +21,8 @@ const PUBLIC: &[&str] = &[
     "fetch-ebook-metadata",
     "calibre-server",
     "calibre-smtp",
+    "calibre-repair",
+    "calibre-import",
     "ebook-device",
     "markdown-calibre",
     "calibre-complete",
@@ -119,6 +122,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
         }
         "list" => list::run(&root, args)?,
         "add" => {
+            let key = pop_value(&mut args, &["--key-file"])?.map(PathBuf::from);
             let empty = flag(&mut args, &["--empty", "-e"]);
             let duplicates = flag(&mut args, &["--duplicates", "-d"]);
             let title = pop_value(&mut args, &["--title", "-t"])?;
@@ -148,8 +152,8 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 identifiers.insert("isbn".into(), isbn);
             }
             let files: Vec<_> = if empty {
-                if !args.is_empty() {
-                    return Err("An empty book cannot have an input file".into());
+                if !args.is_empty() || key.is_some() {
+                    return Err("An empty book cannot have an input file or key".into());
                 }
                 vec![None]
             } else {
@@ -158,10 +162,19 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 }
                 args.iter().map(|file| Some(Path::new(file))).collect()
             };
-            for source in files {
+            for original in files {
+                let unlocked = original.zip(key.as_deref())
+                    .map(|(file, key)| calibre_catalogue::protected::open_book(file, key))
+                    .transpose()?;
+                let source = unlocked.as_deref().or(original);
                 let (mut mi, warning) = source
                     .map(calibre_catalogue::read_import)
                     .unwrap_or_default();
+                if let (Some(temp), Some(file)) = (&unlocked, original) {
+                    if mi.title == temp.file_stem().unwrap_or_default().to_string_lossy() {
+                        mi.title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    }
+                }
                 if let Some(t) = &title {
                     mi.title = t.clone();
                 }
@@ -573,6 +586,8 @@ fn run() -> Result<()> {
                 std::io::stdout().write_all(data.as_bytes())?;
             }
         }
+        "calibre-repair" => calibre_repair::cli(args)?,
+        "calibre-import" => protected::run(args)?,
         "calibre-smtp" => calibre_mail::mail_cli(&args)?,
         "fetch-ebook-metadata" => calibre_providers::metadata_cli(&args)?,
         "calibre-server" => server_cli::run(args)?,

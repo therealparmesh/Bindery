@@ -20,6 +20,14 @@ Open **Devices** to discover USB readers, choose mounted storage, connect throug
 
 Use **Email to reader** to send the selected book and its current EPUB metadata to a configured recipient. Configure an address, relay and preferred formats through **Email settings** in Library tools. [Email delivery](mail/README.md)
 
+**Wireless** in Devices has a shared **Start wireless connection at launch** setting. This is the connection used by XTEINK X4 Pro, KOReader and other calibre wireless clients. The original XTEINK X4 has separate PC Transfer controls.
+
+## Purchased books and edition repair
+
+**Import purchased books** lists a downloaded Kobo library or imports selected files using an exported key or password. Supported files include Adobe and NOOK EPUBs, PID-bound Mobipocket and KF8 books, and standard password-protected PDFs. [Import formats and verification](protected/README.md)
+
+**Library tools → Repair ebook metadata** previews edition-verified changes before updating selected or matching books. You can merge verified fields or choose the wipe-and-rebuild mode. The original book files stay intact. **Download Kindle covers** in the metadata editor lets you choose among high-resolution edition covers. [Original personal tools](https://github.com/therealparmesh/calibre-plugins) · [Kindle hi-res covers](https://github.com/lbschenkel/calibre-amazon-hires-covers)
+
 ## Look up books
 
 The metadata editor searches the built-in Amazon and Google Books sources. **Bookstores** searches regional Kindle stores, Google Books and Barnes & Noble. Repeated work uses caches and providers' retry deadlines. Barnes & Noble retired the listing URL used by calibre. The port can search the public NOOK collection or read a selected product URL. Full catalogue search opens on the retailer’s site. [Provider behavior and live checks](providers/README.md)

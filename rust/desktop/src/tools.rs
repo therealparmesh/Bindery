@@ -8,7 +8,10 @@ use rune::{
     tok::{Theme, type_},
 };
 
+#[path="repair_ui.rs"]
+mod repair_ui;
 pub struct Tools {
+    repair:repair_ui::RepairTools,
     label: TextEdit,
     name: TextEdit,
     kind: TextEdit,
@@ -27,11 +30,13 @@ enum Tab {
     Library,
     Columns,
     Searches,
+    Repair,
     Bulk,
 }
 impl Default for Tools {
     fn default() -> Self {
         Self {
+            repair:Default::default(),
             label: TextEdit::new(""),
             name: TextEdit::new(""),
             kind: TextEdit::new("text"),
@@ -259,7 +264,11 @@ pub fn view(s: &State, t: Theme) -> El {
         },
     )));
     match s.tools.tab {
+        Tab::Repair=>{panel=panel.child(repair_ui::view(s,t));}
         Tab::Library => {
+            panel=panel.child(button("edition-repair","Repair ebook metadata…",t,ready,|s,_|{
+                s.tools.repair.reset();s.tools.tab=Tab::Repair;
+            }));
             let label = if s.sharing.is_some() {
                 "Stop sharing"
             } else {

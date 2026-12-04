@@ -23,6 +23,7 @@ pub struct BookMetadata {
     pub values: BTreeMap<String, String>,
     pub identifiers: BTreeMap<String, String>,
     pub cover: Option<Vec<u8>>,
+    pub kindle_editions: Vec<crate::KindleCover>,
     pub notices: Vec<String>,
 }
 
@@ -571,7 +572,8 @@ impl Providers {
                 Err(err) => out.notices.push(format!("{source}: {err}")),
             }
         }
-        if out.values.is_empty() {
+        let has_metadata = !out.values.is_empty();
+        if !has_metadata && (!download_cover || !enabled(crate::KINDLE_COVERS)) {
             return Err(if out.notices.is_empty() {
                 "No results found".into()
             } else {
@@ -587,7 +589,11 @@ impl Providers {
                 }
                 let priority = prefs["cover_priorities"][source]
                     .as_i64()
-                    .unwrap_or(if source == "Amazon.com" { 1 } else { 2 });
+                    .unwrap_or(match source {
+                        crate::KINDLE_COVERS => 0,
+                        "Amazon.com" => 1,
+                        _ => 2,
+                    });
                 let dimensions = image::ImageReader::new(std::io::Cursor::new(&data))
                     .with_guessed_format()
                     .ok()
@@ -636,7 +642,33 @@ impl Providers {
                     Err(err) => out.notices.push(err),
                 }
             }
+            if enabled(crate::KINDLE_COVERS) {
+                let mut lookup = q.clone();
+                lookup.identifiers = ids;
+                match self.kindle_covers(&lookup) {
+                    Ok(found) => {
+                        for candidate in &found.editions {
+                            consider(crate::KINDLE_COVERS, candidate.image.clone());
+                        }
+                        out.kindle_editions = found.editions;
+                        out.notices.extend(found.notices);
+                    }
+                    Err(e) => out.notices.push(e),
+                }
+            }
             out.cover = selected.map(|(_, _, data)| data);
+        }
+        if !has_metadata {
+            if out.cover.is_none() {
+                return Err(if out.notices.is_empty() {
+                    "No matching Kindle cover found".into()
+                } else {
+                    out.notices.join("\n")
+                });
+            }
+            out.insert("title", q.title.clone());
+            out.insert("authors", q.authors.clone());
+            out.identifiers = q.identifiers.clone();
         }
         out.insert(
             "identifiers",

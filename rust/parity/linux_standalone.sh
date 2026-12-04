@@ -23,8 +23,28 @@ for binary in "$pkg/calibre-rune" "$pkg/calibre-cli"; do
     dependencies=$(ldd -r "$binary")
     if echo "$dependencies" | grep -Eqi 'not found|undefined symbol|libpython|libQt|libcalibre'; then echo "$dependencies" >&2; exit 1; fi
 done
-calibre-cli --list-tools | grep -qx 'ebook-convert'
+for tool in ebook-convert calibre-import calibre-repair fetch-ebook-metadata; do
+    calibre-cli --list-tools | grep -qx "$tool"
+    test -x "$pkg/$tool"
+done
+calibre-import --help | grep -q 'kobo-list'
+calibre-repair --help | grep -q 'calibre-repair --with-library'
+fetch-ebook-metadata --help >"$work/cover-help"
+grep -q 'Kindle hi-res covers' "$work/cover-help"
 fetch-ebook-metadata --version | grep -q '9.20'
+if [ -n "${2:-}" ]; then
+    if [ -f "$2/reference-help.txt" ]; then cmp "$2/reference-help.txt" "$work/cover-help"; fi
+    mkdir -p "$work/kindle-cache"
+    cp "$2/cache/retailer-retry-after.sqlite" "$work/kindle-cache/"
+    CALIBRE_CACHE_DIRECTORY="$work/kindle-cache" fetch-ebook-metadata \
+        --source 'Kindle hi-res covers' --title 'Edition fixture' \
+        --identifier 'amazon_uk:B000000002' --identifier 'mobi-asin:B000000001' \
+        --cover "$work/kindle.jpg" --opf >"$work/kindle.opf"
+    cmp "$2/cover.jpg" "$work/kindle.jpg"
+    grep -q 'B000000002' "$work/kindle.opf"
+    grep -q 'B000000001' "$work/kindle.opf"
+    echo 'Verified Kindle cover-only CLI, edition ranking and JPEG export.'
+fi
 calibre-smtp --version | grep -q '9.20'
 if calibre-smtp --relay 127.0.0.1 --port 1 -e NONE --timeout 2 --outbox "$work/outbox" 'test@example.test' 'reader@example.test' 'Local failure fixture' 2>"$work/mail-error"; then
     echo 'Expected a local delivery failure' >&2; exit 1

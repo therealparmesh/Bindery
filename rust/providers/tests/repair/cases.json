@@ -1,0 +1,294 @@
+{
+  "keyed-google-strict-selection": {
+    "lookups": [
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ],
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.googleapis.com/books/v1/volumes?q=isbn%3A9780743273565&filter=ebooks&maxResults=10": {
+        "file": "google.json"
+      }
+    },
+    "google_key": true
+  },
+  "feed-checks-buy-link-and-id": {
+    "lookups": [
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9780743273565&max-results=5": {
+        "body": "<feed><entry><id>valid</id></entry><entry><id>bad%id</id></entry></feed>"
+      },
+      "https://www.google.com/books/feeds/volumes/valid": {
+        "body": "<entry><title>Night Harbor</title><creator>A. Reader</creator><publisher>Shelf Press</publisher><date>2024-01</date><language>en</language><identifier>ISBN:9780743273565</identifier><link rel=\"buylink\" href=\"https://play.google.com/store/books/details?id=valid\"/><link rel=\"thumbnail\" href=\"https://books.google.com/image\"/></entry>"
+      }
+    },
+    "google_key": false
+  },
+  "feed-rejects-foreign-store": {
+    "lookups": [
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9780743273565&max-results=5": {
+        "body": "<feed><entry><id>valid</id></entry><entry><id>bad%id</id></entry></feed>"
+      },
+      "https://www.google.com/books/feeds/volumes/valid": {
+        "body": "<entry><title>Night Harbor</title><creator>A. Reader</creator><publisher>Shelf Press</publisher><date>2024-01</date><language>en</language><identifier>ISBN:9780743273565</identifier><link rel=\"buylink\" href=\"https://example.invalid/store/books/details?id=valid\"/><link rel=\"thumbnail\" href=\"https://books.google.com/image\"/></entry>"
+      }
+    },
+    "google_key": false
+  },
+  "feed-rejects-second-isbn": {
+    "lookups": [
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9780743273565&max-results=5": {
+        "body": "<feed><entry><id>valid</id></entry><entry><id>bad%id</id></entry></feed>"
+      },
+      "https://www.google.com/books/feeds/volumes/valid": {
+        "body": "<entry><title>Night Harbor</title><creator>A. Reader</creator><publisher>Shelf Press</publisher><date>2024-01</date><language>en</language><identifier>ISBN:9780743273565</identifier><link rel=\"buylink\" href=\"https://play.google.com/store/books/details?id=valid\"/><link rel=\"thumbnail\" href=\"https://books.google.com/image\"/><identifier>ISBN:9781736110591</identifier></entry>"
+      }
+    },
+    "google_key": false
+  },
+  "google-429-pauses-origin": {
+    "lookups": [
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ],
+      [
+        "Google Books",
+        "9781736110591",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.googleapis.com/books/v1/volumes?q=isbn%3A9780743273565&filter=ebooks&maxResults=10": {
+        "status": 429
+      },
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9780743273565&max-results=5": {
+        "body": "<feed/>"
+      },
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9781736110591&max-results=5": {
+        "body": "<feed/>"
+      }
+    },
+    "google_key": true
+  },
+  "google-403-pauses-key": {
+    "lookups": [
+      [
+        "Google Books",
+        "9780743273565",
+        true
+      ],
+      [
+        "Google Books",
+        "9781736110591",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.googleapis.com/books/v1/volumes?q=isbn%3A9780743273565&filter=ebooks&maxResults=10": {
+        "status": 403
+      },
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9780743273565&max-results=5": {
+        "body": "<feed/>"
+      },
+      "https://books.google.com/books/feeds/volumes?q=isbn%3A9781736110591&max-results=5": {
+        "body": "<feed/>"
+      }
+    },
+    "google_key": true
+  },
+  "bn-matching-ebook": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ],
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "body": "<script type=\"application/ld+json\">{\"hasVariant\": [{\"name\": \"Paper\", \"sku\": \"9780743273565\", \"bookFormat\": \"https://schema.org/Hardcover\", \"image\": \"https://images.barnesandnoble.com/test\"}, {\"name\": \"Other ebook\", \"sku\": \"9781736110591\", \"bookFormat\": \"https://schema.org/EBook\", \"image\": \"https://images.barnesandnoble.com/test\"}, {\"name\": \"Digital\", \"sku\": \"9780743273565\", \"bookFormat\": \"https://schema.org/EBook\", \"image\": \"https://images.barnesandnoble.com/test\"}]}</script>"
+      }
+    },
+    "google_key": false
+  },
+  "bn-rejects-paper-and-other-ebook": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "body": "<script type=\"application/ld+json\">{\"hasVariant\": [{\"name\": \"Paper\", \"sku\": \"9780743273565\", \"bookFormat\": \"https://schema.org/Hardcover\", \"image\": \"https://images.barnesandnoble.com/test\"}, {\"name\": \"Other ebook\", \"sku\": \"9781736110591\", \"bookFormat\": \"https://schema.org/EBook\", \"image\": \"https://images.barnesandnoble.com/test\"}]}</script>"
+      }
+    },
+    "google_key": false
+  },
+  "bn-404": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ],
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "status": 404
+      }
+    },
+    "google_key": false
+  },
+  "bn-503-retry-after": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ],
+      [
+        "Barnes & Noble",
+        "9781736110591",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "status": 503,
+        "retry_after": "27"
+      }
+    },
+    "google_key": false
+  },
+  "bn-429-quota": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ],
+      [
+        "Barnes & Noble",
+        "9781736110591",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "status": 429
+      }
+    },
+    "google_key": false
+  },
+  "kindle-verified-edition": {
+    "amazon": "kindle.html",
+    "asin": "B000000001",
+    "expected": "9780743273565"
+  },
+  "kindle-asin-only": {
+    "amazon": "kindle.html",
+    "asin": "B000000001",
+    "expected": ""
+  },
+  "kindle-rejects-paper": {
+    "amazon": "print.html",
+    "asin": "B000000001",
+    "expected": "9780743273565"
+  },
+  "kindle-rejects-conflicting-asin": {
+    "amazon": "ambiguous.html",
+    "asin": "B000000001",
+    "expected": "9780743273565"
+  },
+  "kindle-rejects-wrong-isbn": {
+    "amazon": "kindle.html",
+    "asin": "B000000001",
+    "expected": "9781736110591"
+  },
+  "bn-hydrated-matching-edition": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "file": "bn-hydrated-matching-edition.html"
+      }
+    },
+    "google_key": false
+  },
+  "bn-hydrated-wrong-own-ean": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "file": "bn-hydrated-wrong-own-ean.html"
+      }
+    },
+    "google_key": false
+  },
+  "bn-hydrated-print": {
+    "lookups": [
+      [
+        "Barnes & Noble",
+        "9780743273565",
+        true
+      ]
+    ],
+    "http": {
+      "https://www.barnesandnoble.com/w/?ean=9780743273565": {
+        "file": "bn-hydrated-print.html"
+      }
+    },
+    "google_key": false
+  }
+}

@@ -11,6 +11,7 @@ mod library;
 mod mail;
 mod metadata;
 mod preferences;
+mod protected;
 mod tools;
 mod ui;
 
@@ -21,6 +22,9 @@ use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 40;
 enum Update {
+    Kobo(PathBuf, Vec<calibre_catalogue::protected::kobo::Book>),
+    Repair(PathBuf,Result<Vec<calibre_repair::Preview>>),
+    Xteink(device::xteink::Response),
     Mtp(device::mtp::Response),
     Folder(
         PathBuf,
@@ -35,6 +39,7 @@ enum Update {
 }
 
 struct State {
+    protected: protected::Pane,
     mail_settings: Option<std::sync::Arc<calibre_mail::Settings>>,
     mail_editor: Option<mail::Editor>,
     tools_visible: bool,
@@ -62,6 +67,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            protected: Default::default(),
             mail_settings: None,
             mail_editor: None,
             tools_visible: false,
@@ -108,11 +114,13 @@ impl State {
     fn set_library(&mut self, lib: Library) {
         if self.root().as_deref() != Some(&lib.root) {
             self.devices.disconnect();
+            self.protected = Default::default();
             self.sharing = None;
             self.selected = None;
             self.query = TextEdit::new("");
         }
         self.library = Some(lib);
+        self.library_device_connections();
         if self.tools_visible {
             self.refresh_trash();
         }
@@ -427,6 +435,7 @@ fn main() {
         min_size: Some((780.0, 520.0)),
         setup: Some(|s: &mut State, w| {
             s.devices.waker = Some(w.clone());
+            s.init_device_connections();
             s.job.set_waker(w.clone());
             s.images = Some(rune::ImageCache::new(w));
             s.load_cover();
@@ -442,6 +451,8 @@ fn main() {
                     s.set_library(lib);
                     s.message = message;
                 }
+                Ok(Update::Xteink(response)) => s.apply_xteink(response),
+                Ok(Update::Kobo(path, books)) => s.set_kobo_source(path, books),
                 Ok(Update::Mtp(response)) => s.apply_mtp(response),
                 Ok(Update::Folder(dir, books, model, msg)) => {
                     s.devices.mounted_selected = None;
@@ -451,6 +462,7 @@ fn main() {
                     s.message = msg;
                 }
                 Ok(Update::Lookup(query, result)) => s.received_lookup(query, result),
+                Ok(Update::Repair(path, result)) => s.received_repair(path,result),
                 Ok(Update::Stores(response)) => s.apply_stores(response),
                 Ok(Update::Notice(m)) | Err(m) => s.message = m,
             }

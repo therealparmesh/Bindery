@@ -29,7 +29,8 @@ def main():
     build=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1','--manifest-path',crate/'Cargo.toml']))
     exe=Path(build['target_directory'])/'debug/examples'/('mounted_fixture.exe' if os.name=='nt' else 'mounted_fixture')
     original=Path(os.environ['CALIBRE_BIN_DIR'])/'calibre-debug'
-    profiles=[r['profile'] for r in json.loads((crate/'data/drivers.json').read_text()) if 'profile' in r]
+    platform='windows' if os.name=='nt' else ('osx' if sys.platform=='darwin' else 'linux')
+    profiles=[r['profile'] for r in json.loads((crate/'data/drivers.json').read_text()) if 'profile' in r and platform in r['platforms']]
     profiles.append(dict(config='Folder',scan_main=[''],formats=['epub'],delete_exts=[],cache='.metadata.calibre'))
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)

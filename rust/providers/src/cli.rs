@@ -5,6 +5,7 @@ use std::{
 };
 
 const SOURCES: &[&str] = &[
+    crate::KINDLE_COVERS,
     "Google",
     "Google Images",
     "Amazon.com",

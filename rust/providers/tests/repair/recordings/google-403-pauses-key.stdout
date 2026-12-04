@@ -1,0 +1,1 @@
+{"requests":[["https://www.googleapis.com/books/v1/volumes?q=isbn%3A9780743273565&filter=ebooks&maxResults=10",true],["https://books.google.com/books/feeds/volumes?q=isbn%3A9780743273565&max-results=5",false],["https://books.google.com/books/feeds/volumes?q=isbn%3A9781736110591&max-results=5",false]],"results":[[],[]]}

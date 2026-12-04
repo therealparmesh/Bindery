@@ -31,6 +31,10 @@ def write_notices(destination, target=None):
 
     with Path(destination).open('w', encoding='utf-8') as out:
         print('Calibre Rune dependency notices\n', file=out)
+        print('Ebook Metadata Repair — Parmesh, https://github.com/therealparmesh/calibre-plugins', file=out)
+        print('XTEINK — XTEINK Calibre plugin contributors, https://github.com/therealparmesh/calibre-plugins', file=out)
+        print('Kindle hi-res covers 0.5.1 — Leonardo Brondani Schenkel, GPL-3.0, https://github.com/lbschenkel/calibre-amazon-hires-covers', file=out)
+        print('DeDRM and Obok — i♥cabbages, The Dark Reverser, Physisticated, Apprentice Harper, noDRM and contributors, GPL-3.0, https://github.com/noDRM/DeDRM_tools', file=out)
         copied = set()
         for p in sorted(packages.values(), key=lambda entry: (entry['name'], entry['version'])):
             print(p['name'], p['version'], p['license'] or '', p['repository'] or '', file=out)
