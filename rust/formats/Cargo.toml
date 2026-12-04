@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+scraper = { version = "=0.25.0", default-features = false }
 cssparser = "0.38"
 serde_json = "1"
 base64 = "0.22"

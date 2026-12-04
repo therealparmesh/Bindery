@@ -33,6 +33,27 @@ pub(crate) struct PreparedBook {
     pub path: PathBuf,
     _temporary: Option<tempfile::TempDir>,
 }
+pub(crate) fn wireless_component(text: &str) -> String {
+    let mut s: String = deunicode::deunicode(text)
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:|*?<>+\"".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s = s.trim().to_owned().replace("..", "_");
+    if s.ends_with('.') {
+        s.pop();
+        s.push('_');
+    }
+    if s.starts_with('.') {
+        s.replace_range(0..1, "_");
+    }
+    s
+}
 impl TransferBook {
     /// DeviceManager writes the library's current metadata into a disposable
     /// book before invoking any transport. The library format itself stays intact.
@@ -240,6 +261,19 @@ impl TransferBook {
     }
 
     pub fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
+        let mut parts = self.template_components(template, Some(160))?;
+        let name = if use_subdirs {
+            parts.join("/")
+        } else {
+            parts.pop().unwrap_or_default()
+        };
+        Ok(format!("{name}.{}", self.format))
+    }
+    pub(crate) fn template_components(
+        &self,
+        template: &str,
+        maximum: Option<usize>,
+    ) -> io::Result<Vec<String>> {
         let m = &self.metadata;
         let authors = m["authors"]
             .as_array()
@@ -249,6 +283,9 @@ impl TransferBook {
             .collect::<Vec<_>>()
             .join(" & ");
         let clean = |v: &str| {
+            if maximum.is_none() {
+                return wireless_component(v);
+            }
             deunicode::deunicode(v)
                 .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
                 .replace(|c: char| c.is_control(), "")
@@ -267,6 +304,16 @@ impl TransferBook {
                 let val = match key {
                     "authors" => authors.clone(),
                     "id" => m["application_id"].to_string(),
+                    "title" if maximum.is_none() => m["title_sort"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            calibre_catalogue::title_sort(m["title"].as_str().unwrap_or_default())
+                        }),
+                    "series" if maximum.is_none() => {
+                        calibre_catalogue::title_sort(m["series"].as_str().unwrap_or_default())
+                    }
                     "title" | "author_sort" | "series" | "title_sort" => {
                         m[key].as_str().unwrap_or_default().to_owned()
                     }
@@ -280,20 +327,23 @@ impl TransferBook {
                 rest = tail;
             }
             rendered.push_str(rest);
-            let part = clean(&rendered);
+            let part = if maximum.is_none() {
+                clean(&rendered.split_whitespace().collect::<Vec<_>>().join(" "))
+            } else {
+                clean(&rendered)
+            };
             if !part.is_empty() {
-                parts.push(part.chars().take(160).collect::<String>());
+                parts.push(if let Some(limit) = maximum {
+                    part.chars().take(limit).collect()
+                } else {
+                    part
+                });
             }
         }
-        let name = if use_subdirs {
-            parts.join("/")
-        } else {
-            parts.pop().unwrap_or_default()
-        };
-        if name.is_empty() {
+        if parts.is_empty() {
             return Err(io::Error::other("Device template produced an empty path"));
         }
-        Ok(format!("{name}.{}", self.format))
+        Ok(parts)
     }
 }
 

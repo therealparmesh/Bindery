@@ -39,6 +39,7 @@ pub(crate) struct Devices {
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
     wireless_autostart: bool,
+    ignore_reader_space: bool,
     startup_library: Option<PathBuf>,
     reader: Option<String>,
     accepted: Vec<String>,
@@ -72,6 +73,7 @@ impl Default for Devices {
             waker: None,
             wireless: None,
             wireless_autostart: false,
+            ignore_reader_space: false,
             startup_library: None,
             reader: None,
             accepted: vec![],
@@ -114,6 +116,10 @@ impl State {
         self.devices.drivers = calibre_devices::drivers();
         if let Ok(v) = folder::config_file(calibre_devices::wireless::preferences::FILE) {
             let prefs = &v["extra_customization"];
+            self.devices.ignore_reader_space = prefs
+                [calibre_devices::wireless::preferences::IGNORE_FREE_SPACE]
+                .as_bool()
+                .unwrap_or(false);
             self.devices.wireless_autostart =
                 prefs.get(0).and_then(|v| v.as_bool()).unwrap_or(false);
             if let Some(p) = prefs.get(2).and_then(|v| v.as_str()) {
@@ -560,6 +566,23 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
             t,
             !s.busy,
             |s, _| s.toggle_wireless_startup(),
+        ))
+        .child(button(
+            "wireless-storage-check",
+            if d.ignore_reader_space {
+                "Check available storage before sending: off"
+            } else {
+                "Check available storage before sending: on"
+            },
+            t,
+            !s.busy,
+            |s, _| {
+                let ignore = !s.devices.ignore_reader_space;
+                match calibre_devices::wireless::preferences::set_ignore_free_space(ignore) {
+                    Ok(()) => s.devices.ignore_reader_space = ignore,
+                    Err(e) => s.message = e.to_string(),
+                }
+            },
         ));
     if let Some(w) = &d.wireless {
         let addresses = w
@@ -854,4 +877,65 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
         }
     }
     page
+}
+
+#[cfg(test)]
+mod wireless_storage_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use std::{env, fs, process::Command};
+
+    #[test]
+    fn rune_persists_wireless_storage_check() {
+        let child = "RUNE_WIRELESS_STORAGE_CONTROL_TEST";
+        if env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "device::wireless_storage_tests::rune_persists_wireless_storage_check",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("CALIBRE_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = PathBuf::from(env::var_os("CALIBRE_CONFIG_DIRECTORY").unwrap());
+        let saved = dir.join(calibre_devices::wireless::preferences::FILE);
+        fs::write(
+            &saved,
+            r#"{"save_template":"Old/{title}","extra_customization":[false,"","remembered"]}"#,
+        )
+        .unwrap();
+        for expected in [true, false] {
+            let mut state = State::default();
+            state.show_devices();
+            assert_ne!(state.devices.ignore_reader_space, expected);
+            let mut ui = Runtime::new(
+                state,
+                |s, cx| view(s, rune::tok::theme(cx.system_dark())),
+                (1000., 700.),
+                Env {
+                    scale: 1.,
+                    system_dark: false,
+                },
+            );
+            ui.frame(0.);
+            let (x, y) = ui.find("wireless-storage-check").unwrap();
+            ui.pointer_down(x, y);
+            ui.pointer_up(x, y);
+            ui.frame(1. / 60.);
+            assert_eq!(ui.state.devices.ignore_reader_space, expected);
+            let config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+            let settings = &config["extra_customization"];
+            assert_eq!(settings[17], expected);
+            assert_eq!(settings[2], "remembered");
+            assert_eq!(settings[12], true);
+            assert_eq!(config["save_template"], "Old/{title}");
+        }
+    }
 }

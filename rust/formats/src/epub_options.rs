@@ -89,7 +89,7 @@ fn add_child(edits: &mut Edits, src: &str, n: Node<'_, '_>, content: String) -> 
     }
     Ok(())
 }
-fn uri(path: &str) -> String {
+pub(crate) fn uri(path: &str) -> String {
     const RESERVED: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b' ')
         .add(b'%')
@@ -751,8 +751,15 @@ fn package(
     })
 }
 
-fn transform(input: &Path, output: &mut File, opts: &EpubOptions) -> Result<(), String> {
+fn transform(
+    input: &Path,
+    output: &mut File,
+    opts: &EpubOptions,
+    flow: crate::FlowOptions,
+) -> Result<(), String> {
     crate::metadata::check_epub_content(input)?;
+    let split = crate::flow::prepare(input, flow)?;
+    let input = split.as_ref().map_or(input, |t| t.path());
     let mut zip = ZipArchive::new(File::open(input).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if zip.index_for_name("META-INF/signatures.xml").is_some() {
@@ -863,6 +870,14 @@ fn transform(input: &Path, output: &mut File, opts: &EpubOptions) -> Result<(), 
 }
 /// Convert and apply the selected EPUB output options before replacing the destination.
 pub fn convert_epub(source: &Path, destination: &Path, opts: &EpubOptions) -> Result<(), String> {
+    convert_epub_flow(source, destination, opts, crate::FlowOptions::EPUB)
+}
+pub fn convert_epub_flow(
+    source: &Path,
+    destination: &Path,
+    opts: &EpubOptions,
+    flow: crate::FlowOptions,
+) -> Result<(), String> {
     if crate::format(destination)? != "epub" {
         return Err("EPUB options require an EPUB output filename.".into());
     }
@@ -872,15 +887,15 @@ pub fn convert_epub(source: &Path, destination: &Path, opts: &EpubOptions) -> Re
         .unwrap_or(Path::new("."));
     let mut output = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     if crate::format(source)? == "kepub" {
-        let clean=crate::kepub_input::cleaned(source)?;
-        transform(clean.path(),output.as_file_mut(),opts)?;
+        let clean = crate::kepub_input::cleaned(source)?;
+        transform(clean.path(), output.as_file_mut(), opts, flow)?;
     } else if crate::format(source)? == "epub" {
-        transform(source, output.as_file_mut(), opts)?;
+        transform(source, output.as_file_mut(), opts, flow)?;
     } else {
         let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
         let intermediate = dir.path().join("converted.epub");
         crate::convert(source, &intermediate)?;
-        transform(&intermediate, output.as_file_mut(), opts)?;
+        transform(&intermediate, output.as_file_mut(), opts, flow)?;
     }
     output.as_file_mut().flush().map_err(|e| e.to_string())?;
     output.persist(destination).map_err(|e| e.to_string())?;

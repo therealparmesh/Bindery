@@ -1,27 +1,35 @@
-//! Shared startup preferences for every calibre wireless client.
+//! Shared preferences for all SmartDevice clients.
 use crate::folder;
 use std::io;
 pub const FILE: &str = "device_drivers_SMART_DEVICE_APP.py.json";
-pub fn set_autostart(value: bool) -> io::Result<()> {
+pub const IGNORE_FREE_SPACE: usize = 17;
+
+fn set_flag(index: usize, value: bool) -> io::Result<()> {
     let config =
         folder::config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))?;
     let mut prefs = folder::config_file(FILE)?;
     if prefs.is_null() {
         prefs = serde_json::json!({})
     }
+    let defaults = serde_json::json!([
+        false, "", "", "", false, "9090", false, "", "", "", false, "", true, "75", true, "", "",
+        false
+    ]);
     if prefs["extra_customization"].is_null() {
-        prefs["extra_customization"] = serde_json::json!([
-            false, "", "", "", false, "9090", false, "", "", "", false, "", true, "75", true, "",
-            "", false
-        ]);
+        prefs["extra_customization"] = defaults.clone();
     }
     let opts = prefs["extra_customization"]
         .as_array_mut()
         .ok_or_else(|| io::Error::other("Invalid wireless preferences"))?;
-    if opts.is_empty() {
-        opts.push(value.into())
-    } else {
-        opts[0] = value.into()
+    if opts.len() <= index {
+        opts.extend_from_slice(&defaults.as_array().unwrap()[opts.len()..=index]);
     }
+    opts[index] = value.into();
     folder::save_json(&config.join(FILE), &prefs)
+}
+pub fn set_autostart(value: bool) -> io::Result<()> {
+    set_flag(0, value)
+}
+pub fn set_ignore_free_space(value: bool) -> io::Result<()> {
+    set_flag(IGNORE_FREE_SPACE, value)
 }

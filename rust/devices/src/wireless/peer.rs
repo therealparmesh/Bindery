@@ -13,6 +13,15 @@ use std::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+// A complete response before the first content byte leaves framing synchronized.
+#[derive(Debug)]
+pub(super) struct TransferRefused(String);
+impl std::fmt::Display for TransferRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TransferRefused {}
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 pub(super) struct Peer {
@@ -22,6 +31,7 @@ pub(super) struct Peer {
     pub formats: Vec<String>,
     ack: bool,
     uuid_filenames: bool,
+    path_lengths: std::collections::HashMap<String, usize>,
     cover_width: Option<u32>,
     cover_height: u32,
     use_cache: bool,
@@ -41,6 +51,7 @@ impl Peer {
             formats: vec![],
             ack: false,
             uuid_filenames: false,
+            path_lengths: Default::default(),
             cover_width: None,
             cover_height: 160,
             use_cache: false,
@@ -90,6 +101,14 @@ impl Peer {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(160);
         peer.cover_width = info["coverWidth"].as_f64().map(|v| v as u32);
+        peer.path_lengths = info["extensionPathLengths"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(ext, v)| {
+                Some((ext.to_ascii_lowercase(), usize::try_from(v.as_u64()?).ok()?))
+            })
+            .collect();
         peer.uuid_filenames = info["useUuidFileNames"] == true;
         peer.sync.configure(library, &info);
         peer.ack = info["canSendOkToSendbook"] == true;
@@ -158,6 +177,9 @@ impl Peer {
         dst.write_all(&bytes)
     }
     fn receive(&mut self) -> io::Result<Value> {
+        self.read_reply(false)
+    }
+    fn read_reply(&mut self, awaiting_transfer: bool) -> io::Result<Value> {
         let mut prefix = Vec::with_capacity(8);
         loop {
             let buffer = self.input.fill_buf()?;
@@ -188,6 +210,14 @@ impl Peer {
         let mut frame = vec![0; len];
         self.input.read_exact(&mut frame)?;
         let (code, body): (u8, Value) = serde_json::from_slice(&frame)?;
+        if code == 20 && awaiting_transfer {
+            return Err(io::Error::other(TransferRefused(
+                body["message"]
+                    .as_str()
+                    .unwrap_or("Reader declined this book")
+                    .into(),
+            )));
+        }
         if code != 0 {
             return Err(io::Error::other(
                 body["message"]
@@ -347,7 +377,7 @@ impl Peer {
         self.keepalive()
     }
     pub fn upload(&mut self, book: TransferBook, cache: &BookCache) -> io::Result<String> {
-        let settings = folder::config_file("device_drivers_SMART_DEVICE_APP.py.json")?;
+        let settings = folder::config_file(super::preferences::FILE)?;
         let uuid = book.metadata["uuid"].as_str();
         let mut existing = cache.books.iter().filter(|(path, m)| {
             uuid.is_some()
@@ -378,11 +408,13 @@ impl Peer {
         {
             format!("{id}.{}", book.format)
         } else {
-            book.relative_name(
+            super::path::upload(
+                &book,
                 settings["save_template"]
                     .as_str()
                     .unwrap_or("{author_sort}/{title} - {authors}"),
                 settings["use_subdirs"].as_bool().unwrap_or(true),
+                self.path_lengths.get(&book.format).copied().unwrap_or(40),
             )?
         };
         self.upload_to(&book, path)
@@ -392,6 +424,21 @@ impl Peer {
         let prepared = book.prepared()?;
         let mut file = File::open(&prepared.path)?;
         let len = file.metadata()?.len();
+        let ignore_space = folder::config_file(super::preferences::FILE)?["extra_customization"]
+            [17]
+        .as_bool()
+        .unwrap_or(false);
+        if !ignore_space {
+            let available = self.call(5, json!({}))?["free_space_on_device"]
+                .as_u64()
+                .unwrap_or(0);
+            if available < len.saturating_add(2 * 1024 * 1024) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    TransferRefused("There is insufficient free space in main memory".into()),
+                ));
+            }
+        }
         let mut metadata = self.metadata(book);
         if self.sync.formats() {
             metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
@@ -400,7 +447,7 @@ impl Peer {
         metadata["size"] = json!(len);
         self.write(8,json!({"lpath":path,"length":len,"metadata":metadata,"thisBook":0,"totalBooks":1,"willStreamBooks":true,"willStreamBinary":true,"wantsSendOkToSendbook":self.ack,"canSupportLpathChanges":true}))?;
         if self.ack {
-            let ack = self.receive()?;
+            let ack = self.read_reply(true)?;
             if let Some(changed) = ack["lpath"].as_str() {
                 path = changed.to_string();
             }

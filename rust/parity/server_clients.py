@@ -9,6 +9,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cli", type=Path, required=True)
     ap.add_argument("--reference", type=Path, required=True)
+    ap.add_argument("--url-prefix", default="", help="Exercise a nested Content server URL")
     args = ap.parse_args()
     rust = str(args.cli.resolve())
     ref = args.reference.resolve()
@@ -78,7 +79,7 @@ def main():
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
             scheme = "https" if cert else "http"
-            url = f"{scheme}://127.0.0.1:{port}"
+            url = f"{scheme}://127.0.0.1:{port}" + args.url_prefix
             context = ssl.create_default_context(cafile=cert) if cert else None
             ssl_options = (
                 ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)] if cert else []
@@ -93,6 +94,7 @@ def main():
                     [
                         *cmd,
                         *ssl_options,
+                        *(["--url-prefix", args.url_prefix] if args.url_prefix else []),
                         "--listen-on",
                         "127.0.0.1",
                         "--port",
@@ -332,7 +334,7 @@ def main():
                             url + "/cdb/set-fields/1/Shelf_A",
                             "editor",
                             {"changes": {"publisher": "Same origin"}},
-                            url,
+                            url.removesuffix(args.url_prefix),
                         )[0]
                         == 200
                     )
@@ -362,7 +364,7 @@ def main():
                             url + "/users/change-pw",
                             "reader",
                             {"oldpw": "fixture-pass", "newpw": "changed"},
-                            url,
+                            url.removesuffix(args.url_prefix),
                         )[0]
                         == 200
                     )

@@ -1,6 +1,7 @@
 //! calibre SmartDevice protocol version 1. TCP carries control frames and book
 //! streams. UDP discovery and DNS-SD advertise the same listening port.
 mod cache;
+mod path;
 mod peer;
 pub mod preferences;
 mod sync;
@@ -322,7 +323,12 @@ impl Wireless {
                         if let Some(event) = p.sync.event.take() {
                             report(event);
                         }
-                        if result.is_err() || eject {
+                        if eject
+                            || result.as_ref().is_err_and(|e| {
+                                !e.get_ref()
+                                    .is_some_and(|inner| inner.is::<peer::TransferRefused>())
+                            })
+                        {
                             if let Some(stream) = socket.lock().unwrap().take() {
                                 let _ = stream.shutdown(Shutdown::Both);
                             }

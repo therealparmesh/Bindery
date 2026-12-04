@@ -69,6 +69,7 @@ impl Changes {
         Ok(())
     }
 }
+pub const FLOW_OPTIONS: &[&str] = &["--flow-size", "--dont-split-on-page-breaks", "--extract-to"];
 pub const KEPUB_OPTIONS: &[&str] = &[
     "--kepub-prefer-justification",
     "--kepub-affect-hyphenation",
@@ -164,7 +165,7 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     }
     if flag(&mut args, &["--help", "-h"]) {
         println!(
-            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nDOCX option: --docx-notes footnotes|endnotes|links\nKEPUB options: {}\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
+            "Usage: ebook-convert INPUT OUTPUT [--title TITLE] [--authors AUTHORS] [--cover IMAGE]\nOutput formats: {}\nTXT options: --txt-output-formatting plain|markdown|textile, --keep-links, --keep-image-references, --use-alt-text-for-images, --unsmarten-punctuation\nDOCX option: --docx-notes footnotes|endnotes|links\nEPUB and KEPUB flow options: --flow-size KiB, --dont-split-on-page-breaks, --extract-to DIRECTORY (replace its contents)\nKEPUB options: {}\nEPUB options: --epub-version 2|3, --epub-flatten, --epub-inline-toc, --epub-toc-at-end, --epub-max-image-size none|profile|WIDTHxHEIGHT",
             calibre_formats::OUTPUT_FORMATS.join(", "),
             KEPUB_OPTIONS.join(", ")
         );
@@ -182,6 +183,12 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
             }
         })
         .collect();
+    let explicit_flow = args.iter().any(|v| FLOW_OPTIONS.contains(&v.as_str()));
+    let extract = pop_value(&mut args, &["--extract-to"])?;
+    let size = pop_value(&mut args, &["--flow-size"])?
+        .map(|v| v.parse::<i64>().map(|s| s.max(0) as usize))
+        .transpose()?;
+    let dont_split_on_page_breaks = flag(&mut args, &["--dont-split-on-page-breaks"]);
     let explicit_kepub = args.iter().any(|arg| KEPUB_OPTIONS.contains(&arg.as_str()));
     let kobo_opts = kepub_options(&mut args)?;
     let explicit_epub = args.iter().any(|arg| EPUB_OPTIONS.contains(&arg.as_str()));
@@ -220,6 +227,18 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
         let n = p.to_ascii_lowercase();
         n.ends_with(".kepub") || n.ends_with(".kepub.epub")
     });
+    if explicit_flow && !(is_epub || is_kepub) {
+        return Err("Flow splitting options require EPUB or KEPUB output".into());
+    }
+    let default_flow = if is_kepub {
+        calibre_formats::FlowOptions::KEPUB
+    } else {
+        calibre_formats::FlowOptions::EPUB
+    };
+    let flow = calibre_formats::FlowOptions {
+        size_kb: size.unwrap_or(default_flow.size_kb),
+        dont_split_on_page_breaks,
+    };
     if explicit_kepub && !is_kepub {
         return Err("KEPUB options require KEPUB output".into());
     }
@@ -242,9 +261,10 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
     }
     let write = |input: &Path| {
         if is_kepub {
-            calibre_formats::convert_kepub(input, &out, &kobo_opts)
+            calibre_formats::convert_kepub_flow(input, &out, &kobo_opts, flow)
         } else if is_epub
             && !explicit_epub
+            && !explicit_flow
             && input.file_name().and_then(|n| n.to_str()).is_some_and(|v| {
                 let n = v.to_ascii_lowercase();
                 n.ends_with(".kepub") || n.ends_with(".kepub.epub")
@@ -252,7 +272,7 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
         {
             calibre_formats::convert(input, &out)
         } else if is_epub {
-            calibre_formats::convert_epub(input, &out, &options)
+            calibre_formats::convert_epub_flow(input, &out, &options, flow)
         } else if let Some(mode) = word_mode {
             calibre_formats::convert_docx(input, &out, mode)
         } else if explicit_text {
@@ -269,6 +289,9 @@ pub fn convert(mut args: Vec<String>) -> Result<()> {
         calibre_formats::convert(src, &intermediate)?;
         changes.apply(&intermediate)?;
         write(&intermediate)?;
+    }
+    if let Some(dir) = extract {
+        calibre_formats::extract_book(&out, Path::new(&dir), src)?;
     }
     Ok(())
 }

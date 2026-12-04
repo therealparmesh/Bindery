@@ -136,8 +136,13 @@ def replay(tool, stock, cli):
         cases = root / 'inputs.jsonl'
         cases.write_text(''.join(json.dumps({'name': case, 'args': [case]}) + '\n' for case in CASES))
         cmd = [sys.executable, str(Path(__file__).resolve()), 'record-slot', str(stock), str(cli)]
-        subprocess.run([tool, 'app', 'record', root, '--name', 'kepub-library', '--inputs', cases, '--no-traps', '--', *cmd, 'original'], check=True)
-        subprocess.run([tool, 'app', 'replay', root, '--build', shlex.join([*cmd, 'native'])], check=True)
+        subprocess.run([tool, 'app', 'record', root, '--name', 'kepub-library', '--inputs', cases, '--no-traps', '--timeout', '120', '--', *cmd, 'original'], check=True)
+        observations = list((root / 'rust/app-cases').glob('*.stdout'))
+        assert len(observations) == len(CASES)
+        for file in observations:
+            result = json.loads(file.read_text())
+            assert 'EPUB' in result or 'KEPUB' in result, (file.name, result)
+        subprocess.run([tool, 'app', 'replay', root, '--timeout', '120', '--build', shlex.join([*cmd, 'native'])], check=True)
 
 
 def run(root, stock, cli, desktop):

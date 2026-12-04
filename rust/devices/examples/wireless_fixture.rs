@@ -85,7 +85,7 @@ fn main() -> io::Result<()> {
                     Ok(json!(true))
                 }
                 Some("send") => {
-                    c.send(TransferBook{file:root.join("original.txt"),format:"txt".into(),metadata:json!({"title":"La lumière","authors":["June Reader"],"author_sort":"Reader, June","uuid":"e844fc05-0534-4bbb-b0a2-da73e448a079","last_modified":"2026-12-01T00:00:00+00:00"})})?;
+                    c.send(TransferBook{file:root.join("original.txt"),format:"txt".into(),metadata:req.get("metadata").cloned().unwrap_or_else(||json!({"title":"La lumière","authors":["June Reader"],"author_sort":"Reader, June","uuid":"e844fc05-0534-4bbb-b0a2-da73e448a079","last_modified":"2026-12-01T00:00:00+00:00"}))})?;
                     Ok(json!(true))
                 }
                 Some("update") => {

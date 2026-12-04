@@ -2,6 +2,8 @@
 
 The standalone server serves one or more calibre libraries over HTTP or HTTPS. Browsers and OPDS readers can discover, search and download books. Stock calibre 9.20 and the native client can authenticate, select a library, read metadata and perform supported changes. Start it on an explicit interface to share the collection on a local network. The default interface is loopback.
 
+Sharing announces the OPDS catalogue via Bonjour. Local readers receive its address, port and catalogue path. The service withdraws the announcement on shutdown. The command line accepts `--disable-use-bonjour` to turn discovery off. `--url-prefix /books/shelf` gives the catalogue and its links a path for use behind a reverse proxy. `--max-opds-items` controls the size of acquisition pages (default 30), and `--num-per-page` sets the number of books per browser page (default 50). [Discovery](parity/content_discovery.py) · [Search pages and downloads](parity/opds_pages.py)
+
 ```sh
 calibre-server --userdb users.sqlite --manage-users -- add editor < editor-password.txt
 calibre-server --userdb users.sqlite --manage-users -- add --readonly reader < reader-password.txt

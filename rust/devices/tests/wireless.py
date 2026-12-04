@@ -19,8 +19,8 @@ import time
 from unittest.mock import patch
 
 
-def packet(stream, payload):
-    data = json.dumps([0, payload], ensure_ascii=True).encode('ascii')
+def packet(stream, payload, code=0):
+    data = json.dumps([code, payload], ensure_ascii=True).encode('ascii')
     stream.write(str(len(data)).encode('ascii') + data)
 
 
@@ -51,6 +51,8 @@ class Reader:
         self.metadata_updates = 0
         self.uuid_names = False
         self.ack = True
+        self.available = 1024 ** 3
+        self.reject = False
         self.use_cache = False
         self.cache_paths = True
         self.cache_requests = []
@@ -102,7 +104,7 @@ class Reader:
                         packet(stream, {})
                     elif opcode in (4, 5):
                         key = 'free_space_on_device' if opcode == 5 else 'total_space_on_device'
-                        packet(stream, {key: 1024 ** 3})
+                        packet(stream, {key: self.available})
                     elif opcode == 6:
                         self.inventory_requests.append(data.copy())
                         packet(stream, {'count': len(self.store)})
@@ -114,6 +116,10 @@ class Reader:
                             else:
                                 packet(stream, metadata)
                     elif opcode == 8:
+                        if self.reject:
+                            packet(stream, {'message':'Reader refused the upload'},20)
+                            stream.flush()
+                            continue
                         assert data['willStreamBinary'] and data['wantsSendOkToSendbook'] == self.ack
                         path = data['lpath']
                         if self.ack:

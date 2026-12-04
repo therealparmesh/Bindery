@@ -1,0 +1,94 @@
+Usage: calibredb data_files [options] (list|add|get|rename|remove) BOOK_ID ...
+
+Manage the extra data files associated with a book, in local or remote libraries.
+Names are relative to the book's data directory. Use / for subdirectories,
+\ is also accepted. Files whose names contain a \ are listed, but cannot
+otherwise be managed.
+E-book formats, covers and metadata.opf cannot be accessed with this command.
+Remote libraries require an account with write access, as for other management
+commands, and do not support accounts with per-library search restrictions.
+
+List file names, sizes in bytes and modification times (seconds since the Unix
+epoch). Use --for-machine for JSON output:
+
+calibredb data_files list BOOK_ID
+
+Add a file, using its basename, or --name to specify a name or subdirectory.
+Existing files are not replaced unless --replace is specified. This is also
+available through add_format --as-extra-data-file:
+
+calibredb data_files add BOOK_ID FILE
+
+Save one data file to --output on the local machine. Existing output files
+are not replaced unless --replace is specified:
+
+calibredb data_files get BOOK_ID NAME --output FILE
+
+Rename a file. Existing destinations are not replaced unless --replace is set:
+
+calibredb data_files rename BOOK_ID NAME NEW_NAME
+
+Remove a file to the operating system's recycle bin. With --permanent, delete
+it permanently instead. For remote libraries this happens on the server:
+
+calibredb data_files remove BOOK_ID NAME
+
+Directories left empty by rename and remove are deleted. With remote
+libraries, each file is transferred in a single request, so very large files
+need enough memory on both the client and the server, and uploads are limited
+by the maximum request size of the server.
+
+
+Whenever you pass arguments to calibredb that have spaces in them, enclose the arguments in quotation marks. For example: "/some path/with spaces"
+
+Options:
+  --for-machine         Output the list of files as JSON
+
+  --name=NAME           Name to use for the added file, relative to the data
+                        directory
+
+  --output=OUTPUT       Local destination for the get action
+
+  --replace             Allow replacing existing files when adding, getting or
+                        renaming
+
+  --permanent           Permanently delete the data file instead of using the
+                        recycle bin
+
+
+  GLOBAL OPTIONS:
+    --library-path=LIBRARY_PATH, --with-library=LIBRARY_PATH
+                        Path to the calibre library. Default is to use the
+                        path stored in the settings. You can also connect to a
+                        calibre Content server to perform actions on remote
+                        libraries. To do so use a URL of the form:
+                        http://hostname:port/#library_id for example,
+                        http://localhost:8080/#mylibrary. library_id is the
+                        library id of the library you want to connect to on
+                        the Content server. You can use the special library_id
+                        value of - to get a list of library ids available on
+                        the server. For details on how to setup access via a
+                        Content server, see https://manual.calibre-
+                        ebook.com/generated/en/calibredb.html.
+
+    -h, --help          show this help message and exit
+
+    --version           show program's version number and exit
+
+    --username=USERNAME
+                        Username for connecting to a calibre Content server
+
+    --password=PASSWORD
+                        Password for connecting to a calibre Content server.
+                        To read the password from standard input, use the
+                        special value: <stdin>. To read the password from a
+                        file, use: <f:/path/to/file> (i.e. <f: followed by the
+                        full path to the file and a trailing >). The angle
+                        brackets in the above are required, remember to escape
+                        them or use quotes for your shell.
+
+    --timeout=TIMEOUT   The timeout, in seconds, when connecting to a calibre
+                        library over the network. The default is two minutes.
+
+
+Created by Kovid Goyal <kovid@kovidgoyal.net>

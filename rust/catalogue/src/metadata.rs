@@ -481,7 +481,7 @@ pub(super) fn format_change(
             .optional()?;
         let incoming = match change {
             FormatChange::Attach(_, false) if existing.is_some() => {
-                return Err(format!("Book {id} already has a {fmt} format").into());
+                return Err(format!("A {fmt} file already exists for book: {id}, not replacing").into());
             }
             FormatChange::Attach(src, _) => Some(src.to_owned()),
             FormatChange::Update { uuid: expected, .. } if expected != uuid => {

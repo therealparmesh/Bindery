@@ -7,7 +7,7 @@ use rune::{El, TextEdit, col, row, text_input, tok::Theme};
 
 pub struct Editor {
     prefs: Defaults,
-    fields: [TextEdit; 5],
+    fields: [TextEdit; 6],
 }
 impl Editor {
     fn load() -> calibre_catalogue::Result<Self> {
@@ -18,6 +18,7 @@ impl Editor {
             prefs.kepub_hyphenation_min_chars_after.to_string(),
             prefs.kepub_hyphenation_limit_lines.to_string(),
             prefs.kepub_max_image_size.clone(),
+            prefs.flow_size.to_string(),
         ]
         .map(|s| TextEdit::new(s.as_str()));
         Ok(Self { prefs, fields })
@@ -36,6 +37,11 @@ impl Editor {
         cfg.kepub_hyphenation_min_chars_after = number(2)?;
         cfg.kepub_hyphenation_limit_lines = number(3)?;
         cfg.kepub_max_image_size = self.fields[4].text.trim().to_owned();
+        cfg.flow_size = self.fields[5]
+            .text
+            .trim()
+            .parse()
+            .map_err(|_| "Flow size must be a non-negative whole number")?;
         cfg.save()
     }
 }
@@ -92,6 +98,13 @@ pub fn view(s: &State, t: Theme) -> El {
             true,
             |v| &mut v.kepub_affect_hyphenation,
         ));
+    pane = pane.child(toggle(
+        "kepub-preserve-breaks",
+        "Keep page breaks inside chapters",
+        prefs.dont_split_on_page_breaks,
+        true,
+        |v| &mut v.dont_split_on_page_breaks,
+    ));
     if prefs.kepub_affect_hyphenation {
         pane = pane.child(toggle(
             "kepub-hyphen-off",
@@ -107,6 +120,7 @@ pub fn view(s: &State, t: Theme) -> El {
         "Characters after hyphen",
         "Consecutive hyphenated lines",
         "Maximum image size (none, profile or WIDTHxHEIGHT)",
+        "Maximum chapter size (KiB, 0 for unlimited)",
     ]
     .into_iter()
     .enumerate()

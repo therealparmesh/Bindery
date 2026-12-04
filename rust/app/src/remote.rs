@@ -18,7 +18,7 @@ enum Credentials {
     },
 }
 
-struct Remote {
+pub(crate) struct Remote {
     base: Url,
     credentials: Option<Credentials>,
     library: Option<String>,
@@ -107,7 +107,7 @@ impl Remote {
         drop(path);
         Ok(url)
     }
-    fn rpc(&self, command: &str, args: &Value) -> Result<Value> {
+    fn command_url(&self, command: &str) -> Result<Url> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| "Invalid server address")?
@@ -116,6 +116,53 @@ impl Remote {
         if let Some(lib) = &self.library {
             url.query_pairs_mut().append_pair("library_id", lib);
         }
+        Ok(url)
+    }
+    pub(crate) fn binary_command(
+        &self,
+        command: &str,
+        args: Vec<rmpv::Value>,
+    ) -> Result<rmpv::Value> {
+        const MIME: &str = "application/x-msgpack";
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Array(args))?;
+        let mut response = self
+            .post(self.command_url(command)?)?
+            .header("Content-Type", MIME)
+            .header("Accept", MIME)
+            .send(&bytes[..])?;
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(128 * 1024 * 1024)
+            .read_to_vec()?;
+        let envelope = rmpv::decode::read_value_with_max_depth(&mut bytes.as_slice(), 64)?;
+        if let Some(err) = envelope["err"].as_str() {
+            return Err(err.to_owned().into());
+        }
+        Ok(envelope["result"].clone())
+    }
+    fn export_data_files(&self, dir: &Path, id: i64, selected: &str) -> Result<()> {
+        use rmpv::Value as V;
+        let setup =
+            self.binary_command("export", vec!["setup".into(), id.into(), selected.into()])?;
+        let extra = &setup[1]["extra_files_for_export"];
+        if extra.is_nil() {
+            return Ok(());
+        }
+        for item in extra.as_array().ok_or("Invalid export attachment list")? {
+            let name = item.as_str().ok_or("Invalid export data filename")?;
+            let reply = self.binary_command(
+                "export",
+                vec!["extra_file".into(), id.into(), name.into(), V::Nil],
+            )?;
+            let contents = reply.as_slice().ok_or("Invalid attachment download")?;
+            calibre_catalogue::data_files::export_file(dir, name, contents)?;
+        }
+        Ok(())
+    }
+    fn rpc(&self, command: &str, args: &Value) -> Result<Value> {
+        let url = self.command_url(command)?;
         let data: Value = self
             .post(url)?
             .header("Accept", "application/json")
@@ -386,10 +433,13 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
             }
         }
         "export" => {
+            let export_data = !flag(&mut args, &["--dont-save-extra-files"]);
+            let selected = pop_value(&mut args, &["--formats"])?.unwrap_or_else(|| "all".into());
+            let all = flag(&mut args, &["--all"]);
             let out = PathBuf::from(
                 pop_value(&mut args, &["--to-dir"])?.ok_or("Specify --to-dir FOLDER")?,
             );
-            let ids = if args.is_empty() {
+            let ids = if all || args.is_empty() {
                 remote.ids("", usize::MAX)?
             } else {
                 args.iter()
@@ -411,7 +461,12 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
-                    remote.save_format(&dir, id, f)?;
+                    if selected.eq_ignore_ascii_case("all") || selected.split(',').any(|s| s.trim().eq_ignore_ascii_case(f)) {
+                        remote.save_format(&dir, id, f)?;
+                    }
+                }
+                if export_data {
+                    remote.export_data_files(&dir, id, &selected)?;
                 }
             }
         }
@@ -419,6 +474,8 @@ pub fn run(server: &str, sub: &str, mut args: Vec<String>) -> Result<()> {
             let fields = if matches!(action, "list" | "empty") { json!([action]) } else { json!([action, ids, formats]) };
             remote.rpc("trash", &fields)
         })?,
+        "add_format" => crate::data_files::add_format(crate::data_files::Backend::Server(&remote),args)?,
+        "data_files" => crate::data_files::run(crate::data_files::Backend::Server(&remote),args)?,
         "remove_format" => {
             let [id, format] = args.as_slice() else {return Err("Usage: calibredb remove_format BOOK_ID FORMAT".into())};
             remote.rpc("remove_format", &json!([id.parse::<i64>()?, format.to_uppercase()]))?;

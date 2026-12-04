@@ -12,6 +12,8 @@ use std::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
+    pub flow_size: usize,
+    pub dont_split_on_page_breaks: bool,
     pub kepub_prefer_justification: bool,
     pub kepub_affect_hyphenation: bool,
     pub kepub_disable_hyphenation: bool,
@@ -25,6 +27,8 @@ impl Default for Defaults {
     fn default() -> Self {
         let k = KepubOptions::default();
         Self {
+            flow_size: calibre_formats::FlowOptions::KEPUB.size_kb,
+            dont_split_on_page_breaks: false,
             kepub_prefer_justification: k.prefer_justification,
             kepub_affect_hyphenation: k.affect_hyphenation,
             kepub_disable_hyphenation: k.disable_hyphenation,

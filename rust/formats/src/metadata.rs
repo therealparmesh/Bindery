@@ -43,6 +43,7 @@ pub(crate) fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<
     Ok(bytes)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct XmlEncoding {
     codec: &'static encoding_rs::Encoding,
     bom: usize,

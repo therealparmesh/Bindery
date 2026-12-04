@@ -15,7 +15,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def inspect(path):
+def inspect(path, by_chapter=False):
     with ZipFile(path) as archive:
         package = ET.fromstring(archive.read('META-INF/container.xml')).find('.//{*}rootfile').get('full-path')
         opf = ET.fromstring(archive.read(package))
@@ -24,13 +24,15 @@ def inspect(path):
         resources = {member: archive.read(member) for member, mime in manifest.values() if mime and (mime.startswith('image/') or mime == 'text/css')}
         paragraphs = []
         for member in spine:
+            group=[] if by_chapter else paragraphs
+            if by_chapter: paragraphs.append(group)
             root = ET.fromstring(archive.read(member))
             for el in root.iter():
                 if el.tag.rsplit('}', 1)[-1] in {'p','li','h1','h2','h3','td'}:
                     text = unicodedata.normalize('NFKC', ''.join(el.itertext())).casefold()
                     words = ' '.join(re.findall(r'\w+', text))
                     if words:
-                        paragraphs.append(words)
+                        group.append(words)
         return spine, resources, paragraphs
 
 
@@ -50,8 +52,13 @@ def main():
             returned = work / (book.stem + '.epub')
             for output in [kobo, kindle]:
                 subprocess.run([args.cli.absolute(), 'ebook-convert', book, output], env=env, check=True, timeout=100)
-            spine, images, kobo_text = inspect(kobo)
+            spine, images, kobo_groups = inspect(kobo, by_chapter=True)
+            kobo_text = [paragraph for group in kobo_groups for paragraph in group]
             assert original == spine and text == kobo_text and all(images[n] == b for n,b in art.items()), book
+            stock_kobo=work / (book.stem + '-stock.kepub')
+            subprocess.run([args.reference.absolute(), book, stock_kobo], env=env, check=True, timeout=180, stdout=subprocess.DEVNULL)
+            _, _, stock_groups=inspect(stock_kobo, by_chapter=True)
+            assert kobo_groups == stock_groups, (book, 'Kobo chapter boundaries or reading order differ from stock')
             subprocess.run([args.reference.absolute(), kindle, returned], env=env, check=True, timeout=180, stdout=subprocess.DEVNULL)
             _, _, readback = inspect(returned)
             combined = ' '.join(readback)

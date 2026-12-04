@@ -1,6 +1,8 @@
 //! HTTP book downloads, an OPDS acquisition catalogue and optional loopback catalogue writes.
 pub mod accounts;
+mod attachments;
 mod auth;
+mod bonjour;
 mod rpc;
 use crate::{
     Result,
@@ -56,7 +58,7 @@ fn response(req: Request, status: u16, body: String, kind: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn entry(book: &Book, library: &str) -> String {
+fn entry(book: &Book, library: &str, prefix: &str) -> String {
     let mut x = format!(
         "<entry><id>urn:calibre:book:{}</id><title>{}</title><updated>{}</updated>",
         book.id,
@@ -72,7 +74,7 @@ fn entry(book: &Book, library: &str) -> String {
     // Stock OPDS has no registered acquisition MIME type for KEPUB.
     for f in book.formats.iter().filter(|f| f.name != "KEPUB") {
         x += &format!(
-            "<link rel=\"http://opds-spec.org/acquisition\" type=\"{}\" href=\"/get/{}/{}?library_id={library}\"/>",
+            "<link rel=\"http://opds-spec.org/acquisition\" type=\"{}\" href=\"{prefix}/get/{}/{}?library_id={library}\"/>",
             mime(&f.name),
             xml(&f.name),
             book.id
@@ -268,7 +270,23 @@ struct Catalogue {
     name: String,
     root: PathBuf,
 }
+#[derive(Clone)]
+pub struct FeedOptions {
+    pub url_prefix: String,
+    pub max_opds_items: usize,
+    pub num_per_page: usize,
+}
+impl Default for FeedOptions {
+    fn default() -> Self {
+        Self {
+            url_prefix: String::new(),
+            max_opds_items: 30,
+            num_per_page: 50,
+        }
+    }
+}
 struct Context {
+    feed: FeedOptions,
     libraries: Vec<Catalogue>,
     auth: Option<Auth>,
     local_writes: bool,
@@ -288,7 +306,13 @@ fn library_arg<'a>(parts: &[&'a str]) -> Option<&'a str> {
 }
 fn serve(mut req: Request, ctx: &Context) -> Result<()> {
     let url = Url::parse("http://localhost")?.join(req.url())?;
-    let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
+    let prefix = &ctx.feed.url_prefix;
+    let path = url
+        .path()
+        .strip_prefix(prefix.as_str())
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .unwrap_or(url.path());
+    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let account = if let Some(auth) = &ctx.auth {
         match auth.check(&req) {
             Ok(Some(a)) => Some(a),
@@ -422,7 +446,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
         if rpc {
             return rpc::respond(req, root, &lib, parts[2], parts[3]);
         }
-        return match crate::remote::change(&mut req, root, &parts, &selected.id) {
+        return match crate::remote::change(&mut req, root, &parts, &selected.id, prefix) {
             Ok(value) => response(req, 200, value.to_string(), "application/json"),
             Err(e) => response(req, 400, e.to_string(), "text/plain"),
         };
@@ -473,7 +497,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             return response(
                 req,
                 200,
-                crate::remote::book(root, b.id, &selected.id)?.to_string(),
+                crate::remote::book(root, b.id, &selected.id, prefix)?.to_string(),
                 "application/json",
             );
         }
@@ -501,7 +525,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
         {
             map.insert(
                 b.id.to_string(),
-                crate::remote::book(root, b.id, &selected.id)?,
+                crate::remote::book(root, b.id, &selected.id, prefix)?,
             );
         }
         return response(
@@ -511,13 +535,14 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             "application/json",
         );
     }
+    let prefix = xml(prefix);
     let library = url::form_urlencoded::byte_serialize(selected.id.as_bytes()).collect::<String>();
     if parts == ["opds", "opensearch.xml"] {
         return response(
             req,
             200,
             format!(
-                "<?xml version=\"1.0\"?><OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\"><ShortName>Library</ShortName><Description>Search books</Description><Url type=\"application/atom+xml\" template=\"/opds/search?library_id={library}&amp;q={{searchTerms}}\"/></OpenSearchDescription>"
+                "<?xml version=\"1.0\"?><OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\"><ShortName>Library</ShortName><Description>Search books</Description><Url type=\"application/atom+xml\" template=\"{prefix}/opds/search?library_id={library}&amp;q={{searchTerms}}\"/></OpenSearchDescription>"
             ),
             "application/opensearchdescription+xml",
         );
@@ -533,23 +558,46 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             .map(|(_, v)| v.to_lowercase())
             .unwrap_or_default()
     };
-    let offset = url
-        .query_pairs()
-        .find(|(k, _)| k == "offset")
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let opds = opds_search || parts == ["opds"];
+    let page_size = if opds {
+        ctx.feed.max_opds_items
+    } else {
+        ctx.feed.num_per_page
+    };
+    let offset = match url.query_pairs().find(|(k, _)| k == "offset") {
+        None => 0,
+        Some((_, v)) => match v.parse::<i64>() {
+            Ok(n) => n.max(0) as usize,
+            Err(_) if opds => return response(req, 404, "Not found".into(), "text/plain"),
+            Err(_) => 0,
+        },
+    };
     let search = lib.search(&query);
     let books: Vec<_> = lib.books.iter().filter(|b| search.matches(b)).collect();
-    let page = books.iter().skip(offset).take(50);
+    if opds_search && (books.is_empty() || offset >= books.len()) {
+        return response(req, 404, "No books at this offset".into(), "text/plain");
+    }
+    let page = books.iter().skip(offset).take(page_size);
+    let page_url = |n: usize| {
+        let mut next = url.clone();
+        let params = url
+            .query_pairs()
+            .filter(|(k, _)| k != "offset")
+            .collect::<Vec<_>>();
+        next.set_query(None);
+        next.query_pairs_mut()
+            .extend_pairs(params)
+            .append_pair("offset", &n.to_string());
+        xml(&format!(
+            "{}{}?{}",
+            ctx.feed.url_prefix,
+            path,
+            next.query().unwrap_or("")
+        ))
+    };
+    let next = page_url(offset.saturating_add(page_size));
+    let more = offset.saturating_add(page_size) < books.len();
 
-    let mut next = url.clone();
-    next.set_query(None);
-    next.query_pairs_mut()
-        .append_pair("library_id", &selected.id)
-        .append_pair("q", &query)
-        .append_pair("offset", &offset.saturating_add(50).to_string());
-    let next = xml(&format!("{}?{}", next.path(), next.query().unwrap_or("")));
-    let more = offset.saturating_add(50) < books.len();
     if parts == ["opds"] || opds_search {
         let modified = lib
             .books
@@ -558,15 +606,34 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             .max()
             .unwrap_or("1970-01-01T00:00:00Z");
         let mut feed = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><id>urn:calibre:catalog</id><title>{}</title><updated>{modified}</updated><link rel=\"start\" href=\"/opds?library_id={library}\"/><link rel=\"self\" href=\"{}\"/><link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"/opds/opensearch.xml?library_id={library}\"/>",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><id>urn:calibre:catalog</id><title>{}</title><updated>{modified}</updated><link rel=\"start\" href=\"{prefix}/opds?library_id={library}\"/><link rel=\"self\" href=\"{}\"/><link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"{prefix}/opds/opensearch.xml?library_id={library}\"/>",
             xml(&name),
-            xml(req.url())
+            xml(&format!(
+                "{}{}{}",
+                ctx.feed.url_prefix,
+                path,
+                url.query().map(|q| format!("?{q}")).unwrap_or_default()
+            ))
         );
+        if opds_search {
+            let last = (books.len() - 1) / page_size * page_size;
+            feed += &format!(
+                "<link rel=\"up\" href=\"{prefix}/opds?library_id={library}\"/><link rel=\"first\" href=\"{}\"/><link rel=\"last\" href=\"{}\"/>",
+                page_url(0),
+                page_url(last)
+            );
+            if offset > 0 {
+                feed += &format!(
+                    "<link rel=\"previous\" href=\"{}\"/>",
+                    page_url(offset.saturating_sub(page_size))
+                );
+            }
+        }
         if more {
             feed += &format!("<link rel=\"next\" href=\"{next}\"/>")
         }
         for b in page {
-            feed += &entry(b, &library)
+            feed += &entry(b, &library, &prefix)
         }
         feed += "</feed>";
         return response(
@@ -578,7 +645,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
     }
     if parts == [""] {
         let mut html = format!(
-            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{0}</title><main><h1>{0}</h1><form><input type=hidden name=library_id value=\"{2}\"><label>Search books <input name=q value=\"{1}\"></label><button>Search</button></form><p><a href='/opds?library_id={library}'>OPDS catalogue</a></p><ul>",
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{0}</title><main><h1>{0}</h1><form><input type=hidden name=library_id value=\"{2}\"><label>Search books <input name=q value=\"{1}\"></label><button>Search</button></form><p><a href='{prefix}/opds?library_id={library}'>OPDS catalogue</a></p><ul>",
             xml(&name),
             xml(&query),
             xml(&selected.id)
@@ -587,7 +654,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             html += "<nav>";
             for l in libraries {
                 let id = url::form_urlencoded::byte_serialize(l.id.as_bytes()).collect::<String>();
-                html += &format!("<a href='/?library_id={id}'>{}</a> ", xml(&l.name));
+                html += &format!("<a href='{prefix}/?library_id={id}'>{}</a> ", xml(&l.name));
             }
             html += "</nav>";
         }
@@ -599,7 +666,7 @@ fn serve(mut req: Request, ctx: &Context) -> Result<()> {
             );
             for f in &b.formats {
                 html += &format!(
-                    "<a href='/get/{}/{}?library_id={library}'>{}</a> ",
+                    "<a href='{prefix}/get/{}/{}?library_id={library}'>{}</a> ",
                     xml(&f.name),
                     b.id,
                     xml(&f.name)
@@ -620,10 +687,26 @@ pub struct Sharing {
     pub address: SocketAddr,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    announcement: Option<bonjour::Announcement>,
+    feed_path: String,
 }
 impl Sharing {
     pub fn start(root: &Path, address: SocketAddr) -> Result<Self> {
-        Self::start_with_access(root, address, false)
+        let mut sharing = Self::start_with_access(root, address, false)?;
+        sharing.advertise();
+        Ok(sharing)
+    }
+    pub fn feed_path(&self) -> &str {
+        &self.feed_path
+    }
+    /// Discovery is optional when multicast is unavailable. Direct HTTP stays usable.
+    pub fn advertise(&mut self) {
+        if self.announcement.is_none() {
+            match bonjour::Announcement::start(self.address, &self.feed_path) {
+                Ok(service) => self.announcement = Some(service),
+                Err(e) => eprintln!("Cannot announce the OPDS catalogue: {e}"),
+            }
+        }
     }
     pub fn start_with_access(root: &Path, address: SocketAddr, local_writes: bool) -> Result<Self> {
         Self::configured(&[root.to_owned()], address, local_writes, None, None)
@@ -635,6 +718,41 @@ impl Sharing {
         auth: Option<(Users, Scheme)>,
         tls: Option<tiny_http::SslConfig>,
     ) -> Result<Self> {
+        Self::with_feed(
+            roots,
+            address,
+            local_writes,
+            auth,
+            tls,
+            FeedOptions::default(),
+        )
+    }
+    pub fn with_feed(
+        roots: &[PathBuf],
+        address: SocketAddr,
+        local_writes: bool,
+        auth: Option<(Users, Scheme)>,
+        tls: Option<tiny_http::SslConfig>,
+        mut feed: FeedOptions,
+    ) -> Result<Self> {
+        if feed.max_opds_items == 0 || feed.num_per_page == 0 {
+            return Err("Page sizes must be positive".into());
+        }
+        let path = feed.url_prefix.trim_matches('/');
+        if path.contains(['?', '#', '\\'])
+            || path.split('/').any(|c| matches!(c, "." | ".."))
+            || path.chars().any(char::is_control)
+        {
+            return Err("Expected a URL path prefix".into());
+        }
+        feed.url_prefix = if path.is_empty() {
+            String::new()
+        } else {
+            let mut base = Url::parse("http://localhost/")?;
+            base.set_path(&format!("/{path}"));
+            base.path().to_owned()
+        };
+        let feed_path = format!("{}/opds", feed.url_prefix);
         if local_writes && !address.ip().is_loopback() {
             return Err("Local-write mode requires a loopback listening address".into());
         }
@@ -672,6 +790,7 @@ impl Sharing {
             .to_ip()
             .ok_or("Cannot obtain listening address")?;
         let ctx = Context {
+            feed,
             libraries,
             local_writes,
             address,
@@ -704,12 +823,15 @@ impl Sharing {
             address,
             stop,
             worker: Some(worker),
+            announcement: None,
+            feed_path,
         })
     }
 }
 impl Drop for Sharing {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.announcement.take();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }

@@ -101,8 +101,12 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         let name = s.to_ascii_lowercase();
         name.ends_with(".kepub") || name.ends_with(".kepub.epub")
     }) {
-        let options = crate::kepub_preferences::Defaults::load()?.options()?;
-        calibre_formats::convert_kepub(&meta, dest, &options)?;
+        let prefs = crate::kepub_preferences::Defaults::load()?;
+        let flow = calibre_formats::FlowOptions {
+            size_kb: prefs.flow_size,
+            dont_split_on_page_breaks: prefs.dont_split_on_page_breaks,
+        };
+        calibre_formats::convert_kepub_flow(&meta, dest, &prefs.options()?, flow)?;
     } else {
         calibre_formats::convert(&meta, dest)?;
     }

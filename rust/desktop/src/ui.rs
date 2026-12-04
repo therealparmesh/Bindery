@@ -318,6 +318,7 @@ fn catalogue(s: &State, t: Theme) -> El {
 }
 
 fn details(s: &State, t: Theme) -> El {
+    if s.attachments.is_some() {return crate::attachments::view(s,t); }
     let panel = col()
         .key("details")
         .w(290.)
@@ -410,6 +411,42 @@ fn details(s: &State, t: Theme) -> El {
         t,
         !s.busy,
         |s, tx| s.attach_format(tx),
+    ));
+    if let Some(change) = &s.format_change {
+        panel = panel.child(section(&change.question(), t)).child(
+            row()
+                .gap(6.)
+                .child(button("format-confirm", "Confirm", t, !s.busy, |s, _| {
+                    s.finish_format_change()
+                }))
+                .child(button("format-cancel", "Cancel", t, !s.busy, |s, _| {
+                    s.format_change = None
+                })),
+        );
+    } else if let Some(format) = book.formats.get(s.format) {
+        let fmt = format.name.clone();
+        panel = panel.child(button(
+            "remove-format",
+            "Remove selected format",
+            t,
+            !s.busy,
+            move |s, _| {
+                if let (Some(root), Some(id)) = (s.root(), s.selected) {
+                    s.format_change = Some(crate::attachments::FormatChange::Remove {
+                        root,
+                        id,
+                        fmt: fmt.clone(),
+                    });
+                }
+            },
+        ));
+    }
+    panel = panel.child(button(
+        "data-files",
+        "Manage data files…",
+        t,
+        !s.busy,
+        |s, _| s.open_attachments(),
     ));
     panel = panel.child(button(
         "metadata",

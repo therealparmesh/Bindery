@@ -354,13 +354,20 @@ fn run(root: &Path, lib: &Library, op: &str, a: &[V]) -> Result<V> {
             let ids = seq(values)?.iter().map(id).collect::<Result<_>>()?;
             from_json(&crate::trash::execute(root,text(action)?,&ids,formats.as_bool().ok_or("Invalid trash category")?)?)
         }
+        ("data_files", args) => Ok(super::attachments::execute(root,args)),
         ("remove_format", [i, fmt]) => {
             crate::remove_format(root, id(i)?, text(fmt)?)?;
             Ok(V::Nil)
         }
         ("add_format", [i, source, fmt, replace]) => {
             let n = id(i)?;
-            let ext = linksafe(text(fmt)?)?;
+            let format = text(fmt)?;
+            let replace = replace.as_bool().ok_or("Invalid replace flag")?;
+            if let Some(name) = format.strip_prefix(".EXTRA_DATA_FILE:data/") {
+                let store = crate::data_files::BookData::open(root, n)?;
+                return Ok(store.attach(name, super::attachments::upload(source)?, replace)?.into());
+            }
+            let ext = linksafe(format)?;
             let has = lib
                 .books
                 .iter()
@@ -369,7 +376,7 @@ fn run(root: &Path, lib: &Library, op: &str, a: &[V]) -> Result<V> {
                 .formats
                 .iter()
                 .any(|f| f.name.eq_ignore_ascii_case(&ext));
-            if has && !replace.as_bool().unwrap_or(false) {
+            if has && !replace {
                 return Ok(false.into());
             }
             let tmp = tempfile::tempdir()?;

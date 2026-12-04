@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 use tiny_http::Request;
 
-pub(crate) fn book(root: &Path, id: i64, library: &str) -> Result<Value> {
+pub(crate) fn book(root: &Path, id: i64, library: &str, prefix: &str) -> Result<Value> {
     let library =
         percent_encoding::utf8_percent_encode(library, percent_encoding::NON_ALPHANUMERIC);
     let mut m = crate::metadata(root, id)?;
@@ -22,14 +22,14 @@ pub(crate) fn book(root: &Path, id: i64, library: &str) -> Result<Value> {
             .map(|f| {
                 (
                     f.to_uppercase(),
-                    json!({"path":format!("/get/{f}/{id}/{library}")}),
+                    json!({"path":format!("{prefix}/get/{f}/{id}/{library}")}),
                 )
             })
             .collect(),
     );
     if m["has_cover"] == true {
-        m["cover"] = format!("/get/cover/{id}/{library}").into();
-        m["thumbnail"] = format!("/get/thumb/{id}/{library}").into();
+        m["cover"] = format!("{prefix}/get/cover/{id}/{library}").into();
+        m["thumbnail"] = format!("{prefix}/get/thumb/{id}/{library}").into();
     }
     m["rating"] = (m["rating"].as_f64().unwrap_or(0.) * 2.).into();
     Ok(m)
@@ -47,6 +47,7 @@ pub(crate) fn change(
     root: &Path,
     parts: &[&str],
     library: &str,
+    prefix: &str,
 ) -> Result<Value> {
     const IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
     match parts {
@@ -88,7 +89,7 @@ pub(crate) fn change(
                 fields.insert(key.to_owned(), value);
             }
             crate::edit(root, id, &fields, None)?;
-            Ok(json!({id.to_string():book(root,id,library)?}))
+            Ok(json!({id.to_string():book(root,id,library,prefix)?}))
         }
         ["cdb", "set-cover", id, ..] => {
             let id = id.parse()?;

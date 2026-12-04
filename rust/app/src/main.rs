@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod completion;
 mod device;
+mod data_files;
 mod ebooks;
 mod list;
 mod remote;
@@ -81,12 +82,19 @@ fn db(mut args: Vec<String>) -> Result<()> {
         args.remove(0)
     };
     if flag(&mut args, &["--help", "-h"]) {
-        if sub == "list" {
-            print!("{}", include_str!("help/list.txt"));
+        let help = match sub.as_str() {
+            "list" => Some(include_str!("help/list.txt")),
+            "add_format" => Some(include_str!("help/add_format.txt")),
+            "remove_format" => Some(concat!("Usage: ", include_str!("help/remove_format.txt"))),
+            "data_files" => Some(include_str!("help/data_files.txt")),
+            _ => None,
+        };
+        if let Some(help) = help {
+            print!("{help}");
             return Ok(());
         }
         println!(
-            "Usage: calibredb {sub} --with-library FOLDER [arguments]\nCommands: create, clone, list, saved_searches, add, add_format, remove_format, restore_format, show_metadata, set_metadata, add_custom_column, custom_columns, set_custom, search, check_library, restore_database, backup_metadata, embed_metadata, export, remove, trash, restore"
+            "Usage: calibredb {sub} --with-library FOLDER [arguments]\nCommands: create, clone, list, saved_searches, add, add_format, remove_format, data_files, restore_format, show_metadata, set_metadata, add_custom_column, custom_columns, set_custom, search, check_library, restore_database, backup_metadata, embed_metadata, export, remove, trash, restore"
         );
         return Ok(());
     }
@@ -362,18 +370,8 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 calibre_catalogue::restore_format(&root,id,fmt)?;
             }
         }
-        "add_format" => {
-            let replace = !flag(&mut args, &["--dont-replace"]);
-            if args.len() != 2 {
-                return Err("Usage: calibredb add_format BOOK_ID FILE [--dont-replace]".into());
-            }
-            calibre_catalogue::attach_format(
-                &root,
-                args[0].parse()?,
-                Path::new(&args[1]),
-                replace,
-            )?;
-        }
+        "add_format" => data_files::add_format(data_files::Backend::Local(&root),args)?,
+        "data_files" => data_files::run(data_files::Backend::Local(&root),args)?,
         "show_metadata" => {
             let opf = flag(&mut args, &["--as-opf"]);
             let id = source(&args)?.parse()?;
@@ -479,6 +477,8 @@ fn db(mut args: Vec<String>) -> Result<()> {
             let update = !flag(&mut args, &["--dont-update-metadata"]);
             let export_cover = !flag(&mut args, &["--dont-save-cover"]);
             let export_opf = !flag(&mut args, &["--dont-write-opf"]);
+            let export_data = !flag(&mut args, &["--dont-save-extra-files"]);
+            let all = flag(&mut args, &["--all"]);
             let selected = pop_value(&mut args, &["--formats"])?.unwrap_or_else(|| "all".into());
             let out = PathBuf::from(
                 pop_value(&mut args, &["--to-dir"])?.ok_or("Specify --to-dir FOLDER")?,
@@ -495,7 +495,7 @@ fn db(mut args: Vec<String>) -> Result<()> {
             for b in Library::open(&root)?
                 .books
                 .iter()
-                .filter(|b| ids.is_empty() || ids.contains(&b.id))
+                .filter(|b| all || ids.is_empty() || ids.contains(&b.id))
             {
                 let dir = out.join(b.id.to_string());
                 fs::create_dir_all(&dir)?;
@@ -528,6 +528,9 @@ fn db(mut args: Vec<String>) -> Result<()> {
                 }
                 if export_cover && let Some(c) = b.cover(&root) {
                     fs::copy(c, staged.path().join("cover.jpg"))?;
+                }
+                if export_data {
+                    calibre_catalogue::data_files::BookData::open(&root, b.id)?.export(&dir)?;
                 }
                 for entry in fs::read_dir(staged.path())? {
                     let entry = entry?;

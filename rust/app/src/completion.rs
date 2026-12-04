@@ -62,6 +62,14 @@ pub fn run() -> Option<()> {
                     .map(|s| format!("{s} ")),
             );
             let out = words[2].to_ascii_lowercase();
+            if (out.ends_with(".kepub") || out.ends_with(".epub")) && prefix.starts_with("--") {
+                options.extend(
+                    super::ebooks::FLOW_OPTIONS
+                        .iter()
+                        .filter(|v| v.starts_with(prefix))
+                        .map(|v| format!("{v} ")),
+                );
+            }
             if out.ends_with(".kepub") || out.ends_with(".kepub.epub") {
                 let values = if words[n - 2] == "--kepub-max-image-size" {
                     &["none", "profile"][..]

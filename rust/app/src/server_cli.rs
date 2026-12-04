@@ -1,5 +1,5 @@
 use super::{Result, flag, pop_value};
-use calibre_catalogue::server::{Scheme, Sharing, accounts::Users, tls_config};
+use calibre_catalogue::server::{FeedOptions, Scheme, Sharing, accounts::Users, tls_config};
 use std::{io::Read, net::ToSocketAddrs, path::PathBuf};
 const HELP: &str = "Usage: calibre-server [options] [library folders ...]
 Serve one or more libraries over HTTP or HTTPS.
@@ -13,7 +13,11 @@ Serve one or more libraries over HTTP or HTTPS.
   --ssl-certfile FILE            PEM certificate chain
   --ssl-keyfile FILE             PEM private key
   --enable-local-write           Allow writes from local command-line clients
+  --enable-use-bonjour           Announce OPDS to nearby readers (default)
   --disable-use-bonjour          Disable service announcements
+  --url-prefix PATH              Path for server links behind a reverse proxy
+  --max-opds-items NUMBER        Books per OPDS page, default 30
+  --num-per-page NUMBER          Books per browser page, default 50
   --version                      Show the server version
   -h, --help                     Show this help";
 fn user_path() -> Result<PathBuf> {
@@ -138,7 +142,24 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     let mode = pop_value(&mut args, &["--auth-mode"])?.unwrap_or_else(|| "auto".into());
     let local = flag(&mut args, &["--enable-local-write"]);
     flag(&mut args, &["--disable-local-write"]);
-    flag(&mut args, &["--disable-use-bonjour"]);
+    let mut advertise = true;
+    args.retain(|arg| match arg.as_str() {
+        "--enable-use-bonjour" | "--disable-use-bonjour" => {
+            advertise = arg == "--enable-use-bonjour";
+            false
+        }
+        _ => true,
+    });
+    let mut feed = FeedOptions::default();
+    if let Some(value) = pop_value(&mut args, &["--url-prefix"])? {
+        feed.url_prefix = value;
+    }
+    if let Some(value) = pop_value(&mut args, &["--max-opds-items"])? {
+        feed.max_opds_items = value.parse()?;
+    }
+    if let Some(value) = pop_value(&mut args, &["--num-per-page"])? {
+        feed.num_per_page = value.parse()?;
+    }
     let cert = pop_value(&mut args, &["--ssl-certfile"])?;
     let key = pop_value(&mut args, &["--ssl-keyfile"])?;
     let tls = match (cert, key) {
@@ -171,9 +192,19 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     } else {
         None
     };
-    let server = Sharing::configured(&roots, addr, local, auth, tls)?;
-    println!("Listening at {protocol}://{}/opds", server.address);
-    loop {
-        std::thread::park()
+    let (stop, stopped) = std::sync::mpsc::sync_channel(1);
+    ctrlc::set_handler(move || {
+        let _ = stop.try_send(());
+    })?;
+    let mut server = Sharing::with_feed(&roots, addr, local, auth, tls, feed)?;
+    if advertise {
+        server.advertise();
     }
+    println!(
+        "Listening at {protocol}://{}{}",
+        server.address,
+        server.feed_path()
+    );
+    stopped.recv()?;
+    Ok(())
 }

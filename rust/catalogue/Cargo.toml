@@ -12,6 +12,8 @@ serde_json = "1"
 py_literal = "0.4"
 uuid = { version = "1", features = ["v4"] }
 deunicode = "1.6"
+hostname = "0.4"
+mdns-sd = "0.22"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","gif","tiff","bmp"] }
 isolang = "2"
@@ -29,3 +31,4 @@ unicode-normalization = "0.1"
 calibre-protected = { path = "../protected" }
 
 chrono = { version = "0.4", default-features=false, features=["clock"] }
+trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded", "chrono"] }

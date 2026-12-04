@@ -83,9 +83,17 @@ pub fn kepubify_epub(source: &Path, destination: &Path, opts: &KepubOptions) -> 
 
 /// ebook-convert writes an EPUB 3 package before adding Kobo's device markup.
 pub fn convert_kepub(source: &Path, destination: &Path, opts: &KepubOptions) -> Result<(), String> {
+    convert_kepub_flow(source, destination, opts, crate::FlowOptions::KEPUB)
+}
+pub fn convert_kepub_flow(
+    source: &Path,
+    destination: &Path,
+    opts: &KepubOptions,
+    flow: crate::FlowOptions,
+) -> Result<(), String> {
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let epub = work.path().join("intermediate.epub");
-    crate::convert_epub(
+    crate::convert_epub_flow(
         source,
         &epub,
         &crate::EpubOptions {
@@ -93,6 +101,7 @@ pub fn convert_kepub(source: &Path, destination: &Path, opts: &KepubOptions) -> 
             max_image_size: opts.max_image_size,
             ..Default::default()
         },
+        flow,
     )?;
     kepubify_epub(&epub, destination, opts)
 }

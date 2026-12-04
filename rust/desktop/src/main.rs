@@ -6,6 +6,7 @@
 mod actions;
 mod bookstores;
 mod cover;
+mod attachments;
 mod device;
 mod duplicates;
 mod kepub_settings;
@@ -24,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 40;
 enum Update {
+    Attachments(PathBuf,i64,Vec<calibre_catalogue::data_files::Entry>),
     Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<calibre_catalogue::protected::kobo::Book>),
     Repair(PathBuf,Result<Vec<calibre_repair::Preview>>),
@@ -42,6 +44,8 @@ enum Update {
 }
 
 struct State {
+    attachments: Option<attachments::Pane>,
+    format_change: Option<attachments::FormatChange>,
     duplicate_review: Option<duplicates::Batch>,
     protected: protected::Pane,
     mail_settings: Option<std::sync::Arc<calibre_mail::Settings>>,
@@ -72,6 +76,8 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            attachments:None,
+            format_change:None,
             duplicate_review: None,
             protected: Default::default(),
             mail_settings: None,
@@ -150,6 +156,8 @@ impl State {
         self.mail_settings = None;
         self.confirming_removal = false;
         self.load_cover();
+        self.attachments = None;
+        self.format_change = None;
         self.format = 0;
         self.kepub_editor=None;
         self.conversion_visible = false;
@@ -327,14 +335,30 @@ impl State {
             dialog("Add another format to this book"),
             move |state: &mut State, answer, _| {
                 if let Some(path) = state.picked(answer) {
-                    state.run("Adding format…", move || {
-                        calibre_catalogue::attach_format(&root, id, &path, false)
-                            .map_err(|e| e.to_string())?;
-                        Ok(Update::Catalogue(
-                            Library::open(&root)?,
-                            "Format added".into(),
-                        ))
+                    let existing = path.extension().and_then(|s| s.to_str()).and_then(|ext| {
+                        state
+                            .book()?
+                            .formats
+                            .iter()
+                            .find(|f| f.name.eq_ignore_ascii_case(ext))
                     });
+                    if let Some(f) = existing {
+                        state.format_change = Some(attachments::FormatChange::Replace {
+                            root: root.clone(),
+                            id,
+                            fmt: f.name.clone(),
+                            file: path,
+                        });
+                    } else {
+                        state.run("Adding format…", move || {
+                            calibre_catalogue::attach_format(&root, id, &path, false)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::Catalogue(
+                                Library::open(&root)?,
+                                "Format added".into(),
+                            ))
+                        });
+                    }
                 }
             },
         );
@@ -465,6 +489,7 @@ fn main() {
                 Ok(Update::Lookup(query, result)) => s.received_lookup(query, result),
                 Ok(Update::Repair(path, result)) => s.received_repair(path,result),
                 Ok(Update::Stores(response)) => s.apply_stores(response),
+                Ok(Update::Attachments(root,id,entries)) => s.attachment_result(&root,id,entries),
                 Ok(Update::Notice(m)) | Err(m) => s.message = m,
             }
             true
