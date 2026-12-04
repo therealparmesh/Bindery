@@ -92,7 +92,16 @@ def run(mode, case):
             (folder / "stale").write_bytes(b"old")
             outside = root / "outside"
             outside.write_bytes(b"safe")
-            if os.name != "nt":
+            if os.name == "nt":
+                # A native junction works without Developer Mode or elevation.
+                sibling = root / "sibling"
+                sibling.mkdir()
+                (sibling / "unchanged").write_bytes(b"safe")
+                subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", r"unpacked\linked", "sibling"],
+                    cwd=root, check=True, capture_output=True,
+                )
+            else:
                 (folder / "linked").symlink_to(outside)
             flags += ["--extract-to", folder]
         result = subprocess.run(
@@ -115,6 +124,8 @@ def run(mode, case):
                     if p.is_file()
                 }
                 assert actual == members and outside.read_bytes() == b"safe"
+                if os.name == "nt":
+                    assert (sibling / "unchanged").read_bytes() == b"safe"
                 assert any(
                     b"koboSpan" in data
                     for n, data in actual.items()
