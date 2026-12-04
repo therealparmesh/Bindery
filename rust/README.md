@@ -26,7 +26,7 @@ Use **Email to reader** to send the selected book and its current EPUB metadata 
 
 **Import purchased books** lists a downloaded Kobo library or imports selected files using an exported key or password. Supported files include Adobe and NOOK EPUBs, PID-bound Mobipocket and KF8 books, and standard password-protected PDFs. [Import formats and verification](protected/README.md)
 
-**Library tools → Repair ebook metadata** previews edition-verified changes before updating selected or matching books. You can merge verified fields or choose the wipe-and-rebuild mode. The original book files stay intact. **Download Kindle covers** in the metadata editor lets you choose among high-resolution edition covers. [Original personal tools](https://github.com/therealparmesh/calibre-plugins) · [Kindle hi-res covers](https://github.com/lbschenkel/calibre-amazon-hires-covers)
+**Library tools → Repair ebook metadata** previews edition-verified changes before updating selected or matching books. You can merge verified fields or choose the wipe-and-rebuild mode. The original book files stay intact. The repair screen can also save, replace or clear an optional Google Books API key. **Download Kindle covers** in the metadata editor lets you choose among high-resolution edition covers. [Original personal tools](https://github.com/therealparmesh/calibre-plugins) · [Kindle hi-res covers](https://github.com/lbschenkel/calibre-amazon-hires-covers)
 
 ## Look up books
 

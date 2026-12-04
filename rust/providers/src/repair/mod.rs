@@ -1,6 +1,8 @@
 //! Edition-specific lookups used by Ebook Metadata Repair.
 mod google;
 mod retailers;
+mod settings;
+pub use settings::{google_key_configured, set_google_key};
 use crate::http::public_web_url;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -93,7 +95,7 @@ impl Default for Batch {
         let google_key = crate::Providers::new()
             .ok()
             .map(|p| {
-                p.prefs(std::path::Path::new("plugins/ebook_metadata_repair.json"))["google_key"]
+                p.prefs(std::path::Path::new(settings::FILE))["google_key"]
                     .as_str()
                     .unwrap_or("")
                     .to_string()

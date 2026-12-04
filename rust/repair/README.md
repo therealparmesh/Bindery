@@ -4,6 +4,8 @@ In the Rune desktop, choose **Library tools → Repair ebook metadata**. Choose 
 
 **Merge** updates verified bibliographic fields and keeps personal comments, tags, ratings and unrelated identifiers. **Wipe and rebuild** also clears those personal fields for verified books. A complete lookup permits clearing unresolved publisher, publication date, language and series fields. Ambiguous editions are skipped.
 
+**Repair settings** lets you add, replace or clear an optional Google Books API key. The field masks typed characters and opens empty even when a key is already saved. The setting is shared with the original plugin.
+
 The command line accepts multiple book IDs and previews changes by default.
 
 ```sh

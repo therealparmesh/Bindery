@@ -451,6 +451,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "fs2",
  "httpdate",
  "image",
  "isolang",
@@ -461,6 +462,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
  "url",
  "uuid",

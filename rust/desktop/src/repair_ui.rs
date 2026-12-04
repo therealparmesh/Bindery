@@ -1,7 +1,7 @@
 use super::{State, Tab, Update};
 use crate::ui::{button, muted, section};
 use calibre_repair::{Mode, Preview};
-use rune::{El, Image, ScrollSpec, SurfaceFit, col, el, row, tok::Theme};
+use rune::{El, Image, ScrollSpec, SurfaceFit, TextEdit, col, el, row, tok::Theme};
 use std::{
     path::PathBuf,
     sync::{
@@ -10,7 +10,12 @@ use std::{
     },
 };
 
+struct Settings {
+    configured: bool,
+    key: TextEdit,
+}
 pub(super) struct RepairTools {
+    settings: Option<Settings>,
     matched: bool,
     mode: Mode,
     previews: Vec<Preview>,
@@ -21,6 +26,7 @@ pub(super) struct RepairTools {
 impl Default for RepairTools {
     fn default() -> Self {
         Self {
+            settings: None,
             matched: false,
             mode: Mode::Merge,
             previews: vec![],
@@ -39,6 +45,38 @@ impl RepairTools {
     }
 }
 impl State {
+    fn open_repair_settings(&mut self) {
+        match calibre_providers::repair::google_key_configured() {
+            Ok(configured) => {
+                self.tools.repair.settings = Some(Settings {
+                    configured,
+                    key: TextEdit::new("").secure(),
+                });
+            }
+            Err(error) => self.message = error,
+        }
+    }
+    fn save_repair_key(&mut self, clear: bool) {
+        let Some(settings) = &self.tools.repair.settings else {
+            return;
+        };
+        let key = if clear { "" } else { settings.key.text.trim() };
+        if !clear && key.is_empty() {
+            return;
+        }
+        match calibre_providers::repair::set_google_key(key) {
+            Ok(()) => {
+                self.tools.repair.settings = None;
+                self.message = if clear {
+                    "Google Books API key cleared."
+                } else {
+                    "Google Books API key saved."
+                }
+                .into();
+            }
+            Err(error) => self.message = error,
+        }
+    }
     fn preview_repair(&mut self) {
         let (Some(path), Some(library)) = (self.root(), &self.library) else {
             return;
@@ -130,6 +168,44 @@ impl State {
 pub(super) fn view(s: &State, t: Theme) -> El {
     let pane = &s.tools.repair;
     let ready = !s.busy;
+    if let Some(settings) = &pane.settings {
+        let status = if settings.configured {
+            "A key is saved. Enter a new one to replace it."
+        } else {
+            "The key is optional. Google Books can also be queried without one."
+        };
+        return col()
+            .gap(8.)
+            .child(section("Repair settings", t))
+            .child(muted(status, t))
+            .child(super::input(
+                "Google Books API key",
+                &settings.key,
+                |s| &mut s.tools.repair.settings.as_mut().unwrap().key,
+                t,
+            ))
+            .child(
+                row()
+                    .gap(6.)
+                    .child(button(
+                        "repair-key-save",
+                        "Save key",
+                        t,
+                        ready && !settings.key.text.trim().is_empty(),
+                        |s, _| s.save_repair_key(false),
+                    ))
+                    .child(button(
+                        "repair-key-clear",
+                        "Clear saved key",
+                        t,
+                        ready && settings.configured,
+                        |s, _| s.save_repair_key(true),
+                    ))
+                    .child(button("repair-key-cancel", "Cancel", t, ready, |s, _| {
+                        s.tools.repair.settings = None
+                    })),
+            );
+    }
     let mut panel = col()
         .key("repair-scroll")
         .grow(1.)
@@ -199,6 +275,13 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 ready,
                 |s, _| s.preview_repair(),
             ));
+        panel = panel.child(button(
+            "repair-settings",
+            "Repair settings…",
+            t,
+            ready,
+            |s, _| s.open_repair_settings(),
+        ));
         if pane.cancel.is_some() {
             panel = panel.child(button("repair-stop", "Cancel lookup", t, true, |s, _| {
                 if let Some(token) = &s.tools.repair.cancel {
@@ -438,5 +521,68 @@ mod tests {
                 .cover(&root)
                 .is_some()
         );
+    }
+    #[test]
+    fn repair_settings_add_replace_cancel_and_clear() {
+        const CHILD: &str = "CALIBRE_TEST_ISOLATED_REPAIR_PREFS";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::repair_ui::tests::repair_settings_add_replace_cancel_and_clear",
+                ])
+                .env(CHILD, "yes")
+                .env("CALIBRE_CONFIG_DIRECTORY", temp.path())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            return;
+        }
+        let config = PathBuf::from(std::env::var_os("CALIBRE_CONFIG_DIRECTORY").unwrap());
+        let root = config.join("Empty library");
+        calibre_catalogue::create(&root).unwrap();
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "all-tools");
+        click(&mut rt, "edition-repair");
+        let prefs = config.join("plugins/ebook_metadata_repair.json");
+        let value = || {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&prefs).unwrap()).unwrap()["google_key"].as_str().unwrap().to_owned()
+        };
+        let enter = |rt: &mut Runtime<State>, text: &str| {
+            click(rt, "repair-settings");
+            let settings = rt.state.tools.repair.settings.as_mut().unwrap();
+            assert!(settings.key.is_secure() && settings.key.is_masked());
+            assert!(settings.key.text.is_empty());
+            settings.key.text.push_str(text);
+            rt.invalidate();
+        };
+        enter(&mut rt, "example-1");
+        click(&mut rt, "repair-key-save");
+        assert_eq!(value(), "example-1");
+        enter(&mut rt, "canceled-draft");
+        click(&mut rt, "repair-key-cancel");
+        assert_eq!(value(), "example-1");
+        enter(&mut rt, "example-2");
+        click(&mut rt, "repair-key-save");
+        assert_eq!(value(), "example-2");
+        enter(&mut rt, "");
+        click(&mut rt, "repair-key-clear");
+        assert_eq!(value(), "");
+        assert!(!calibre_providers::repair::google_key_configured().unwrap());
     }
 }
