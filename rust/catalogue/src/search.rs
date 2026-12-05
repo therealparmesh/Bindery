@@ -127,7 +127,9 @@ impl Fields {
                 "datetime" => Kind::Date,
                 "bool" => Kind::Bool,
                 "composite" if c.display["composite_sort"] == "date" => Kind::Date,
-                "composite" if c.display["composite_sort"] == "number" => Kind::Number(NumberKind::Float),
+                "composite" if c.display["composite_sort"] == "number" => {
+                    Kind::Number(NumberKind::Float)
+                }
                 _ if c.multiple => Kind::Multiple,
                 _ => Kind::Text,
             };

@@ -73,22 +73,20 @@ fn decode(raw: &str, codec: Option<&'static Encoding>) -> String {
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if codec.is_some()
+        if let Some(codec) = codec
             && i + 3 < bytes.len()
             && bytes[i] == b'\\'
             && bytes[i + 1] == b'\''
             && bytes[i + 2].is_ascii_hexdigit()
             && bytes[i + 3].is_ascii_hexdigit()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
-                && let Ok(byte) = u8::from_str_radix(hex, 16)
-            {
-                let single = [byte];
-                let (decoded, _, _) = codec.unwrap().decode(&single);
-                step1.push_str(&decoded);
-                i += 4;
-                continue;
-            }
+            let single = [byte];
+            let (decoded, _, _) = codec.decode(&single);
+            step1.push_str(&decoded);
+            i += 4;
+            continue;
         }
         let ch = raw[i..].chars().next().unwrap();
         step1.push(ch);

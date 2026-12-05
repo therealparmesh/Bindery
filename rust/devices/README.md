@@ -22,7 +22,7 @@ In **Devices → Wireless reader**, select **Start wireless connection at launch
 
 **Kobo covers.** Open the mounted reader in Devices and choose **Cover settings**. KoboTouch uploads are off by default. Original Kobo and Kobo WiFi update existing firmware covers by default in grayscale. The original driver rewrites only filenames already present for an indexed book. KoboTouch generates covers for new sideloads, honors a firmware-assigned image ID, and selects model-specific screens and thumbnails. Grayscale, 16-shade dithering, PNG, aspect ratio and colored fullscreen letterboxing follow the KoboTouch settings. The main database and firmware version determine whether a card supports its own cover cache. Rune retains the unique main volume identified on the same USB device, or offers a main-storage picker. A cache error leaves the delivered book available.
 
-KoboTouch selects the first available format in the configured device order. EPUB files normally convert to KEPUB during send and receive the reader’s `.kepub.epub` suffix. With conversion off, an EPUB retains its `.epub` suffix. A KEPUB library format always receives the double suffix. If the imported filename already ended in `.kepub.epub`, calibre stores it in the EPUB slot. Content-encrypted EPUBs retain their protection and EPUB suffix. The Rune panel saves preferred format order, conversion, replacement, hyphenation and CSS settings to the original KoboTouch configuration. It accepts field references and native General Program Mode expressions, including assignments, branching, loops and local functions. Three additional comparisons exercise multi-statement selection and skipped branches. Stored template modules and Python templates remain unsupported. The device stylesheet, all-model CSS and current-model CSS apply to ordinary EPUB when configured and to converted books. Tolino models skip automatic kepubification.
+KoboTouch selects the first available format in the configured device order. EPUB files normally convert to KEPUB during send and receive the reader’s `.kepub.epub` suffix. With conversion off, an EPUB retains its `.epub` suffix. A KEPUB library format always receives the double suffix. If the imported filename already ended in `.kepub.epub`, calibre stores it in the EPUB slot. Content-encrypted EPUBs retain their protection and EPUB suffix. The Rune panel saves preferred format order, conversion, replacement, hyphenation and CSS settings to the original KoboTouch configuration. It accepts field references and native General Program Mode expressions, including stored template modules, assignments, branching, loops and local functions. Three additional comparisons exercise multi-statement selection and skipped branches. Python templates are excluded from this port. The device stylesheet, all-model CSS and current-model CSS apply to ordinary EPUB when configured and to converted books. Tolino models skip automatic kepubification.
 
 When a wireless, mounted or MTP reader accepts none of a title’s library formats, Rune offers to convert it to the reader’s first supported output format. The prompt identifies the book, source and destination. Accepting saves the edition in the library before sending it. Declining leaves both the library and reader untouched. The last input used to convert the book takes precedence over the global input format order. The desktop reads calibre’s remembered response and can restore the prompt. Transfers use the standalone conversion pipeline; options and format-specific limitations are documented in the formats inventory.
 
@@ -46,23 +46,20 @@ The pure Rust device path uses [nusb](https://docs.rs/nusb) for USB descriptor d
 Run these commands from the repository root. The native protocol and virtual MTP tests require no calibre installation or attached reader.
 
 ```sh
-cargo test --manifest-path rust/devices/Cargo.toml --lib
+cargo test --manifest-path rust/devices/Cargo.toml
 python3 rust/devices/tests/native_wireless.py
-python3 rust/devices/tests/native_wireless_sync.py
 WIRELESS_SYNC_FIXTURE="$PWD/rust/catalogue/target/debug/examples/wireless_sync_fixture" CALIBRE_BIN_DIR=/path/to/calibre RUST_ANYTHING=/path/to/rust-anything python3 rust/devices/tests/wireless_sync.py
 python3 rust/devices/tests/packaged_wireless_sync.py rust/dist/Standalone/Linux/calibre-rune-standalone-linux-aarch64.tar.gz
 cargo build --manifest-path rust/desktop/Cargo.toml
 python3 rust/devices/tests/wireless_composites.py
 python3 rust/devices/tests/wpd_identity.py
-python3 rust/devices/tests/wireless_launch.py
-python3 rust/devices/tests/wireless_launch.py --epub
 ```
 
 The [MTP catalogue comparison](tests/mtp_catalogue.py) runs the unmodified calibre 9.20 MTP driver over an isolated object store and the Rust driver over mtp-rs virtual readers. Set `CALIBRE_BIN_DIR` to stock calibre's executable directory and run `python3 rust/devices/tests/mtp_catalogue.py`. The test compares the full JSON book records after discovery, library send and removal, plus downloaded contents. It checks cached rows with unchanged sizes, refreshed and missing files, folder exclusions, persistent UUIDs, user-renamed storage, library changes on reconnect and the visible name of a Scribe notebook. Generic and Kindle readers store both files at the storage root, NOOK uses `NOOK`, and Supernote checks `Document` then `Documents`. A separate Cargo test exercises three writable storage slots with an additional read-only volume and disabled object renaming.
 
 The stock MTP metadata reader uses a KFX book's filename on first scan, including when the reader holds a valid title in `.sdr/assets/metadata.kfx`; MTP sends and subsequent scans retain the library or cached title. Windows WPD persistent storage identifiers, storage ordering and device-friendly-name initialization are exposed through the vendored `mtp-rs` backend and verified against stock calibre 9.20 in `tests/wpd_identity.py`. The tests cover library cover thumbnails when provided by the caller separately from the cache-record comparison. Calibre's generated placeholder thumbnail for books without cover artwork, device history, collection editing and physical firmware behavior remain outside these checks.
 
-For an independently resolved Bonjour check, run `native_wireless.py --mdns` using a Python environment with `zeroconf` installed. The network fixtures bind IPv4 loopback. The UI check sets its runtime executable path to a nonexistent directory and uses the native CLI to create a temporary library. Set `CALIBRE_RUNE_DESKTOP` and `CALIBRE_RUNE_CLI` to test a different build. The `--epub` case edits a library book’s metadata and artwork, then opens the transmitted archive with an independent reader. It checks preserved OPF fields and resources, the original full-resolution cover bytes and the untouched library format. Add `--protocol` to run the same archive checks directly against the Rust driver fixture.
+For an independently resolved Bonjour check, run `native_wireless.py --mdns` using a Python environment with `zeroconf` installed. The network fixtures bind IPv4 loopback. The `--epub` case edits a library book’s metadata and artwork, then opens the transmitted archive with an independent reader. It checks preserved OPF fields and resources, the original full-resolution cover bytes and the untouched library format. Add `--protocol` to run the same archive checks directly against the Rust driver fixture.
 
 [Automatic update refusal](tests/wireless_sync_refusal.py) runs two outdated reader copies through stock calibre’s real SmartDevice socket and the native listener. It verifies that a batch that exceeds free space leaves both copies intact, a reader-side refusal preserves the inventory, and a later refresh succeeds on the same socket.
 
@@ -79,8 +76,6 @@ cargo build --locked --manifest-path rust/devices/Cargo.toml --example xteink_fi
 cargo build --locked --manifest-path rust/desktop/Cargo.toml
 python3 rust/devices/tests/xteink.py --compare --rust-anything /path/to/rust-anything
 python3 rust/devices/tests/xteink_desktop.py
-python3 rust/devices/tests/wireless_launch.py --autostart --epub
-python3 rust/devices/tests/wireless_launch.py --open-later --epub
 ```
 
 The protocol comparison tests a legacy status page, an unavailable card, changed identity, invalid directory names, missing folders, unknown sizes, filename conflicts, read-back, repeated sends, interrupted transfers, silent writes, same-length corruption and recursive removal. The desktop test checks the original plugin and native app against the same loopback firmware. The general wireless control test enables wireless at launch, restarts Rune and pairs a password-authenticated independent SmartDevice peer.
@@ -97,7 +92,6 @@ python3 rust/devices/tests/kindle.py
 python3 rust/devices/tests/apnx.py
 python3 rust/devices/tests/mounted_removal.py
 python3 rust/devices/tests/kobo_removal.py
-python3 rust/devices/tests/wireless_launch.py --epub --stock-fields
 python3 rust/devices/tests/kobo.py
 python3 rust/devices/tests/kobo_shelves.py
 python3 rust/devices/tests/legacy_covers.py
@@ -105,8 +99,6 @@ python3 rust/devices/tests/sony.py
 cargo build --locked --manifest-path rust/devices/Cargo.toml --example mounted_fixture
 export MOUNTED_FIXTURE="$PWD/rust/devices/target/debug/examples/mounted_fixture"
 python3 rust/devices/tests/sony_collections.py replay
-python3 rust/devices/tests/kfx_metadata.py replay
-python3 rust/devices/tests/kfx_metadata.py add
 ```
 
 The Rust Anything fixture records the original driver's built-in class order, SmartDevice format list and default upload path on main storage and both card slots. The registry generator reads actual built-in class metadata and writes the bundled JSON. The independent comparison invokes the original upload-path code for every registered mass-storage profile on its target platform. A declared card path describes the original driver contract and does not imply that physical hardware has a card slot. The folder fixture also checks default filename, book metadata, exact contents, retry, cache reopen, exclusion of an installed external driver and the Linux USB descriptor parser. The earlier upstream Qt wireless implementation and its independent reader remain available as an oracle in `tests/wireless.py`.

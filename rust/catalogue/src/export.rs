@@ -241,7 +241,12 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
     ))
 }
 
-fn render(m: &Value, id: i64, opts: &Options, stored: Option<&crate::template::Stored>) -> Result<String> {
+fn render(
+    m: &Value,
+    id: i64,
+    opts: &Options,
+    stored: Option<&crate::template::Stored>,
+) -> Result<String> {
     let lookup = |key: &str| filename_field(m, &key.to_lowercase(), id, &opts.timefmt);
     crate::template::Context {
         metadata: m,
@@ -306,7 +311,13 @@ fn shortened(s: &str, by: usize) -> String {
         .chain(&chars[chars.len() - keep..])
         .collect()
 }
-fn components(m: &Value, id: i64, opts: &Options, limit: usize,stored: Option<&crate::template::Stored>) -> Result<Vec<String>> {
+fn components(
+    m: &Value,
+    id: i64,
+    opts: &Options,
+    limit: usize,
+    stored: Option<&crate::template::Stored>,
+) -> Result<Vec<String>> {
     let mut parts: Vec<String> = render(m, id, opts, stored)?
         .split('/')
         .map(|s| sanitize(s.trim(), opts))
@@ -360,9 +371,15 @@ pub struct Destination {
 }
 impl Destination {
     pub fn new(out: &Path, m: &Value, id: i64, opts: &Options) -> Result<Self> {
-        Self::with_stored(out,m,id,opts,None)
+        Self::with_stored(out, m, id, opts, None)
     }
-    fn with_stored(out:&Path,m:&Value,id:i64,opts:&Options,stored:Option<&crate::template::Stored>)->Result<Self>{
+    fn with_stored(
+        out: &Path,
+        m: &Value,
+        id: i64,
+        opts: &Options,
+        stored: Option<&crate::template::Stored>,
+    ) -> Result<Self> {
         fs::create_dir_all(out)?;
         let root = out.canonicalize()?;
         let limit = (if cfg!(windows) { 240usize } else { 1009usize }).saturating_sub(
@@ -489,8 +506,8 @@ impl Options {
             return Err("Choose an export directory outside the library".into());
         }
         let m = crate::metadata(root, book.id)?;
-        let stored=crate::template::Stored::for_library(root)?;
-        let dest=Destination::with_stored(out,&m,book.id,self,Some(&stored))?;
+        let stored = crate::template::Stored::for_library(root)?;
+        let dest = Destination::with_stored(out, &m, book.id, self, Some(&stored))?;
         let cover = if self.cover {
             book.cover(root).map(fs::read).transpose()?
         } else {
@@ -515,7 +532,13 @@ impl Options {
             dest.format(&f.name, |p| {
                 fs::copy(&src, p)?;
                 if self.update && conversion::can_embed(p) {
-                    let written = crate::plugboard::apply_with_stored(&m, &boards, &f.name, "save_to_disk",Some(&stored))?;
+                    let written = crate::plugboard::apply_with_stored(
+                        &m,
+                        &boards,
+                        &f.name,
+                        "save_to_disk",
+                        Some(&stored),
+                    )?;
                     conversion::embed_export(&written, p, cover.as_deref())?;
                 }
                 Ok(())

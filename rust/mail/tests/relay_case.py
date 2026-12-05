@@ -39,7 +39,7 @@ class Relay(socketserver.StreamRequestHandler):
 def main():
     mode = sys.argv[1]
     executable = os.environ['SMTP_TARGET']
-    command = [executable] + (['calibre-smtp'] if Path(executable).stem == 'calibre-cli' else [])
+    command = [executable]
     with tempfile.TemporaryDirectory() as tmp, socketserver.TCPServer(('127.0.0.1', 0), Relay) as relay:
         thread = threading.Thread(target=relay.handle_request, daemon=True)
         thread.start()

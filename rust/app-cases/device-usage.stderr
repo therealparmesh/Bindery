@@ -1,7 +1,0 @@
-Usage: ebook-device [options] command args
-
-command is one of: info, books, df, ls, cp, mkdir, touch, cat, rm, eject, test_file
-
-For help on a particular command: ebook-device command
-
-ebook-device: error: no such option: --help

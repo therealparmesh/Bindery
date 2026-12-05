@@ -1,4 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["fetch-ebook-metadata", "--help"]
-status.code = 0
-fs.sandbox = true

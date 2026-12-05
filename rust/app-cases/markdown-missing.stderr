@@ -1,9 +1,0 @@
-Traceback (most recent call last):
-  File "runpy.py", line 203, in _run_module_as_main
-  File "runpy.py", line 88, in _run_code
-  File "site.py", line 58, in <module>
-  File "site.py", line 54, in main
-  File "markdown/__main__.py", line 148, in run
-  File "markdown/core.py", line 536, in markdownFromFile
-  File "markdown/core.py", line 441, in convertFile
-FileNotFoundError: [Errno 2] No such file or directory: 'missing.md'

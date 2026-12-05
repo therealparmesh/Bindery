@@ -415,7 +415,6 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "url",
- "uuid",
 ]
 
 [[package]]

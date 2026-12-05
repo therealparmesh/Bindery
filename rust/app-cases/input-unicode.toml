@@ -1,7 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["calibre-complete"]
-env.add.COMP_LINE = "ebook-convert livres/"
-env.add.COMP_POINT = "21"
-status.code = 0
-fs.sandbox = true
-fs.base = "input-unicode.in"

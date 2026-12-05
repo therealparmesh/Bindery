@@ -587,7 +587,7 @@ impl<'a> IonReader<'a> {
                 None => IonValue::Null,
                 Some(n) => IonValue::Int(self.read_uint(n)?),
             },
-            3 | 4 | 5 | 6 => {
+            3..=6 => {
                 if let Some(n) = self.read_len(low)? {
                     self.read_bytes(n)?;
                 }
@@ -955,4 +955,58 @@ pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
     out.finish()?;
     temp.as_file().sync_all()?;
     Ok(temp.into_temp_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obfuscate_v1_is_identity_and_higher_versions_pad_and_transform() {
+        let secret = b"PIDv3AESCBCSHA256CLIENT_IDA1B2C3D4E5F60708";
+        assert_eq!(obfuscate1(secret, 1).unwrap(), secret);
+        assert_eq!(obfuscate2(secret, 1).unwrap(), secret);
+        assert_eq!(obfuscate3(secret, 1).unwrap(), secret);
+
+        for ver in [2u32, 3, 14, 28] {
+            let o1 = obfuscate1(secret, ver).unwrap();
+            let o2 = obfuscate2(secret, ver).unwrap();
+            let o3 = obfuscate3(secret, ver).unwrap();
+            assert_ne!(o1.as_slice(), secret);
+            assert_eq!(o1.len(), o2.len());
+            assert_eq!(o1.len(), o3.len());
+            assert_ne!(o1, o2);
+        }
+        assert!(obfuscate1(secret, 999).is_none());
+    }
+
+    #[test]
+    fn ion_reader_decodes_bvm_strings_ints_blobs_and_structs() {
+        // BVM + annotated struct { name(4): "ok", version(5): 7 }
+        let mut raw = BVM.to_vec();
+        // struct body: field 4 (0x84) + str "ok" (0x82, 'o', 'k') + field 5 (0x85) + uint 7 (0x21, 0x07)
+        let body = [0x84, 0x82, b'o', b'k', 0x85, 0x21, 0x07];
+        raw.push((0xD << 4) | body.len() as u8);
+        raw.extend_from_slice(&body);
+        let mut reader = IonReader::new(&raw);
+        let items = reader.parse_all().unwrap();
+        assert_eq!(items.len(), 1);
+        let IonValue::Struct(fields) = &items[0].value else {
+            panic!("expected struct");
+        };
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].0, "name");
+        assert!(matches!(&fields[0].1.value, IonValue::String(s) if s == "ok"));
+        assert_eq!(fields[1].0, "version");
+        assert!(matches!(fields[1].1.value, IonValue::Int(7)));
+    }
+
+    #[test]
+    fn ion_reader_rejects_truncated_varuint() {
+        let mut raw = BVM.to_vec();
+        raw.push(0x8E); // string with varuint length, missing terminator
+        raw.push(0x01);
+        let mut reader = IonReader::new(&raw);
+        assert!(reader.parse_all().is_err());
+    }
 }

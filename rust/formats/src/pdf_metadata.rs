@@ -72,7 +72,9 @@ fn picture(bytes: Vec<u8>) -> Option<Vec<u8>> {
     // Composite the premultiplied RGBA surface onto the white stock page background.
     let rgb: Vec<_> = pix
         .data_as_u8_slice()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| {
             [
                 p[0].saturating_add(255 - p[3]),

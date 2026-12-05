@@ -42,7 +42,11 @@ fn from_sql(value: Sql) -> Value {
 }
 impl Column {
     pub(crate) fn cache_separator(&self) -> &str {
-        if self.kind == "composite" && self.display["is_names"] != true {","} else {"|"}
+        if self.kind == "composite" && self.display["is_names"] != true {
+            ","
+        } else {
+            "|"
+        }
     }
     pub(crate) fn separator(&self) -> &str {
         if self.display["is_names"] == true {
@@ -63,7 +67,7 @@ impl Column {
             v => v.to_string(),
         }
     }
-    pub(crate) fn index_rows_sql(&self)->Option<String>{
+    pub(crate) fn index_rows_sql(&self) -> Option<String> {
         (self.kind=="series").then(||format!("SELECT book,cast(extra AS TEXT) FROM books_custom_column_{}_link WHERE extra IS NOT NULL",self.id))
     }
     pub(crate) fn search_rows_sql(&self) -> String {
@@ -355,15 +359,18 @@ pub fn device_fields(
     let mut columns = columns(&snapshot)?;
     columns.sort_by(|a, b| a.key.cmp(&b.key));
     let mut fields = serde_json::Map::new();
-    let computed = if let Some(id) = book.filter(|_| columns.iter().any(|c|c.kind=="composite")) {
+    let computed = if let Some(id) = book.filter(|_| columns.iter().any(|c| c.kind == "composite"))
+    {
         crate::read_metadata(&snapshot, id)?
-    } else { Value::Null };
+    } else {
+        Value::Null
+    };
     let mut rec_index = 23;
     for c in columns {
         let at = rec_index;
         rec_index += if c.kind == "series" { 2 } else { 1 };
         let (mut value, extra) = if c.kind == "composite" {
-            (computed[&c.key].clone(),Value::Null)
+            (computed[&c.key].clone(), Value::Null)
         } else if let Some(id) = book {
             c.read(&snapshot, id)?
         } else {
@@ -383,7 +390,9 @@ pub fn device_fields(
         }
         let mut entry = c.opf(value, extra);
         entry["rec_index"] = json!(at);
-        if c.kind == "composite" {entry.as_object_mut().unwrap().remove("#extra#");}
+        if c.kind == "composite" {
+            entry.as_object_mut().unwrap().remove("#extra#");
+        }
         if book.is_none() {
             let obj = entry.as_object_mut().unwrap();
             let multiple = obj.remove("is_multiple2").unwrap_or_default();

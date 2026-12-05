@@ -233,24 +233,22 @@ fn prefix_for(node: roxmltree::Node<'_, '_>, ns: &str) -> Option<&'static str> {
 
 fn qualified_name(node: roxmltree::Node<'_, '_>) -> String {
     let local = node.tag_name().name();
-    if let Some(ns) = node.tag_name().namespace() {
-        if let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns)) {
-            if !p.is_empty() {
-                return format!("{p}:{local}");
-            }
-        }
+    if let Some(ns) = node.tag_name().namespace()
+        && let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns))
+        && !p.is_empty()
+    {
+        return format!("{p}:{local}");
     }
     local.to_owned()
 }
 
 fn qualified_attr(node: roxmltree::Node<'_, '_>, attr: roxmltree::Attribute<'_, '_>) -> String {
     let local = attr.name();
-    if let Some(ns) = attr.namespace() {
-        if let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns)) {
-            if !p.is_empty() {
-                return format!("{p}:{local}");
-            }
-        }
+    if let Some(ns) = attr.namespace()
+        && let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns))
+        && !p.is_empty()
+    {
+        return format!("{p}:{local}");
     }
     local.to_owned()
 }
@@ -320,13 +318,12 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
             .join(", ");
         added.push_str(&format!("<meta:keyword>{}</meta:keyword>", esc(&joined)));
     }
-    if let Some(v) = fields.get("languages").filter(|s| !s.is_empty()) {
-        if let Some(first) = v.split(',').map(str::trim).find(|s| !s.is_empty())
-            && let Some(lang) = iso639_1(first)
-        {
-            remove_tags.push((DCNS, "language"));
-            added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
-        }
+    if let Some(v) = fields.get("languages").filter(|s| !s.is_empty())
+        && let Some(first) = v.split(',').map(str::trim).find(|s| !s.is_empty())
+        && let Some(lang) = iso639_1(first)
+    {
+        remove_tags.push((DCNS, "language"));
+        added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
     }
     if let Some(v) = fields.get("pubdate").filter(|s| !s.is_empty()) {
         let day = v

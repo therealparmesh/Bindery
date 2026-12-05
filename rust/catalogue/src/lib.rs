@@ -1,23 +1,23 @@
 //! Catalogue writes use the calibre on-disk schema and a recoverable book-directory swap.
 #![forbid(unsafe_code)]
-pub mod data_files;
-pub mod export;
-pub mod catalog;
-pub mod template;
-pub mod plugboard;
+mod author_order;
 pub mod automerge;
-pub mod kepub_preferences;
-pub mod epub_preferences;
+pub mod catalog;
 pub mod check;
-pub mod trash;
+mod composite;
 pub mod conversion;
 pub mod custom;
+pub mod data_files;
+pub mod epub_preferences;
+pub mod export;
 pub mod full_text;
-mod composite;
 mod journal;
+pub mod kepub_preferences;
+pub mod plugboard;
 mod schema;
+pub mod template;
 mod title_order;
-mod author_order;
+pub mod trash;
 use calibre_formats::languages;
 pub mod library;
 mod metadata;
@@ -26,11 +26,12 @@ pub use opf::standalone as standalone_opf;
 pub mod preferences;
 pub mod recovery;
 pub mod saved;
-pub mod wireless_sync;
 pub mod search;
+pub mod wireless_sync;
 pub use metadata::{
-    Import, add, add_checked, add_unless_same_title, attach_format, edit, edit_checked, import_file, read_import, remove, removed,
-    restore_book, sort_authors, split_authors, remove_format, restore_format, removed_formats, update_duplicate, same_title_editions,
+    Import, add, add_checked, add_unless_same_title, attach_format, edit, edit_checked,
+    import_file, read_import, remove, remove_format, removed, removed_formats, restore_book,
+    restore_format, same_title_editions, sort_authors, split_authors, update_duplicate,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};
@@ -64,11 +65,21 @@ fn configure(db: &Connection) -> Result<()> {
     db.create_scalar_function(
         "author_to_author_sort",
         1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS,
-        move |c| Ok(author_order.sort(&c.get::<Option<String>>(0)?.unwrap_or_default().replace('|', ","))),
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        move |c| {
+            Ok(author_order.sort(
+                &c.get::<Option<String>>(0)?
+                    .unwrap_or_default()
+                    .replace('|', ","),
+            ))
+        },
     )?;
     db.create_scalar_function(
-        "rune_lower", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        "rune_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
     )?;
     db.create_scalar_function(
@@ -195,7 +206,11 @@ fn read_metadata_fields(db: &Connection, id: i64, definitions: bool) -> Result<s
     )?;
     let columns = custom::columns(db)?;
     for col in &columns {
-        let (value, index) = if col.kind == "composite" { (serde_json::Value::Null, serde_json::Value::Null) } else { col.read(db, id)? };
+        let (value, index) = if col.kind == "composite" {
+            (serde_json::Value::Null, serde_json::Value::Null)
+        } else {
+            col.read(db, id)?
+        };
         if definitions {
             let mut definition = col.opf(value.clone(), index.clone());
             if let Some(fields) = definition.as_object_mut() {
@@ -209,7 +224,9 @@ fn read_metadata_fields(db: &Connection, id: i64, definitions: bool) -> Result<s
         }
         data[&col.key] = value;
     }
-    if columns.iter().any(|c|c.kind=="composite"){composite::evaluate(&mut data, &columns,&template::Stored::read(db)?);}
+    if columns.iter().any(|c| c.kind == "composite") {
+        composite::evaluate(&mut data, &columns, &template::Stored::read(db)?);
+    }
     Ok(data)
 }
 

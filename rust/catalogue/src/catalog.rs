@@ -311,10 +311,8 @@ fn bibtex_strip_unmatched(text: &str, open: char, close: char) -> String {
     for (i, &c) in chars.iter().enumerate() {
         if c == open {
             stack.push(i);
-        } else if c == close {
-            if stack.pop().is_none() {
-                remove[i] = true;
-            }
+        } else if c == close && stack.pop().is_none() {
+            remove[i] = true;
         }
     }
     for i in stack {

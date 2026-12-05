@@ -551,9 +551,7 @@ def bookcase(kind, wd):
 
 
 def _native_cmd():
-    if "CALIBRE_IMPORT_FIXTURE" in os.environ:
-        return [os.environ["CALIBRE_IMPORT_FIXTURE"]]
-    return [os.environ["CALIBRE_IMPORT_CLI"], "calibre-import"]
+    return [os.environ["CALIBRE_IMPORT_FIXTURE"]]
 
 
 def run_case(mode, kind, wd):

@@ -14,7 +14,7 @@ impl Editor {
         let prefs = Defaults::load()?;
         let fields = [
             TextEdit::new(&prefs.epub_max_image_size),
-            TextEdit::new(&prefs.flow_size.to_string()),
+            TextEdit::new(prefs.flow_size.to_string()),
         ];
         Ok(Self { prefs, fields })
     }

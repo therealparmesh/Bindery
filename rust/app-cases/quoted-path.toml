@@ -1,7 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["calibre-complete"]
-env.add.COMP_LINE = 'ebook-convert "my book.html" out'
-env.add.COMP_POINT = "32"
-status.code = 0
-fs.sandbox = true
-fs.base = "quoted-path.in"

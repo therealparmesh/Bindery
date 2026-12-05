@@ -197,8 +197,17 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
     let mut custom_names = Vec::new();
     for c in crate::custom::columns(db)? {
         let (value, index) = if c.kind == "composite" {
-            (if c.display["composite_store_template_value_in_opf"] == false { "".into() } else { info[&c.key].clone() },serde_json::Value::Null)
-        } else {c.read(db, id)?};
+            (
+                if c.display["composite_store_template_value_in_opf"] == false {
+                    "".into()
+                } else {
+                    info[&c.key].clone()
+                },
+                serde_json::Value::Null,
+            )
+        } else {
+            c.read(db, id)?
+        };
         let name = format!("calibre:user_metadata:{}", c.key);
         let json = c.opf(value, index);
         contents += &format!(

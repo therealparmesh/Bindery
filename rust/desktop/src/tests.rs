@@ -1,0 +1,293 @@
+use crate::{
+    PAGE_SIZE, State, actions, duplicates, export_settings, library::Library, parse_library_arg, ui,
+};
+use rune::TextEdit;
+use std::{ffi::OsString, fs, path::PathBuf};
+
+fn make_library(count: usize) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    actions::create(&lib).unwrap();
+    for i in 0..count {
+        let txt = dir.path().join(format!("book_{i}.txt"));
+        fs::write(&txt, format!("Book content number {i}.")).unwrap();
+        calibre_catalogue::add(
+            &lib,
+            &txt,
+            &calibre_catalogue::Import {
+                title: format!("Title {:02}", count - i),
+                authors: vec![format!("Author {:02}", i)],
+                fields: [
+                    ("series".into(), format!("Series {}", i % 3)),
+                    ("series_index".into(), format!("{}", i + 1)),
+                    (
+                        "tags".into(),
+                        if i % 2 == 0 { "Even" } else { "Odd" }.into(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                cover: None,
+            },
+        )
+        .unwrap();
+    }
+    (dir, lib)
+}
+
+#[test]
+fn parse_library_arg_extracts_path_across_flag_positions() {
+    let parse = |xs: &[&str]| parse_library_arg(xs.iter().map(OsString::from));
+    assert_eq!(
+        parse(&["--library", "/tmp/lib"]),
+        Some(OsString::from("/tmp/lib"))
+    );
+    assert_eq!(
+        parse(&["--other", "x", "--library", "/tmp/a", "--tail"]),
+        Some(OsString::from("/tmp/a"))
+    );
+    assert_eq!(parse(&["--library"]), None);
+    assert_eq!(parse(&["--script", "a.txt"]), None);
+}
+
+#[test]
+fn actions_create_and_set_fields_updates_metadata_and_rejects_bad_pairs() {
+    let (dir, lib) = make_library(1);
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(opened.books.len(), 1);
+    let id = opened.books[0].id;
+
+    actions::set_fields(
+        &lib,
+        id,
+        &[
+            OsString::from("title:Updated Novel"),
+            OsString::from("publisher:Harbour Press"),
+        ],
+    )
+    .unwrap();
+    let reloaded = Library::open(&lib).unwrap();
+    assert_eq!(reloaded.books[0].title, "Updated Novel");
+    assert_eq!(
+        calibre_catalogue::metadata(&lib, id).unwrap()["publisher"],
+        "Harbour Press"
+    );
+
+    // Malformed pair without colon returns an error.
+    assert!(actions::set_fields(&lib, id, &[OsString::from("badentry")]).is_err());
+
+    // Cover update from valid JPEG file succeeds and clearing with empty string removes cover.
+    let jpg = dir.path().join("c.jpg");
+    let img = image::RgbImage::from_pixel(24, 36, image::Rgb([10, 60, 120]));
+    img.save(&jpg).unwrap();
+    actions::set_fields(
+        &lib,
+        id,
+        &[OsString::from(format!("cover:{}", jpg.display()))],
+    )
+    .unwrap();
+    assert!(Library::open(&lib).unwrap().books[0].cover(&lib).is_some());
+    actions::set_fields(&lib, id, &[OsString::from("cover:")]).unwrap();
+    assert!(Library::open(&lib).unwrap().books[0].cover(&lib).is_none());
+}
+
+#[test]
+fn actions_convert_writes_outside_and_refuses_destination_inside_library() {
+    let (dir, lib) = make_library(1);
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let src = book.file(&lib, &book.formats[0]).unwrap();
+
+    // Destination inside library must be rejected.
+    let inside = lib.join("illegal.epub");
+    assert!(actions::convert(&lib, book.id, &src, &inside).is_err());
+
+    // Destination outside library succeeds and produces a readable EPUB.
+    let outside = dir.path().join("converted.epub");
+    actions::convert(&lib, book.id, &src, &outside).unwrap();
+    assert!(outside.is_file());
+    let meta = calibre_formats::read_metadata(&outside).unwrap();
+    assert_eq!(meta.title, book.title);
+}
+
+#[test]
+fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    actions::create(&lib).unwrap();
+    let txt = dir.path().join("raw.txt");
+    let epub = dir.path().join("raw.epub");
+    fs::write(&txt, "Exportable prose.").unwrap();
+    calibre_formats::convert(&txt, &epub).unwrap();
+    let id = calibre_catalogue::add(
+        &lib,
+        &epub,
+        &calibre_catalogue::Import {
+            title: "Original Title".into(),
+            authors: vec!["Author A".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    actions::set_fields(&lib, id, &[OsString::from("title:Exported Title")]).unwrap();
+    let opened = Library::open(&lib).unwrap();
+    let src = opened.books[0]
+        .file(&lib, &opened.books[0].formats[0])
+        .unwrap();
+
+    assert!(actions::export_copy(&lib, id, &src, &lib.join("bad.epub")).is_err());
+
+    let out = dir.path().join("exported.epub");
+    actions::export_copy(&lib, id, &src, &out).unwrap();
+    assert_eq!(
+        calibre_formats::read_metadata(&out).unwrap().title,
+        "Exported Title"
+    );
+}
+
+#[test]
+fn state_set_library_and_search_filter_select_and_sort_books() {
+    let (_dir, lib_path) = make_library(4);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(state.matches.len(), 4);
+    assert!(state.selected.is_some());
+
+    // Search by tag filters to half the library.
+    state.query = TextEdit::new("tags:=Even");
+    state.filter();
+    assert_eq!(state.matches.len(), 2);
+
+    // Clear query and test all sort orders (title, author, series, date).
+    state.query = TextEdit::new("");
+    for order in 0..=3 {
+        state.order = order;
+        state.filter();
+        assert_eq!(state.matches.len(), 4);
+    }
+    state.order = 1; // author ascending
+    state.filter();
+    let lib = state.library.as_ref().unwrap();
+    let authors: Vec<_> = state
+        .matches
+        .iter()
+        .map(|&i| lib.books[i].authors[0].clone())
+        .collect();
+    assert_eq!(
+        authors,
+        vec!["Author 00", "Author 01", "Author 02", "Author 03"]
+    );
+}
+
+#[test]
+fn state_switching_library_clears_transient_panes_and_query() {
+    let (_d1, lib1) = make_library(2);
+    let (_d2, lib2) = make_library(1);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib1).unwrap());
+    state.query = TextEdit::new("tags:=Even");
+    state.filter();
+    assert_eq!(state.matches.len(), 1);
+
+    state.set_library(Library::open(&lib2).unwrap());
+    assert_eq!(state.query.text, "");
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(state.root().as_deref(), Some(lib2.as_path()));
+}
+
+#[test]
+fn state_change_page_paginates_large_library_and_ignores_out_of_bounds() {
+    let (_dir, lib_path) = make_library(PAGE_SIZE + 3);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(state.matches.len(), PAGE_SIZE + 3);
+    assert_eq!(state.page, 0);
+
+    state.change_page(1);
+    assert_eq!(state.page, 1);
+    assert!(state.selected.is_some());
+
+    // Out-of-range page leaves state untouched.
+    let sel_before = state.selected;
+    state.change_page(99);
+    assert_eq!(state.page, 1);
+    assert_eq!(state.selected, sel_before);
+}
+
+#[test]
+fn state_open_tools_closes_competing_panes_and_loads_trash() {
+    let (_dir, lib_path) = make_library(1);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.devices.visible = true;
+    state.bookstores.visible = true;
+
+    state.open_tools();
+    assert!(state.tools_visible);
+    assert!(!state.devices.visible);
+    assert!(!state.bookstores.visible);
+}
+
+#[test]
+fn duplicates_batch_detects_same_title_queues_review_and_summarizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    actions::create(&lib).unwrap();
+
+    let f1 = dir.path().join("Shared Title.txt");
+    let f2 = dir.path().join("Shared Title.md");
+    fs::write(&f1, "First copy prose.").unwrap();
+    fs::write(&f2, "Second copy prose.").unwrap();
+
+    let batch = duplicates::Batch::read(&lib, vec![f1, f2]).unwrap();
+    // First file added; second has same title (unless automerge is configured in user env).
+    let summary = batch.summary();
+    assert!(summary.contains("Added "), "{summary}");
+}
+
+#[test]
+fn export_settings_editor_opens_for_loaded_library() {
+    let (_dir, lib_path) = make_library(1);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert!(state.export_editor.is_none());
+    export_settings::Editor::open(&mut state);
+    assert!(state.export_editor.is_some());
+}
+
+#[test]
+fn ui_view_renders_empty_loaded_tools_and_export_states_without_panicking() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 780.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    // Empty state before library open.
+    rt.frame(1. / 60.);
+
+    // Loaded library state.
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    // Tools panel visible.
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    // Export settings editor open.
+    export_settings::Editor::open(&mut rt.state);
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    // Bookstores panel visible.
+    rt.state.tools_visible = false;
+    rt.state.bookstores.visible = true;
+    rt.invalidate();
+    rt.frame(1. / 60.);
+}

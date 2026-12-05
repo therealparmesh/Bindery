@@ -10,8 +10,46 @@ import tempfile
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from export_files import SETUP
-from kepub_library import edition
+DC = "http://purl.org/dc/elements/1.1/"
+
+
+def edition(path, label):
+    with ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr(
+            "META-INF/container.xml",
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        z.writestr(
+            "book.opf",
+            f'<package version="2.0" unique-identifier="ID" xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="{DC}"><dc:title>Café! Lantern</dc:title><dc:creator>Jane Reader</dc:creator><dc:language>en</dc:language><dc:identifier id="ID">urn:fixture:kepub</dc:identifier></metadata><manifest><item id="c" href="text.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>',
+        )
+        z.writestr(
+            "text.xhtml",
+            f'<html xmlns="http://www.w3.org/1999/xhtml"><body><p><span class="koboSpan" id="kobo.1.1">{label}</span></p></body></html>',
+        )
+    return path
+
+SETUP = """
+import sys
+from io import BytesIO
+from calibre.db.legacy import LibraryDatabase
+from calibre.ebooks.metadata.book.base import Metadata
+from calibre.utils.img import Canvas
+from calibre.utils.date import parse_date
+db=LibraryDatabase(sys.argv[1]); a=db.new_api
+a.create_custom_column('shelf','Shelf','text',False)
+db.close(); db=LibraryDatabase(sys.argv[1]); a=db.new_api
+m=Metadata('The Café: Ledger',['Ana García','Paper & Ink'])
+m.languages=['eng','fra'];m.publisher='North/West';m.rating=8;m.series='The Archives';m.series_index=2.5
+m.tags=['Tide','Books'];m.identifiers={'isbn':'9780156030304'};m.pubdate=parse_date('2001-03-17T12:00:00Z')
+i=a.create_book_entry(m);a.set_field('#shelf',{i:'Shelf One'})
+a.add_format(i,'TXT',BytesIO(b'Catalogue text.'),run_hooks=False)
+with open(sys.argv[2],'rb') as f: a.add_format(i,'EPUB',f,run_hooks=False)
+a.set_cover({i:Canvas(28,42,'#456789').export()});a.add_extra_files(i,{'data/personal.bin':BytesIO(b'extra data')})
+j=a.create_book_entry(Metadata('Untitled Books',['A Writer']));a.add_format(j,'TXT',BytesIO(b'Other book.'),run_hooks=False)
+a.dump_metadata(book_ids=(i,j));db.close()
+"""
 
 
 def check(stock, rune):

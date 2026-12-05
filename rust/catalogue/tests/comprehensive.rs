@@ -1,0 +1,1189 @@
+use calibre_catalogue::{
+    Import, add, add_checked, add_unless_same_title, attach_format, backup_metadata, backup_opf,
+    catalog, check, create, custom, data_files, default_author_sort, edit, export, full_text,
+    library::Library, metadata, plugboard, recovery, remove, remove_format, removed,
+    removed_formats, restore_book, restore_format, same_title_editions, saved, template,
+    title_sort, trash, update_duplicate,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+fn new_library() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    create(&lib).unwrap();
+    (dir, lib)
+}
+
+fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+fn import(title: &str, authors: &[&str], extra: &[(&str, &str)]) -> Import {
+    Import {
+        title: title.into(),
+        authors: authors.iter().map(|s| (*s).to_owned()).collect(),
+        fields: fields(extra),
+        cover: None,
+    }
+}
+
+fn add_txt(root: &Path, dir: &Path, name: &str, body: &str, mi: Import) -> i64 {
+    let file = dir.join(name);
+    fs::write(&file, body).unwrap();
+    add(root, &file, &mi).unwrap()
+}
+
+fn matching_ids(lib: &Library, query: &str) -> Vec<i64> {
+    let s = lib.search_checked(query).unwrap();
+    lib.books
+        .iter()
+        .filter(|b| s.matches(b))
+        .map(|b| b.id)
+        .collect()
+}
+
+#[test]
+fn create_rejects_non_empty_directory_and_opens_clean_empty_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let non_empty = dir.path().join("NotEmpty");
+    fs::create_dir_all(&non_empty).unwrap();
+    fs::write(non_empty.join("stray.txt"), "x").unwrap();
+    assert!(create(&non_empty).is_err());
+
+    let empty = dir.path().join("EmptyLib");
+    create(&empty).unwrap();
+    let lib = Library::open(&empty).unwrap();
+    assert!(lib.books.is_empty());
+}
+
+#[test]
+fn add_edit_preserves_uuid_and_moves_book_directory_cleanly() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "Original text.",
+        import("Old Title", &["Jane Doe"], &[("publisher", "Old Press")]),
+    );
+    let before = metadata(&lib, id).unwrap();
+    let uuid = before["uuid"].as_str().unwrap().to_owned();
+
+    edit(
+        &lib,
+        id,
+        &fields(&[
+            ("title", "Renamed Title"),
+            ("authors", "Ada Lovelace & Grace Hopper"),
+            ("publisher", "New Press"),
+            ("tags", "History, Science"),
+            ("rating", "4"),
+            ("series", "Pioneers"),
+            ("series_index", "3.5"),
+            ("languages", "eng, fra"),
+            ("identifiers", "isbn:9780156030304"),
+            ("comments", "<p>A note.</p>"),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    let after = metadata(&lib, id).unwrap();
+    assert_eq!(after["uuid"].as_str().unwrap(), uuid);
+    assert_eq!(after["title"], "Renamed Title");
+    assert_eq!(after["authors"], json!(["Ada Lovelace", "Grace Hopper"]));
+    assert_eq!(after["publisher"], "New Press");
+    assert_eq!(after["series"], "Pioneers");
+    assert_eq!(after["series_index"], 3.5);
+    assert_eq!(after["rating"], 4.0);
+    assert!(after["identifiers"]["isbn"] == "9780156030304");
+
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let path = calibre_catalogue::library::format_file(
+        &lib,
+        &book.directory,
+        &book.title,
+        &book.formats[0],
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "Original text.");
+}
+
+#[test]
+fn duplicate_detection_and_update_duplicate_modes() {
+    let (dir, lib) = new_library();
+    let txt = dir.path().join("a.txt");
+    let html = dir.path().join("a.html");
+    fs::write(&txt, "First version").unwrap();
+    fs::write(&html, "<html><body>Second format</body></html>").unwrap();
+
+    let id1 = add(&lib, &txt, &import("Same Book", &["Author A"], &[])).unwrap();
+    assert_eq!(same_title_editions(&lib, "Same Book").unwrap().len(), 1);
+    assert_eq!(
+        add_unless_same_title(&lib, &txt, &import("Same Book", &["Author A"], &[])).unwrap(),
+        None
+    );
+    assert_eq!(
+        add_checked(
+            &lib,
+            Some(&txt),
+            &import("Same Book", &["Author A"], &[]),
+            false
+        )
+        .unwrap(),
+        None
+    );
+    let id2 = add_checked(
+        &lib,
+        Some(&txt),
+        &import("Same Book", &["Author A"], &[]),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_ne!(id1, id2);
+
+    // Attach missing format and update duplicate without clobbering existing TXT.
+    let uuid1 = metadata(&lib, id1).unwrap()["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    update_duplicate(&lib, id1, &uuid1, &html, false, None).unwrap();
+    let opened = Library::open(&lib).unwrap();
+    let b1 = opened.books.iter().find(|b| b.id == id1).unwrap();
+    let fmts: BTreeSet<_> = b1.formats.iter().map(|f| f.name.as_str()).collect();
+    assert!(fmts.contains("TXT") && fmts.contains("HTML"));
+}
+
+#[test]
+fn format_attach_remove_and_restore_roundtrip() {
+    let (dir, lib) = new_library();
+    let txt = dir.path().join("book.txt");
+    let md = dir.path().join("book.md");
+    fs::write(&txt, "TXT payload").unwrap();
+    fs::write(&md, "# Markdown payload").unwrap();
+
+    let id = add(&lib, &txt, &import("Format Test", &["Writer"], &[])).unwrap();
+    attach_format(&lib, id, &md, false).unwrap();
+    // Refuses overwrite when replace=false
+    assert!(attach_format(&lib, id, &md, false).is_err());
+
+    remove_format(&lib, id, "MD").unwrap();
+    assert!(
+        removed_formats(&lib)
+            .unwrap()
+            .contains(&(id, "MD".to_owned()))
+    );
+    restore_format(&lib, id, "MD").unwrap();
+    assert!(!removed_formats(&lib).unwrap().iter().any(|(i, _)| *i == id));
+    let opened = Library::open(&lib).unwrap();
+    assert!(opened.books[0].formats.iter().any(|f| f.name == "MD"));
+}
+
+#[test]
+fn book_remove_and_restore_preserves_metadata_and_payload() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "novel.txt",
+        "Keep every byte.",
+        import("Deleted Novel", &["M. Shelley"], &[("tags", "Classic")]),
+    );
+    let orig_uuid = metadata(&lib, id).unwrap()["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    remove(&lib, id).unwrap();
+    assert!(Library::open(&lib).unwrap().books.is_empty());
+    assert_eq!(removed(&lib).unwrap(), vec![id]);
+
+    restore_book(&lib, id).unwrap();
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(opened.books.len(), 1);
+    assert_eq!(opened.books[0].title, "Deleted Novel");
+    assert_eq!(
+        metadata(&lib, opened.books[0].id).unwrap()["uuid"]
+            .as_str()
+            .unwrap(),
+        orig_uuid
+    );
+}
+
+#[test]
+fn trash_execute_lists_restores_and_empties() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "t.txt",
+        "trash me",
+        import("Trash Item", &["Author"], &[]),
+    );
+    remove(&lib, id).unwrap();
+    let listed = trash::execute(&lib, "list", &BTreeSet::new(), false).unwrap();
+    assert_eq!(listed[0], true);
+    assert_eq!(listed[1][0].as_array().unwrap().len(), 1);
+    trash::execute(&lib, "delete", &BTreeSet::from([id]), false).unwrap();
+    let after = trash::execute(&lib, "list", &BTreeSet::new(), false).unwrap();
+    assert!(after[1][0].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn title_sort_handles_english_articles_and_punctuation() {
+    assert_eq!(title_sort("The Great Gatsby"), "Great Gatsby, The");
+    assert_eq!(title_sort("A Tale of Two Cities"), "Tale of Two Cities, A");
+    assert_eq!(title_sort("An Introduction"), "Introduction, An");
+    assert_eq!(title_sort("Dune"), "Dune");
+}
+
+#[test]
+fn default_author_sort_handles_multiple_authors_and_suffixes() {
+    assert_eq!(default_author_sort(&["Jane Austen".into()]), "Austen, Jane");
+    assert_eq!(
+        default_author_sort(&["Martin Luther King Jr.".into()]),
+        "King, Martin Luther Jr."
+    );
+    assert_eq!(
+        default_author_sort(&["Ada Lovelace".into(), "Grace Hopper".into()]),
+        "Lovelace, Ada & Hopper, Grace"
+    );
+}
+
+#[test]
+fn custom_columns_support_all_types_and_computed_columns() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+    custom::create(&lib, "read", "Read", "bool", false, json!({})).unwrap();
+    custom::create(&lib, "pages", "Pages", "int", false, json!({})).unwrap();
+    custom::create(&lib, "score", "Score", "float", false, json!({})).unwrap();
+    custom::create(&lib, "stars", "Stars", "rating", false, json!({})).unwrap();
+    custom::create(&lib, "arc", "Arc", "series", false, json!({})).unwrap();
+    custom::create(&lib, "notes", "Notes", "comments", false, json!({})).unwrap();
+    custom::create(
+        &lib,
+        "status",
+        "Status",
+        "enumeration",
+        false,
+        json!({"enum_values": ["Unread", "Reading", "Done"]}),
+    )
+    .unwrap();
+    custom::create(&lib, "keywords", "Keywords", "text", true, json!({})).unwrap();
+    custom::create(
+        &lib,
+        "summary",
+        "Summary",
+        "composite",
+        false,
+        json!({"composite_template": "{title} [{#shelf}]"}),
+    )
+    .unwrap();
+
+    // Invalid column labels are rejected.
+    assert!(custom::create(&lib, "BadLabel", "Bad", "text", false, json!({})).is_err());
+    assert!(custom::create(&lib, "1num", "Bad", "text", false, json!({})).is_err());
+
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "c.txt",
+        "body",
+        import("Atlas", &["Author"], &[]),
+    );
+    edit(
+        &lib,
+        id,
+        &fields(&[
+            ("#shelf", "North"),
+            ("#read", "true"),
+            ("#pages", "320"),
+            ("#score", "4.75"),
+            ("#stars", "5"),
+            ("#arc", "Main [2]"),
+            ("#notes", "Great read"),
+            ("#status", "Done"),
+            ("#keywords", "Maps, Travel"),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    let desc = custom::descriptions(&lib).unwrap();
+    assert_eq!(desc.len(), 10);
+    let editable = custom::editable_fields(&lib, id).unwrap();
+    assert!(
+        editable
+            .iter()
+            .any(|(k, _, v)| k == "#shelf" && v == "North")
+    );
+    assert!(!editable.iter().any(|(k, _, _)| k == "#summary"));
+
+    let meta = metadata(&lib, id).unwrap();
+    assert_eq!(meta["#summary"], "Atlas [North]");
+    assert_eq!(meta["#pages"], 320);
+    assert_eq!(meta["#read"], true);
+    assert_eq!(meta["#arc"], "Main [2]");
+}
+
+#[test]
+fn search_queries_cover_fields_booleans_negation_regex_comparisons_and_saved_searches() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "pages", "Pages", "int", false, json!({})).unwrap();
+    custom::create(&lib, "read", "Read", "bool", false, json!({})).unwrap();
+    custom::create(
+        &lib,
+        "badge",
+        "Badge",
+        "composite",
+        false,
+        json!({"composite_template": "{title}-{rating}"}),
+    )
+    .unwrap();
+
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "b1.txt",
+        "body 1",
+        import(
+            "Dune",
+            &["Frank Herbert"],
+            &[
+                ("tags", "SciFi, Classic"),
+                ("rating", "5"),
+                ("series", "Dune"),
+                ("series_index", "1"),
+                ("publisher", "Chilton"),
+                ("identifiers", "isbn:9780441172719"),
+            ],
+        ),
+    );
+    edit(
+        &lib,
+        id1,
+        &fields(&[("#pages", "412"), ("#read", "true")]),
+        None,
+    )
+    .unwrap();
+
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "b2.txt",
+        "body 2",
+        import(
+            "Foundation",
+            &["Isaac Asimov"],
+            &[("tags", "SciFi"), ("rating", "3"), ("publisher", "Gnome")],
+        ),
+    );
+    edit(
+        &lib,
+        id2,
+        &fields(&[("#pages", "255"), ("#read", "false")]),
+        None,
+    )
+    .unwrap();
+
+    saved::update(&lib, "favorites", Some("rating:>=4")).unwrap();
+
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(matching_ids(&opened, ""), vec![id1, id2]);
+    assert_eq!(matching_ids(&opened, "title:=Dune"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "author:Asimov"), vec![id2]);
+    assert_eq!(
+        matching_ids(&opened, "tags:SciFi and not tags:Classic"),
+        vec![id2]
+    );
+    assert_eq!(matching_ids(&opened, "title:~^Foun"), vec![id2]);
+    assert_eq!(matching_ids(&opened, "#pages:>300"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "#read:yes"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "#read:no"), vec![id2]);
+    assert_eq!(matching_ids(&opened, "#read:true"), vec![id1, id2]);
+    assert_eq!(matching_ids(&opened, "series:true"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "series:false"), vec![id2]);
+    assert_eq!(
+        matching_ids(&opened, "identifiers:isbn:9780441172719"),
+        vec![id1]
+    );
+    assert_eq!(matching_ids(&opened, "formats:TXT"), vec![id1, id2]);
+    assert_eq!(matching_ids(&opened, "#badge:Dune-"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "search:favorites"), vec![id1]);
+
+    // Remove saved search cleanly.
+    saved::update(&lib, "favorites", None).unwrap();
+    let reopened = Library::open(&lib).unwrap();
+    assert!(reopened.saved_searches.is_empty());
+}
+
+#[test]
+fn full_text_search_indexes_books_and_supports_phrases_diacritics_stemming_and_updates() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "s1.txt",
+        "Sailing with a silver lantern from the café harbour.\nA lighthouse shines.",
+        import("Harbour", &["Ana"], &[]),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "s2.txt",
+        "An amber compass guides the frozen ship.",
+        import("Polar", &["Ben"], &[]),
+    );
+
+    let phrase = full_text::search(&lib, "\"silver lantern\"", false).unwrap();
+    assert_eq!(phrase.hits.len(), 1);
+    assert_eq!(phrase.hits[0].book_id, id1);
+
+    let diacritic = full_text::search(&lib, "cafe", false).unwrap();
+    assert_eq!(diacritic.hits.len(), 1);
+    assert_eq!(diacritic.hits[0].book_id, id1);
+
+    let stemmed = full_text::search(&lib, "sail", true).unwrap();
+    assert_eq!(stemmed.hits.len(), 1);
+    assert_eq!(stemmed.hits[0].book_id, id1);
+
+    let boolean = full_text::search(&lib, "amber OR lighthouse", false).unwrap();
+    let ids: BTreeSet<_> = boolean.hits.iter().map(|h| h.book_id).collect();
+    assert_eq!(ids, BTreeSet::from([id1, id2]));
+}
+
+#[test]
+fn gpm_templates_evaluate_expressions_loops_functions_and_reject_python_templates() {
+    let meta = json!({
+        "title": "The Starlight Map",
+        "authors": ["Ada Lovelace", "Grace Hopper"],
+        "series": "Voyages",
+        "series_index": 2.0,
+        "tags": ["SciFi", "Adventure"]
+    });
+    let lookup = |k: &str| -> calibre_catalogue::Result<String> {
+        Ok(match k {
+            "title" => "The Starlight Map".into(),
+            "authors" => "Ada Lovelace & Grace Hopper".into(),
+            "series" => "Voyages".into(),
+            "series_index" => "2".into(),
+            _ => String::new(),
+        })
+    };
+    let ctx = template::Context {
+        metadata: &meta,
+        field: &lookup,
+        stored: None,
+    };
+
+    assert_eq!(
+        ctx.render("{series:|-| }{title}").unwrap(),
+        "-Voyages The Starlight Map"
+    );
+    assert_eq!(
+        ctx.render("program: if $series then strcat($series, ' #', $series_index) else $title fi")
+            .unwrap(),
+        "Voyages #2"
+    );
+    assert_eq!(
+        ctx.render("program: def join2(a, b): strcat(a, ':', b) fed; join2('x', 'y')")
+            .unwrap(),
+        "x:y"
+    );
+    assert_eq!(
+        ctx.render("program: r = ''; for i in 'a,b,c': r = strcat(r, i) rof; r")
+            .unwrap(),
+        "abc"
+    );
+    // Excluded Python templates must fail cleanly rather than execute Python.
+    assert!(
+        ctx.render("python: def evaluate(book, context): return 'no'")
+            .is_err()
+    );
+}
+
+#[test]
+fn catalog_generates_all_six_formats_and_refuses_writing_inside_library() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "First book body",
+        import(
+            "Book {One}",
+            &["Ana García"],
+            &[("tags", "Alpha"), ("publisher", "Press & Co")],
+        ),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "b.txt",
+        "Second book body",
+        import("Book Two", &["Ana García"], &[("tags", "Beta")]),
+    );
+
+    // Refuses writing inside the managed library directory.
+    assert!(catalog::generate(&lib, &[id1], &lib.join("bad.csv"), "Cat", "all", "id").is_err());
+    // Refuses unsupported format.
+    assert!(
+        catalog::generate(
+            &lib,
+            &[id1],
+            &dir.path().join("bad.lrf"),
+            "Cat",
+            "all",
+            "id"
+        )
+        .is_err()
+    );
+
+    let out_dir = dir.path().join("catalogues");
+    fs::create_dir_all(&out_dir).unwrap();
+    for ext in ["csv", "xml", "bib", "epub", "azw3", "mobi"] {
+        let dest = out_dir.join(format!("out.{ext}"));
+        catalog::generate(
+            &lib,
+            &[id1, id2],
+            &dest,
+            "My Catalogue",
+            "all",
+            "title_sort",
+        )
+        .unwrap();
+        assert!(fs::metadata(&dest).unwrap().len() > 0, "empty {ext}");
+    }
+
+    let csv = fs::read_to_string(out_dir.join("out.csv")).unwrap();
+    assert!(csv.contains("Book {One}") && csv.contains("Book Two"));
+    let bib = fs::read_to_string(out_dir.join("out.bib")).unwrap();
+    assert!(bib.contains("@book{") && bib.contains("Book Two"));
+    let xml = fs::read_to_string(out_dir.join("out.xml")).unwrap();
+    assert!(xml.contains("Book {One}") && xml.contains("<record"));
+}
+
+#[test]
+fn data_files_crud_export_and_path_traversal_rejection() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "d.txt",
+        "book",
+        import("With Data", &["Author"], &[]),
+    );
+    let data = data_files::BookData::open(&lib, id).unwrap();
+    data.add("notes/map.txt", &b"hello notes"[..], false)
+        .unwrap();
+    assert!(data.add("notes/map.txt", &b"dup"[..], false).is_err());
+    assert!(data.add("../escape.txt", &b"bad"[..], false).is_err());
+    assert!(data.add("/abs/escape.txt", &b"bad"[..], false).is_err());
+
+    let entries = data.list().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "notes/map.txt");
+
+    let mut read_back = Vec::new();
+    data.get("notes/map.txt", &mut read_back).unwrap();
+    assert_eq!(read_back, b"hello notes");
+
+    data.rename("notes/map.txt", "notes/chart.txt", false)
+        .unwrap();
+    let export_dir = dir.path().join("exported_data");
+    fs::create_dir_all(&export_dir).unwrap();
+    data.export(&export_dir).unwrap();
+    assert_eq!(
+        fs::read(export_dir.join("data/notes/chart.txt")).unwrap(),
+        b"hello notes"
+    );
+
+    data.remove("notes/chart.txt", true).unwrap();
+    assert!(data.list().unwrap().is_empty());
+}
+
+#[test]
+fn export_save_book_and_plugboard_roundtrip() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "e.txt",
+        "Exportable prose",
+        import(
+            "Ledger",
+            &["Ana"],
+            &[("series", "Arc"), ("series_index", "1")],
+        ),
+    );
+    let existing = plugboard::for_library(&lib).unwrap();
+    assert!(existing.is_object());
+    plugboard::save(
+        &lib,
+        "epub",
+        "save_to_disk",
+        &Value::Null,
+        vec![("{series} - {title}".into(), "title".into())],
+    )
+    .unwrap();
+    let updated = plugboard::for_library(&lib).unwrap();
+    let book_meta = metadata(&lib, id).unwrap();
+    let transformed = plugboard::apply(&book_meta, &updated, "epub", "save_to_disk").unwrap();
+    assert_eq!(transformed["title"], "Arc - Ledger");
+
+    let opened = Library::open(&lib).unwrap();
+    let out = dir.path().join("saved");
+    fs::create_dir_all(&out).unwrap();
+    let opts = export::Options {
+        template: "{authors}/{title}".into(),
+        ..export::Options::default()
+    };
+    opts.save_book(&lib, &opened.books[0], &out).unwrap();
+    assert!(out.join("Ana/Ledger.txt").exists());
+    assert!(out.join("Ana/Ledger.opf").exists());
+}
+
+#[test]
+fn backup_recovery_clone_settings_and_integrity_check() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "genre", "Genre", "text", false, json!({})).unwrap();
+    saved::update(&lib, "recent", Some("tags:Keep")).unwrap();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "r.txt",
+        "Recoverable payload",
+        import("Survived", &["Writer"], &[("tags", "Keep")]),
+    );
+    edit(&lib, id, &fields(&[("#genre", "Mystery")]), None).unwrap();
+
+    let backed = backup_metadata(&lib, true).unwrap();
+    assert_eq!(backed.len(), 1);
+    let opf = backup_opf(&lib, id).unwrap();
+    assert!(String::from_utf8_lossy(&opf).contains("Survived"));
+
+    // Clean library passes check::library with zero issues.
+    let report = check::library(&lib).unwrap();
+    assert!(report.values().all(Vec::is_empty), "{report:?}");
+
+    // Drop an extra stray file inside the book folder -> check::library reports it.
+    let opened = Library::open(&lib).unwrap();
+    let stray = lib.join(&opened.books[0].directory).join("extra.txt");
+    fs::write(&stray, "unexpected").unwrap();
+    let report2 = check::library(&lib).unwrap();
+    assert!(report2.values().any(|v| !v.is_empty()));
+    fs::remove_file(&stray).unwrap();
+
+    // Clone settings to a fresh empty folder preserves custom columns & saved searches.
+    let cloned = dir.path().join("Cloned");
+    fs::create_dir_all(&cloned).unwrap();
+    recovery::clone_settings(&lib, &cloned).unwrap();
+    assert_eq!(custom::descriptions(&cloned).unwrap().len(), 1);
+    let cloned_lib = Library::open(&cloned).unwrap();
+    assert_eq!(
+        cloned_lib.saved_searches.get("recent").map(String::as_str),
+        Some("tags:Keep")
+    );
+
+    // Corrupt metadata.db and recover from OPF backups.
+    fs::write(lib.join("metadata.db"), b"corrupted database bytes").unwrap();
+    let rec = recovery::restore(&lib).unwrap();
+    assert_eq!(rec.books, 1);
+    let restored = Library::open(&lib).unwrap();
+    assert_eq!(restored.books.len(), 1);
+    assert_eq!(restored.books[0].title, "Survived");
+}
+
+#[test]
+fn stored_gpm_template_modules_and_database_functions_work_in_computed_columns() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+    custom::create(
+        &lib,
+        "computed",
+        "Computed",
+        "composite",
+        false,
+        json!({"composite_template": "program: fmt_tag($#shelf)"}),
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    let stored = json!([[
+        "fmt_tag",
+        "Format a shelf label",
+        1,
+        "program: arguments(v='none'); set_globals(g=strcat('[', v, ']')); globals(g)"
+    ]]);
+    conn.execute(
+        "INSERT OR REPLACE INTO preferences (key, val) VALUES ('user_template_functions', ?1)",
+        [stored.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let id1 = add_txt(&lib, dir.path(), "a.txt", "a", import("One", &["A"], &[]));
+    let id2 = add_txt(&lib, dir.path(), "b.txt", "b", import("Two", &["A"], &[]));
+    edit(&lib, id1, &fields(&[("#shelf", "East")]), None).unwrap();
+    edit(&lib, id2, &fields(&[("#shelf", "East")]), None).unwrap();
+
+    let m1 = metadata(&lib, id1).unwrap();
+    assert_eq!(m1["#computed"], "[East]");
+
+    let loaded = template::Stored::for_library(&lib).unwrap();
+    let lookup = |_: &str| -> calibre_catalogue::Result<String> { Ok(String::new()) };
+    let ctx = template::Context {
+        metadata: &m1,
+        field: &lookup,
+        stored: Some(&loaded),
+    };
+    assert_eq!(
+        ctx.render("program: strcat(book_count('#shelf:East', 0), ':', field_exists('#shelf'))")
+            .unwrap(),
+        "2:1"
+    );
+}
+
+#[test]
+fn template_database_book_values_works_outside_composites_and_is_refused_inside() {
+    let (dir, lib) = new_library();
+    custom::create(
+        &lib,
+        "all_titles",
+        "All Titles",
+        "composite",
+        false,
+        json!({"composite_template": "program: book_values('title', 'author:Ada', ', ', 0)"}),
+    )
+    .unwrap();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "1.txt",
+        "a",
+        import("Alpha", &["Ada"], &[]),
+    );
+    let _id2 = add_txt(
+        &lib,
+        dir.path(),
+        "2.txt",
+        "b",
+        import("Beta", &["Ada"], &[]),
+    );
+    let m = metadata(&lib, id1).unwrap();
+    assert!(
+        m["#all_titles"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be used in a composite column")
+    );
+
+    let loaded = template::Stored::for_library(&lib).unwrap();
+    let lookup = |_: &str| -> calibre_catalogue::Result<String> { Ok(String::new()) };
+    let ctx = template::Context {
+        metadata: &m,
+        field: &lookup,
+        stored: Some(&loaded),
+    };
+    let val = ctx
+        .render("program: book_values('title', 'author:Ada', ', ', 0)")
+        .unwrap();
+    assert!(val.contains("Alpha") && val.contains("Beta"), "{val}");
+}
+
+#[test]
+fn search_supports_grouped_or_expressions_and_negated_groups() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "1.txt",
+        "a",
+        import("Red", &["A"], &[("tags", "T1")]),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "2.txt",
+        "b",
+        import("Blue", &["B"], &[("tags", "T2")]),
+    );
+    let id3 = add_txt(
+        &lib,
+        dir.path(),
+        "3.txt",
+        "c",
+        import("Green", &["C"], &[("tags", "T3")]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(
+        matching_ids(&opened, "(title:Red or title:Green) and not tags:T3"),
+        vec![id1]
+    );
+    assert_eq!(
+        matching_ids(&opened, "not (title:Red or title:Green)"),
+        vec![id2]
+    );
+    let ids: BTreeSet<_> = matching_ids(&opened, "title:Red or title:Green")
+        .into_iter()
+        .collect();
+    assert_eq!(ids, BTreeSet::from([id1, id3]));
+}
+
+#[test]
+fn search_handles_rating_and_series_index_comparisons() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "1.txt",
+        "a",
+        import(
+            "Book 1",
+            &["A"],
+            &[("rating", "5"), ("series", "S"), ("series_index", "1")],
+        ),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "2.txt",
+        "b",
+        import(
+            "Book 2",
+            &["A"],
+            &[("rating", "2"), ("series", "S"), ("series_index", "4")],
+        ),
+    );
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(matching_ids(&opened, "rating:>=4"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "rating:<3"), vec![id2]);
+    assert_eq!(matching_ids(&opened, "series_index:>2"), vec![id2]);
+    assert_eq!(matching_ids(&opened, "series_index:<=1"), vec![id1]);
+}
+
+#[test]
+fn search_rejects_unclosed_quotes_and_unbalanced_parentheses() {
+    let (_dir, lib) = new_library();
+    let opened = Library::open(&lib).unwrap();
+    assert!(opened.search_checked("(title:foo").is_err());
+    assert!(opened.search_checked("title:foo)").is_err());
+}
+
+#[test]
+fn search_matches_unicode_and_case_insensitive_titles_and_authors() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "u.txt",
+        "text",
+        import("Café Résumé", &["José García"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(matching_ids(&opened, "title:café"), vec![id]);
+    assert_eq!(matching_ids(&opened, "author:garcía"), vec![id]);
+}
+
+#[test]
+fn metadata_for_books_batches_multiple_records_consistently() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(&lib, dir.path(), "a.txt", "a", import("First", &["A"], &[]));
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "b.txt",
+        "b",
+        import("Second", &["B"], &[]),
+    );
+    let batch = calibre_catalogue::metadata_for_books(&lib, [id1, id2]).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0]["title"], "First");
+    assert_eq!(batch[1]["title"], "Second");
+}
+
+#[test]
+fn standalone_opf_writes_valid_opf2_package_with_custom_metadata() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "mood", "Mood", "text", false, json!({})).unwrap();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "a",
+        import("OPF Book", &["Author"], &[]),
+    );
+    edit(&lib, id, &fields(&[("#mood", "Calm")]), None).unwrap();
+    let opf_bytes = backup_opf(&lib, id).unwrap();
+    let opf = String::from_utf8(opf_bytes).unwrap();
+    assert!(opf.contains("OPF Book"));
+    assert!(opf.contains("calibre:user_metadata:#mood"));
+    assert!(opf.contains("Calm"));
+}
+
+#[test]
+fn custom_device_fields_returns_expected_rec_index_and_metadata() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "rack", "Rack", "text", false, json!({})).unwrap();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "a",
+        import("Device Book", &["A"], &[]),
+    );
+    edit(&lib, id, &fields(&[("#rack", "Top")]), None).unwrap();
+    let dev = custom::device_fields(&lib, Some(id)).unwrap();
+    assert_eq!(dev["#rack"]["#value#"], "Top");
+    assert!(dev["#rack"]["rec_index"].as_u64().unwrap() >= 23);
+}
+
+#[test]
+fn clearing_custom_and_standard_fields_removes_stored_values() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "note", "Note", "text", false, json!({})).unwrap();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "a",
+        import(
+            "Clearable",
+            &["A"],
+            &[("publisher", "Pub"), ("tags", "T1, T2")],
+        ),
+    );
+    edit(&lib, id, &fields(&[("#note", "Hello")]), None).unwrap();
+    edit(
+        &lib,
+        id,
+        &fields(&[("publisher", ""), ("tags", ""), ("#note", "")]),
+        None,
+    )
+    .unwrap();
+    let m = metadata(&lib, id).unwrap();
+    assert!(m["publisher"].is_null() || m["publisher"] == "");
+    assert_eq!(m["tags"], json!([]));
+    assert!(m["#note"].is_null() || m["#note"] == "");
+}
+
+#[test]
+fn bibtex_catalog_disambiguates_duplicate_keys_and_strips_unmatched_braces() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "1.txt",
+        "a",
+        import("Broken \" Quote", &["Same Author"], &[("publisher", "P")]),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "2.txt",
+        "b",
+        import("Second Book", &["Same Author"], &[("publisher", "P")]),
+    );
+    let out = dir.path().join("refs.bib");
+    catalog::generate(&lib, &[id1, id2], &out, "Refs", "all", "id").unwrap();
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(text.contains("@book{"), "{text}");
+    assert!(!text.contains("Broken \" Quote"));
+    assert_eq!(text.matches("@book{").count(), 2);
+}
+
+#[test]
+fn filename_field_formats_identifiers_and_sanitizes_separators() {
+    let m = json!({
+        "title": "A/B: C?D",
+        "authors": ["Ada"],
+        "series": "Orbit",
+        "series_index": 2.0,
+        "pubdate": "2020-05-10T00:00:00+00:00"
+    });
+    assert_eq!(
+        export::filename_field(&m, "title", 1, "%Y-%m").unwrap(),
+        "A_B: C?D"
+    );
+    assert_eq!(
+        export::filename_field(&m, "pubdate", 1, "%Y-%m").unwrap(),
+        "2020-05"
+    );
+    assert_eq!(
+        export::filename_field(&m, "series_index", 1, "%Y-%m").unwrap(),
+        "2"
+    );
+}
+
+#[test]
+fn epub_and_kepub_preferences_defaults_and_options_conversion() {
+    let epub = calibre_catalogue::epub_preferences::Defaults::default();
+    assert!(epub.options().is_ok());
+    assert!(epub.flow().size_kb > 0);
+
+    let kepub = calibre_catalogue::kepub_preferences::Defaults::default();
+    assert!(kepub.options().is_ok());
+}
+
+#[test]
+fn kepub_decode_recommendations_parses_python_dict_payload() {
+    let map = calibre_catalogue::kepub_preferences::decode_recommendations(
+        b"{'kobo_hyphenate': True, 'flow_size': 256}",
+    )
+    .unwrap();
+    assert_eq!(map["kobo_hyphenate"], true);
+    assert_eq!(map["flow_size"], 256);
+    assert!(calibre_catalogue::kepub_preferences::decode_recommendations(b"not-a-dict").is_err());
+}
+
+#[test]
+fn full_text_search_returns_empty_hits_for_unmatched_query() {
+    let (dir, lib) = new_library();
+    let _id = add_txt(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "Just plain prose.",
+        import("A", &["B"], &[]),
+    );
+    let res = full_text::search(&lib, "nonexistentwordxyz", false).unwrap();
+    assert!(res.hits.is_empty());
+}
+
+#[test]
+fn check_library_reports_missing_format_file() {
+    let (dir, lib) = new_library();
+    let _id = add_txt(
+        &lib,
+        dir.path(),
+        "m.txt",
+        "hello",
+        import("Missing File", &["A"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let p = calibre_catalogue::library::format_file(
+        &lib,
+        &book.directory,
+        &book.title,
+        &book.formats[0],
+    )
+    .unwrap();
+    fs::remove_file(p).unwrap();
+    let report = check::library(&lib).unwrap();
+    assert!(report.values().any(|v| !v.is_empty()));
+}
+
+#[test]
+fn title_sort_handles_quoted_leading_articles_and_unicode() {
+    assert_eq!(title_sort("\"The Odyssey\""), "Odyssey, The");
+    assert_eq!(title_sort("Étoile"), "Étoile");
+}
+
+#[test]
+fn import_file_reads_txt_book_and_sets_stem_title() {
+    let (dir, lib) = new_library();
+    let src = dir.path().join("Voyage Home.txt");
+    fs::write(&src, "Chapter 1\n\nAll aboard.").unwrap();
+    let (id, _warn) = calibre_catalogue::import_file(&lib, &src).unwrap();
+    let m = metadata(&lib, id).unwrap();
+    assert_eq!(m["title"], "Voyage Home");
+}
+
+#[test]
+fn edit_checked_aborts_when_precondition_callback_fails() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "c.txt",
+        "body",
+        import("Original", &["A"], &[]),
+    );
+    let res = calibre_catalogue::edit_checked(
+        &lib,
+        id,
+        &fields(&[("title", "Changed")]),
+        None,
+        |_, _| Err("stale snapshot".into()),
+    );
+    assert!(res.is_err());
+    assert_eq!(metadata(&lib, id).unwrap()["title"], "Original");
+}
+
+#[test]
+fn plugboard_apply_ignores_non_matching_format_or_device() {
+    let boards = json!({
+        "epub": {
+            "save_to_disk": [["{series} - {title}", "title"]]
+        }
+    });
+    let book = json!({"title": "Base", "series": "S"});
+    let untouched = plugboard::apply(&book, &boards, "mobi", "save_to_disk").unwrap();
+    assert_eq!(untouched["title"], "Base");
+    let matched = plugboard::apply(&book, &boards, "epub", "save_to_disk").unwrap();
+    assert_eq!(matched["title"], "S - Base");
+}
+
+#[test]
+fn export_options_includes_filters_requested_formats() {
+    let opts = export::Options {
+        formats: "epub, txt".into(),
+        ..export::Options::default()
+    };
+    assert!(opts.includes("EPUB"));
+    assert!(opts.includes("txt"));
+    assert!(!opts.includes("MOBI"));
+
+    let all = export::Options {
+        formats: "all".into(),
+        ..export::Options::default()
+    };
+    assert!(all.includes("AZW3"));
+}
+
+#[test]
+fn trash_empty_clears_all_removed_books() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(&lib, dir.path(), "1.txt", "a", import("One", &["A"], &[]));
+    let id2 = add_txt(&lib, dir.path(), "2.txt", "b", import("Two", &["B"], &[]));
+    remove(&lib, id1).unwrap();
+    remove(&lib, id2).unwrap();
+    assert_eq!(removed(&lib).unwrap().len(), 2);
+    trash::execute(&lib, "empty", &BTreeSet::new(), false).unwrap();
+    assert!(removed(&lib).unwrap().is_empty());
+}
+
+#[test]
+fn template_handles_escaped_braces_and_reports_unmatched_closing_brace() {
+    let meta = json!({"title": "Echo"});
+    let lookup = |k: &str| -> calibre_catalogue::Result<String> {
+        Ok(if k == "title" {
+            "Echo".into()
+        } else {
+            String::new()
+        })
+    };
+    let ctx = template::Context {
+        metadata: &meta,
+        field: &lookup,
+        stored: None,
+    };
+    assert_eq!(ctx.render("{{{title}}}").unwrap(), "{Echo}");
+    assert!(ctx.render("broken } brace").is_err());
+}
+
+#[test]
+fn library_open_fails_cleanly_without_metadata_db() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Library::open(dir.path()).is_err());
+}

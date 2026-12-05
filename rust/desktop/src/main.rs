@@ -18,6 +18,8 @@ mod mail;
 mod metadata;
 mod preferences;
 mod protected;
+#[cfg(test)]
+mod tests;
 mod tools;
 mod ui;
 
@@ -117,10 +119,24 @@ impl Default for State {
     }
 }
 
+fn parse_library_arg(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    loop {
+        match args.next() {
+            Some(arg) if arg == "--library" => return args.next(),
+            Some(_) => continue,
+            None => return None,
+        }
+    }
+}
+
 impl State {
     fn init() -> Self {
         let mut state = Self::default();
-        if let Some(path) = std::env::var_os("CALIBRE_RUNE_LIBRARY")
+        let cli_library = parse_library_arg(std::env::args_os().skip(1));
+        if let Some(path) = cli_library
+            .or_else(|| std::env::var_os("CALIBRE_RUNE_LIBRARY"))
             .or_else(|| preferences::last_library().map(PathBuf::into_os_string))
         {
             match Library::open(Path::new(&path)) {

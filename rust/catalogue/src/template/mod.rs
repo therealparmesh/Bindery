@@ -563,6 +563,9 @@ impl Context<'_> {
         ))
     }
     pub fn render(&self, template: &str) -> Result<String> {
+        if template.trim_start().starts_with("python:") {
+            return Err("Python templates are not supported".into());
+        }
         if let Some(program) = template.strip_prefix("program:") {
             return self
                 .program(program, "")

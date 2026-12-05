@@ -24,7 +24,7 @@ use std::{
 struct Object(io_object_t);
 impl Drop for Object {
     fn drop(&mut self) {
-        // All handles in Object come from a successful create/get-parent/iterator operation.
+        // SAFETY: All handles in Object come from a successful create/get-parent/iterator operation.
         unsafe {
             IOObjectRelease(self.0);
         }
@@ -33,7 +33,7 @@ impl Drop for Object {
 impl Object {
     fn parent(&self) -> Option<Self> {
         let mut parent = 0;
-        // IOKit retains the parent on success; Object releases it on drop.
+        // SAFETY: IOKit retains the parent on success; Object releases it on drop.
         (unsafe { IORegistryEntryGetParentEntry(self.0, c"IOService".as_ptr(), &mut parent) } == 0
             && parent != 0)
             .then_some(parent)
@@ -42,12 +42,13 @@ impl Object {
     fn usb_ancestor(&self) -> Option<u64> {
         let mut current = self.parent();
         while let Some(node) = current {
-            // These class checks include subclasses, including Apple's concrete USB host devices.
+            // SAFETY: node.0 is a live IOKit handle owned by Object; static C strings are NUL-terminated.
             if unsafe {
                 IOObjectConformsTo(node.0, c"IOUSBHostDevice".as_ptr()) != 0
                     || IOObjectConformsTo(node.0, c"IOUSBDevice".as_ptr()) != 0
             } {
                 let mut id = 0;
+                // SAFETY: node.0 is a live IOKit handle and &mut id is valid for writing a u64.
                 return (unsafe { IORegistryEntryGetRegistryEntryID(node.0, &mut id) } == 0)
                     .then_some(id);
             }
@@ -57,20 +58,21 @@ impl Object {
     }
     fn bsd_name(&self) -> Option<String> {
         let key = CFString::new("BSD Name");
-        // CreateCFProperty supplies an owned CF reference or null.
+        // SAFETY: CreateCFProperty supplies an owned CF reference or null.
         let value = unsafe {
             IORegistryEntryCreateCFProperty(self.0, key.as_concrete_TypeRef(), ptr::null(), 0)
         };
         if value.is_null() {
             return None;
         }
+        // SAFETY: value is non-null and created with the CoreFoundation Create Rule.
         unsafe { CFType::wrap_under_create_rule(value) }
             .downcast_into::<CFString>()
             .map(|s| s.to_string())
     }
 }
 fn media() -> io::Result<Vec<(u64, String)>> {
-    // IOServiceGetMatchingServices consumes the dictionary even on failure.
+    // SAFETY: IOServiceGetMatchingServices consumes the dictionary even on failure.
     let matching = unsafe { IOServiceMatching(c"IOMedia".as_ptr()) };
     if matching.is_null() {
         return Err(io::Error::other("No IOMedia match dictionary"));
@@ -78,12 +80,13 @@ fn media() -> io::Result<Vec<(u64, String)>> {
     let yes = CFBoolean::true_value();
     for key in ["Leaf", "Writable", "Ejectable"] {
         let key = CFString::new(key);
-        // The matching dictionary retains these CF keys and values.
+        // SAFETY: matching is a valid mutable CFDictionary that retains these CF keys and values.
         unsafe {
             CFDictionarySetValue(matching, key.as_CFTypeRef(), yes.as_CFTypeRef());
         }
     }
     let mut iterator = 0;
+    // SAFETY: matching is valid and consumed by IOServiceGetMatchingServices; &mut iterator is writable.
     let status = unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) };
     if status != 0 {
         return Err(io::Error::other(format!(
@@ -96,6 +99,7 @@ fn media() -> io::Result<Vec<(u64, String)>> {
     let iterator = Object(iterator);
     let mut result = Vec::new();
     loop {
+        // SAFETY: iterator.0 is a live io_iterator_t owned by Object.
         let raw = unsafe { IOIteratorNext(iterator.0) };
         if raw == 0 {
             break;
@@ -119,7 +123,7 @@ fn os_path(fixed: &[libc::c_char]) -> PathBuf {
     ))
 }
 fn mounted_filesystems() -> io::Result<BTreeMap<PathBuf, PathBuf>> {
-    // A null buffer returns the number of mounted filesystems.
+    // SAFETY: A null buffer with size 0 queries the number of mounted filesystems.
     let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count < 0 {
         return Err(io::Error::last_os_error());
@@ -131,7 +135,7 @@ fn mounted_filesystems() -> io::Result<BTreeMap<PathBuf, PathBuf>> {
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| io::Error::other("Mount table is too large"))?;
         let mut storage = Vec::<MaybeUninit<libc::statfs>>::with_capacity(capacity);
-        // The kernel initializes the entries that it reports, up to the byte size supplied.
+        // SAFETY: The kernel initializes the entries it reports, up to the byte size supplied.
         let written =
             unsafe { libc::getfsstat(storage.as_mut_ptr().cast(), size, libc::MNT_NOWAIT) };
         if written < 0 {
@@ -143,6 +147,7 @@ fn mounted_filesystems() -> io::Result<BTreeMap<PathBuf, PathBuf>> {
                 .ok_or_else(|| io::Error::other("Mount table is too large"))?;
             continue;
         }
+        // SAFETY: getfsstat initialized `written` contiguous statfs structs inside storage.
         let elements = unsafe {
             std::slice::from_raw_parts(storage.as_ptr().cast::<libc::statfs>(), written as usize)
         };

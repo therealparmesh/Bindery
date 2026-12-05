@@ -188,7 +188,9 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             "languages" => {
                 let mut codes = Vec::new();
                 for code in csv(v).filter_map(crate::languages::canonical) {
-                    if !matches!(code, "und" | "zxx" | "mis" | "mul") && !codes.iter().any(|stored| stored == code) {
+                    if !matches!(code, "und" | "zxx" | "mis" | "mul")
+                        && !codes.iter().any(|stored| stored == code)
+                    {
                         codes.push(code.to_owned());
                     }
                 }
@@ -409,7 +411,9 @@ pub(super) fn format_change(
             .optional()?;
         let incoming = match change {
             FormatChange::Attach(_, false) if existing.is_some() => {
-                return Err(format!("A {fmt} file already exists for book: {id}, not replacing").into());
+                return Err(
+                    format!("A {fmt} file already exists for book: {id}, not replacing").into(),
+                );
             }
             FormatChange::Attach(src, _) => Some(src.to_owned()),
             FormatChange::Update { uuid: expected, .. } if expected != uuid => {
@@ -618,7 +622,11 @@ fn add_with_policy(
         replace_links(db, id, "authors", &authors)?;
         apply(db, id, &mi.fields)?;
         if mi.fields.get("title_sort").is_none_or(|s| s.is_empty())
-            && let Some(language) = mi.fields.get("languages").and_then(|s| csv(s).find_map(crate::languages::canonical)) {
+            && let Some(language) = mi
+                .fields
+                .get("languages")
+                .and_then(|s| csv(s).find_map(crate::languages::canonical))
+        {
             let sort = crate::title_order::TitleOrder::for_language(Some(language)).sort(title);
             db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
         }

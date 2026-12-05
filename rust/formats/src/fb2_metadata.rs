@@ -16,7 +16,9 @@ type Result<T> = std::result::Result<T, String>;
 const XL: &str = "http://www.w3.org/1999/xlink";
 const LIMIT: u64 = 256 * 1024 * 1024;
 
-fn input(path: &Path) -> Result<(Vec<u8>, Option<(ZipArchive<File>, String)>)> {
+type Fb2Source = (Vec<u8>, Option<(ZipArchive<File>, String)>);
+
+fn input(path: &Path) -> Result<Fb2Source> {
     let mut f = File::open(path).map_err(err)?;
     let mut header = [0; 4];
     let zipped = f.read(&mut header).map_err(err)? == 4 && &header == b"PK\x03\x04";

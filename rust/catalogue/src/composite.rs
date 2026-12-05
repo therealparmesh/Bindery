@@ -132,9 +132,9 @@ pub(crate) fn evaluate(data: &mut Value, columns: &[Column], stored: &crate::tem
     if !columns.iter().any(|c| c.kind == "composite") {
         return;
     }
-    let stored=stored.for_composite();
+    let stored = stored.for_composite();
     let evaluator = Evaluator {
-        stored:&stored,
+        stored: &stored,
         data,
         columns,
         rendered: Default::default(),
@@ -151,7 +151,11 @@ pub(crate) fn evaluate(data: &mut Value, columns: &[Column], stored: &crate::tem
 }
 
 /// Build the renderer input from the bulk-loaded snapshot, without querying SQLite once per book.
-pub(crate) fn book_fields(book: &mut crate::library::Book, columns: &[Column],stored: &crate::template::Stored) {
+pub(crate) fn book_fields(
+    book: &mut crate::library::Book,
+    columns: &[Column],
+    stored: &crate::template::Stored,
+) {
     if !columns.iter().any(|c| c.kind == "composite") {
         return;
     }

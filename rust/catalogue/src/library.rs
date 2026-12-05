@@ -106,10 +106,10 @@ impl Library {
         if !path.is_file() {
             return Err(format!("No calibre metadata.db in {}", root.display()));
         }
-        Self::read(&root,true).map_err(|e| format!("Could not read {}: {e}", path.display()))
+        Self::read(&root, true).map_err(|e| format!("Could not read {}: {e}", path.display()))
     }
 
-    pub(crate) fn read(root: &Path, calculate:bool) -> crate::Result<Self> {
+    pub(crate) fn read(root: &Path, calculate: bool) -> crate::Result<Self> {
         let mut db = crate::connect_read(root)?;
         let tx = db.transaction()?;
         let mut books = BTreeMap::new();
@@ -219,7 +219,9 @@ impl Library {
         let mut books: Vec<_> = books.into_values().collect();
         let mut orders = BTreeMap::new();
         for book in &mut books {
-            if calculate {crate::composite::book_fields(book, &columns, &stored);}
+            if calculate {
+                crate::composite::book_fields(book, &columns, &stored);
+            }
             if let Some(series) = &book.series {
                 let language = book.extra.get("languages").and_then(|v| v.first()).cloned();
                 let order = orders.entry(language.clone()).or_insert_with(|| {

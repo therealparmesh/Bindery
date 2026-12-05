@@ -121,7 +121,11 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             dont_split_on_page_breaks: prefs.dont_split_on_page_breaks,
         };
         calibre_formats::convert_kepub_flow(&meta, dest, &prefs.options()?, flow)?;
-    } else if dest.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("epub")) {
+    } else if dest
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
+    {
         let settings = crate::epub_preferences::Defaults::load()?;
         calibre_formats::convert_epub_flow(&meta, dest, &settings.options()?, settings.flow())?;
     } else {

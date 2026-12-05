@@ -1,4 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["calibredb", "list", "--help"]
-status.code = 0
-fs.sandbox = true

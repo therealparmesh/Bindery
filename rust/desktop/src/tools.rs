@@ -291,7 +291,7 @@ pub fn view(s: &State, t: Theme) -> El {
             panel = panel
                 .child(heading("Generate catalogue", 22., t))
                 .child(muted(
-                    &format!("{} books in the current search", s.matches.len()),
+                    format!("{} books in the current search", s.matches.len()),
                     t,
                 ))
                 .child(input(

@@ -102,11 +102,11 @@ fn des_subkeys(key: [u8; 8]) -> [u64; 16] {
 fn des_feistel(r: u32, subkey: u64) -> u32 {
     let expanded = permute(u64::from(r), 32, &E) ^ subkey;
     let mut out = 0u32;
-    for i in 0..8 {
+    for (i, sbox) in SBOX.iter().enumerate() {
         let chunk = ((expanded >> (42 - 6 * i)) & 0x3F) as usize;
         let row = ((chunk & 0x20) >> 4) | (chunk & 0x01);
         let col = (chunk >> 1) & 0x0F;
-        let val = u32::from(SBOX[i][row * 16 + col]);
+        let val = u32::from(sbox[row * 16 + col]);
         out = (out << 4) | val;
     }
     permute(u64::from(out), 32, &P) as u32
@@ -445,4 +445,66 @@ pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
     out.finish()?;
     temp.as_file().sync_all()?;
     Ok(temp.into_temp_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn des_ecb_matches_fips_test_vector() {
+        // FIPS 46-3 / NIST known plaintext/ciphertext pair:
+        // key = 133457799BBCDFF1, plain = 0123456789ABCDEF, cipher = 85E813540F0AB405
+        let key = [0x13, 0x34, 0x57, 0x79, 0x9B, 0xBC, 0xDF, 0xF1];
+        let cipher = [0x85, 0xE8, 0x13, 0x54, 0x0F, 0x0A, 0xB4, 0x05];
+        let plain = des_ecb_decrypt(key, &cipher).unwrap();
+        assert_eq!(plain, [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
+    }
+
+    #[test]
+    fn des_rejects_unaligned_block_length() {
+        assert!(des_ecb_decrypt([0; 8], &[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn fix_key_sets_odd_parity_on_every_byte() {
+        let fixed = fix_key(&[0x00, 0x01, 0x03, 0x07, 0xFF, 0xFE, 0x55, 0xAA]).unwrap();
+        for b in fixed {
+            assert_eq!(b.count_ones() % 2, 1, "expected odd parity for {b:#04x}");
+        }
+    }
+
+    #[test]
+    fn parse_user_key_accepts_raw_hex_colon_and_two_line_formats() {
+        let raw = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(parse_user_key(&raw).unwrap(), raw);
+        assert_eq!(parse_user_key(b"0102030405060708\n").unwrap(), raw);
+        let k_colon = parse_user_key(b"Test Reader:1234 5678").unwrap();
+        let k_lines = parse_user_key(b"Test Reader\n9999 1234 5678\n").unwrap();
+        assert_eq!(k_colon, k_lines);
+        assert!(parse_user_key(b"only-one-line").is_err());
+    }
+
+    #[test]
+    fn clean_pml_escapes_high_bytes_and_preserves_ascii() {
+        assert_eq!(clean_pml(b"caf\xe9!"), b"caf\\a233!");
+    }
+
+    #[test]
+    fn unshuffle_inverts_stride_permutation() {
+        let orig: Vec<u8> = (0u8..24).collect();
+        let shuf = 7;
+        let mut shuffled = vec![0u8; orig.len()];
+        let mut j = 0;
+        for slot in &mut shuffled {
+            j = (j + shuf) % orig.len();
+            *slot = orig[j];
+        }
+        assert_eq!(unshuffle(&shuffled, shuf), orig);
+    }
+
+    #[test]
+    fn sanitize_filename_strips_dots_and_unsafe_chars() {
+        assert_eq!(sanitize_filename("..pic/1:a.png.."), "pic1a.png");
+    }
 }

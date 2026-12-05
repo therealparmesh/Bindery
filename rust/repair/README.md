@@ -6,13 +6,6 @@ In the Rune desktop, choose **Library tools → Repair ebook metadata**. Choose 
 
 **Repair settings** lets you add, replace or clear an optional Google Books API key. The field masks typed characters and opens empty even when a key is already saved. The setting is shared with the original plugin.
 
-The command line accepts multiple book IDs and previews changes by default.
-
-```sh
-calibre-cli calibre-repair --with-library "/path/to/Calibre Library" 12 17
-calibre-cli calibre-repair --with-library "/path/to/Calibre Library" --mode wipe --apply 12 17
-```
-
 The repair checks EPUB and KEPUB copyright pages for explicitly labelled ebook ISBNs. It also reads embedded identifiers in MOBI, AZW and AZW3 and identifiers stored in the library. It verifies the edition with Google Books, Amazon Kindle and Barnes & Noble, using a Kindle ASIN when the ISBN evidence allows a fallback. Live results depend on the retailers and their rate limits. The preview reports unavailable and conflicting listings.
 
 Artwork is compared by image content, dimensions and edge detail. A good matching library cover stays in place. Differing artwork requires supporting evidence before it replaces an existing cover. Saving a repair updates the catalogue, its backup metadata and any chosen library cover. Renamed ebook files retain their original bytes. The writer checks each reviewed book again before saving. A changed entry, attachment or cover requires a new preview.
@@ -34,4 +27,4 @@ Add `--proof-dir NEW_DIRECTORY` to keep the original outputs and the replay repo
 
 All 39 field and artwork comparisons matched the reference. The Rune interaction test exercised mode selection, navigation between two book results, decoding the proposed artwork, discarding a draft, and applying a fresh preview. A further nine author-sort examples matched stock calibre, covering corporate names, honorifics, bracketed roles, suffixes and existing comma order. The checked-in original responses are in [tests/reference.json](tests/reference.json).
 
-A live check on 4 December 2026 saved the verified edition of *Bitcoin Age* (ISBN 9781736110591) into a disposable library. The CLI applied title, author, publisher, ebook date, language, identifiers and a replacement cover. Google Books returned no exact match. Amazon Kindle and Barnes & Noble supplied different days, which the preview reported before applying the higher-ranked Kindle date. Comparing the EPUB before and after the repair showed identical bytes.
+A live check on 4 December 2026 saved the verified edition of *Bitcoin Age* (ISBN 9781736110591) into a disposable library. The native repair engine applied title, author, publisher, ebook date, language, identifiers and a replacement cover. Google Books returned no exact match. Amazon Kindle and Barnes & Noble supplied different days, which the preview reported before applying the higher-ranked Kindle date. Comparing the EPUB before and after the repair showed identical bytes.

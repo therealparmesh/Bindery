@@ -159,7 +159,7 @@ mod native {
             .ok()?;
         let mut out = STORAGE_DEVICE_NUMBER::default();
         let mut bytes = 0;
-        // Both output buffers live until DeviceIoControl returns. The file owns its handle.
+        // SAFETY: Both output buffers live until DeviceIoControl returns. The file owns its handle.
         let ok = unsafe {
             DeviceIoControl(
                 f.as_raw_handle(),
@@ -182,14 +182,14 @@ mod native {
     }
 
     pub(super) fn drive_letters() -> Vec<Volume> {
-        // No pointer arguments; the mask maps bit zero to A:.
+        // SAFETY: No pointer arguments; the mask maps bit zero to A:.
         let letters = unsafe { GetLogicalDrives() };
         (0..26)
             .filter(|i| letters & (1u32 << i) != 0)
             .filter_map(|i| {
                 let letter = b'A' + i;
                 let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
-                // The root is a terminated UTF-16 path; optional output buffers are omitted.
+                // SAFETY: root is a NUL-terminated UTF-16 path; optional output buffers are omitted.
                 let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
                 if !matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED) {
                     return None;
@@ -197,7 +197,7 @@ mod native {
                 let devpath = format!(r"\\.\{}:", char::from(letter));
                 let (disk, partition) = storage(OsStr::new(&devpath))?;
                 let mut flags = 0;
-                // Refuse unreadable, unavailable and read-only media. Only flags are queried.
+                // SAFETY: root is NUL-terminated UTF-16, optional buffers are null with length 0, and &mut flags is writable.
                 let ok = unsafe {
                     GetVolumeInformationW(
                         root.as_ptr(),
@@ -214,7 +214,7 @@ mod native {
                     return None;
                 }
                 let mut space = 0;
-                // As in calibre's drive_is_ok(), a successful capacity query means media is ready.
+                // SAFETY: root is NUL-terminated UTF-16 and &mut space is valid for writing u64.
                 if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut space, null_mut(), null_mut()) }
                     == 0
                 {
@@ -232,14 +232,14 @@ mod native {
     fn locate(id: &OsStr) -> Option<u32> {
         let id = wide(id)?;
         let mut node = 0;
-        // Configuration Manager resolves the complete enumerator, device ID and instance path.
+        // SAFETY: id is NUL-terminated UTF-16 and &mut node is valid for writing a DEVINST.
         (unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
             == CR_SUCCESS)
             .then_some(node)
     }
     fn id(node: u32) -> Option<OsString> {
         let mut name = [0u16; MAX_DEVICE_ID_LEN as usize];
-        // MAX_DEVICE_ID_LEN includes the terminator required for a PnP instance ID.
+        // SAFETY: name has MAX_DEVICE_ID_LEN UTF-16 elements, matching the length passed.
         if unsafe { CM_Get_Device_IDW(node, name.as_mut_ptr(), name.len() as u32, 0) } != CR_SUCCESS
         {
             return None;
@@ -250,10 +250,11 @@ mod native {
     fn children(node: u32) -> Vec<u32> {
         let mut child = 0;
         let mut found = BTreeSet::new();
-        // Configuration Manager writes one local, opaque devnode handle at a time.
+        // SAFETY: Configuration Manager writes one local, opaque devnode handle at a time.
         if unsafe { CM_Get_Child(&mut child, node, 0) } == CR_SUCCESS {
             while found.insert(child) {
                 let mut next = 0;
+                // SAFETY: &mut next is writable and child is an opaque DEVINST returned by CM.
                 if unsafe { CM_Get_Sibling(&mut next, child, 0) } != CR_SUCCESS {
                     break;
                 }
@@ -271,6 +272,7 @@ mod native {
             let mut len = 0;
             let guid = &GUID_DEVINTERFACE_DISK;
             let present = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+            // SAFETY: guid, NUL-terminated id, and &mut len are valid for the duration of the call.
             if unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, guid, id.as_ptr(), present) }
                 != CR_SUCCESS
                 || !(2..=1_048_576).contains(&len)
@@ -278,6 +280,7 @@ mod native {
                 return vec![];
             }
             let mut names = vec![0u16; len as usize];
+            // SAFETY: names has `len` UTF-16 elements matching the buffer length passed.
             match unsafe {
                 CM_Get_Device_Interface_ListW(guid, id.as_ptr(), names.as_mut_ptr(), len, present)
             } {
@@ -310,6 +313,7 @@ mod native {
                     .any(|s| s.starts_with("MI_"))
             });
         let mut parent = 0;
+        // SAFETY: &mut parent is writable and root is an opaque DEVINST returned by CM_Locate_DevNodeW.
         let root = if composite && unsafe { CM_Get_Parent(&mut parent, root, 0) } == CR_SUCCESS {
             parent
         } else {

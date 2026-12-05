@@ -246,3 +246,41 @@ pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
     tmp.as_file().sync_all()?;
     Ok(tmp.into_temp_path())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rc4_matches_rfc6229_vector() {
+        // Key = "Key", Plaintext = "Plaintext" -> BBF316E8D940AF0AD3
+        let ct = rc4(b"Key", b"Plaintext");
+        assert_eq!(ct, [0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3]);
+        assert_eq!(rc4(b"Key", &ct), b"Plaintext");
+    }
+
+    #[test]
+    fn object_key_derives_distinct_v2_and_v3_keys() {
+        let bookkey = [0x11u8; 16];
+        let k2 = object_key(&bookkey, 2, (4, 0));
+        let k3 = object_key(&bookkey, 3, (4, 0));
+        assert_eq!(k2.len(), 16);
+        assert_eq!(k3.len(), 16);
+        assert_ne!(k2, k3);
+        // Short 5-byte key produces 10-byte object key (len + 5 <= 16).
+        assert_eq!(object_key(&[1, 2, 3, 4, 5], 2, (1, 0)).len(), 10);
+    }
+
+    #[test]
+    fn mask_pdf_name_preserves_length_and_skips_longer_names() {
+        let mut buf = b"<< /Encrypt 5 0 R /EncryptMetadata false /ObjStm /ObjStmExtra >>".to_vec();
+        let orig_len = buf.len();
+        mask_pdf_name(&mut buf, b"/Encrypt", b"/Xncrypt");
+        mask_pdf_name(&mut buf, b"/ObjStm", b"/XbjStm");
+        assert_eq!(buf.len(), orig_len);
+        assert_eq!(
+            &buf,
+            b"<< /Xncrypt 5 0 R /EncryptMetadata false /XbjStm /ObjStmExtra >>"
+        );
+    }
+}

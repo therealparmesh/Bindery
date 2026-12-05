@@ -26,7 +26,7 @@ def contents(epub):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('reference', type=Path, help='Stock ebook-convert')
-    p.add_argument('native', type=Path, help='Native ebook-convert alias or formats convert example')
+    p.add_argument('native', type=Path, help='Native formats convert example binary')
     a = p.parse_args()
     source = Path(__file__).absolute().parent / 'fixtures/lighthouse.textile'
     with tempfile.TemporaryDirectory() as temp:
@@ -35,10 +35,7 @@ if __name__ == '__main__':
         results = []
         for i, exe in enumerate([a.reference, a.native]):
             epub = Path(temp) / f'book{i}.epub'
-            command = [exe.absolute()]
-            if exe.stem == 'calibre-cli':
-                command.append('ebook-convert')
-            subprocess.run([*command, source, epub], env=env, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([exe.absolute(), source, epub], env=env, check=True, stdout=subprocess.DEVNULL)
             results.append(contents(epub))
         for tag, expected in {'h1':['The lighthouse at dusk'], 'strong':['bright lantern'], 'em':['harbour steps'], 'li':['Café on the quay','港の灯り'], 'th':['Port','Signal'], 'td':['Brest','Two lights','Oslo','One light'], 'blockquote':['Always check the tide.'], 'a':['logbook']}.items():
             for projection in results:

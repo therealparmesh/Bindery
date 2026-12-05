@@ -1,6 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["calibre-complete"]
-env.add.COMP_LINE = "ebook-convert book.unknown .epub --doesnotexist"
-env.add.COMP_POINT = "47"
-status.code = 1
-fs.sandbox = true

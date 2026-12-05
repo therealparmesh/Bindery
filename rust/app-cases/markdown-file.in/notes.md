@@ -1,4 +1,0 @@
-## Notes
-
-* uno
-* dos

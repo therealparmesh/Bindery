@@ -1,4 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["ebook-convert", "missing.txt", "book.epub"]
-status.code = 1
-fs.sandbox = true

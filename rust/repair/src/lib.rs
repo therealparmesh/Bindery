@@ -1,13 +1,11 @@
 //! Native port of the upstream Ebook Metadata Repair plugin.
 #![forbid(unsafe_code)]
 mod casefold;
-mod command;
 mod covers;
 pub mod edition;
 mod plan;
 mod sort;
 pub use calibre_providers::repair::{Batch, Edition};
-pub use command::cli;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

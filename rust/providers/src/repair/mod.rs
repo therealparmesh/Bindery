@@ -2,9 +2,9 @@
 mod google;
 mod retailers;
 mod settings;
-pub use settings::{google_key_configured, set_google_key};
 use crate::http::public_web_url;
 use serde::{Deserialize, Serialize};
+pub use settings::{google_key_configured, set_google_key};
 use std::{
     collections::{HashMap, VecDeque},
     time::Duration,
@@ -53,7 +53,9 @@ fn normalize(s: &str) -> Option<String> {
         .trim_start_matches("URN:ISBN:")
         .replace(char::is_whitespace, "");
     let id = crate::metadata::isbn(&s)?;
-    if id.bytes().all(|c| c == id.as_bytes()[0]) { return None; }
+    if id.bytes().all(|c| c == id.as_bytes()[0]) {
+        return None;
+    }
     if id.len() == 13 {
         return (id.starts_with("978") || id.starts_with("979")).then_some(id);
     }
@@ -80,10 +82,10 @@ fn language(s: &str) -> String {
 }
 type CacheKey = (String, String, bool);
 #[cfg(test)]
-type CapturedHttp = Box<dyn FnMut(&Url, bool)->ureq::http::Response<ureq::Body>+Send>;
+type CapturedHttp = Box<dyn FnMut(&Url, bool) -> ureq::http::Response<ureq::Body> + Send>;
 pub struct Batch {
     #[cfg(test)]
-    captured_http:Option<CapturedHttp>,
+    captured_http: Option<CapturedHttp>,
     http: ureq::Agent,
     google_key: String,
     paused: HashMap<String, u16>,
@@ -103,7 +105,7 @@ impl Default for Batch {
             .unwrap_or_default();
         Self {
             #[cfg(test)]
-            captured_http:None,
+            captured_http: None,
             http: ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(10)))
                 .max_redirects(0)
@@ -155,12 +157,16 @@ impl Batch {
                 req = req.header("X-Goog-Api-Key", &self.google_key)
             }
             #[cfg(test)]
-            let mut res=match self.captured_http.as_mut(){
-                Some(captured)=>captured(&url,req.headers_ref().is_some_and(|h|h.contains_key("X-Goog-Api-Key"))),
-                None=>req.call().map_err(|e|e.to_string())?
+            let mut res = match self.captured_http.as_mut() {
+                Some(captured) => captured(
+                    &url,
+                    req.headers_ref()
+                        .is_some_and(|h| h.contains_key("X-Goog-Api-Key")),
+                ),
+                None => req.call().map_err(|e| e.to_string())?,
             };
             #[cfg(not(test))]
-            let mut res=req.call().map_err(|e|e.to_string())?;
+            let mut res = req.call().map_err(|e| e.to_string())?;
             let code = res.status().as_u16();
             if matches!(code, 301 | 302 | 303 | 307 | 308) {
                 let next = res

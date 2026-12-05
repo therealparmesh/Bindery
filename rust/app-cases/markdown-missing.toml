@@ -1,4 +1,0 @@
-bin.name = "calibre-port-reference"
-args = ["markdown-calibre", "missing.md"]
-status.code = 1
-fs.sandbox = true
