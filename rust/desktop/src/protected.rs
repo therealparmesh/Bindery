@@ -100,6 +100,7 @@ pub fn view(s: &State, t: Theme) -> El {
     })).child(button("import-protected-files","Add book files",t,ready&&pane.key.is_some(),|_,tx|{
         tx.open_files(dialog("Choose purchased ebook files"),|s:&mut State,result,_|{
             let (Some(files),Some(key),Some(root))=(s.picked(result),s.protected.key.clone(),s.root())else{return};
+            if files.is_empty() { return; }
             s.run("Importing purchased books…",move||{
                 let mut rows=Vec::new();
                 for file in files{let name=file.file_name().unwrap_or_default().to_string_lossy();

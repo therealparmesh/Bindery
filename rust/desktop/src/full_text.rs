@@ -54,6 +54,7 @@ impl State {
 pub fn view(s: &State, p: &Pane, t: Theme) -> El {
     let ready = !s.busy;
     let mut panel = col()
+        .fill(t.bg)
         .padding(18.)
         .w_full()
         .h_full()
@@ -177,6 +178,9 @@ pub fn view(s: &State, p: &Pane, t: Theme) -> El {
                         },
                     )),
             );
+        }
+        if !s.busy && !s.message.is_empty() && s.message != format!("{n} matching formats") {
+            panel = panel.child(muted(&s.message, t));
         }
     } else if !s.busy {
         panel = panel.child(muted(

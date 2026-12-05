@@ -467,6 +467,9 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 else {
                     return;
                 };
+                let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
+                    return;
+                };
                 s.device_send(
                     browser.device.formats(),
                     false,
@@ -478,7 +481,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             .map_err(|e| e.to_string())?;
                         browser
                             .device
-                            .send_default(browser.volume.as_ref().unwrap().id, &book)
+                            .send_default(volume_id, &book)
                             .map_err(|e| e.to_string())?;
                         browser.reload()
                     },
@@ -502,6 +505,9 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 else {
                     return;
                 };
+                let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
+                    return;
+                };
                 s.device_send(
                     browser.device.formats(),
                     false,
@@ -513,7 +519,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             .map_err(|e| e.to_string())?;
                         browser
                             .device
-                            .send(browser.volume.as_ref().unwrap().id, browser.parent(), &book)
+                            .send(volume_id, browser.parent(), &book)
                             .map_err(|e| e.to_string())?;
                         browser.reload()
                     },

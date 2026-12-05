@@ -180,6 +180,11 @@ fn cover_settings(s: &State, t: Theme, legacy: bool) -> El {
                     .single_line()
                     .w(220.)
                     .h(32.)
+                    .px(8.)
+                    .radius(4.)
+                    .color(t.text)
+                    .fill(t.card)
+                    .border(1., t.card_border)
                     .on_edit(|s: &mut State| &mut s.devices.kobo_cover.as_mut().unwrap().color),
             );
         }

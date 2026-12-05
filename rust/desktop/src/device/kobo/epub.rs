@@ -164,6 +164,11 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
                     .single_line()
                     .w(330.)
                     .h(32.)
+                    .px(8.)
+                    .radius(4.)
+                    .color(t.text)
+                    .fill(t.card)
+                    .border(1., t.card_border)
                     .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().formats),
             ),
     );
@@ -175,6 +180,11 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
                 .single_line()
                 .w_full()
                 .h(32.)
+                .px(8.)
+                .radius(4.)
+                .color(t.text)
+                .fill(t.card)
+                .border(1., t.card_border)
                 .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().condition),
         );
         controls = controls.child(
@@ -213,6 +223,11 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
                         .single_line()
                         .w(140.)
                         .h(32.)
+                        .px(8.)
+                        .radius(4.)
+                        .color(t.text)
+                        .fill(t.card)
+                        .border(1., t.card_border)
                         .on_edit(move |s: &mut State| {
                             &mut s.devices.kobo_epub.as_mut().unwrap().limits[i]
                         }),
@@ -236,6 +251,11 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
                     .label("Stylesheet for all Kobo readers")
                     .w_full()
                     .h(60.)
+                    .px(8.)
+                    .radius(4.)
+                    .color(t.text)
+                    .fill(t.card)
+                    .border(1., t.card_border)
                     .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().css),
             )
             .child(
@@ -244,6 +264,11 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
                     .label("Stylesheet for this model")
                     .w_full()
                     .h(60.)
+                    .px(8.)
+                    .radius(4.)
+                    .color(t.text)
+                    .fill(t.card)
+                    .border(1., t.card_border)
                     .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().device_css),
             );
     }

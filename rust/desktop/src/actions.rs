@@ -33,12 +33,13 @@ pub fn set_fields(dir: &Path, id: i64, changes: &[std::ffi::OsString]) -> Result
 }
 
 pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
+    let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
     let parent = destination
         .parent()
         .ok_or("Invalid output path")?
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    if parent.starts_with(root) {
+    if parent.starts_with(&canon_root) {
         return Err(
             "Save the converted file outside the managed library. Use Add books to import it."
                 .into(),
@@ -48,12 +49,13 @@ pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Resul
 }
 
 pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
+    let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
     let parent = destination
         .parent()
         .ok_or("Invalid file path")?
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    if parent.starts_with(root) {
+    if parent.starts_with(&canon_root) {
         return Err("Choose a destination outside the managed library.".into());
     }
     let suffix = source

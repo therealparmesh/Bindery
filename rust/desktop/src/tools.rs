@@ -4,7 +4,7 @@ use crate::{
     ui::{button, heading, muted, section},
 };
 use rune::{
-    El, TextEdit, col, row, text_input,
+    El, ScrollSpec, TextEdit, col, row, text_input,
     tok::{Theme, type_},
 };
 
@@ -204,6 +204,7 @@ pub fn view(s: &State, t: Theme) -> El {
     let ready = !s.busy;
     let mut panel = col()
         .grow(1.)
+        .min_h(0.)
         .gap(10.)
         .child(heading("Library tools", 26., t))
         .child(button(
@@ -655,5 +656,11 @@ pub fn view(s: &State, t: Theme) -> El {
             }
         }
     }
-    panel
+    if s.tools.tab == Tab::Repair {
+        panel
+    } else {
+        panel.scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+    }
 }

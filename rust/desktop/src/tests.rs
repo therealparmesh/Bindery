@@ -332,3 +332,125 @@ fn system_open_command_and_library_boundary_validation() {
         "missing conv-justification button"
     );
 }
+
+#[test]
+fn convert_and_export_reject_library_destination_even_through_symlink() {
+    let (dir, lib) = make_library(1);
+    let loaded = Library::open(&lib).unwrap();
+    let book = &loaded.books[0];
+    let src = book.file(&lib, &book.formats[0]).unwrap();
+    #[cfg(unix)]
+    let root_ref = {
+        let link = dir.path().join("lib-link");
+        std::os::unix::fs::symlink(&lib, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let root_ref = lib.clone();
+
+    let inside = lib.join("should-not-write.epub");
+    assert!(actions::convert(&root_ref, book.id, &src, &inside).is_err());
+    assert!(actions::export_copy(&root_ref, book.id, &src, &inside).is_err());
+    assert!(!inside.exists());
+}
+
+#[test]
+fn pdf_format_disables_conversion_controls_while_keeping_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("PdfLib");
+    calibre_catalogue::create(&lib).unwrap();
+    let pdf = dir.path().join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+    calibre_catalogue::add(
+        &lib,
+        &pdf,
+        &calibre_catalogue::Import {
+            title: "Sample PDF".into(),
+            authors: vec!["Ada".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 780.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(1. / 60.);
+    assert!(rt.find("view-book").is_some());
+    // Clicking disabled convert-library must not open conversion choices.
+    if let Some((x, y)) = rt.find("convert-library") {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+    }
+    assert!(!rt.state.conversion_visible);
+    assert!(rt.find("convert-epub").is_none());
+}
+
+#[test]
+fn switching_libraries_resets_tools_and_editors() {
+    let (_d1, lib1) = make_library(1);
+    let (_d2, lib2) = make_library(1);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib1).unwrap());
+    export_settings::Editor::open(&mut state);
+    assert!(state.export_editor.is_some());
+    state.set_library(Library::open(&lib2).unwrap());
+    assert!(state.export_editor.is_none());
+    assert!(state.mail_editor.is_none());
+}
+
+#[test]
+fn conversion_settings_mutually_excludes_smarten_and_unsmarten() {
+    let (_dir, lib) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 1200.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing button {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+    };
+    click(&mut rt, "conv-smarten");
+    let lf = &rt
+        .state
+        .conversion_editor
+        .as_ref()
+        .unwrap()
+        .prefs()
+        .look_and_feel;
+    assert!(lf.smarten_punctuation);
+    assert!(!lf.unsmarten_punctuation);
+    click(&mut rt, "conv-unsmarten");
+    let lf = &rt
+        .state
+        .conversion_editor
+        .as_ref()
+        .unwrap()
+        .prefs()
+        .look_and_feel;
+    assert!(lf.unsmarten_punctuation);
+    assert!(!lf.smarten_punctuation);
+}

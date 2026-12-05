@@ -390,6 +390,14 @@ fn details(s: &State, t: Theme) -> El {
             }
             formats = formats.child(item);
         }
+        let selected_fmt = book
+            .formats
+            .get(s.format)
+            .map(|f| f.name.as_str())
+            .unwrap_or_default();
+        let convertible = calibre_formats::INPUT_FORMATS
+            .iter()
+            .any(|ext| ext.eq_ignore_ascii_case(selected_fmt));
         panel = panel
             .child(formats)
             .child(button("view-book", "View", t, !s.busy, |s, _| {
@@ -399,17 +407,25 @@ fn details(s: &State, t: Theme) -> El {
                 "convert",
                 "Convert to file…",
                 t,
-                !s.busy,
+                !s.busy && convertible,
                 |s, tx| s.convert(tx),
             ));
         panel = panel.child(button(
             "convert-library",
             "Convert and add a format…",
             t,
-            !s.busy,
+            !s.busy && convertible,
             |s, _| s.conversion_visible = !s.conversion_visible,
         ));
-        if s.conversion_visible {
+        if !convertible && !selected_fmt.is_empty() {
+            let note = if selected_fmt.eq_ignore_ascii_case("pdf") {
+                "PDF conversion is excluded; View and device transfer work directly."
+            } else {
+                "This format cannot be converted."
+            };
+            panel = panel.child(muted(note, t));
+        }
+        if s.conversion_visible && convertible {
             let mut choices = row().w_full().gap(4.).flex_wrap();
             for &ext in calibre_formats::OUTPUT_FORMATS {
                 if ext != "oeb"

@@ -164,7 +164,10 @@ pub fn view(s: &State, batch: &Batch, t: Theme) -> El {
     let ready = !s.busy;
     let input = &batch.pending[0];
     let mut page = col()
+        .fill(t.bg)
         .w_full()
+        .h_full()
+        .padding(20.)
         .grow(1.)
         .min_h(0.)
         .gap(10.)
@@ -248,6 +251,9 @@ pub fn view(s: &State, batch: &Batch, t: Theme) -> El {
                 }
             },
         ));
+    }
+    if !s.message.is_empty() {
+        page = page.child(muted(&s.message, t));
     }
     page
 }

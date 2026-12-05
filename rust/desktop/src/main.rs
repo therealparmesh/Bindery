@@ -162,6 +162,9 @@ impl State {
             self.devices.disconnect();
             self.duplicate_review = None;
             self.protected = Default::default();
+            self.tools = Default::default();
+            self.export_editor = None;
+            self.mail_editor = None;
             self.selected = None;
             self.query = TextEdit::new("");
         }

@@ -133,7 +133,13 @@ pub fn view(s: &State, t: Theme) -> El {
                 .key(format!("kepub-option-{i}"))
                 .label(label)
                 .single_line()
+                .w_full()
                 .h(30.)
+                .px(8.)
+                .radius(4.)
+                .color(t.text)
+                .fill(t.bg)
+                .border(1., t.card_border)
                 .on_edit(move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i]),
         );
     }

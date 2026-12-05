@@ -127,7 +127,9 @@ pub fn view(s: &State, t: Theme) -> El {
         .child(button("data-add", "Add a file…", t, ready, |_, tx| {
             tx.open_file(dialog("Add data file"), |s: &mut State, reply, _| {
                 let Some(path) = s.picked(reply) else { return };
-                let p = s.attachments.as_ref().unwrap();
+                let Some(p) = s.attachments.as_ref() else {
+                    return;
+                };
                 let typed = p.name.text.trim();
                 let name = if typed.is_empty() {
                     path.file_name()
@@ -182,7 +184,9 @@ pub fn view(s: &State, t: Theme) -> El {
                     ready && !p.name.text.trim().is_empty(),
                     move |s, _| {
                         let name = rename.clone();
-                        let p = s.attachments.as_ref().unwrap();
+                        let Some(p) = s.attachments.as_ref() else {
+                            return;
+                        };
                         let new = p.name.text.to_string();
                         let replace = p.replace;
                         s.change_attachment("Renaming data file…", move |book| {
@@ -201,7 +205,9 @@ pub fn view(s: &State, t: Theme) -> El {
             t,
             ready,
             move |s, _| {
-                let p = s.attachments.as_mut().unwrap();
+                let Some(p) = s.attachments.as_mut() else {
+                    return;
+                };
                 if p.confirm {
                     let file = name.clone();
                     s.change_attachment("Moving data file to Trash…", move |book| {

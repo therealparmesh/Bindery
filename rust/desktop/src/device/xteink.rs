@@ -505,43 +505,43 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             }
         } else {
             if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
-                let (dir, name) = calibre_devices::xteink::split_file(&b.path).unwrap();
-                let selection = (
-                    dir.to_owned(),
-                    Entry {
-                        name: name.to_owned(),
-                        folder: false,
-                        size: b.size,
-                    },
-                );
-                page = page.child(
-                    row()
-                        .gap(6.)
-                        .child(button("xteink-save", "Save copy", t, !s.busy, |s, tx| {
-                            s.xteink_receive(tx, false)
-                        }))
-                        .child(button(
-                            "xteink-match",
-                            "Find in library",
-                            t,
-                            !s.busy && s.library.is_some(),
-                            |s, _| s.xteink_library_match(),
-                        ))
-                        .child(button(
-                            "xteink-import",
-                            "Add to library",
-                            t,
-                            !s.busy && s.library.is_some(),
-                            |s, tx| s.xteink_receive(tx, true),
-                        ))
-                        .child(button(
-                            "xteink-remove",
-                            "Delete book…",
-                            t,
-                            !s.busy,
-                            move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
-                        )),
-                );
+                let mut actions = row()
+                    .gap(6.)
+                    .child(button("xteink-save", "Save copy", t, !s.busy, |s, tx| {
+                        s.xteink_receive(tx, false)
+                    }))
+                    .child(button(
+                        "xteink-match",
+                        "Find in library",
+                        t,
+                        !s.busy && s.library.is_some(),
+                        |s, _| s.xteink_library_match(),
+                    ))
+                    .child(button(
+                        "xteink-import",
+                        "Add to library",
+                        t,
+                        !s.busy && s.library.is_some(),
+                        |s, tx| s.xteink_receive(tx, true),
+                    ));
+                if let Ok((dir, name)) = calibre_devices::xteink::split_file(&b.path) {
+                    let selection = (
+                        dir.to_owned(),
+                        Entry {
+                            name: name.to_owned(),
+                            folder: false,
+                            size: b.size,
+                        },
+                    );
+                    actions = actions.child(button(
+                        "xteink-remove",
+                        "Delete book…",
+                        t,
+                        !s.busy,
+                        move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
+                    ));
+                }
+                page = page.child(actions);
             }
             for (i, b) in st.books.iter().enumerate() {
                 page = page.child(button(

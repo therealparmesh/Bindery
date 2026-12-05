@@ -69,6 +69,7 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
     let db =
         Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql)?;
+    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
     let (index,publisher,rating,comments): (f64,String,f64,String) = db.query_row(
         "SELECT b.series_index,coalesce(p.name,''),coalesce(r.rating,0)/2.0,coalesce(c.text,'') FROM books b
          LEFT JOIN books_publishers_link lp ON lp.book=b.id LEFT JOIN publishers p ON p.id=lp.publisher

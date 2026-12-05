@@ -53,8 +53,10 @@ pub fn view(s: &State, t: Theme) -> El {
             t,
             ready,
             |s, _| {
-                let version = &mut s.epub_editor.as_mut().unwrap().prefs.epub_version;
-                *version = if version == "2" { "3" } else { "2" }.into();
+                if let Some(edit) = s.epub_editor.as_mut() {
+                    let version = &mut edit.prefs.epub_version;
+                    *version = if version == "2" { "3" } else { "2" }.into();
+                }
             },
         ));
     type Setting = fn(&mut Defaults) -> &mut bool;
@@ -90,8 +92,10 @@ pub fn view(s: &State, t: Theme) -> El {
             t,
             ready,
             move |s, _| {
-                let v = field(&mut s.epub_editor.as_mut().unwrap().prefs);
-                *v = !*v;
+                if let Some(edit) = s.epub_editor.as_mut() {
+                    let v = field(&mut edit.prefs);
+                    *v = !*v;
+                }
             },
         ));
     }
@@ -107,26 +111,30 @@ pub fn view(s: &State, t: Theme) -> El {
                 .key(format!("epub-option-{i}"))
                 .label(label)
                 .single_line()
+                .w_full()
                 .h(30.)
+                .px(8.)
+                .radius(4.)
+                .color(t.text)
+                .fill(t.bg)
+                .border(1., t.card_border)
                 .on_edit(move |s: &mut State| &mut s.epub_editor.as_mut().unwrap().fields[i]),
         );
     }
     pane.child(
         row()
             .gap(5.)
-            .child(button(
-                "epub-save",
-                "Save settings",
-                t,
-                ready,
-                |s, _| match s.epub_editor.as_ref().unwrap().save() {
-                    Ok(()) => {
-                        s.epub_editor = None;
-                        s.message = "Saved EPUB conversion settings".into();
+            .child(button("epub-save", "Save settings", t, ready, |s, _| {
+                if let Some(edit) = s.epub_editor.as_ref() {
+                    match edit.save() {
+                        Ok(()) => {
+                            s.epub_editor = None;
+                            s.message = "Saved EPUB conversion settings".into();
+                        }
+                        Err(e) => s.message = e.to_string(),
                     }
-                    Err(e) => s.message = e.to_string(),
-                },
-            ))
+                }
+            }))
             .child(button("epub-cancel", "Cancel", t, ready, |s, _| {
                 s.epub_editor = None
             })),

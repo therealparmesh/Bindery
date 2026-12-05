@@ -658,7 +658,8 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                     |s, _| s.send_wireless(true),
                 ))
                 .child(button("wireless-refresh", "Refresh", t, !s.busy, |s, _| {
-                    let c = s.devices.wireless.as_ref().unwrap().connection.clone();
+                    let Some(w) = &s.devices.wireless else { return };
+                    let c = w.connection.clone();
                     s.run("Refreshing reader…", move || {
                         c.refresh().map_err(|e| e.to_string())?;
                         Ok(Update::Notice("Reader refreshed".into()))

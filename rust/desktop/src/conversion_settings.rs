@@ -67,12 +67,19 @@ impl Editor {
         prefs.search_replace.sr1_replace = non_empty(&self.fields[8].text);
         prefs.save()
     }
+
+    #[cfg(test)]
+    pub(crate) fn prefs(&self) -> &Defaults {
+        &self.prefs
+    }
 }
 
 fn parse_f64(raw: &str, label: &str) -> calibre_catalogue::Result<f64> {
     raw.trim()
         .parse::<f64>()
-        .map_err(|_| format!("{label} must be a valid number").into())
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("{label} must be a valid number").into())
 }
 
 fn non_empty(raw: &str) -> Option<String> {
@@ -106,19 +113,15 @@ pub fn view(s: &State, t: Theme) -> El {
             t,
             ready,
             |s, _| {
-                let j = &mut s
-                    .conversion_editor
-                    .as_mut()
-                    .unwrap()
-                    .prefs
-                    .look_and_feel
-                    .change_justification;
-                *j = match j.as_str() {
-                    "original" => "left",
-                    "left" => "justify",
-                    _ => "original",
+                if let Some(edit) = s.conversion_editor.as_mut() {
+                    let j = &mut edit.prefs.look_and_feel.change_justification;
+                    *j = match j.as_str() {
+                        "original" => "left",
+                        "left" => "justify",
+                        _ => "original",
+                    }
+                    .into();
                 }
-                .into();
             },
         ));
 
@@ -185,8 +188,17 @@ pub fn view(s: &State, t: Theme) -> El {
             t,
             ready,
             move |s, _| {
-                let v = field(&mut s.conversion_editor.as_mut().unwrap().prefs);
-                *v = !*v;
+                if let Some(edit) = s.conversion_editor.as_mut() {
+                    let v = field(&mut edit.prefs);
+                    *v = !*v;
+                    if *v {
+                        if key == "conv-unsmarten" {
+                            edit.prefs.look_and_feel.smarten_punctuation = false;
+                        } else if key == "conv-smarten" {
+                            edit.prefs.look_and_feel.unsmarten_punctuation = false;
+                        }
+                    }
+                }
             },
         ));
     }
@@ -210,7 +222,13 @@ pub fn view(s: &State, t: Theme) -> El {
                 .key(format!("conv-option-{i}"))
                 .label(label)
                 .single_line()
+                .w_full()
                 .h(30.)
+                .px(8.)
+                .radius(4.)
+                .color(t.text)
+                .fill(t.bg)
+                .border(1., t.card_border)
                 .on_edit(move |s: &mut State| &mut s.conversion_editor.as_mut().unwrap().fields[i]),
         );
     }
@@ -218,19 +236,17 @@ pub fn view(s: &State, t: Theme) -> El {
     pane.child(
         row()
             .gap(5.)
-            .child(button(
-                "conv-save",
-                "Save settings",
-                t,
-                ready,
-                |s, _| match s.conversion_editor.as_ref().unwrap().save() {
-                    Ok(()) => {
-                        s.conversion_editor = None;
-                        s.message = "Saved conversion settings.".into();
+            .child(button("conv-save", "Save settings", t, ready, |s, _| {
+                if let Some(edit) = s.conversion_editor.as_ref() {
+                    match edit.save() {
+                        Ok(()) => {
+                            s.conversion_editor = None;
+                            s.message = "Saved conversion settings.".into();
+                        }
+                        Err(e) => s.message = e.to_string(),
                     }
-                    Err(e) => s.message = e.to_string(),
-                },
-            ))
+                }
+            }))
             .child(button("conv-cancel", "Close", t, ready, |s, _| {
                 s.conversion_editor = None;
             })),
