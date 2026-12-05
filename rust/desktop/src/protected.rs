@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 pub struct Pane {
     pub visible: bool,
     source: Option<PathBuf>,
-    key: Option<PathBuf>,
+    pub(crate) key: Option<PathBuf>,
     books: Vec<Book>,
     selected: BTreeSet<String>,
     duplicates: usize,
@@ -208,6 +208,9 @@ pub fn view(s: &State, p: Palette) -> El {
                                 tx.open_folder(
                                     dialog("Choose the Kobo Desktop library or mounted Kobo reader"),
                                     |s: &mut State, result, _| {
+                                        if !s.protected.visible {
+                                            return;
+                                        }
                                         if let Some(path) = s.picked(result) {
                                             s.run("Finding Kobo titles…", move || {
                                                 let books = Kobo::open(&path)
@@ -234,6 +237,7 @@ pub fn view(s: &State, p: Palette) -> El {
     ];
     body = body.child(
         row()
+            .key("kobo-controls")
             .gap(8.)
             .center_y()
             .flex_wrap()
@@ -278,6 +282,7 @@ pub fn view(s: &State, p: Palette) -> El {
     );
 
     let mut list = col()
+        .key("kobo-list")
         .w_full()
         .min_h(0.)
         .grow(1.)
@@ -322,13 +327,14 @@ pub fn view(s: &State, p: Palette) -> El {
     }
     body.child(list).child(
         row()
+            .key("kobo-pager")
             .gap(8.)
             .child(button(
                 "kobo-prev",
                 "Previous",
                 p,
                 ready && pane.page > 0,
-                |s, _| s.protected.page -= 1,
+                |s, _| s.protected.page = s.protected.page.saturating_sub(1),
             ))
             .child(button(
                 "kobo-next",

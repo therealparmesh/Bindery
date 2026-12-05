@@ -53,8 +53,12 @@ fn convert_rejects_excluded_and_unknown_extensions() {
     sample_epub(&src);
     assert!(convert(&src, &dir.path().join("out.lrf")).is_err());
     assert!(convert(&src, &dir.path().join("out.tpz")).is_err());
+    assert!(convert(&src, &dir.path().join("out.pdf")).is_err());
     assert!(convert(&src, &dir.path().join("out.unknown")).is_err());
     assert!(convert(&src, &dir.path().join("noext")).is_err());
+    let tpz = dir.path().join("book.tpz");
+    fs::write(&tpz, b"TPZ0").unwrap();
+    assert!(convert(&tpz, &dir.path().join("out.epub")).is_err());
 }
 
 #[test]
@@ -571,17 +575,6 @@ fn encrypted_epub_is_refused_cleanly_by_converter() {
         err.to_lowercase().contains("drm") || err.to_lowercase().contains("encrypt"),
         "unexpected error: {err}"
     );
-}
-
-#[test]
-fn lrf_and_topaz_extensions_are_not_accepted_by_converter() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    sample_epub(&src);
-    assert!(convert(&src, &dir.path().join("out.lrf")).is_err());
-    let tpz = dir.path().join("book.tpz");
-    fs::write(&tpz, b"TPZ0").unwrap();
-    assert!(convert(&tpz, &dir.path().join("out.epub")).is_err());
 }
 
 #[test]

@@ -274,14 +274,7 @@ pub fn view(s: &State, p: Palette) -> El {
                     .w_full()
                     .center_y()
                     .gap(8.)
-                    .child(headline("Library tools", p).grow(1.))
-                    .child(tonal_button(
-                        "email-settings",
-                        "Email settings…",
-                        p,
-                        ready,
-                        |s, _| s.edit_account(None),
-                    )),
+                    .child(headline("Library tools", p).grow(1.)),
             )
             .child(recovery_card)
             .scroll(ScrollSpec {
@@ -347,14 +340,6 @@ pub fn view(s: &State, p: Palette) -> El {
             p,
             ready && s.library.is_some(),
             |s, _| crate::export_settings::Editor::open(s),
-        ))
-        .child(sidebar_item(
-            "email-settings",
-            "Email to reader…",
-            false,
-            p,
-            ready,
-            |s, _| s.edit_account(None),
         ));
 
     let mut panel = col().w_full().grow(1.).min_w(0.).min_h(0.).gap(14.);

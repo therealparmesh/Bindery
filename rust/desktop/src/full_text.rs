@@ -199,7 +199,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         ready && pane.page > 0,
                         |s, _| {
                             if let Some(ft) = &mut s.full_text {
-                                ft.page -= 1
+                                ft.page = ft.page.saturating_sub(1);
                             }
                         },
                     ))
@@ -234,7 +234,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     }
 
     if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, s.busy, p));
+        content = content.child(
+            row()
+                .key("fulltext-status")
+                .w_full()
+                .child(status_banner(&s.message, s.busy, p)),
+        );
     }
 
     col()

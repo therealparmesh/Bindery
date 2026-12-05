@@ -105,6 +105,7 @@ pub fn view(s: &State, p: Palette) -> El {
     let lf = &edit.prefs.look_and_feel;
     let st = &edit.prefs.structure;
     let mut pane = col()
+        .key("conversion-editor")
         .w_full()
         .gap(6.)
         .child(heading("Conversion settings", 16., p))

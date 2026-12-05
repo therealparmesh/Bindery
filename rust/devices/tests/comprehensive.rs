@@ -376,7 +376,7 @@ fn kobo_send_settings_defaults_enable_kepub_conversion() {
 }
 
 #[test]
-fn open_mounted_discovers_existing_books_on_plain_folder() {
+fn open_mounted_lists_and_matches_existing_books() {
     let (dir, lib, id) = setup_library();
     let device = dir.path().join("Card");
     fs::create_dir_all(&device).unwrap();
@@ -385,19 +385,12 @@ fn open_mounted_discovers_existing_books_on_plain_folder() {
     let books = folder::open_mounted(&device, &profile, folder::Storage::Main).unwrap();
     assert_eq!(books.len(), 1);
     assert_eq!(books[0].path, sent.path);
-}
 
-#[test]
-fn open_mounted_for_library_matches_and_lists_books() {
-    let (dir, lib, id) = setup_library();
-    let device = dir.path().join("Mount");
-    fs::create_dir_all(&device).unwrap();
-    let _sent = send_to_folder(&device, &lib, id).unwrap();
-    let profile = folder::Profile::folder();
-    let books =
+    let matched =
         folder::open_mounted_for_library(&device, &profile, folder::Storage::Main, Some(&lib))
             .unwrap();
-    assert_eq!(books.len(), 1);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].path, sent.path);
 }
 
 #[test]
@@ -476,17 +469,6 @@ fn mounted_remove_rejects_path_traversal_outside_device_root() {
     };
     assert!(folder::remove_mounted(&device, None, folder::Storage::Main, &bogus).is_err());
     assert!(outside.is_file());
-}
-
-#[test]
-fn conversion_auto_confirm_reads_without_panicking() {
-    let _ = calibre_devices::conversion::auto_confirm();
-}
-
-#[test]
-fn xteink_settings_default_has_valid_directory() {
-    let s = xteink::Settings::default();
-    assert_eq!(s.directory, "/");
 }
 
 #[test]

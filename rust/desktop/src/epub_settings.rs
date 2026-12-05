@@ -45,6 +45,7 @@ pub fn view(s: &State, p: Palette) -> El {
         );
     };
     let mut pane = col()
+        .key("epub-editor")
         .w_full()
         .gap(6.)
         .child(heading("EPUB output settings", 16., p))

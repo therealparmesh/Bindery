@@ -62,8 +62,12 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let temp = tempfile::Builder::new()
-        .suffix(&format!(".{suffix}"))
+    let mut builder = tempfile::Builder::new();
+    let dotted = format!(".{suffix}");
+    if !suffix.is_empty() {
+        builder.suffix(&dotted);
+    }
+    let temp = builder
         .tempfile_in(parent)
         .map_err(|e| e.to_string())?
         .into_temp_path();
@@ -104,6 +108,12 @@ pub fn open_with_system(root: &Path, path: &Path) -> Result<()> {
     if !target.starts_with(&root) || !target.is_file() {
         return Err("Selected book file is not inside the open library.".into());
     }
+    #[cfg(target_os = "windows")]
+    let target = target
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or(target);
     let (program, args) = system_open_command(&target);
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)

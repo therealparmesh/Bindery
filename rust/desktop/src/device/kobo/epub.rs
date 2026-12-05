@@ -135,7 +135,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 },
             )
         };
-    let mut controls = col().gap(6.).child(
+    let mut controls = col().key("kobo-epub-editor").gap(6.).child(
         row()
             .gap(6.)
             .flex_wrap()
@@ -169,7 +169,9 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
             .w(340.),
         );
     if opts.kepubify {
-        controls = controls
+        let mut kepub_box = col()
+            .key("kobo-kepubify-options")
+            .gap(6.)
             .child(field_label(
                 "Conversion template (leave empty to convert all)",
                 p,
@@ -203,7 +205,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                     )),
             );
         if opts.affect_hyphenation && !opts.disable_hyphenation {
-            let mut fields = row().gap(6.).flex_wrap();
+            let mut fields = row().key("kobo-hyphen-fields").gap(6.).flex_wrap();
             for (i, label) in [
                 "Word length",
                 "Before break",
@@ -225,8 +227,9 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                     ),
                 ));
             }
-            controls = controls.child(fields);
+            kepub_box = kepub_box.child(fields);
         }
+        controls = controls.child(kepub_box);
     }
     controls = controls.child(toggle(
         "kobo-modify-css",
@@ -236,28 +239,33 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
         |o| &mut o.modify_css,
     ));
     if opts.modify_css {
-        controls = controls
-            .child(field_label("Stylesheet for all Kobo readers", p))
-            .child(crate::ui::multiline_field(
-                &e.css,
-                "kobo-css-all",
-                "Stylesheet for all Kobo readers",
-                p,
-                !s.busy,
-                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().css,
-            ))
-            .child(field_label("Stylesheet for this model", p))
-            .child(crate::ui::multiline_field(
-                &e.device_css,
-                "kobo-css-device",
-                "Stylesheet for this model",
-                p,
-                !s.busy,
-                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().device_css,
-            ));
+        controls = controls.child(
+            col()
+                .key("kobo-css-options")
+                .gap(6.)
+                .child(field_label("Stylesheet for all Kobo readers", p))
+                .child(crate::ui::multiline_field(
+                    &e.css,
+                    "kobo-css-all",
+                    "Stylesheet for all Kobo readers",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().css,
+                ))
+                .child(field_label("Stylesheet for this model", p))
+                .child(crate::ui::multiline_field(
+                    &e.device_css,
+                    "kobo-css-device",
+                    "Stylesheet for this model",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().device_css,
+                )),
+        );
     }
     controls.child(
         row()
+            .key("kobo-epub-actions")
             .gap(6.)
             .child(filled_button(
                 "kobo-save-epub-settings",

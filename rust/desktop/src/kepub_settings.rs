@@ -61,10 +61,11 @@ pub fn view(s: &State, p: Palette) -> El {
         );
     };
     let ready = !s.busy;
-    let mut pane = col()
-        .w_full()
-        .gap(6.)
-        .child(heading("Kobo KEPUB output settings", 16., p));
+    let mut pane = col().key("kepub-editor").w_full().gap(6.).child(heading(
+        "Kobo KEPUB output settings",
+        16.,
+        p,
+    ));
     let toggle = |id: &str,
                   label: &str,
                   value: bool,
@@ -107,41 +108,59 @@ pub fn view(s: &State, p: Palette) -> El {
             true,
             |v| &mut v.dont_split_on_page_breaks,
         ));
-    if prefs.kepub_affect_hyphenation {
-        pane = pane.child(toggle(
-            "kepub-hyphen-off",
-            "Disable hyphenation",
-            prefs.kepub_disable_hyphenation,
-            true,
-            |v| &mut v.kepub_disable_hyphenation,
-        ));
-    }
-    for (i, label) in [
+    let labels = [
         "Minimum word length",
         "Characters before hyphen",
         "Characters after hyphen",
         "Consecutive hyphenated lines",
         "Maximum image size (none, profile, or WIDTHxHEIGHT)",
         "Maximum chapter size (KiB, 0 for unlimited)",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if i < 4 && (!prefs.kepub_affect_hyphenation || prefs.kepub_disable_hyphenation) {
-            continue;
+    ];
+    if prefs.kepub_affect_hyphenation {
+        let mut hyphen = col()
+            .key("kepub-hyphen-options")
+            .w_full()
+            .gap(6.)
+            .child(toggle(
+                "kepub-hyphen-off",
+                "Disable hyphenation",
+                prefs.kepub_disable_hyphenation,
+                true,
+                |v| &mut v.kepub_disable_hyphenation,
+            ));
+        if !prefs.kepub_disable_hyphenation {
+            let mut limits = col().key("kepub-hyphen-limits").w_full().gap(6.);
+            for (i, label) in labels.iter().take(4).enumerate() {
+                limits = limits.child(field_label(label, p)).child(text_field(
+                    &edit.fields[i],
+                    format!("kepub-option-{i}"),
+                    *label,
+                    "",
+                    p,
+                    ready,
+                    move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i],
+                ));
+            }
+            hyphen = hyphen.child(limits);
         }
-        pane = pane.child(field_label(label, p)).child(text_field(
+        pane = pane.child(hyphen);
+    }
+    let mut fixed = col().key("kepub-fixed-fields").w_full().gap(6.);
+    for (offset, label) in labels.iter().skip(4).enumerate() {
+        let i = offset + 4;
+        fixed = fixed.child(field_label(label, p)).child(text_field(
             &edit.fields[i],
             format!("kepub-option-{i}"),
-            label,
+            *label,
             "",
             p,
             ready,
             move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i],
         ));
     }
-    pane.child(
+    pane.child(fixed).child(
         row()
+            .key("kepub-actions")
             .gap(6.)
             .pt(4.)
             .child(filled_button(

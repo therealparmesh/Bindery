@@ -1,30 +1,46 @@
 # Ebook Metadata Repair
 
-In the Rune desktop, choose **Library tools → Repair ebook metadata**. Choose the selected book or the books matching the current library search. **Preview repairs** shows the proposed changes, the current and suggested cover when a replacement is available, and any sources that could not verify the edition. Review each book using **Next book** and **Previous book**. **Apply** saves the reviewed changes.
+`calibre-repair` brings edition-verified bibliographic cleanup into **Library tools → Repair ebook metadata**, faithfully porting [therealparmesh/calibre-plugins (`ebook-metadata-repair`)](https://github.com/therealparmesh/calibre-plugins/tree/b6dcde5715f9cee38b7cfad2dcec28e2a0f1d78d/ebook-metadata-repair) to native Rust.
 
-**Merge** updates verified bibliographic fields and keeps personal comments, tags, ratings and unrelated identifiers. **Wipe and rebuild** also clears those personal fields for verified books. A complete lookup permits clearing unresolved publisher, publication date, language and series fields. Ambiguous editions are skipped.
+---
 
-**Repair settings** lets you add, replace or clear an optional Google Books API key. The field masks typed characters and opens empty even when a key is already saved. The setting is shared with the original plugin.
+## How It Works
 
-The repair checks EPUB and KEPUB copyright pages for explicitly labelled ebook ISBNs. It also reads embedded identifiers in MOBI, AZW and AZW3 and identifiers stored in the library. It verifies the edition with Google Books, Amazon Kindle and Barnes & Noble, using a Kindle ASIN when the ISBN evidence allows a fallback. Live results depend on the retailers and their rate limits. The preview reports unavailable and conflicting listings.
+1. Open **Library tools → Repair ebook metadata** and choose either the **Selected book** or **Current search results**.
+2. Choose a repair mode:
+   - **Merge (default):** Updates verified bibliographic fields while keeping your personal tags, comments, ratings, and unrelated identifiers.
+   - **Wipe & rebuild:** Replaces verified bibliographic fields and clears personal tags/comments for verified books. When all stores respond completely, unresolved publisher, date, language, and series fields can also be cleared.
+3. Click **Preview repairs** to inspect proposed field changes, current vs. suggested cover art, and any store notes across books (**Previous book** / **Next book**).
+4. Click **Apply** to save the reviewed changes.
 
-Artwork is compared by image content, dimensions and edge detail. A good matching library cover stays in place. Differing artwork requires supporting evidence before it replaces an existing cover. Saving a repair updates the catalogue, its backup metadata and any chosen library cover. Renamed ebook files retain their original bytes. The writer checks each reviewed book again before saving. A changed entry, attachment or cover requires a new preview.
+---
 
-## Reproduce the comparison
+## Evidence, Covers & Safety
 
-The reference is Parmesh's Ebook Metadata Repair 1.0.0 at [calibre-plugins revision b6dcde5](https://github.com/therealparmesh/calibre-plugins/tree/b6dcde5715f9cee38b7cfad2dcec28e2a0f1d78d/ebook-metadata-repair), run with stock calibre 9.20.0. The native comparison uses 26 edition and field scenarios and 13 cover choices. Both implementations receive the same recorded retailer records and the same artwork produced by the original plugin's test helpers. The original plugin's own suite also ran 37 tests.
+- **Identifier extraction:** Scans EPUB and KEPUB copyright pages for explicitly labelled ebook ISBNs, reads embedded identifiers from MOBI/AZW/AZW3 files, and checks identifiers stored in the library.
+- **Multi-store verification:** Cross-checks editions across Google Books, Amazon Kindle, and Barnes & Noble (falling back to a Kindle ASIN when ISBN evidence allows). Ambiguous or conflicting editions are skipped rather than guessed.
+- **Smart artwork comparison:** Compares covers by image content, dimensions, and edge detail. High-quality matching covers stay untouched; differing covers require strong edition evidence before proposing a replacement.
+- **Non-destructive & concurrency-safe:** Original ebook files on disk are never altered. Before saving, Rune verifies the book hasn't changed since the preview was generated—if it was edited elsewhere, it asks for a fresh preview.
+- **Optional Google Books API key:** Click **Repair settings** to save, replace, or clear a Google Books API key (masked during entry and shared with the original plugin's settings file).
 
-Run from the Calibre Rune repository root. The final command needs the original calibre binary directory, the personal plugins checkout and the Rust Anything executable. It creates a disposable calibre settings directory.
+---
+
+## Verification
+
+Run the native unit and library integration tests:
 
 ```sh
 cargo test --locked --manifest-path rust/repair/Cargo.toml
 cargo test --locked --manifest-path rust/desktop/Cargo.toml review_discard_page_and_apply_from_rune
-cargo build --locked --manifest-path rust/repair/Cargo.toml --example replay
-python3 rust/repair/tests/oracle.py /path/to/calibre/bin /path/to/calibre-plugins /path/to/rust-anything rust/repair/target/debug/examples/replay
 ```
 
-Add `--proof-dir NEW_DIRECTORY` to keep the original outputs and the replay report. The catalogue tests create temporary libraries to check saved fields, covers, repeated repairs, stale previews and unchanged EPUB contents.
+Replay all 39 field and artwork oracle cases against the reference plugin in calibre 9.20:
 
-All 39 field and artwork comparisons matched the reference. The Rune interaction test exercised mode selection, navigation between two book results, decoding the proposed artwork, discarding a draft, and applying a fresh preview. A further nine author-sort examples matched stock calibre, covering corporate names, honorifics, bracketed roles, suffixes and existing comma order. The checked-in original responses are in [tests/reference.json](tests/reference.json).
-
-A live check on 4 December 2026 saved the verified edition of *Bitcoin Age* (ISBN 9781736110591) into a disposable library. The native repair engine applied title, author, publisher, ebook date, language, identifiers and a replacement cover. Google Books returned no exact match. Amazon Kindle and Barnes & Noble supplied different days, which the preview reported before applying the higher-ranked Kindle date. Comparing the EPUB before and after the repair showed identical bytes.
+```sh
+cargo build --locked --manifest-path rust/repair/Cargo.toml --example replay
+python3 rust/repair/tests/oracle.py \
+  /path/to/calibre/bin \
+  /path/to/calibre-plugins \
+  /path/to/rust-anything \
+  rust/repair/target/debug/examples/replay
+```

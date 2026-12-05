@@ -35,6 +35,7 @@ const FIELDS: [(&str, &str); 11] = [
 type Values = BTreeMap<String, String>;
 
 pub(crate) struct Editor {
+    book_id: i64,
     original: Values,
     editions: Option<(LookupQuery, Vec<calibre_providers::BookMetadata>)>,
     custom: Vec<(String, String, String, TextEdit)>,
@@ -154,6 +155,7 @@ impl Editor {
             })
             .collect();
         Ok(Self {
+            book_id: book.id,
             custom,
             fields,
             original,
@@ -322,11 +324,10 @@ impl State {
     }
 
     fn save_metadata(&mut self) {
-        let (Some(root), Some(id), Some(editor)) =
-            (self.root(), self.selected, self.editor.as_ref())
-        else {
+        let (Some(root), Some(editor)) = (self.root(), self.editor.as_ref()) else {
             return;
         };
+        let id = editor.book_id;
         let changes = match editor.changes() {
             Ok(v) => v,
             Err(e) => {
@@ -404,6 +405,7 @@ impl State {
         let Some(book) = options.get(index).cloned() else {
             return;
         };
+        let book_id = e.book_id;
         let query = query.clone();
         let dir = e.output().with_extension("edition");
         if let Err(err) = std::fs::create_dir(&dir) {
@@ -415,12 +417,13 @@ impl State {
             let book = providers.finish_edition(&provider_query(&query), book, true)?;
             let mut result = stage_download(book, &dir)?;
             result.preferences = providers.desktop_apply_preferences();
-            Ok(Update::Lookup(query, result))
+            Ok(Update::Lookup(book_id, query, result))
         });
     }
 
     fn download_metadata(&mut self, source: Option<&'static str>) {
         let Some(e) = &mut self.editor else { return };
+        let book_id = e.book_id;
         let query = LookupQuery {
             title: e.value("title").to_owned(),
             authors: e.value("authors").to_owned(),
@@ -442,14 +445,16 @@ impl State {
         }
         self.run("Looking up metadata and cover…", move || {
             let result = lookup(&query, dir)?;
-            Ok(Update::Lookup(query, result))
+            Ok(Update::Lookup(book_id, query, result))
         });
     }
 
-    pub(crate) fn received_lookup(&mut self, query: LookupQuery, result: Downloaded) {
-        if let Some(e) = &mut self.editor {
-            e.last_lookup = Some((query, std::time::Instant::now(), result.clone()));
+    pub(crate) fn received_lookup(&mut self, book_id: i64, query: LookupQuery, result: Downloaded) {
+        let Some(e) = &mut self.editor else { return };
+        if e.book_id != book_id {
+            return;
         }
+        e.last_lookup = Some((query, std::time::Instant::now(), result.clone()));
         self.apply_lookup(result);
     }
 
@@ -474,7 +479,10 @@ impl State {
                     let mut ids = BTreeMap::new();
                     for pair in field.text.split(',').chain(value.split(',')) {
                         if let Some((k, v)) = pair.trim().split_once(':') {
-                            ids.insert(k.trim().to_lowercase(), v.trim().to_owned());
+                            let (k, v) = (k.trim(), v.trim());
+                            if !k.is_empty() && !v.is_empty() {
+                                ids.insert(k.to_lowercase(), v.to_owned());
+                            }
                         }
                     }
                     *field = TextEdit::new(
@@ -684,7 +692,10 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             ),
     );
     if let Some((_, editions)) = &editor.editions {
-        art = art
+        let mut list = col()
+            .key("metadata-editions")
+            .w_full()
+            .gap(8.)
             .child(subtle_divider(p))
             .child(section("Matching editions", p));
         for (index, edition) in editions.iter().enumerate() {
@@ -695,7 +706,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            art = art.child(button(
+            list = list.child(button(
                 &format!("metadata-edition-{index}"),
                 &description,
                 p,
@@ -703,14 +714,18 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 move |s, _| s.select_edition(index),
             ));
         }
+        art = art.child(list);
     }
     if editor.kindle_editions.len() > 1 {
-        art = art
+        let mut list = col()
+            .key("metadata-kindle-editions")
+            .w_full()
+            .gap(8.)
             .child(subtle_divider(p))
             .child(section("Kindle editions", p));
         for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
             let selected = path.clone();
-            art = art.child(button(
+            list = list.child(button(
                 &format!("kindle-edition-{i}"),
                 label,
                 p,
@@ -718,99 +733,115 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 move |s, _| s.set_cover_draft(Some(selected.clone())),
             ));
         }
+        art = art.child(list);
     }
     if editor.cover_path.is_some() {
-        art = art
+        art = art.child(
+            col()
+                .key("metadata-cover-tools")
+                .w_full()
+                .gap(12.)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .child(
+                            button("rotate", "Rotate right", p, ready, |s, _| {
+                                s.change_cover("rotate")
+                            })
+                            .grow(1.),
+                        )
+                        .child(
+                            danger_button(
+                                "remove-cover",
+                                "Remove cover",
+                                p,
+                                ready,
+                                false,
+                                |s, _| s.set_cover_draft(None),
+                            )
+                            .grow(1.),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.)
+                        .child(field_label("Crop (x, y, width, height in px)", p))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.)
+                                .center_y()
+                                .child(
+                                    text_field(
+                                        &editor.crop_box,
+                                        "crop-box",
+                                        "Crop rectangle",
+                                        "0, 0, width, height",
+                                        p,
+                                        ready,
+                                        |s: &mut State| &mut s.editor.as_mut().unwrap().crop_box,
+                                    )
+                                    .grow(1.)
+                                    .min_w(0.),
+                                )
+                                .child(button("crop", "Crop", p, ready, |s, _| {
+                                    s.change_cover("crop")
+                                })),
+                        ),
+                ),
+        );
+    }
+    art = art.child(
+        col()
+            .key("metadata-download-section")
+            .w_full()
+            .gap(12.)
+            .child(subtle_divider(p))
+            .child(heading("Download metadata", 15., p))
+            .child(muted(
+                "Look up bibliographic fields and covers from configured sources before saving.",
+                p,
+            ))
+            .child(
+                row().w_full().child(
+                    tonal_button("lookup-all", "Configured sources", p, ready, |s, _| {
+                        s.download_metadata(None)
+                    })
+                    .grow(1.),
+                ),
+            )
             .child(
                 row()
                     .w_full()
                     .gap(6.)
                     .child(
-                        button("rotate", "Rotate right", p, ready, |s, _| {
-                            s.change_cover("rotate")
+                        button("lookup-amazon", "Amazon", p, ready, |s, _| {
+                            s.download_metadata(Some("Amazon.com"))
                         })
                         .grow(1.),
                     )
                     .child(
-                        danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
-                            s.set_cover_draft(None)
+                        button("lookup-google", "Google Books", p, ready, |s, _| {
+                            s.download_metadata(Some("Google"))
                         })
                         .grow(1.),
                     ),
             )
             .child(
-                col()
-                    .w_full()
-                    .gap(4.)
-                    .child(field_label("Crop (x, y, width, height in px)", p))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(6.)
-                            .center_y()
-                            .child(
-                                text_field(
-                                    &editor.crop_box,
-                                    "crop-box",
-                                    "Crop rectangle",
-                                    "0, 0, width, height",
-                                    p,
-                                    ready,
-                                    |s: &mut State| &mut s.editor.as_mut().unwrap().crop_box,
-                                )
-                                .grow(1.)
-                                .min_w(0.),
-                            )
-                            .child(button("crop", "Crop", p, ready, |s, _| {
-                                s.change_cover("crop")
-                            })),
-                    ),
-            );
-    }
-    art = art
-        .child(subtle_divider(p))
-        .child(heading("Download metadata", 15., p))
-        .child(muted(
-            "Look up bibliographic fields and covers from configured sources before saving.",
-            p,
-        ))
-        .child(
-            row().w_full().child(
-                tonal_button("lookup-all", "Configured sources", p, ready, |s, _| {
-                    s.download_metadata(None)
-                })
-                .grow(1.),
-            ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.)
-                .child(
-                    button("lookup-amazon", "Amazon", p, ready, |s, _| {
-                        s.download_metadata(Some("Amazon.com"))
-                    })
-                    .grow(1.),
-                )
-                .child(
-                    button("lookup-google", "Google Books", p, ready, |s, _| {
-                        s.download_metadata(Some("Google"))
-                    })
+                row().w_full().child(
+                    button(
+                        "lookup-kindle-hires",
+                        "Download Kindle covers",
+                        p,
+                        ready,
+                        |s, _| s.download_metadata(Some(calibre_providers::KINDLE_COVERS)),
+                    )
                     .grow(1.),
                 ),
-        )
-        .child(
-            row().w_full().child(
-                button(
-                    "lookup-kindle-hires",
-                    "Download Kindle covers",
-                    p,
-                    ready,
-                    |s, _| s.download_metadata(Some(calibre_providers::KINDLE_COVERS)),
-                )
-                .grow(1.),
             ),
-        );
+    );
 
     let title_preview = editor.fields[0].text.trim();
     let mut bar = row()

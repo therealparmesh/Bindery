@@ -22,9 +22,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(batch) = &s.duplicate_review {
         return crate::duplicates::view(s, batch, p);
     }
-    if let Some(editor) = &s.mail_editor {
-        return crate::mail::editor(s, editor, p);
-    }
     if !s.tools_visible
         && !s.devices.visible
         && let Some(editor) = &s.editor
@@ -68,7 +65,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             |s, _| {
                 s.tools_visible = false;
                 s.devices.visible = false;
-                s.protected.visible = false;
+                s.protected = Default::default();
             },
         ))
         .child(nav_button(
@@ -79,7 +76,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ready,
             |s, _| {
                 s.tools_visible = false;
-                s.protected.visible = false;
+                s.protected = Default::default();
                 s.show_devices();
             },
         ))
@@ -90,7 +87,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             p,
             ready,
             |s, _| {
-                s.protected.visible = false;
+                s.protected = Default::default();
                 s.open_tools();
             },
         ));
@@ -658,12 +655,13 @@ fn details(s: &State, p: Palette) -> El {
         panel = panel
             .child(subtle_divider(p))
             .child(section("Formats & conversion", p));
+        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
         let mut formats = row().w_full().gap(6.).flex_wrap();
         for (i, f) in book.formats.iter().enumerate() {
             formats = formats.child(chip_button(
                 &format!("format-{i}"),
                 &f.name,
-                i == s.format,
+                i == fmt_idx,
                 p,
                 !s.busy,
                 move |s, _| s.format = i,
@@ -671,7 +669,7 @@ fn details(s: &State, p: Palette) -> El {
         }
         let selected_fmt = book
             .formats
-            .get(s.format)
+            .get(fmt_idx)
             .map(|f| f.name.as_str())
             .unwrap_or_default();
         let convertible = calibre_formats::INPUT_FORMATS
@@ -709,7 +707,7 @@ fn details(s: &State, p: Palette) -> El {
             } else {
                 "This format cannot be converted."
             };
-            panel = panel.child(muted(note, p));
+            panel = panel.child(row().key("convert-disabled-note").child(muted(note, p)));
         }
         if s.conversion_visible && convertible {
             let mut choices = row().w_full().gap(5.).flex_wrap();
@@ -732,6 +730,7 @@ fn details(s: &State, p: Palette) -> El {
             }
             panel = panel.child(
                 surface_card(p)
+                    .key("conversion-panel")
                     .padding(12.)
                     .gap(8.)
                     .child(section("Choose target format", p))
@@ -757,7 +756,7 @@ fn details(s: &State, p: Palette) -> El {
 
     panel = panel
         .child(subtle_divider(p))
-        .child(section("Files & delivery", p));
+        .child(section("Files & export", p));
 
     // Export row
     let mut export_row = row().w_full().gap(6.).child(
@@ -778,53 +777,59 @@ fn details(s: &State, p: Palette) -> El {
 
     // Format attachment / removal row
     if let Some(change) = &s.format_change {
-        panel = panel
-            .child(
-                row().w_full().child(
-                    button("attach-format", "Add format…", p, !s.busy, |s, tx| {
-                        s.attach_format(tx)
-                    })
-                    .grow(1.),
-                ),
-            )
-            .child(
-                col()
-                    .w_full()
-                    .padding(12.)
-                    .gap(8.)
-                    .radius(10.)
-                    .fill(p.error_container)
-                    .border(1., p.error.alpha(0.35))
-                    .child(
-                        text(change.question())
-                            .font(TextStyle::new(13., 560.))
-                            .color(p.on_error_container)
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child(danger_button(
-                                "format-confirm",
-                                "Confirm",
-                                p,
-                                !s.busy,
-                                true,
-                                |s, _| s.finish_format_change(),
-                            ))
-                            .child(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
-                                s.format_change = None
-                            })),
+        panel = panel.child(
+            col()
+                .key("format-change-box")
+                .w_full()
+                .gap(8.)
+                .child(
+                    row().w_full().child(
+                        button("attach-format", "Add format…", p, !s.busy, |s, tx| {
+                            s.attach_format(tx)
+                        })
+                        .grow(1.),
                     ),
-            );
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .padding(12.)
+                        .gap(8.)
+                        .radius(10.)
+                        .fill(p.error_container)
+                        .border(1., p.error.alpha(0.35))
+                        .child(
+                            text(change.question())
+                                .font(TextStyle::new(13., 560.))
+                                .color(p.on_error_container)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(6.)
+                                .child(danger_button(
+                                    "format-confirm",
+                                    "Confirm",
+                                    p,
+                                    !s.busy,
+                                    true,
+                                    |s, _| s.finish_format_change(),
+                                ))
+                                .child(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
+                                    s.format_change = None
+                                })),
+                        ),
+                ),
+        );
     } else {
-        let mut fmt_row = row().w_full().gap(6.).child(
+        let mut fmt_row = row().key("format-actions-row").w_full().gap(6.).child(
             button("attach-format", "Add format…", p, !s.busy, |s, tx| {
                 s.attach_format(tx)
             })
             .grow(1.),
         );
-        if let Some(format) = book.formats.get(s.format) {
+        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
+        if let Some(format) = book.formats.get(fmt_idx) {
             let fmt = format.name.clone();
             fmt_row = fmt_row.child(
                 button("remove-format", "Remove format", p, !s.busy, move |s, _| {
@@ -842,32 +847,15 @@ fn details(s: &State, p: Palette) -> El {
         panel = panel.child(fmt_row);
     }
 
-    // Data files + Email to reader
-    if s.mail_settings.is_some() {
-        panel = panel
-            .child(
-                row().w_full().child(
-                    button("data-files", "Manage data files…", p, !s.busy, |s, _| {
-                        s.open_attachments()
-                    })
-                    .grow(1.),
-                ),
-            )
-            .child(crate::mail::controls(s, p));
-    } else {
-        panel = panel.child(
-            row()
-                .w_full()
-                .gap(6.)
-                .child(
-                    button("data-files", "Data files…", p, !s.busy, |s, _| {
-                        s.open_attachments()
-                    })
-                    .grow(1.),
-                )
-                .child(crate::mail::controls(s, p).grow(1.)),
-        );
-    }
+    // Data files
+    panel = panel.child(
+        row().w_full().child(
+            button("data-files", "Manage data files…", p, !s.busy, |s, _| {
+                s.open_attachments()
+            })
+            .grow(1.),
+        ),
+    );
 
     panel = panel.child(subtle_divider(p));
     if s.confirming_removal {

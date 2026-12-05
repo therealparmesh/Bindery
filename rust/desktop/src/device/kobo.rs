@@ -117,7 +117,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
             },
         )
     };
-    let mut controls = col().gap(6.).child(
+    let mut controls = col().key("kobo-cover-editor").gap(6.).child(
         row()
             .gap(6.)
             .flex_wrap()
@@ -177,24 +177,29 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                     )),
             );
         if options.letterbox_fs_covers && options.keep_cover_aspect && options.upload_covers {
-            controls = controls
-                .child(field_label("Letterbox color (#RRGGBB)", p))
-                .child(
-                    text_field(
-                        &editor.color,
-                        "kobo-cover-background",
-                        "Letterbox color (#RRGGBB)",
-                        "#000000",
-                        p,
-                        !s.busy,
-                        |s: &mut State| &mut s.devices.kobo_cover.as_mut().unwrap().color,
-                    )
-                    .w(220.),
-                );
+            controls = controls.child(
+                col()
+                    .key("kobo-cover-letterbox-color")
+                    .gap(4.)
+                    .child(field_label("Letterbox color (#RRGGBB)", p))
+                    .child(
+                        text_field(
+                            &editor.color,
+                            "kobo-cover-background",
+                            "Letterbox color (#RRGGBB)",
+                            "#000000",
+                            p,
+                            !s.busy,
+                            |s: &mut State| &mut s.devices.kobo_cover.as_mut().unwrap().color,
+                        )
+                        .w(220.),
+                    ),
+            );
         }
     }
     controls.child(
         row()
+            .key("kobo-cover-actions")
             .gap(6.)
             .child(filled_button(
                 "kobo-save-covers",
@@ -226,11 +231,19 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
 
 pub(super) fn view(s: &State, p: Palette) -> Option<El> {
     let model = s.devices.model.as_ref().filter(|m| m.profile.kobo())?;
-    let mut panel = col()
-        .gap(8.)
-        .child(cover_settings(s, p, model.profile.config == "KOBO"));
+    let mut panel =
+        col()
+            .key("kobo-panel")
+            .gap(8.)
+            .child(cover_settings(s, p, model.profile.config == "KOBO"));
     if model.profile.config == "KOBOTOUCH" {
-        panel = panel.child(epub::view(s, p, model)).child(visibility(s, p));
+        panel = panel
+            .child(
+                col()
+                    .key("kobo-epub-section")
+                    .child(epub::view(s, p, model)),
+            )
+            .child(col().key("kobo-visibility-section").child(visibility(s, p)));
     }
     if let Some(shelf) = shelves(s, p) {
         panel = panel.child(shelf);

@@ -1,22 +1,42 @@
-# Purchased-book import
+# Purchased-Book Import
 
-**Import purchased books** opens local titles in a temporary file and adds the resulting format to the selected calibre library. Choose the exported key or password file for the edition. The application reads it for the operation. Closing the panel or switching libraries clears the selection.
+`calibre-protected` powers **Import purchased** in Calibre Rune. It unlocks locally stored ebooks in a temporary file using your own exported key or password file, then adds the readable copy to your library while leaving the original file untouched. Closing the panel or switching libraries clears the key selection from memory.
 
-| Source | Supported input |
+---
+
+## Supported Formats & Key Inputs
+
+| Format / Source | Required Key or Password Input |
 | --- | --- |
-| Kobo Desktop or a mounted Kobo | Select the Desktop library folder or the mounted reader. Its database supplies the titles, authors, series and local download status. Clear titles import directly. Protected titles use the supplied account key in raw, hexadecimal or base64 form. |
-| Adobe Digital Editions EPUB | Choose the exported RSA private key in DER or PEM format. Supports ordinary and hardened ADEPT book keys, compressed and uncompressed resources, and embedded font obfuscation. |
-| Barnes & Noble EPUB | Choose the exported base64 PassHash key. |
-| Legacy Kindle or Mobipocket | Choose a text file containing the registered 8- or 10-character Mobipocket PID for the book. Supports PID-bound type-2 MOBI, AZW, KF8 and Print Replica containers. |
-| Standard password-protected PDF | Choose a UTF-8 file containing the password. Reference cases exercise RC4, AES-128 and AES-256. |
-| Adobe ADEPT and NOOK PDF (`/EBX_HANDLER`) | Choose the exported Adobe RSA private key (DER or PEM, ordinary or hardened) or NOOK base64 PassHash key. |
-| Legacy eReader PDB | Choose an 8-byte raw/hex key file or a text file with `Name:CardLast8` (or two lines) to unlock v259/v260/v272 `PNRdPPrs`/`PDctPPrs` books into `.pmlz`. |
-| Kindle KFX-ZIP (`.kfx-zip`) | Choose a text file containing the registered device DSN (and optional 40-char account secret) for `VoucherEnvelope@1.0`–`28.0` (`PIDv3`) plain or LZMA-compressed `DrmIon` pages. |
+| **Kobo Desktop or mounted Kobo** | Select the Kobo Desktop folder or mounted reader. Clear titles import directly; protected titles use your exported Kobo account key (raw, hex, or base64). |
+| **Adobe Digital Editions EPUB** | Exported RSA private key (DER or PEM). Handles ordinary and hardened ADEPT keys, compressed/uncompressed resources, and font obfuscation. |
+| **Barnes & Noble (NOOK) EPUB** | Exported base64 PassHash key. |
+| **Kindle / Mobipocket (MOBI, AZW, KF8, Print Replica)** | Text file containing the registered 8- or 10-character Mobipocket PID for type-2 PID-bound books. |
+| **Kindle KFX-ZIP (`.kfx-zip`)** | Text file containing the registered device DSN (and optional 40-character account secret) for `VoucherEnvelope@1.0`–`28.0` (`PIDv3`) plain or LZMA `DrmIon` pages. |
+| **Standard Password-Protected PDF** | UTF-8 text file containing the document password (RC4, AES-128, and AES-256). |
+| **Adobe ADEPT & NOOK PDF (`/EBX_HANDLER`)** | Exported Adobe RSA private key (DER/PEM, ordinary or hardened) or NOOK base64 PassHash key. |
+| **Legacy eReader PDB** | 8-byte raw/hex key file, or a text file with `Name:CardLast8` (or two lines), unlocking v259/v260/v272 `PNRdPPrs`/`PDctPPrs` books into `.pmlz`. |
 
-For Kobo, choose titles individually or select all downloaded titles. The duplicate control offers three choices. Skip an existing edition, attach its EPUB to a matching edition that lacks that format, or create a new book. The source database and original payloads stay in place. Each failed item has its own error in the import summary.
+---
 
-Current coverage includes local, key-supplied imports. Legacy Topaz is excluded from this port. Four-digit KFX table versions (`kfxtables`) and automatic key discovery or harvesting from third-party vendor applications remain outside scope. Normal **Add books** retains the original ebook if you want to catalogue an unsupported format.
+## Kobo Library Import
 
-## Verification
+When pointing to a Kobo Desktop directory or mounted Kobo reader, Rune reads the local database to list titles, authors, series, and download status. You can import individual books or all downloaded titles, and choose how to handle existing library editions:
 
-The original reference is [DeDRM Tools revision 7379b45](https://github.com/noDRM/DeDRM_tools/tree/7379b453199ed1ba91bf3a4ce4875d5ed3c309a9). Tests generate their own titles, local database, passwords and keys and run `rust-anything app record` + `app replay` (`sh rust/protected/tests/replay.sh`, 25/25 cases passing). The original and native processes receive equivalent fixture books. Their comparisons inspect individual archive members, PDF pages and metadata, MOBI record bytes, `.pmlz` and `.kfx-zip` outputs, and rejection of incorrect keys.
+- **Skip** matching titles
+- **Attach EPUB** to a matching record that doesn't have one yet
+- **Create a new book**
+
+Any per-book errors are reported individually in the import summary without stopping the rest of the batch.
+
+---
+
+## Scope & Verification
+
+- **Out of scope:** Legacy Amazon Topaz (excluded globally), four-digit `kfxtables` KFX versions, and automatic key harvesting from third-party vendor apps. Use normal **Add books** to store any unsupported file as-is.
+- **Reference parity:** Verified against [noDRM/DeDRM_tools (`7379b45`)](https://github.com/noDRM/DeDRM_tools/tree/7379b453199ed1ba91bf3a4ce4875d5ed3c309a9) using generated fixtures, keys, and passwords:
+
+```sh
+cargo test --locked --manifest-path rust/protected/Cargo.toml
+sh rust/protected/tests/replay.sh
+```

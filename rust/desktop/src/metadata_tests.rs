@@ -171,7 +171,9 @@ fn metadata_and_cover_survive_real_library_round_trip() {
         identifiers: e.value("identifiers").into(),
         source: Some("Google"),
     };
+    let book_id = state.editor.as_ref().unwrap().book_id;
     state.received_lookup(
+        book_id,
         query.clone(),
         Downloaded {
             kindle_editions: Vec::new(),
@@ -180,6 +182,19 @@ fn metadata_and_cover_survive_real_library_round_trip() {
             notices: Vec::new(),
             ..Default::default()
         },
+    );
+    // A stale lookup result from another book must not overwrite the active editor.
+    state.received_lookup(
+        book_id + 999,
+        query.clone(),
+        Downloaded {
+            values: Values::from([("title".into(), "Wrong Book".into())]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        state.editor.as_ref().unwrap().value("title"),
+        "L’Atlas de minuit"
     );
     // Repeating the same input and source restores the reviewed result without a network job.
     edit_field(state, "identifiers", &query.identifiers);
@@ -346,7 +361,9 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         identifiers: BTreeMap::from([("isbn".into(), isbn.into())]),
         ..Default::default()
     };
+    let book_id = state.editor.as_ref().unwrap().book_id;
     state.received_lookup(
+        book_id,
         query.clone(),
         Downloaded {
             choices: vec![
@@ -380,7 +397,7 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         if let Some(result) = rt.state.job.take() {
             rt.state.busy = false;
             match result.unwrap() {
-                Update::Lookup(query, result) => rt.state.received_lookup(query, result),
+                Update::Lookup(id, query, result) => rt.state.received_lookup(id, query, result),
                 _ => panic!("expected an edition lookup"),
             }
         }
@@ -413,7 +430,8 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         },
         ..Default::default()
     };
-    state.received_lookup(query, result);
+    let book_id = state.editor.as_ref().unwrap().book_id;
+    state.received_lookup(book_id, query, result);
     let e = state.editor.as_ref().unwrap();
     assert_eq!(e.value("title"), "Atlas: Illustrated");
     assert_eq!(e.value("tags"), "Sea, Collected, Rare");

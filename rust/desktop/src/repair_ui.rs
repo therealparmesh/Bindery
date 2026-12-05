@@ -273,7 +273,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 ready,
                 |s, _| s.tools.repair.mode = Mode::Wipe,
             ));
-        panel = panel
+        let mut setup = col()
+            .key("repair-setup")
+            .w_full()
+            .gap(10.)
             .child(badge(
                 scope,
                 p.secondary_container,
@@ -304,7 +307,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     )),
             );
         if pane.cancel.is_some() {
-            panel = panel.child(danger_button(
+            setup = setup.child(danger_button(
                 "repair-stop",
                 "Cancel lookup",
                 p,
@@ -318,81 +321,87 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 },
             ));
         }
+        panel = panel.child(setup);
     } else {
-        let preview = &pane.previews[pane.page];
+        let page = pane.page.min(pane.previews.len() - 1);
+        let preview = &pane.previews[page];
         let count = pane.previews.iter().filter(|x| x.actionable()).count();
-        panel = panel.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    heading(
-                        format!(
-                            "{} of {} · {}",
-                            pane.page + 1,
-                            pane.previews.len(),
-                            preview.title
-                        ),
-                        16.,
-                        p,
+        let mut results = col()
+            .key("repair-results")
+            .w_full()
+            .gap(10.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        heading(
+                            format!(
+                                "{} of {} · {}",
+                                page + 1,
+                                pane.previews.len(),
+                                preview.title
+                            ),
+                            16.,
+                            p,
+                        )
+                        .grow(1.),
                     )
-                    .grow(1.),
-                )
-                .child(badge(
-                    format!("{count} actionable"),
-                    p.primary_container,
-                    p.on_primary_container,
-                )),
-        );
-        panel = panel.child(
-            row()
-                .gap(8.)
-                .flex_wrap()
-                .child(button(
-                    "repair-previous",
-                    "Previous book",
-                    p,
-                    ready && pane.page > 0,
-                    |s, _| s.repair_page(s.tools.repair.page - 1),
-                ))
-                .child(button(
-                    "repair-next",
-                    "Next book",
-                    p,
-                    ready && pane.page + 1 < pane.previews.len(),
-                    |s, _| s.repair_page(s.tools.repair.page + 1),
-                ))
-                .child(filled_button(
-                    "repair-apply",
-                    &format!("Apply {count} reviewed repairs"),
-                    p,
-                    ready && count > 0,
-                    |s, _| s.commit_repair(),
-                ))
-                .child(button(
-                    "repair-discard",
-                    "Discard preview",
-                    p,
-                    ready,
-                    |s, _| s.tools.repair.reset(),
-                )),
-        );
+                    .child(badge(
+                        format!("{count} actionable"),
+                        p.primary_container,
+                        p.on_primary_container,
+                    )),
+            )
+            .child(
+                row()
+                    .gap(8.)
+                    .flex_wrap()
+                    .child(button(
+                        "repair-previous",
+                        "Previous book",
+                        p,
+                        ready && page > 0,
+                        |s, _| s.repair_page(s.tools.repair.page.saturating_sub(1)),
+                    ))
+                    .child(button(
+                        "repair-next",
+                        "Next book",
+                        p,
+                        ready && page + 1 < pane.previews.len(),
+                        |s, _| s.repair_page(s.tools.repair.page + 1),
+                    ))
+                    .child(filled_button(
+                        "repair-apply",
+                        &format!("Apply {count} reviewed repairs"),
+                        p,
+                        ready && count > 0,
+                        |s, _| s.commit_repair(),
+                    ))
+                    .child(button(
+                        "repair-discard",
+                        "Discard preview",
+                        p,
+                        ready,
+                        |s, _| s.tools.repair.reset(),
+                    )),
+            );
         if let Some(reason) = &preview.skipped {
-            panel = panel.child(badge(
+            results = results.child(badge(
                 format!("Skipped: {reason}"),
                 p.error_container,
                 p.on_error_container,
             ));
         } else if !preview.actionable() {
-            panel = panel.child(badge(
+            results = results.child(badge(
                 "Up to date",
                 p.success_container,
                 p.on_success_container,
             ));
         }
         for description in preview.descriptions() {
-            panel = panel.child(muted(description, p));
+            results = results.child(muted(description, p));
         }
         if let Some((old, new)) = &pane.artwork {
             let picture = |i: &Image| el().w(110.).h(128.).pixels_fit(i.pixels(), SurfaceFit::Fit);
@@ -400,7 +409,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .as_ref()
                 .map(picture)
                 .unwrap_or_else(|| muted("No cover", p));
-            panel = panel.child(
+            results = results.child(
                 row()
                     .gap(16.)
                     .child(
@@ -426,8 +435,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
         }
         for note in &preview.notes {
-            panel = panel.child(muted(note, p));
+            results = results.child(muted(note, p));
         }
+        panel = panel.child(results);
     }
     panel.child(button(
         "repair-close",

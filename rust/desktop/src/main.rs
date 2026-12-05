@@ -14,7 +14,6 @@ mod export_settings;
 mod full_text;
 mod kepub_settings;
 mod library;
-mod mail;
 mod metadata;
 mod preferences;
 mod protected;
@@ -48,7 +47,7 @@ enum Update {
     LibraryCheck(calibre_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion),
     Notice(String),
-    Lookup(metadata::LookupQuery, metadata::Downloaded),
+    Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
 }
 
 struct State {
@@ -57,8 +56,6 @@ struct State {
     format_change: Option<attachments::FormatChange>,
     duplicate_review: Option<duplicates::Batch>,
     protected: protected::Pane,
-    mail_settings: Option<std::sync::Arc<calibre_mail::Settings>>,
-    mail_editor: Option<mail::Editor>,
     tools_visible: bool,
     tools: tools::Tools,
     devices: device::Devices,
@@ -91,8 +88,6 @@ impl Default for State {
             format_change: None,
             duplicate_review: None,
             protected: Default::default(),
-            mail_settings: None,
-            mail_editor: None,
             tools_visible: false,
             tools: Default::default(),
             devices: Default::default(),
@@ -161,7 +156,6 @@ impl State {
             self.protected = Default::default();
             self.tools = Default::default();
             self.export_editor = None;
-            self.mail_editor = None;
             self.selected = None;
             self.query = TextEdit::new("");
         }
@@ -186,7 +180,6 @@ impl State {
 
     fn select(&mut self, id: Option<i64>) {
         self.selected = id;
-        self.mail_settings = None;
         self.confirming_removal = false;
         self.load_cover();
         self.attachments = None;
@@ -230,11 +223,27 @@ impl State {
             1 => self
                 .matches
                 .sort_by_cached_key(|&i| lib.books[i].authors.join(" & ").to_lowercase()),
-            2 => self.matches.sort_by_cached_key(|&i| {
-                (
-                    lib.books[i].series.as_deref().unwrap_or("").to_lowercase(),
-                    lib.books[i].title.to_lowercase(),
-                )
+            2 => self.matches.sort_by(|&a, &b| {
+                let (ba, bb) = (&lib.books[a], &lib.books[b]);
+                match (&ba.series, &bb.series) {
+                    (Some(sa), Some(sb)) => sa
+                        .to_lowercase()
+                        .cmp(&sb.to_lowercase())
+                        .then_with(|| {
+                            let idx = |book: &Book| {
+                                book.extra
+                                    .get("series_index")
+                                    .and_then(|v| v.first())
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .unwrap_or(f64::INFINITY)
+                            };
+                            idx(ba).total_cmp(&idx(bb))
+                        })
+                        .then_with(|| ba.title.to_lowercase().cmp(&bb.title.to_lowercase())),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => ba.title.to_lowercase().cmp(&bb.title.to_lowercase()),
+                }
             }),
             3 => self.matches.sort_by_cached_key(|&i| {
                 std::cmp::Reverse(
@@ -325,7 +334,8 @@ impl State {
     fn selected_path(&mut self) -> Option<PathBuf> {
         let lib = self.library.as_ref()?;
         let book = self.book()?;
-        match book.file(&lib.root, book.formats.get(self.format)?) {
+        let idx = self.format.min(book.formats.len().saturating_sub(1));
+        match book.file(&lib.root, book.formats.get(idx)?) {
             Ok(path) => Some(path),
             Err(e) => {
                 self.message = e.to_string();
@@ -354,9 +364,16 @@ impl State {
             dialog("Add another format to this book"),
             move |state: &mut State, answer, _| {
                 if let Some(path) = state.picked(answer) {
+                    if state.root().as_deref() != Some(root.as_path()) {
+                        return;
+                    }
                     let existing = path.extension().and_then(|s| s.to_str()).and_then(|ext| {
                         state
-                            .book()?
+                            .library
+                            .as_ref()?
+                            .books
+                            .iter()
+                            .find(|b| b.id == id)?
                             .formats
                             .iter()
                             .find(|f| f.name.eq_ignore_ascii_case(ext))
@@ -555,7 +572,9 @@ fn main() {
                     s.message = msg;
                 }
                 Ok(Update::FullText(results)) => s.text_results(results),
-                Ok(Update::Lookup(query, result)) => s.received_lookup(query, result),
+                Ok(Update::Lookup(book_id, query, result)) => {
+                    s.received_lookup(book_id, query, result)
+                }
                 Ok(Update::Repair(path, result)) => s.received_repair(path, result),
                 Ok(Update::Attachments(root, id, entries)) => {
                     s.attachment_result(&root, id, entries)

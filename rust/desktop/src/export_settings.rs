@@ -109,6 +109,7 @@ pub fn view(e: &Editor, p: Palette) -> El {
 
     if let Some(r) = &e.rules {
         let mut rules_card = card(p)
+            .key("export-rules-card")
             .padding(20.)
             .gap(12.)
             .child(heading(
@@ -194,6 +195,7 @@ pub fn view(e: &Editor, p: Palette) -> El {
                         move |s, _| {
                             if let Some(rules) =
                                 s.export_editor.as_mut().and_then(|e| e.rules.as_mut())
+                                && i < rules.rows.len()
                             {
                                 rules.rows.remove(i);
                             }
@@ -270,6 +272,7 @@ pub fn view(e: &Editor, p: Palette) -> El {
             ));
         }
         let save_card = card(p)
+            .key("export-save-card")
             .padding(20.)
             .gap(12.)
             .child(heading("Save to disk preferences", 17., p))
@@ -344,6 +347,7 @@ pub fn view(e: &Editor, p: Palette) -> El {
             )));
 
         let plugboard_card = card(p)
+            .key("export-plugboard-card")
             .padding(20.)
             .gap(12.)
             .child(heading("Metadata plugboards", 17., p))
@@ -391,7 +395,12 @@ pub fn view(e: &Editor, p: Palette) -> El {
     }
 
     if !e.message.is_empty() {
-        content = content.child(status_banner(&e.message, false, p));
+        content = content.child(
+            row()
+                .key("export-status")
+                .w_full()
+                .child(status_banner(&e.message, false, p)),
+        );
     }
 
     col()

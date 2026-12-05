@@ -15,6 +15,12 @@ from package_notices import write_notices
 
 RUST = Path(__file__).resolve().parent
 MACHINES = {'aarch64': 183, 'x86_64': 62}
+README = '''# Calibre Rune for Linux
+
+Extract the archive for your CPU and launch `./calibre-rune`. Choose **Open library** to select a folder containing `metadata.db`, or **Create library** to start fresh.
+
+Requires an X11 or Wayland session, a graphics driver, D-Bus, and standard desktop runtime libraries.
+'''
 
 
 def build(name, crate, target):
@@ -55,7 +61,7 @@ def main():
         shutil.copyfile(binary, dest)
         dest.chmod(0o755)
         shutil.copyfile(RUST.parent / 'LICENSE', stage / 'LICENSE')
-        shutil.copyfile(RUST / 'LINUX.md', stage / 'README.md')
+        (stage / 'README.md').write_text(README, encoding='utf-8')
         write_notices(stage / 'Third-party notices.txt', args.target or f'{arch}-unknown-linux-gnu')
         temp_archive = Path(scratch) / 'package.tar.gz'
         with tarfile.open(temp_archive, 'w:gz', compresslevel=6) as out:

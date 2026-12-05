@@ -166,7 +166,13 @@ impl State {
 
 pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
     let ready = !s.busy;
-    let input = &batch.pending[0];
+    let Some(input) = batch.pending.front() else {
+        return col()
+            .key("screen-duplicates")
+            .fill(p.surface)
+            .w_full()
+            .h_full();
+    };
     let remaining = batch.pending.len();
     let count_badge = if remaining == 1 {
         "1 book to review".to_string()

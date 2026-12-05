@@ -326,7 +326,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         p,
         !s.busy,
         false,
-        |s, _| s.devices.mtp.live = None,
+        |s, _| {
+            s.devices.mtp.live = None;
+            s.devices.mtp.rename = None;
+        },
     ));
     let Some(volume) = &browser.volume else {
         for volume in &browser.volumes {

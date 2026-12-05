@@ -198,7 +198,8 @@ impl Providers {
             }));
         }
         self.pace_search(CDN)?;
-        let url = Url::parse(&format!("https://{CDN}/images/P/{asin}.01.MAIN._SCRM_.jpg")).unwrap();
+        let url = Url::parse(&format!("https://{CDN}/images/P/{asin}.01.MAIN._SCRM_.jpg"))
+            .map_err(|e| e.to_string())?;
         let bytes = self.get(url)?;
         let Some(dimensions) = image_size(&bytes) else {
             if bytes.iter().copied().find(|v| !v.is_ascii_whitespace()) == Some(b'<') {

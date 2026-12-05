@@ -188,10 +188,13 @@ fn state_switching_library_clears_transient_panes_and_query() {
     state.query = TextEdit::new("tags:=Even");
     state.filter();
     assert_eq!(state.matches.len(), 1);
+    export_settings::Editor::open(&mut state);
+    assert!(state.export_editor.is_some());
 
     state.set_library(Library::open(&lib2).unwrap());
     assert_eq!(state.query.text, "");
     assert_eq!(state.matches.len(), 1);
+    assert!(state.export_editor.is_none());
     assert_eq!(state.root().as_deref(), Some(lib2.as_path()));
 }
 
@@ -241,16 +244,6 @@ fn duplicates_batch_detects_same_title_queues_review_and_summarizes() {
     // First file added; second has same title (unless automerge is configured in user env).
     let summary = batch.summary();
     assert!(summary.contains("Added "), "{summary}");
-}
-
-#[test]
-fn export_settings_editor_opens_for_loaded_library() {
-    let (_dir, lib_path) = make_library(1);
-    let mut state = State::default();
-    state.set_library(Library::open(&lib_path).unwrap());
-    assert!(state.export_editor.is_none());
-    export_settings::Editor::open(&mut state);
-    assert!(state.export_editor.is_some());
 }
 
 #[test]
@@ -393,19 +386,6 @@ fn pdf_format_disables_conversion_controls_while_keeping_view() {
 }
 
 #[test]
-fn switching_libraries_resets_tools_and_editors() {
-    let (_d1, lib1) = make_library(1);
-    let (_d2, lib2) = make_library(1);
-    let mut state = State::default();
-    state.set_library(Library::open(&lib1).unwrap());
-    export_settings::Editor::open(&mut state);
-    assert!(state.export_editor.is_some());
-    state.set_library(Library::open(&lib2).unwrap());
-    assert!(state.export_editor.is_none());
-    assert!(state.mail_editor.is_none());
-}
-
-#[test]
 fn conversion_settings_mutually_excludes_smarten_and_unsmarten() {
     let (_dir, lib) = make_library(1);
     let mut rt = rune::Runtime::new(
@@ -451,4 +431,83 @@ fn conversion_settings_mutually_excludes_smarten_and_unsmarten() {
         .look_and_feel;
     assert!(lf.unsmarten_punctuation);
     assert!(!lf.smarten_punctuation);
+}
+
+#[test]
+fn series_sort_orders_numerically_and_places_standalone_books_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("SeriesLib");
+    actions::create(&lib).unwrap();
+    let add_book = |file: &str, title: &str, series: Option<(&str, &str)>| {
+        let path = dir.path().join(file);
+        fs::write(&path, "content").unwrap();
+        let mut fields = std::collections::BTreeMap::new();
+        if let Some((s, idx)) = series {
+            fields.insert("series".into(), s.into());
+            fields.insert("series_index".into(), idx.into());
+        }
+        calibre_catalogue::add(
+            &lib,
+            &path,
+            &calibre_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields,
+                cover: None,
+            },
+        )
+        .unwrap();
+    };
+    add_book("a.txt", "AAA Standalone", None);
+    add_book("b.txt", "Book Ten", Some(("Dune", "10")));
+    add_book("c.txt", "Book Two", Some(("Dune", "2")));
+    add_book("d.txt", "Book One", Some(("Dune", "1")));
+    add_book("e.txt", "Alpha First", Some(("Alpha", "1")));
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib).unwrap());
+    state.order = 2;
+    state.filter();
+    let loaded = state.library.as_ref().unwrap();
+    let titles: Vec<_> = state
+        .matches
+        .iter()
+        .map(|&i| loaded.books[i].title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Alpha First",
+            "Book One",
+            "Book Two",
+            "Book Ten",
+            "AAA Standalone"
+        ]
+    );
+}
+
+#[test]
+fn leaving_import_purchased_via_top_nav_clears_key_selection() {
+    let (_dir, lib) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 780.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.open_protected();
+    rt.state.protected.key = Some(PathBuf::from("/tmp/secret.der"));
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    let (x, y) = rt.find("devices").expect("missing devices nav button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1. / 60.);
+    assert!(!rt.state.protected.visible);
+    assert!(rt.state.protected.key.is_none());
 }

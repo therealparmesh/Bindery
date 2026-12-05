@@ -182,7 +182,10 @@ pub fn view(s: &State, p: Palette) -> El {
             row()
                 .gap(6.)
                 .child(
-                    tonal_button("data-save", "Save copy…", p, ready, move |_, tx| {
+                    tonal_button("data-save", "Save copy…", p, ready, move |s, tx| {
+                        let (Some(root), Some(id)) = (s.root(), s.selected) else {
+                            return;
+                        };
                         let source = save.clone();
                         let base = Path::new(&source)
                             .file_name()
@@ -193,6 +196,12 @@ pub fn view(s: &State, p: Palette) -> El {
                                 ..dialog("Save data file")
                             },
                             move |s: &mut State, reply, _| {
+                                if s.root().as_deref() != Some(root.as_path())
+                                    || s.selected != Some(id)
+                                    || s.attachments.is_none()
+                                {
+                                    return;
+                                }
                                 if let Some(path) = s.picked(reply) {
                                     s.change_attachment("Saving data file…", move |book| {
                                         book.save(&source, &path, true)

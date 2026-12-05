@@ -1,47 +1,139 @@
 # Calibre Rune
 
-Calibre Rune is a standalone Rust desktop application for calibre libraries. Its Rune interface, catalogue, format conversion, metadata providers and reader transports run locally. A library is the familiar folder containing `metadata.db`. Close other library managers before writing to the same folder. Use a copy of an existing library while evaluating this development release.
+**Calibre Rune** is a standalone native Rust desktop application for managing calibre ebook libraries. It runs entirely locally—with no Python, Qt, or external calibre installation required—while staying compatible with standard `metadata.db` library folders and OPF backups.
 
-## Open the application
+> **Tip:** Close other calibre library managers before writing to the same library folder. When testing a new build, try it on a copy of your library first.
 
-On macOS, open **Calibre Rune.app** from `rust/dist/Standalone/macOS`. Choose **Create library** for a new collection or **Open library** to select an existing folder. The app remembers the last library. Platform build and verification instructions are available for [Linux](LINUX.md) and [Windows](WINDOWS.md).
+---
 
-## Manage books
+## Quick Start
 
-- **Add books** imports book files and embedded metadata and cover art. For matching titles, choose a specific edition, skip the file or create a new record. Manual replacement sends the previous format to Library tools for recovery. If you enabled automatic merging in calibre, Rune follows its overwrite, keep or new-record preference. **Add format to this book** attaches another format to the selected record. Choose **Manage data files** to add, save, rename or remove supporting files, including files in subfolders. Library exports include these files by default. **Save a copy** exports the selected file with current metadata and cover art in supported formats, including EPUB, KEPUB, PDF, FB2/FBZ, ODT, RTF, PDB, DOCX, HTMLZ, TXTZ and unencrypted Kindle books.
-- **Find in book text** indexes book contents locally and searches across book bodies with phrase queries, boolean operators, prefix matching, diacritic folding and optional word stemming, jumping directly to matching books. Computed custom columns, stored General Program Mode template functions and database template functions (`book_count`, `book_values`, `field_exists`) work in library searches, templates, plugboards and wireless metadata.
-- **Edit metadata and cover** edits bibliographic fields and existing editable custom columns. Choose, generate, rotate or crop a cover. Under **Download metadata**, choose **Configured sources** or a retailer. Select an edition, review its details and cover, then save. Renaming a book preserves its UUID, attached files and extra book data.
-- **Save to disk…** exports the selected book's formats, metadata file, cover and attachments to a folder. **Save a copy…** saves just the selected format. Open **Library tools → Export & plugboards…** to change the filename template, date format, formats, and companion files. Under **Metadata plugboards**, choose a format and destination, then add source templates and the fields they set on the outgoing book. For example, use `{series} {series_index} - {title}` as the template, `title` as the field, and `save_to_disk` or `SMART_DEVICE_APP` as the destination.
-- **Library tools** creates custom metadata columns, applies a field change to the current search results after review, restores removed books and individual formats, manages saved searches and generates book catalogues (CSV, XML, BibTeX, EPUB, AZW3 and MOBI). **Back up all book metadata** writes book OPFs and library preferences. **Recover a library from backups** rebuilds a damaged catalogue and retains a copy of the previous database. **Copy settings to a new library** copies custom column definitions, saved searches and other preferences into an empty library. **Check library files** reports missing books, extra files and missing artwork directly in Library tools. The local catalogue, OPF backups and original file formats can be opened by calibre.
-- **Convert to file** saves a separate copy. Choose **Convert and add a format** to attach a converted book to its record. **Kobo conversion settings** controls justification, hyphenation, image size, chapter size and page breaks for KEPUB output. Rune shares these defaults with calibre. **Save a copy** embeds the current metadata in supported formats. **EPUB conversion settings** controls EPUB version, contents pages, flattened folders, image size and chapter splitting. Supported fields follow the file format. Word files store a designated package thumbnail. The format report lists tested inputs, outputs, layout coverage and known differences. [Format support](formats/README.md)
+| Platform | How to run | Requirements |
+| --- | --- | --- |
+| **macOS (Apple Silicon)** | Open `rust/dist/Standalone/macOS/Calibre Rune.app` | macOS system frameworks only |
+| **Windows (x64)** | Extract `Calibre-Rune-Standalone-Windows-x64.zip` and launch `calibre-rune.exe` | Standard Windows 10/11 system DLLs |
+| **Linux (ARM64 / x86-64)** | Extract `calibre-rune-standalone-linux-*.tar.gz` and run `./calibre-rune` | X11 or Wayland session, GPU driver, D-Bus |
 
-## Connect a reader
+On first launch, choose **Open library** to pick an existing folder containing `metadata.db`, or **Create library** to start fresh. Calibre Rune remembers your last opened library automatically.
 
-Open **Devices** to discover USB readers, choose mounted storage, connect through MTP or start a wireless connection. Rune associates mounted reader volumes with their USB devices on macOS, Linux and Windows. Pair a compatible wireless client on the same network. Readers can synchronize their read flag and last-read date into library columns and request updated copies of books they already hold. Wireless transfers, password negotiation, reconnection and discovery have independent protocol tests. A released KOReader client also transferred books both ways and kept its updated metadata across a restart. The device matrix tracks default storage paths, transports, device databases and model-specific operations. Matching a model's USB ID establishes recognition. Actual hardware coverage is tracked separately. [Device compatibility](devices/README.md)
+---
 
-Use **Email to reader…** to send the selected book and its current EPUB metadata to a configured recipient. Configure an address, relay and preferred formats through **Library tools → Email to reader…**. [Email delivery](mail/README.md)
+## Features at a Glance
 
-**Wireless reader** in Devices has a shared **Start at launch** setting. This is the connection used by XTEINK X4 Pro, KOReader and other calibre wireless clients. The original XTEINK X4 has separate PC Transfer controls.
+### Library & Search
+- **Library management:** Import books with embedded metadata and cover art, handle same-title duplicates (update existing, skip, or add new—respecting calibre's automerge preferences), attach/remove/restore individual formats, and manage per-book supporting files in `data/`.
+- **Fast search & sorting:** Filter by title, author, tag, series, format, rating, custom columns, saved searches, and boolean expressions. Sort by title, author, series (with numeric series order), or date added.
+- **Full-text search:** Locally indexes ebook body text and supports phrase queries, boolean operators, prefix matching, diacritic folding, and optional word stemming.
+- **Custom & computed columns:** Create custom metadata columns and evaluate General Program Mode (GPM) templates, stored template functions, and database functions (`book_count`, `book_values`, `field_exists`).
+- **Maintenance & catalogues:** Verify library files on disk, back up all book OPFs, rebuild damaged `metadata.db` files from OPF backups, clone library settings to a new folder, bulk-edit metadata, and generate catalogues in CSV, XML, BibTeX, EPUB, AZW3, or MOBI.
 
-## Purchased books and edition repair
+### Metadata, Covers & Repair
+- **Metadata & cover editor:** Edit bibliographic fields and custom columns; replace, generate, rotate, or crop cover artwork. Renaming a book preserves its UUID, formats, and data files.
+- **Online metadata & covers:** Look up editions and covers from Amazon, Google Books, Open Library, Edelweiss, direct Barnes & Noble URLs, and **Kindle high-resolution covers** (with multi-edition selection and rate-limit caching).
+- **Ebook Metadata Repair:** Preview and apply edition-verified bibliographic updates and cover replacements in **Merge** or **Wipe & rebuild** mode without modifying your original ebook files.
 
-**Import purchased books** lists a downloaded Kobo library or imports selected files using an exported key or password. Supported files include Adobe and NOOK EPUBs and `/EBX_HANDLER` PDFs, PID-bound Mobipocket and KF8 books, Kindle KFX-ZIP packages, legacy eReader PDBs, and standard password-protected PDFs. [Import formats and verification](protected/README.md)
+### Conversion, Viewing & Export
+- **Native conversion pipeline:** Convert across 45 input formats and 18 reflowable output formats using a native Rust port of calibre's OEB conversion pipeline, with configurable Look & Feel, EPUB, and KEPUB preferences.
+- **View in default app:** Open the selected book format directly in your operating system's default reader application without touching library files.
+- **Export & plugboards:** **Save to disk…** exports books with companion files using customizable filename templates; **Save a copy…** exports a single format with fresh embedded metadata and artwork; **Metadata plugboards** transform outgoing fields per format and destination.
 
-**Library tools → Repair ebook metadata** previews edition-verified changes before updating selected or matching books. You can merge verified fields or choose the wipe-and-rebuild mode. The original book files stay intact. The repair screen can also save, replace or clear an optional Google Books API key. **Download Kindle covers** in the metadata editor lets you choose among high-resolution edition covers. [Original personal tools](https://github.com/therealparmesh/calibre-plugins) · [Kindle hi-res covers](https://github.com/lbschenkel/calibre-amazon-hires-covers)
+### E-Readers & Purchased Books
+- **Reader transports:** Connect over **Wireless SmartDevice** (KOReader, XTEINK X4 Pro, and compatible apps—with optional Start at Launch, read-status sync, and automatic format refresh), **USB Mass Storage** (103 reader profiles including Kobo, KoboTouch, Kindle, and Sony PRS), **USB MTP** (Kindle Scribe/Paperwhite/Colorsoft, NOOK, Supernote), **Local folders**, and **XTEINK X4** Wi-Fi transfer.
+- **Purchased-book import:** Unlock and import locally stored books using your own exported keys or passwords (Kobo Desktop/device libraries, Adobe ADEPT & NOOK EPUB/PDF, PID-bound Kindle/Mobipocket, Kindle KFX-ZIP, legacy eReader PDB, and password-protected PDFs).
 
-## Look up metadata and covers
+---
 
-The metadata editor searches the built-in Amazon, Google Books, Open Library and Kindle hi-res cover sources, and reads direct Barnes & Noble product URLs. Repeated work uses caches and providers' retry deadlines. [Provider behavior and live checks](providers/README.md)
+## Documentation Guides
 
-## Build and verify
+| Guide | What it covers |
+| --- | --- |
+| [Format Support](formats/README.md) | 45 inputs, 18 outputs, OEB conversion pipeline, embedded metadata (14 formats), and cover generation |
+| [Reader & Device Compatibility](devices/README.md) | Wireless SmartDevice, USB Mass Storage, MTP, Kobo, Kindle, Sony PRS, and XTEINK support |
+| [Metadata & Cover Providers](providers/README.md) | Amazon, Google Books, Open Library, Edelweiss, Barnes & Noble, Kindle hi-res covers, and caching |
+| [Ebook Metadata Repair](repair/README.md) | Edition verification, Merge vs. Wipe & rebuild modes, artwork checks, and Google Books API key |
+| [Purchased-Book Import](protected/README.md) | Supported formats, key/password inputs, and Kobo Desktop import workflow |
+| [Port Rules](RULES.md) | Non-negotiable scope and parity invariants |
 
-From the checkout root on macOS, build the app with Cargo and the macOS developer tools. Python runs the packaging script during development. The shipped executables and bundled resources are native.
+---
+
+## Deliberate Scope Exclusions
+
+Calibre Rune focuses on a fast, reliable native library and device workflow. The following features are intentionally excluded:
+
+- Built-in ebook viewer and annotations *(books open in your OS default reader app instead)*
+- Ebook content editor and Polish Books
+- Email-to-reader delivery
+- Bookstores ("Get Books" store search and price comparison)
+- PDF format conversion *(PDF remains fully supported for storage, metadata read/write, cover extraction, full-text search, View, device transfers, and purchased-book import)*
+- News / RSS fetching, social features, AI features, and installable third-party plugins
+- Content server (OPDS / web server) and public CLI tools (`calibredb`, `ebook-convert`, `calibre-server`)
+- Python templates and legacy Sony LRF / Amazon Topaz formats
+
+---
+
+## Building & Packaging
+
+All standalone packages ship pure native Rust executables plus license notices. Python 3 is used only at build time by the packaging scripts below.
+
+### Run from source
 
 ```sh
-python3 rust/package_macos.py
 cargo run --locked --manifest-path rust/desktop/Cargo.toml
 ```
 
-The reference tests create disposable libraries with an independent installation of calibre 9.20. Run `python3 rust/parity/desktop_catalogue.py /path/to/calibre/bin` from the checkout to compare catalogue files and reopen generated ebooks.
+### Package for macOS
 
-The edition has fixed built-ins. Its scope excludes installable plugins, local reading and annotations, editing book contents, news/RSS, social features, AI, Bookstores ("Get Books" store search), PDF conversion (PDF storage/metadata/search/View/transfer/DRM import remain supported), the Content server, public CLI tools, Python templates, and legacy Sony LRF and Topaz formats. [Port status](MAP.md)
+Requires Rust and Xcode Command Line Tools:
+
+```sh
+python3 rust/package_macos.py
+```
+
+### Package for Linux (ARM64 or x86-64)
+
+On a Debian/Ubuntu build host with Rust, C/C++ toolchain, `pkg-config`, and development headers for Wayland, X11/`xkbcommon`, `libudev`, and D-Bus:
+
+```sh
+# ARM64 (substitute x86_64-unknown-linux-gnu for x86-64)
+python3 rust/package_linux.py --target aarch64-unknown-linux-gnu
+```
+
+Verify the resulting tarball in a clean container with a virtual display:
+
+```sh
+docker build --platform linux/arm64 -t calibre-rune-linux-test - < rust/parity/linux-standalone.Dockerfile
+docker run --rm --platform linux/arm64 \
+  -v "$PWD/rust/dist/Standalone/Linux/calibre-rune-standalone-linux-aarch64.tar.gz:/release.tar.gz:ro" \
+  -v "$PWD/rust/parity/linux_standalone.sh:/check.sh:ro" \
+  calibre-rune-linux-test sh /check.sh /release.tar.gz
+```
+
+### Package for Windows (x64)
+
+Cross-compile with MinGW-w64 (`x86_64-pc-windows-gnu`), or build natively on Windows with MSVC:
+
+```sh
+# Cross-compile from macOS / Linux
+python3 rust/package_windows.py --output rust/dist/Standalone/Windows/Calibre-Rune-Standalone-Windows-x64.zip
+
+# Native Windows (Visual Studio C++ build tools)
+py -3 rust/package_windows.py --target x86_64-pc-windows-msvc
+```
+
+---
+
+## Testing
+
+Run unit and integration tests for any crate with Cargo:
+
+```sh
+for crate in catalogue desktop devices formats palmdoc protected providers repair textile-punctuation; do
+  cargo test --locked --manifest-path "rust/$crate/Cargo.toml"
+done
+```
+
+For behavioral parity checks against a separate stock calibre 9.20 installation, see the verification commands in each crate guide above, or run the desktop catalogue check:
+
+```sh
+python3 rust/parity/desktop_catalogue.py /path/to/calibre/bin
+```

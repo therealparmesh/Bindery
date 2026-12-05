@@ -6,7 +6,6 @@ license = "GPL-3.0-only"
 
 [dependencies]
 calibre-repair = {path="../repair"}
-calibre-mail = { path = "../mail" }
 calibre-providers = { path = "../providers" }
 calibre-formats = { path = "../formats" }
 calibre-catalogue = { path = "../catalogue" }
