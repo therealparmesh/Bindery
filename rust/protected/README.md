@@ -31,12 +31,11 @@ Any per-book errors are reported individually in the import summary without stop
 
 ---
 
-## Scope & Verification
+## Scope & Testing
 
 - **Out of scope:** Legacy Amazon Topaz (excluded globally), four-digit `kfxtables` KFX versions, and automatic key harvesting from third-party vendor apps. Use normal **Add books** to store any unsupported file as-is.
-- **Reference parity:** Verified against [noDRM/DeDRM_tools (`7379b45`)](https://github.com/noDRM/DeDRM_tools/tree/7379b453199ed1ba91bf3a4ce4875d5ed3c309a9) using generated fixtures, keys, and passwords:
+- **Reference:** Based on [noDRM/DeDRM_tools (`7379b45`)](https://github.com/noDRM/DeDRM_tools/tree/7379b453199ed1ba91bf3a4ce4875d5ed3c309a9).
 
 ```sh
 cargo test --locked --manifest-path rust/protected/Cargo.toml
-sh rust/protected/tests/replay.sh
 ```

@@ -1,3 +1,32 @@
-# Bindery
+# Calibre Rune
 
-A Rust adaptation of [Calibre](https://github.com/kovidgoyal/calibre). See [the desktop notes](rust/README.md).
+A standalone, 100% native Rust desktop application for managing calibre ebook libraries — built with [Rune](https://github.com/anomalyco/rune), with zero Python, Qt, or external calibre runtime dependencies.
+
+- **Library-compatible:** Reads and writes standard calibre `metadata.db` folders, OPF backups, custom columns, saved searches, and GPM templates.
+- **Self-contained:** Native ebook conversion (45 inputs, 18 reflowable outputs), full-text search, embedded metadata editing (14 formats), online metadata/cover lookups, Ebook Metadata Repair, purchased-book import, and reader transports (Wireless SmartDevice, USB Mass Storage, USB MTP, Kobo, Kindle, Sony PRS, XTEINK).
+
+## Quick Start
+
+```sh
+# Run the desktop application from source
+cargo run --locked --manifest-path rust/desktop/Cargo.toml
+
+# Run all crate tests
+for crate in catalogue desktop devices formats packager palmdoc protected providers repair textile-punctuation; do
+  cargo test --locked --manifest-path "rust/$crate/Cargo.toml"
+done
+```
+
+## Documentation
+
+- [Full User & Build Guide](rust/README.md) — features, scope exclusions, building, and packaging for macOS, Linux, and Windows
+- [Format Support & Conversion](rust/formats/README.md)
+- [Reader & Device Compatibility](rust/devices/README.md)
+- [Metadata & Cover Providers](rust/providers/README.md)
+- [Ebook Metadata Repair](rust/repair/README.md)
+- [Purchased-Book Import](rust/protected/README.md)
+- [Port Rules](rust/RULES.md)
+
+## License
+
+Licensed under [GPL-3.0-only](LICENSE). See [COPYRIGHT](COPYRIGHT) for attribution.

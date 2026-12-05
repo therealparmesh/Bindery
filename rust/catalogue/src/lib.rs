@@ -120,7 +120,7 @@ pub fn create(root: &Path) -> Result<()> {
     let mut db = Connection::open(temp.path())?;
     configure(&db)?;
     let tx = db.transaction()?;
-    tx.execute_batch(include_str!("../../../resources/metadata_sqlite.sql"))?;
+    tx.execute_batch(include_str!("../assets/metadata_sqlite.sql"))?;
     tx.execute(
         "INSERT INTO library_id(uuid) VALUES (?)",
         [Uuid::new_v4().to_string()],

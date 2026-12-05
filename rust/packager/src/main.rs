@@ -1,0 +1,521 @@
+#![forbid(unsafe_code)]
+
+mod notices;
+mod tar;
+
+use serde_json::Value;
+use std::env;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const LINUX_README: &str = "\
+# Calibre Rune for Linux
+
+Extract the archive for your CPU and launch `./calibre-rune`. Choose **Open library** to select a folder containing `metadata.db`, or **Create library** to start fresh.
+
+Requires an X11 or Wayland session, a graphics driver, D-Bus, and standard desktop runtime libraries.
+";
+
+const WINDOWS_README: &str = "\
+Calibre Rune for Windows x64
+
+Extract the archive and open calibre-rune.exe. Choose Open library to use a
+calibre library, or Create library to start a new collection.
+";
+
+const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Calibre Rune</string>
+	<key>CFBundleExecutable</key>
+	<string>calibre-rune</string>
+	<key>CFBundleIconFile</key>
+	<string>calibre.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.calibre.rune</string>
+	<key>CFBundleName</key>
+	<string>Calibre Rune</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_calibresmartdeviceapp._tcp</string>
+	</array>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Discover and transfer books to your wireless ebook reader.</string>
+</dict>
+</plist>
+"#;
+
+fn rust_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("packager must live under rust/")
+        .to_path_buf()
+}
+
+fn repo_root(rust: &Path) -> PathBuf {
+    rust.parent()
+        .expect("rust/ must live under repo root")
+        .to_path_buf()
+}
+
+fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to launch {label}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{label} exited with status {status}"));
+    }
+    Ok(())
+}
+
+fn target_directory(
+    manifest: &Path,
+    target_dir_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "metadata",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+    ])
+    .arg(manifest);
+    if let Some(dir) = target_dir_override {
+        cmd.env("CARGO_TARGET_DIR", dir);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to query cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    v["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| "cargo metadata missing target_directory".into())
+}
+
+fn build_desktop(
+    rust: &Path,
+    target: Option<&str>,
+    strip_symbols: bool,
+) -> Result<PathBuf, String> {
+    let manifest = rust.join("desktop/Cargo.toml");
+    let default_target_dir = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rust.join("desktop/target"));
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "--manifest-path",
+    ])
+    .arg(&manifest)
+    .args(["--bin", "calibre-rune"])
+    .env("CARGO_TARGET_DIR", &default_target_dir);
+    if let Some(t) = target {
+        cmd.args(["--target", t]);
+    }
+    if strip_symbols {
+        cmd.env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
+    }
+    run_checked(&mut cmd, "cargo build")?;
+    let td = target_directory(&manifest, Some(&default_target_dir))?;
+    let exe_name = if target.is_some_and(|t| t.contains("windows")) {
+        "calibre-rune.exe"
+    } else {
+        "calibre-rune"
+    };
+    Ok(match target {
+        Some(t) => td.join(t).join("release").join(exe_name),
+        None => td.join("release").join(exe_name),
+    })
+}
+
+fn check_elf(binary: &Path, arch: &str) -> Result<(), String> {
+    let expected_machine: u16 = match arch {
+        "aarch64" => 183,
+        "x86_64" => 62,
+        other => return Err(format!("unsupported Linux architecture: {other}")),
+    };
+    let mut f = File::open(binary).map_err(|e| format!("open {}: {e}", binary.display()))?;
+    let mut header = [0u8; 20];
+    f.read_exact(&mut header)
+        .map_err(|e| format!("read ELF header {}: {e}", binary.display()))?;
+    let machine = u16::from_le_bytes([header[18], header[19]]);
+    if &header[..6] != b"\x7fELF\x02\x01" || machine != expected_machine {
+        return Err(format!(
+            "{} is not a 64-bit Linux {arch} executable",
+            binary.display()
+        ));
+    }
+    Ok(())
+}
+
+fn check_pe32_plus(binary: &Path) -> Result<(), String> {
+    let mut f = File::open(binary).map_err(|e| format!("open {}: {e}", binary.display()))?;
+    let mut mz = [0u8; 2];
+    f.read_exact(&mut mz).map_err(|e| e.to_string())?;
+    if &mz != b"MZ" {
+        return Err(format!(
+            "expected Windows executable at {}",
+            binary.display()
+        ));
+    }
+    f.seek(SeekFrom::Start(0x3c)).map_err(|e| e.to_string())?;
+    let mut off_buf = [0u8; 4];
+    f.read_exact(&mut off_buf).map_err(|e| e.to_string())?;
+    let pe_offset = u32::from_le_bytes(off_buf);
+    f.seek(SeekFrom::Start(u64::from(pe_offset)))
+        .map_err(|e| e.to_string())?;
+    let mut sig = [0u8; 6];
+    f.read_exact(&mut sig).map_err(|e| e.to_string())?;
+    if &sig[..4] != b"PE\0\0" || u16::from_le_bytes([sig[4], sig[5]]) != 0x8664 {
+        return Err(format!(
+            "expected AMD64 PE executable at {}",
+            binary.display()
+        ));
+    }
+    f.seek(SeekFrom::Current(18)).map_err(|e| e.to_string())?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if u16::from_le_bytes(magic) != 0x020b {
+        return Err(format!("expected PE32+ executable at {}", binary.display()));
+    }
+    Ok(())
+}
+
+fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("macOS app bundles must be built on macOS".into());
+    }
+    let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Calibre Rune.app"));
+    if output.exists() {
+        return Err(format!(
+            "output already exists: {} (remove it or pass --output)",
+            output.display()
+        ));
+    }
+    let parent = output.parent().ok_or("invalid output path")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let app_name = output.file_name().ok_or("invalid output bundle name")?;
+    let app = stage.path().join(app_name);
+    let mac = app.join("Contents/MacOS");
+    let resources = app.join("Contents/Resources");
+    fs::create_dir_all(&mac).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&resources).map_err(|e| e.to_string())?;
+
+    let built = build_desktop(rust, None, false)?;
+    let desktop = mac.join("calibre-rune");
+    fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&desktop, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    run_checked(
+        Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&desktop),
+        "codesign binary",
+    )?;
+    notices::write_notices(rust, &resources.join("Third-party notices.txt"), None)?;
+    fs::copy(root.join("LICENSE"), resources.join("LICENSE")).map_err(|e| e.to_string())?;
+    fs::copy(
+        rust.join("formats/assets/Inter-LICENSE.txt"),
+        resources.join("Inter-LICENSE.txt"),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let icons = stage.path().join("calibre.iconset");
+    fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    let icon_src = rust.join("desktop/assets/icon.png");
+    for size in [16u32, 32, 128, 256, 512] {
+        for (scale, suffix) in [(1u32, ""), (2, "@2x")] {
+            let px = (size * scale).to_string();
+            let dst = icons.join(format!("icon_{size}x{size}{suffix}.png"));
+            let out = Command::new("sips")
+                .args(["-z", &px, &px])
+                .arg(&icon_src)
+                .arg("--out")
+                .arg(&dst)
+                .output()
+                .map_err(|e| format!("sips failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "sips failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+    }
+    run_checked(
+        Command::new("iconutil")
+            .args(["-c", "icns"])
+            .arg(&icons)
+            .arg("-o")
+            .arg(resources.join("calibre.icns")),
+        "iconutil",
+    )?;
+    fs::write(app.join("Contents/Info.plist"), MACOS_INFO_PLIST).map_err(|e| e.to_string())?;
+    run_checked(
+        Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&app),
+        "codesign app",
+    )?;
+    run_checked(
+        Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app),
+        "codesign verify",
+    )?;
+    fs::rename(&app, &output).map_err(|e| e.to_string())?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+fn package_linux(
+    rust: &Path,
+    root: &Path,
+    target: Option<String>,
+    bin_dir: Option<PathBuf>,
+    output: Option<PathBuf>,
+) -> Result<(), String> {
+    let arch = match target.as_deref() {
+        Some("aarch64-unknown-linux-gnu") => "aarch64",
+        Some("x86_64-unknown-linux-gnu") => "x86_64",
+        Some(other) => return Err(format!("unsupported Linux target: {other}")),
+        None => {
+            if !cfg!(target_os = "linux") {
+                return Err("specify --target for Linux cross-packaging".into());
+            }
+            if cfg!(target_arch = "aarch64") {
+                "aarch64"
+            } else if cfg!(target_arch = "x86_64") {
+                "x86_64"
+            } else {
+                return Err("unsupported Linux host architecture".into());
+            }
+        }
+    };
+    let folder = format!("calibre-rune-standalone-linux-{arch}");
+    let archive =
+        output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Linux/{folder}.tar.gz")));
+    let parent = archive.parent().ok_or("invalid output archive path")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let binary = match bin_dir {
+        Some(dir) => dir.join("calibre-rune"),
+        None => build_desktop(rust, target.as_deref(), false)?,
+    };
+    check_elf(&binary, arch)?;
+
+    let license_path = root.join("LICENSE");
+    let readme_path = scratch.path().join("README.md");
+    let notices_path = scratch.path().join("Third-party notices.txt");
+    fs::write(&readme_path, LINUX_README).map_err(|e| e.to_string())?;
+    let target_triple = target.unwrap_or_else(|| format!("{arch}-unknown-linux-gnu"));
+    notices::write_notices(rust, &notices_path, Some(&target_triple))?;
+
+    let temp_archive = scratch.path().join("package.tar.gz");
+    let entries: Vec<(&Path, &str, u32)> = vec![
+        (&license_path, "LICENSE", 0o644),
+        (&readme_path, "README.md", 0o644),
+        (&notices_path, "Third-party notices.txt", 0o644),
+        (&binary, "calibre-rune", 0o755),
+    ];
+    tar::write_tar_gz(&temp_archive, &folder, &entries).map_err(|e| e.to_string())?;
+    fs::rename(&temp_archive, &archive).map_err(|e| e.to_string())?;
+    println!("{}", archive.display());
+    Ok(())
+}
+
+fn package_windows(
+    rust: &Path,
+    root: &Path,
+    target: String,
+    output: Option<PathBuf>,
+) -> Result<(), String> {
+    if !matches!(
+        target.as_str(),
+        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc"
+    ) {
+        return Err(format!("unsupported Windows target: {target}"));
+    }
+    let name = "Calibre-Rune-Standalone-Windows-x64";
+    let output = output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Windows/{name}.zip")));
+    if output.exists() {
+        return Err(format!(
+            "output already exists: {} (remove it or pass --output)",
+            output.display()
+        ));
+    }
+    let parent = output.parent().ok_or("invalid output path")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let stage = scratch.path().join(name);
+    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+
+    let exe = build_desktop(rust, Some(&target), true)?;
+    check_pe32_plus(&exe)?;
+    fs::copy(&exe, stage.join("calibre-rune.exe")).map_err(|e| e.to_string())?;
+    notices::write_notices(rust, &stage.join("Third-party notices.txt"), Some(&target))?;
+    fs::copy(root.join("LICENSE"), stage.join("LICENSE")).map_err(|e| e.to_string())?;
+    fs::copy(
+        rust.join("formats/assets/Inter-LICENSE.txt"),
+        stage.join("Inter-LICENSE.txt"),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        stage.join("README.txt"),
+        WINDOWS_README.replace('\n', "\r\n").as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let archive = scratch.path().join("package.zip");
+    {
+        let mut z = ZipWriter::new(File::create(&archive).map_err(|e| e.to_string())?);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(6));
+        let mut files: Vec<PathBuf> = fs::read_dir(&stage)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        files.sort();
+        for path in files {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("invalid staged file name")?;
+            z.start_file(fname, opts).map_err(|e| e.to_string())?;
+            z.write_all(&fs::read(&path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+        z.finish().map_err(|e| e.to_string())?;
+    }
+    // Verify every ZIP entry reads back cleanly (CRC + deflate integrity check).
+    {
+        let mut z = ZipArchive::new(File::open(&archive).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut sink = Vec::new();
+        for i in 0..z.len() {
+            let mut item = z.by_index(i).map_err(|e| e.to_string())?;
+            sink.clear();
+            item.read_to_end(&mut sink).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::rename(&archive, &output).map_err(|e| e.to_string())?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut args = env::args().skip(1);
+    let Some(cmd) = args.next() else {
+        return Err(
+            "usage: calibre-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH]"
+                .into(),
+        );
+    };
+    let mut target = None;
+    let mut bin_dir = None;
+    let mut output = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--target" => target = Some(args.next().ok_or("missing value for --target")?),
+            "--bin-dir" => {
+                bin_dir = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --bin-dir")?,
+                ))
+            }
+            "--output" => {
+                output = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --output")?,
+                ))
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let rust = rust_dir();
+    let root = repo_root(&rust);
+    match cmd.as_str() {
+        "macos" => package_macos(&rust, &root, output),
+        "linux" => package_linux(&rust, &root, target, bin_dir, output),
+        "windows" => package_windows(
+            &rust,
+            &root,
+            target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into()),
+            output,
+        ),
+        other => Err(format!(
+            "unknown subcommand '{other}'; expected macos, linux, or windows"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elf_validator_checks_magic_and_architecture() {
+        let dir = tempfile::tempdir().unwrap();
+        let arm64 = dir.path().join("arm64");
+        let mut hdr = [0u8; 20];
+        hdr[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        hdr[18..20].copy_from_slice(&183u16.to_le_bytes());
+        fs::write(&arm64, hdr).unwrap();
+        assert!(check_elf(&arm64, "aarch64").is_ok());
+        assert!(check_elf(&arm64, "x86_64").is_err());
+    }
+
+    #[test]
+    fn pe_validator_checks_pe32_plus_amd64_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        let mut bytes = vec![0u8; 0x90];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+        bytes[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[0x58..0x5a].copy_from_slice(&0x020bu16.to_le_bytes());
+        fs::write(&exe, &bytes).unwrap();
+        assert!(check_pe32_plus(&exe).is_ok());
+
+        bytes[0x58..0x5a].copy_from_slice(&0x010bu16.to_le_bytes());
+        fs::write(&exe, &bytes).unwrap();
+        assert!(check_pe32_plus(&exe).is_err());
+    }
+}

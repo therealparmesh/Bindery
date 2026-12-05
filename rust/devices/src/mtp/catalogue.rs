@@ -516,48 +516,24 @@ impl Reader {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "run tests/wpd_identity.py for the stock WPD identity recording"]
-    fn wpd_identity_reference() {
-        let fixture =
-            std::fs::read(std::env::var_os("CALIBRE_WPD_IDENTITY_FIXTURE").unwrap()).unwrap();
-        let cases: Vec<Value> = serde_json::from_slice(&fixture).unwrap();
-        for case in cases {
-            let mut volumes: Vec<_> = case["inputs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|pair| {
-                    let mut info = StorageInfo::default();
-                    info.wpd_object_id = Some(pair[0].as_str().unwrap().to_owned());
-                    info.storage_type = match pair[1].as_str().unwrap() {
-                        "removable_ram" => StorageType::RemovableRam,
-                        "removable_rom" => StorageType::RemovableRom,
-                        "fixed_ram" => StorageType::FixedRam,
-                        _ => panic!("unknown storage type"),
-                    };
-                    info
-                })
-                .collect();
-            let mut device = DeviceInfo::default();
-            device.friendly_name = case["friendly"].as_str().map(String::from);
-            device.model = case["model"].as_str().unwrap().into();
-            order_storages(&mut volumes, |v| v);
-            let actual: Vec<_> = volumes
-                .iter()
-                .map(|v| {
-                    let mut prior = case["prior"].clone();
-                    stamp_identity(&mut prior, &device, v);
-                    if case["prior"]["device_store_uuid"].is_null() {
-                        assert!(
-                            uuid::Uuid::parse_str(prior["device_store_uuid"].as_str().unwrap())
-                                .is_ok()
-                        );
-                        prior.as_object_mut().unwrap().remove("device_store_uuid");
-                    }
-                    prior
-                })
-                .collect();
-            assert_eq!(json!(actual), case["expected"]);
-        }
+    fn wpd_storage_ordering_and_identity_stamping() {
+        let mut s_card = StorageInfo::default();
+        s_card.wpd_object_id = Some("s2".into());
+        s_card.storage_type = StorageType::RemovableRam;
+        let mut s_main = StorageInfo::default();
+        s_main.wpd_object_id = Some("s1".into());
+        s_main.storage_type = StorageType::FixedRam;
+        let mut volumes = vec![s_card, s_main];
+        order_storages(&mut volumes, |v| v);
+        assert_eq!(volumes[0].wpd_object_id.as_deref(), Some("s1"));
+        assert_eq!(volumes[1].wpd_object_id.as_deref(), Some("s2"));
+
+        let mut device = DeviceInfo::default();
+        device.friendly_name = Some("Kindle Paperwhite".into());
+        device.model = "Kindle".into();
+        let mut info = json!({});
+        stamp_identity(&mut info, &device, &volumes[0]);
+        assert_eq!(info["device_name"], "Kindle Paperwhite");
+        assert!(uuid::Uuid::parse_str(info["device_store_uuid"].as_str().unwrap()).is_ok());
     }
 }

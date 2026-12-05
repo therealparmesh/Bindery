@@ -29,17 +29,8 @@
 
 ---
 
-## Verification
-
-Run the native HTTP contract and recording tests:
+## Testing
 
 ```sh
 cargo test --locked --manifest-path rust/providers/Cargo.toml
-```
-
-Replay edition-merge and repair-provider parity suites against stock calibre 9.20:
-
-```sh
-python3 rust/providers/tests/identify_merge.py
-sh rust/providers/tests/repair/check.sh
 ```

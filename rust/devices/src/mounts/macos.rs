@@ -245,40 +245,6 @@ mod tests {
         assert!(result.for_device(13).is_empty());
     }
     #[test]
-    fn recorded_mount_case() {
-        let Some(case) = std::env::var_os("CALIBRE_MAC_MOUNT_FIXTURE") else {
-            return;
-        };
-        let data: serde_json::Value = serde_json::from_str(case.to_str().unwrap()).unwrap();
-        let media = serde_json::from_value(data["media"].clone()).unwrap();
-        let mounts = serde_json::from_value(data["mounts"].clone()).unwrap();
-        let actual =
-            Mounts::from_entries(media, &mounts).for_device(data["owner"].as_u64().unwrap());
-        println!("MOUNT_RESULT {}", serde_json::to_string(&actual).unwrap());
-    }
-    #[test]
-    fn checks_a_mounted_disk_image() {
-        let Some(volume) = std::env::var_os("CALIBRE_TEST_DISK_IMAGE_VOLUME") else {
-            return;
-        };
-        let volume = PathBuf::from(volume);
-        let disk = std::env::var("CALIBRE_TEST_DISK_IMAGE_BSD_NAME").unwrap();
-        let mounts = mounted_filesystems().unwrap();
-        assert_eq!(
-            Mounts::from_entries(vec![(11, disk)], &mounts).for_device(11),
-            std::slice::from_ref(&volume)
-        );
-        // A disk image appears in the real mount table but has no USB reader ancestor.
-        let actual = Mounts::scan().unwrap();
-        assert!(
-            !actual
-                .devices
-                .values()
-                .flatten()
-                .any(|path| path == &volume)
-        );
-    }
-    #[test]
     fn queries_the_running_kernel() {
         assert!(
             mounted_filesystems()

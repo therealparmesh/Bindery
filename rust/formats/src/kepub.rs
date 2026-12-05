@@ -106,7 +106,7 @@ pub fn convert_kepub_flow(
     kepubify_epub(&epub, destination, opts)
 }
 
-const SCRIPT: &[u8] = include_bytes!("../../../resources/templates/kobo.js");
+const SCRIPT: &[u8] = include_bytes!("../assets/kobo.js");
 pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
 pub(crate) fn qualified(n: Node<'_, '_>, tag: &str) -> String {

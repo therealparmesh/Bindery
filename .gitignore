@@ -1,0 +1,9 @@
+# Rust build artifacts & standalone release outputs
+**/target/
+/rust/dist/
+
+# Editor / OS clutter
+.DS_Store
+.idea/
+.vscode/
+*.local.md

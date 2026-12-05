@@ -1,0 +1,229 @@
+//! Collect third-party notices from the dependency graph used for a native build.
+
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn host_target() -> Result<String, String> {
+    let out = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("failed to run rustc -vV: {e}"))?;
+    if !out.status.success() {
+        return Err("rustc -vV failed".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find_map(|line| line.strip_prefix("host: ").map(str::trim))
+        .map(str::to_owned)
+        .ok_or_else(|| "could not determine rustc host target".into())
+}
+
+fn collect_license_files(dir: &Path, pkg: &Value) -> Vec<PathBuf> {
+    let mut files = BTreeMap::<PathBuf, ()>::new();
+    let prefixes = ["LICENSE", "COPYING", "NOTICE", "UNLICENSE"];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && prefixes.iter().any(|p| name.starts_with(p))
+            {
+                files.insert(path, ());
+            }
+        }
+    }
+    let assets = dir.join("assets");
+    if assets.is_dir() {
+        collect_asset_licenses(&assets, &mut files);
+    }
+    if let Some(license_file) = pkg["license_file"].as_str() {
+        let path = dir.join(license_file);
+        if path.is_file() {
+            files.insert(path, ());
+        }
+    }
+    if pkg["source"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("git+"))
+    {
+        let mut cursor = Some(dir);
+        while let Some(d) = cursor {
+            if d.join(".git").exists() {
+                for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"] {
+                    let path = d.join(name);
+                    if path.is_file() {
+                        files.insert(path, ());
+                    }
+                }
+                break;
+            }
+            cursor = d.parent();
+        }
+    }
+    files.into_keys().collect()
+}
+
+fn collect_asset_licenses(dir: &Path, out: &mut BTreeMap<PathBuf, ()>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_asset_licenses(&path, out);
+        } else if path.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            let upper = name.to_ascii_uppercase();
+            if upper.contains("LICENSE") || upper.contains("COPYING") {
+                out.insert(path, ());
+            }
+        }
+    }
+}
+
+pub fn write_notices(
+    rust_dir: &Path,
+    destination: &Path,
+    target: Option<&str>,
+) -> Result<(), String> {
+    let target = match target {
+        Some(t) => t.to_owned(),
+        None => host_target()?,
+    };
+    let manifest = rust_dir.join("desktop/Cargo.toml");
+    let raw = Command::new("cargo")
+        .args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            &target,
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    if !raw.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&raw.stderr)
+        ));
+    }
+    let graph: Value = serde_json::from_slice(&raw.stdout).map_err(|e| e.to_string())?;
+    let mut nodes: HashMap<&str, &Value> = HashMap::new();
+    if let Some(arr) = graph["resolve"]["nodes"].as_array() {
+        for n in arr {
+            if let Some(id) = n["id"].as_str() {
+                nodes.insert(id, n);
+            }
+        }
+    }
+    let root = graph["resolve"]["root"]
+        .as_str()
+        .ok_or("cargo metadata missing resolve.root")?;
+    let mut active = VecDeque::from([root]);
+    let mut used = HashSet::new();
+    while let Some(key) = active.pop_front() {
+        if !used.insert(key) {
+            continue;
+        }
+        if let Some(node) = nodes.get(key)
+            && let Some(deps) = node["deps"].as_array()
+        {
+            for dep in deps {
+                let non_dev = dep["dep_kinds"]
+                    .as_array()
+                    .is_some_and(|ks| ks.iter().any(|k| k["kind"].as_str() != Some("dev")));
+                if non_dev && let Some(pkg) = dep["pkg"].as_str() {
+                    active.push_back(pkg);
+                }
+            }
+        }
+    }
+
+    let mut packages: Vec<&Value> = graph["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["id"].as_str().is_some_and(|id| used.contains(id)) && !p["source"].is_null())
+        .collect();
+    packages.sort_by(|a, b| {
+        (
+            a["name"].as_str().unwrap_or(""),
+            a["version"].as_str().unwrap_or(""),
+        )
+            .cmp(&(
+                b["name"].as_str().unwrap_or(""),
+                b["version"].as_str().unwrap_or(""),
+            ))
+    });
+
+    let mut out = fs::File::create(destination).map_err(|e| e.to_string())?;
+    writeln!(out, "Calibre Rune dependency notices\n").map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "Ebook Metadata Repair — Parmesh, https://github.com/therealparmesh/calibre-plugins"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "XTEINK — XTEINK Calibre plugin contributors, https://github.com/therealparmesh/calibre-plugins"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "Kindle hi-res covers 0.5.1 — Leonardo Brondani Schenkel, GPL-3.0, https://github.com/lbschenkel/calibre-amazon-hires-covers"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "DeDRM and Obok — i♥cabbages, The Dark Reverser, Physisticated, Apprentice Harper, noDRM and contributors, GPL-3.0, https://github.com/noDRM/DeDRM_tools"
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut copied = HashSet::new();
+    for pkg in packages {
+        writeln!(
+            out,
+            "{} {} {} {}",
+            pkg["name"].as_str().unwrap_or(""),
+            pkg["version"].as_str().unwrap_or(""),
+            pkg["license"].as_str().unwrap_or(""),
+            pkg["repository"].as_str().unwrap_or(""),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(manifest_path) = pkg["manifest_path"].as_str()
+            && let Some(dir) = Path::new(manifest_path).parent()
+        {
+            for file in collect_license_files(dir, pkg) {
+                let data =
+                    String::from_utf8_lossy(&fs::read(&file).unwrap_or_default()).into_owned();
+                if copied.insert(data.clone()) {
+                    let fname = file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("LICENSE");
+                    writeln!(out, "{fname}\n{data}").map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        writeln!(out).map_err(|e| e.to_string())?;
+    }
+
+    for extra in [
+        rust_dir.join("formats/vendor/rustextile/LICENSE.txt"),
+        rust_dir.join("formats/assets/Inter-LICENSE.txt"),
+    ] {
+        let data = fs::read_to_string(&extra)
+            .map_err(|e| format!("failed to read {}: {e}", extra.display()))?;
+        writeln!(out, "{data}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

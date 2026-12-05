@@ -43,7 +43,7 @@ Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also 
 
 ## Conversion Pipeline & Settings
 
-- **Native OEB pipeline (`oeb/flatcss.rs`, `oeb/transforms.rs`):** Implements CSS flattening, `KeyMapper`/`ScaleMapper` font rescaling, `filter_css`, `extra_css`, paragraph spacing and blank-line insertion, text justification, table linearization, smarten/unsmarten punctuation (including the native `textile-punctuation` port), data-URL image extraction, metadata jackets, `remove_first_image`, fake/Adobe margin removal, and regex search & replace.
+- **Native OEB pipeline (`oeb/flatcss.rs`, `oeb/transforms.rs`):** Implements CSS flattening, `KeyMapper`/`ScaleMapper` font rescaling, `filter_css`, `extra_css`, paragraph spacing and blank-line insertion, text justification, table linearization, smarten/unsmarten punctuation (including the native `textile-punctuation` crate), data-URL image extraction, metadata jackets, `remove_first_image`, fake/Adobe margin removal, and regex search & replace.
 - **EPUB settings:** Choose EPUB 2 or EPUB 3 output, inline TOC placement (start or end), flattened archive layout, image dimension caps (PNG/JPEG/GIF), `dont_split_on_page_breaks`, and `flow_size` chapter splitting (default 260 KiB; `0` disables size splitting).
 - **KEPUB settings:** Produces EPUB 3 packages with Kobo pagination spans and scripts, configurable justification, hyphenation, image caps, and `flow_size` (default 512 KiB). Both `.kepub` and `.kepub.epub` inputs can be exported back to clean standard EPUB with Kobo wrappers stripped and publisher assets preserved byte-for-byte.
 - **DOCX footnotes:** Defaults to native Word footnotes (`DocxNotes::Footnotes`), with `Endnotes` and `Links` modes available. Word import preserves native notes when converting to EPUB or HTMLZ.
@@ -54,30 +54,12 @@ Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also 
 
 ---
 
-## Verification
-
-Run the native test suite:
+## Testing
 
 ```sh
 cargo test --locked --manifest-path rust/formats/Cargo.toml
 cargo test --locked --manifest-path rust/palmdoc/Cargo.toml
 cargo test --locked --manifest-path rust/textile-punctuation/Cargo.toml
-```
-
-Compare against a separate stock calibre 9.20 installation:
-
-```sh
-cargo build --locked --manifest-path rust/formats/Cargo.toml --example convert
-export CALIBRE_BIN_DIR="/path/to/calibre/bin"
-
-python3 rust/formats/tests/oeb_pipeline.py compare
-python3 rust/formats/tests/core_metadata.py
-python3 rust/formats/tests/embedded_publication.py
-python3 rust/formats/tests/rtf_odt_pdb.py
-python3 rust/formats/tests/textile.py "$CALIBRE_BIN_DIR/ebook-convert" rust/formats/target/debug/examples/convert
-python3 rust/formats/verify.py "$CALIBRE_BIN_DIR" rust/formats/target/debug/examples/convert
-python3 rust/formats/verify_inputs.py "$CALIBRE_BIN_DIR" rust/formats/target/debug/examples/convert
-"$CALIBRE_BIN_DIR/calibre-debug" -e rust/palmdoc/verify.py
 ```
 
 ---

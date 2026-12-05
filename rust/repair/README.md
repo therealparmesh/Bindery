@@ -1,6 +1,6 @@
 # Ebook Metadata Repair
 
-`calibre-repair` brings edition-verified bibliographic cleanup into **Library tools → Repair ebook metadata**, faithfully porting [therealparmesh/calibre-plugins (`ebook-metadata-repair`)](https://github.com/therealparmesh/calibre-plugins/tree/b6dcde5715f9cee38b7cfad2dcec28e2a0f1d78d/ebook-metadata-repair) to native Rust.
+`calibre-repair` brings edition-verified bibliographic cleanup into **Library tools → Repair ebook metadata**, porting [therealparmesh/calibre-plugins (`ebook-metadata-repair`)](https://github.com/therealparmesh/calibre-plugins/tree/b6dcde5715f9cee38b7cfad2dcec28e2a0f1d78d/ebook-metadata-repair) to native Rust.
 
 ---
 
@@ -25,22 +25,9 @@
 
 ---
 
-## Verification
-
-Run the native unit and library integration tests:
+## Testing
 
 ```sh
 cargo test --locked --manifest-path rust/repair/Cargo.toml
 cargo test --locked --manifest-path rust/desktop/Cargo.toml review_discard_page_and_apply_from_rune
-```
-
-Replay all 39 field and artwork oracle cases against the reference plugin in calibre 9.20:
-
-```sh
-cargo build --locked --manifest-path rust/repair/Cargo.toml --example replay
-python3 rust/repair/tests/oracle.py \
-  /path/to/calibre/bin \
-  /path/to/calibre-plugins \
-  /path/to/rust-anything \
-  rust/repair/target/debug/examples/replay
 ```

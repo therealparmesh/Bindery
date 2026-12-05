@@ -73,7 +73,7 @@ Calibre Rune focuses on a fast, reliable native library and device workflow. The
 
 ## Building & Packaging
 
-All standalone packages ship pure native Rust executables plus license notices. Python 3 is used only at build time by the packaging scripts below.
+Everything—including standalone packaging and license notice collection—is pure Rust (`rust/packager`).
 
 ### Run from source
 
@@ -86,7 +86,7 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 Requires Rust and Xcode Command Line Tools:
 
 ```sh
-python3 rust/package_macos.py
+cargo run --locked --manifest-path rust/packager/Cargo.toml -- macos
 ```
 
 ### Package for Linux (ARM64 or x86-64)
@@ -95,7 +95,7 @@ On a Debian/Ubuntu build host with Rust, C/C++ toolchain, `pkg-config`, and deve
 
 ```sh
 # ARM64 (substitute x86_64-unknown-linux-gnu for x86-64)
-python3 rust/package_linux.py --target aarch64-unknown-linux-gnu
+cargo run --locked --manifest-path rust/packager/Cargo.toml -- linux --target aarch64-unknown-linux-gnu
 ```
 
 Verify the resulting tarball in a clean container with a virtual display:
@@ -114,26 +114,20 @@ Cross-compile with MinGW-w64 (`x86_64-pc-windows-gnu`), or build natively on Win
 
 ```sh
 # Cross-compile from macOS / Linux
-python3 rust/package_windows.py --output rust/dist/Standalone/Windows/Calibre-Rune-Standalone-Windows-x64.zip
+cargo run --locked --manifest-path rust/packager/Cargo.toml -- windows
 
 # Native Windows (Visual Studio C++ build tools)
-py -3 rust/package_windows.py --target x86_64-pc-windows-msvc
+cargo run --locked --manifest-path rust/packager/Cargo.toml -- windows --target x86_64-pc-windows-msvc
 ```
 
 ---
 
 ## Testing
 
-Run unit and integration tests for any crate with Cargo:
+Run unit and integration tests across every crate with Cargo:
 
 ```sh
-for crate in catalogue desktop devices formats palmdoc protected providers repair textile-punctuation; do
+for crate in catalogue desktop devices formats packager palmdoc protected providers repair textile-punctuation; do
   cargo test --locked --manifest-path "rust/$crate/Cargo.toml"
 done
-```
-
-For behavioral parity checks against a separate stock calibre 9.20 installation, see the verification commands in each crate guide above, or run the desktop catalogue check:
-
-```sh
-python3 rust/parity/desktop_catalogue.py /path/to/calibre/bin
 ```
