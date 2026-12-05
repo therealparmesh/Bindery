@@ -227,113 +227,29 @@ fn amazon_unmatched_id_uses_two_searches_but_captcha_stops() {
     assert_eq!(r.calls.lock().unwrap().len(), 1);
 }
 #[test]
-fn nine_kindle_markets() {
-    for (store, market) in [
-        ("Amazon Kindle", "com"),
-        ("Amazon UK Kindle", "co.uk"),
-        ("Amazon FR Kindle", "fr"),
-        ("Amazon CA Kindle", "ca"),
-        ("Amazon AU Kindle", "com.au"),
-        ("Amazon IN Kindle", "in"),
-        ("Amazon ES Kindle", "es"),
-        ("Amazon IT Kindle", "it"),
-        ("Amazon DE Kindle", "de"),
-    ] {
-        let mut html = fixture("kindle.html");
-        html.extend_from_within(..);
-        let r = run(vec![ok(&html)]);
-        let rows = r.api.search(store, "Night Harbor", 9).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].formats, "Kindle");
-        assert_eq!(
-            rows[0].link,
-            format!("https://amazon.{market}/dp/B012345678")
-        );
-        assert_eq!(
-            r.calls.lock().unwrap()[0].domain().unwrap(),
-            format!("www.amazon.{market}")
-        );
-    }
-}
-#[test]
-fn barnes_noble_listing_encoding_and_manual_handoff() {
-    let r = run(vec![
-        ok(&fixture("nook-collection.html")),
-        response(404, b"missing", None),
-    ]);
-    let query = "Night Harbor";
-    let rows = r.api.search("Barnes and Noble", query, 3).unwrap();
-    assert_eq!(rows[0].title, "Night Harbor");
-    assert_eq!(rows[0].price, "$4.99");
-    assert_eq!(rows[0].cover_url, "https://img.example/cover.jpg");
-    assert!(
-        r.api
-            .search("Barnes and Noble", query, 3)
-            .unwrap_err()
-            .contains("404")
-    );
-    let calls = r.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].path(), "/collections/ebooks-nook");
-    assert!(
-        website_search("Barnes and Noble", query)
-            .unwrap()
-            .contains("/search?q=")
-    );
-    assert!(calls.iter().all(|u| u.path() != "/search"));
-}
-#[test]
-fn google_store_explicit_details() {
-    let r = run(vec![
-        ok(&fixture("google.html")),
-        ok(&fixture("google-detail.html")),
-    ]);
-    let row = r
-        .api
-        .search("Google Books", "été & sky", 12)
-        .unwrap()
-        .remove(0);
-    assert_eq!(row.authors, "A. Reader");
-    assert_eq!(r.calls.lock().unwrap().len(), 1);
-    let detailed = r.api.details("Google Books", &row).unwrap();
-    assert_eq!(detailed.price, "$0.00");
-    assert_eq!(detailed.formats, "EPUB, PDF");
-    assert_eq!(detailed.cover_url, "https://img.example/harbor.jpg");
-    assert_eq!(r.calls.lock().unwrap().len(), 2);
-}
-#[test]
-fn store_verification_is_an_error() {
-    for store in ["Google Books", "Barnes and Noble", "Amazon Kindle"] {
-        let r = run(vec![ok(b"<form id='captcha-form'></form>")]);
-        assert!(
-            r.api
-                .search(store, "book", 10)
-                .unwrap_err()
-                .contains("verification")
-        );
-        assert_eq!(r.calls.lock().unwrap().len(), 1);
-    }
+fn verification_page_is_an_error() {
+    let err = crate::listings::parse_page(b"<form id='captcha-form'></form>", "Amazon")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("verification"));
 }
 #[test]
 fn origin_cooldown_resumes_at_expiry() {
-    let r = run(vec![
-        response(429, b"", Some("17")),
-        ok(&fixture("nook-collection.html")),
-    ]);
-    assert!(r.api.search("Barnes and Noble", "book", 3).is_err());
+    let url = Url::parse("https://www.barnesandnoble.com/w/night-harbor/10001").unwrap();
+    let other = Url::parse("https://www.barnesandnoble.com/w/other/10002").unwrap();
+    let r = run(vec![response(429, b"", Some("17")), ok(b"ok")]);
+    assert!(r.api.get(url.clone()).is_err());
     r.clock.store(1016, Ordering::Relaxed);
     assert!(
         r.api
-            .search("Barnes and Noble", "different", 3)
+            .get(other)
             .unwrap_err()
+            .to_string()
             .contains("cooldown")
     );
     assert_eq!(r.calls.lock().unwrap().len(), 1);
     r.clock.store(1017, Ordering::Relaxed);
-    assert_eq!(
-        r.api.search("Barnes and Noble", "Night", 3).unwrap().len(),
-        1
-    );
+    assert_eq!(r.api.get(url).unwrap(), b"ok");
 }
 #[test]
 fn retry_after_date_and_redirect_scope() {
@@ -477,47 +393,6 @@ fn metadata_without_cover_skips_cover_workers() {
 }
 
 #[test]
-fn saved_rust_anything_listing_recordings() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for store in [
-        "Google Books",
-        "Barnes and Noble",
-        "Amazon Kindle",
-        "Amazon AU Kindle",
-        "Amazon CA Kindle",
-        "Amazon DE Kindle",
-        "Amazon ES Kindle",
-        "Amazon FR Kindle",
-        "Amazon IN Kindle",
-        "Amazon IT Kindle",
-        "Amazon UK Kindle",
-    ] {
-        let fname = if store == "Google Books" {
-            "google.html"
-        } else if store == "Barnes and Noble" {
-            "nook.html"
-        } else {
-            "kindle.html"
-        };
-        let want = fs::read_to_string(
-            root.join("recordings")
-                .join(format!("{}.stdout", store.to_lowercase().replace(' ', "-"))),
-        )
-        .unwrap();
-        let list = listing_page(store, "Night Harbor", &fixture(fname), 15).unwrap();
-        let rows = list
-            .into_iter()
-            .map(|v| [v.title, v.authors, v.price, v.formats, v.link, v.cover_url])
-            .collect::<Vec<_>>();
-        assert_eq!(
-            serde_json::to_string(&rows).unwrap(),
-            want.trim(),
-            "{store}"
-        );
-    }
-}
-
-#[test]
 fn shared_database_across_processes() {
     const KEY: &str = "CALIBRE_PROVIDER_ORIGIN_TEST_DB";
     let r = run(vec![response(503, b"", Some("60"))]);
@@ -549,8 +424,9 @@ fn recognized_verification_redirect_never_loads_another_page() {
     let run = run(vec![r]);
     assert!(
         run.api
-            .search("Google Books", "Night Harbor", 3)
+            .get(Url::parse("https://www.google.com/search?tbm=bks&q=Night").unwrap())
             .unwrap_err()
+            .to_string()
             .contains("verification")
     );
     assert_eq!(run.calls.lock().unwrap().len(), 1);
@@ -612,11 +488,11 @@ fn nook_product_reads_only_requested_edition_and_optional_cover() {
     let m = r.api.lookup_with_cover(&query, false).unwrap();
     assert!(m.cover.is_none());
     let r = run(vec![]);
-    assert!(
-        r.api
-            .search("Barnes and Noble", "https://example.com/w/x/1", 1)
-            .is_err()
-    );
+    let bad = Lookup {
+        identifiers: [("nook".into(), "https://example.com/w/x/1".into())].into(),
+        ..Default::default()
+    };
+    assert!(r.api.lookup(&bad).is_err());
     assert!(r.calls.lock().unwrap().is_empty());
 }
 

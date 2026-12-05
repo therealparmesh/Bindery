@@ -1,12 +1,13 @@
 use crate::{
     State,
-    ui::{button, heading, muted},
+    theme::Palette,
+    ui::{
+        button, card, chip_button, danger_button, field_label, filled_button, heading, headline,
+        muted, section, status_banner, text_field, tonal_button, top_bar,
+    },
 };
 use calibre_catalogue::{export::Options, plugboard};
-use rune::{
-    El, ScrollSpec, TextEdit, col, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, ScrollSpec, TextEdit, col, row};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -45,7 +46,7 @@ impl Editor {
         let format = self.target[0].text.trim().to_lowercase();
         let device = self.target[1].text.trim().to_owned();
         if format.is_empty() || device.is_empty() {
-            return Err("Enter the format and destination".into());
+            return Err("Enter both format and destination.".into());
         }
         let all = plugboard::for_library(&self.root)?;
         let expected = all[&format][&device].clone();
@@ -83,200 +84,337 @@ impl Editor {
         Ok(())
     }
 }
+
 fn input(
-    t: Theme,
+    p: Palette,
     id: &str,
     label: &str,
     edit: &TextEdit,
     field: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    text_input(edit, type_::BODY)
-        .key(id.to_owned())
-        .label(label.to_owned())
-        .single_line()
-        .h(34.)
-        .px(8.)
-        .color(t.text)
-        .fill(t.card)
-        .border(1., t.card_border)
-        .w_full()
-        .on_edit(field)
+    text_field(edit, id, label, "", p, true, field)
 }
-pub fn view(e: &Editor, t: Theme) -> El {
-    let mut pane = col()
-        .fill(t.bg)
+
+pub fn view(e: &Editor, p: Palette) -> El {
+    let bar = row()
         .w_full()
-        .gap(7.)
-        .px(18.)
-        .py(18.)
-        .child(heading("Export settings", 24., t));
+        .center_y()
+        .gap(8.)
+        .child(headline("Export settings", p).grow(1.))
+        .child(button("close-export-prefs", "Close", p, true, |s, _| {
+            s.export_editor = None
+        }));
+
+    let mut content = col().w(920.).gap(16.);
+
     if let Some(r) = &e.rules {
-        pane = pane
+        let mut rules_card = card(p)
+            .padding(20.)
+            .gap(12.)
             .child(heading(
-                format!("Metadata rules for {} · {}", r.format, r.device),
-                18.,
-                t,
+                format!("Metadata plugboard rules · {} → {}", r.format, r.device),
+                17.,
+                p,
             ))
             .child(muted(
-                format!("Destination fields: {}", plugboard::DESTINATIONS.join(", ")),
-                t,
+                format!(
+                    "Supported destination fields: {}",
+                    plugboard::DESTINATIONS.join(", ")
+                ),
+                p,
             ));
         for (i, (template, dest)) in r.rows.iter().enumerate() {
-            pane = pane
-                .child(muted("Source template", t))
-                .child(input(
-                    t,
-                    &format!("rule-template-{i}"),
-                    "Source template",
-                    template,
-                    move |s| {
-                        &mut s
-                            .export_editor
-                            .as_mut()
-                            .unwrap()
-                            .rules
-                            .as_mut()
-                            .unwrap()
-                            .rows[i]
-                            .0
-                    },
-                ))
-                .child(muted("Destination field", t))
-                .child(input(
-                    t,
-                    &format!("rule-field-{i}"),
-                    "Destination field",
-                    dest,
-                    move |s| {
-                        &mut s
-                            .export_editor
-                            .as_mut()
-                            .unwrap()
-                            .rules
-                            .as_mut()
-                            .unwrap()
-                            .rows[i]
-                            .1
-                    },
-                ))
-                .child(button(
-                    &format!("remove-rule-{i}"),
-                    "Remove rule",
-                    t,
-                    true,
-                    move |s, _| {
-                        s.export_editor
-                            .as_mut()
-                            .unwrap()
-                            .rules
-                            .as_mut()
-                            .unwrap()
-                            .rows
-                            .remove(i);
-                    },
-                ));
+            rules_card = rules_card.child(
+                col()
+                    .w_full()
+                    .padding(14.)
+                    .gap(10.)
+                    .radius(10.)
+                    .fill(p.surface_container)
+                    .border(1., p.outline_variant)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(12.)
+                            .child(
+                                col()
+                                    .grow(2.)
+                                    .min_w(0.)
+                                    .gap(4.)
+                                    .child(field_label("Source template", p))
+                                    .child(input(
+                                        p,
+                                        &format!("rule-template-{i}"),
+                                        "Source template",
+                                        template,
+                                        move |s| {
+                                            &mut s
+                                                .export_editor
+                                                .as_mut()
+                                                .unwrap()
+                                                .rules
+                                                .as_mut()
+                                                .unwrap()
+                                                .rows[i]
+                                                .0
+                                        },
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .grow(1.)
+                                    .min_w(0.)
+                                    .gap(4.)
+                                    .child(field_label("Destination field", p))
+                                    .child(input(
+                                        p,
+                                        &format!("rule-field-{i}"),
+                                        "Destination field",
+                                        dest,
+                                        move |s| {
+                                            &mut s
+                                                .export_editor
+                                                .as_mut()
+                                                .unwrap()
+                                                .rules
+                                                .as_mut()
+                                                .unwrap()
+                                                .rows[i]
+                                                .1
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(row().child(danger_button(
+                        &format!("remove-rule-{i}"),
+                        "Remove rule",
+                        p,
+                        true,
+                        false,
+                        move |s, _| {
+                            if let Some(rules) =
+                                s.export_editor.as_mut().and_then(|e| e.rules.as_mut())
+                            {
+                                rules.rows.remove(i);
+                            }
+                        },
+                    ))),
+            );
         }
-        pane = pane.child(
+        rules_card = rules_card.child(
             row()
-                .gap(6.)
-                .child(button("add-rule", "Add rule", t, true, |s, _| {
-                    s.export_editor
-                        .as_mut()
-                        .unwrap()
-                        .rules
-                        .as_mut()
-                        .unwrap()
-                        .rows
-                        .push((TextEdit::new(""), TextEdit::new("title")))
-                }))
-                .child(button("save-rules", "Save rules", t, true, |s, _| {
-                    let e = s.export_editor.as_mut().unwrap();
-                    if let Err(err) = e.save_rules() {
-                        e.message = err.to_string()
+                .gap(8.)
+                .pt(4.)
+                .child(tonal_button("add-rule", "Add rule", p, true, |s, _| {
+                    if let Some(rules) = s.export_editor.as_mut().and_then(|e| e.rules.as_mut()) {
+                        rules.rows.push((TextEdit::new(""), TextEdit::new("title")));
                     }
                 }))
-                .child(button("cancel-rules", "Cancel", t, true, |s, _| {
-                    s.export_editor.as_mut().unwrap().rules = None
+                .child(filled_button(
+                    "save-rules",
+                    "Save rules",
+                    p,
+                    true,
+                    |s, _| {
+                        if let Some(ed) = s.export_editor.as_mut()
+                            && let Err(err) = ed.save_rules()
+                        {
+                            ed.message = err.to_string();
+                        }
+                    },
+                ))
+                .child(button("cancel-rules", "Cancel", p, true, |s, _| {
+                    if let Some(ed) = s.export_editor.as_mut() {
+                        ed.rules = None;
+                    }
                 })),
         );
+        content = content.child(rules_card);
     } else {
-        for (i, label) in [
-            "Filename template",
-            "Formats (all or comma-separated)",
-            "Date format",
-        ]
-        .iter()
-        .enumerate()
-        {
-            pane = pane.child(muted(*label, t)).child(input(
-                t,
-                &format!("export-pref-{i}"),
-                label,
-                &e.fields[i],
-                move |s| &mut s.export_editor.as_mut().unwrap().fields[i],
-            ));
-        }
         type Flag = fn(&mut Options) -> &mut bool;
         let flags: [(&str, bool, Flag); 7] = [
-            ("Update embedded metadata", e.prefs.update, |p| {
-                &mut p.update
+            ("Update embedded metadata", e.prefs.update, |o| {
+                &mut o.update
             }),
-            ("Save cover", e.prefs.cover, |p| &mut p.cover),
-            ("Save metadata file", e.prefs.opf, |p| &mut p.opf),
-            ("Save attachments", e.prefs.extra_files, |p| {
-                &mut p.extra_files
+            ("Save cover image", e.prefs.cover, |o| &mut o.cover),
+            ("Save metadata OPF file", e.prefs.opf, |o| &mut o.opf),
+            ("Save companion data files", e.prefs.extra_files, |o| {
+                &mut o.extra_files
             }),
-            ("Convert filenames to ASCII", e.prefs.asciiize, |p| {
-                &mut p.asciiize
+            ("Convert filenames to ASCII", e.prefs.asciiize, |o| {
+                &mut o.asciiize
             }),
-            ("Use lowercase filenames", e.prefs.lowercase, |p| {
-                &mut p.lowercase
+            ("Use lowercase filenames", e.prefs.lowercase, |o| {
+                &mut o.lowercase
             }),
             (
                 "Replace spaces with underscores",
                 e.prefs.underscores,
-                |p| &mut p.underscores,
+                |o| &mut o.underscores,
             ),
         ];
+        let mut toggles = row().w_full().gap(6.).flex_wrap();
         for (i, (label, value, field)) in flags.into_iter().enumerate() {
-            pane = pane.child(button(
+            toggles = toggles.child(chip_button(
                 &format!("export-flag-{i}"),
-                &format!("{label} · {}", if value { "On" } else { "Off" }),
-                t,
+                &format!("{label}: {}", if value { "On" } else { "Off" }),
+                value,
+                p,
                 true,
                 move |s, _| {
-                    let v = field(&mut s.export_editor.as_mut().unwrap().prefs);
-                    *v = !*v;
+                    if let Some(ed) = s.export_editor.as_mut() {
+                        let v = field(&mut ed.prefs);
+                        *v = !*v;
+                    }
                 },
             ));
         }
-        pane=pane.child(row().gap(6.).child(button("save-export-prefs","Save export settings",t,true,|s,_|{
-            let e=s.export_editor.as_mut().unwrap(); e.prefs.template=e.fields[0].text.to_string(); e.prefs.formats=e.fields[1].text.to_string();e.prefs.timefmt=e.fields[2].text.to_string();
-            match e.prefs.save_desktop(){Ok(())=>e.message="Saved export settings.".into(),Err(err)=>e.message=err.to_string()}
-        })).child(button("close-export-prefs","Close",t,true,|s,_|s.export_editor=None)))
-        .child(heading("Metadata plugboards",18.,t)).child(muted("Set the fields written to exported books or reader copies. Enter a format such as epub or any format, and a destination such as save_to_disk, SMART_DEVICE_APP or any device.",t));
-        for (i, label) in ["Format", "Destination"].iter().enumerate() {
-            pane = pane.child(muted(*label, t)).child(input(
-                t,
-                &format!("rule-target-{i}"),
-                label,
-                &e.target[i],
-                move |s| &mut s.export_editor.as_mut().unwrap().target[i],
-            ));
-        }
-        pane = pane.child(button("edit-rules", "Edit rules", t, true, |s, _| {
-            let e = s.export_editor.as_mut().unwrap();
-            if let Err(err) = e.load_rules() {
-                e.message = err.to_string()
-            }
-        }));
+        let save_card = card(p)
+            .padding(20.)
+            .gap(12.)
+            .child(heading("Save to disk preferences", 17., p))
+            .child(muted(
+                "Control file naming, companion files, and embedded metadata updates when exporting books.",
+                p,
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(field_label("Filename template", p))
+                    .child(input(
+                        p,
+                        "export-pref-0",
+                        "Filename template",
+                        &e.fields[0],
+                        |s| &mut s.export_editor.as_mut().unwrap().fields[0],
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.)
+                    .child(
+                        col()
+                            .grow(2.)
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(field_label("Formats (all or comma-separated)", p))
+                            .child(input(
+                                p,
+                                "export-pref-1",
+                                "Formats (all or comma-separated)",
+                                &e.fields[1],
+                                |s| &mut s.export_editor.as_mut().unwrap().fields[1],
+                            )),
+                    )
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(field_label("Date format", p))
+                            .child(input(
+                                p,
+                                "export-pref-2",
+                                "Date format",
+                                &e.fields[2],
+                                |s| &mut s.export_editor.as_mut().unwrap().fields[2],
+                            )),
+                    ),
+            )
+            .child(section("Export options", p))
+            .child(toggles)
+            .child(row().pt(4.).child(filled_button(
+                "save-export-prefs",
+                "Save export settings",
+                p,
+                true,
+                |s, _| {
+                    if let Some(ed) = s.export_editor.as_mut() {
+                        ed.prefs.template = ed.fields[0].text.to_string();
+                        ed.prefs.formats = ed.fields[1].text.to_string();
+                        ed.prefs.timefmt = ed.fields[2].text.to_string();
+                        match ed.prefs.save_desktop() {
+                            Ok(()) => ed.message = "Saved export settings.".into(),
+                            Err(err) => ed.message = err.to_string(),
+                        }
+                    }
+                },
+            )));
+
+        let plugboard_card = card(p)
+            .padding(20.)
+            .gap(12.)
+            .child(heading("Metadata plugboards", 17., p))
+            .child(muted(
+                "Transform metadata fields when exporting or transferring books. Enter a format (e.g. epub or any format) and destination (e.g. save_to_disk, SMART_DEVICE_APP, or any device).",
+                p,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.)
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(field_label("Format", p))
+                            .child(input(p, "rule-target-0", "Format", &e.target[0], |s| {
+                                &mut s.export_editor.as_mut().unwrap().target[0]
+                            })),
+                    )
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(field_label("Destination", p))
+                            .child(input(
+                                p,
+                                "rule-target-1",
+                                "Destination",
+                                &e.target[1],
+                                |s| &mut s.export_editor.as_mut().unwrap().target[1],
+                            )),
+                    ),
+            )
+            .child(row().child(tonal_button("edit-rules", "Edit rules", p, true, |s, _| {
+                if let Some(ed) = s.export_editor.as_mut()
+                    && let Err(err) = ed.load_rules()
+                {
+                    ed.message = err.to_string();
+                }
+            })));
+        content = content.child(save_card).child(plugboard_card);
     }
+
     if !e.message.is_empty() {
-        pane = pane.child(muted(&e.message, t));
+        content = content.child(status_banner(&e.message, false, p));
     }
-    pane.scroll(ScrollSpec {
-        stick_bottom: false,
-    })
-    .w_full()
-    .h_full()
+
+    col()
+        .key("screen-export")
+        .fill(p.surface)
+        .w_full()
+        .h_full()
+        .child(top_bar(bar, p))
+        .child(
+            col()
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .padding(20.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .child(rune::el().grow(1.))
+                        .child(content)
+                        .child(rune::el().grow(1.)),
+                ),
+        )
 }

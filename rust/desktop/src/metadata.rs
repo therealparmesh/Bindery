@@ -3,12 +3,14 @@ use crate::{
     Book, State, Update,
     actions::{self, Result},
     cover, dialog,
-    ui::{button, heading, muted, section},
+    theme::Palette,
+    ui::{
+        badge, button, card, danger_button, divider, field_label, filled_button, heading, headline,
+        multiline_field, muted, section, status_banner, subtle_divider, text_field, tonal_button,
+        top_bar,
+    },
 };
-use rune::{
-    El, ScrollSpec, TextEdit, col, el, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, ScrollSpec, TextEdit, col, el, row};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::BTreeMap,
@@ -528,63 +530,140 @@ impl State {
     }
 }
 
-pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
+fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
+    let (_, label) = FIELDS[i];
+    let input = if i == 9 {
+        multiline_field(
+            &editor.fields[i],
+            format!("field-{i}"),
+            label,
+            p,
+            ready,
+            move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
+        )
+    } else {
+        text_field(
+            &editor.fields[i],
+            format!("field-{i}"),
+            label,
+            "",
+            p,
+            ready,
+            move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
+        )
+    };
+    col()
+        .w_full()
+        .min_w(0.)
+        .gap(4.)
+        .child(field_label(label, p))
+        .child(input)
+}
+
+pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     let ready = !s.busy;
-    let mut fields = col().grow(1.).min_w(0.).gap(7.);
-    for (i, (_, label)) in FIELDS.iter().enumerate() {
-        let mut input = text_input(&editor.fields[i], type_::BODY)
-            .key(format!("field-{i}"))
-            .label(*label)
-            .disabled(!ready)
-            .color(t.text)
-            .w_full()
-            .min_h(34.)
-            .px(8.)
-            .py(5.)
-            .radius(4.)
-            .fill(t.card)
-            .border(1., t.card_border)
-            .on_edit(move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i]);
-        if i != 9 {
-            input = input.single_line();
+    let mut fields = card(p)
+        .grow(1.)
+        .min_w(0.)
+        .padding(20.)
+        .gap(12.)
+        .child(section("Bibliographic details", p))
+        .child(labeled_field(editor, 0, p, ready))
+        .child(labeled_field(editor, 1, p, ready))
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(labeled_field(editor, 2, p, ready).grow(3.))
+                .child(labeled_field(editor, 3, p, ready).w(130.)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(labeled_field(editor, 5, p, ready).grow(2.))
+                .child(labeled_field(editor, 10, p, ready).w(160.))
+                .child(labeled_field(editor, 7, p, ready).w(180.)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(labeled_field(editor, 4, p, ready).grow(3.))
+                .child(labeled_field(editor, 8, p, ready).w(130.)),
+        )
+        .child(labeled_field(editor, 6, p, ready))
+        .child(subtle_divider(p))
+        .child(labeled_field(editor, 9, p, ready));
+
+    if !editor.custom.is_empty() {
+        fields = fields.child(divider(p)).child(section("Custom columns", p));
+        for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
+            let input = text_field(
+                draft,
+                format!("custom-{key}"),
+                name.clone(),
+                "",
+                p,
+                ready,
+                move |s: &mut State| &mut s.editor.as_mut().unwrap().custom[i].3,
+            );
+            fields = fields.child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(field_label(name, p))
+                    .child(input),
+            );
         }
-        fields = fields.child(section(label, t)).child(input);
     }
-    for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
-        let input = text_input(draft, type_::BODY)
-            .key(format!("custom-{key}"))
-            .label(name.clone())
-            .disabled(!ready)
-            .color(t.text)
-            .w_full()
-            .min_h(34.)
-            .px(8.)
-            .py(5.)
-            .radius(4.)
-            .fill(t.card)
-            .border(1., t.card_border)
-            .on_edit(move |s: &mut State| &mut s.editor.as_mut().unwrap().custom[i].3);
-        fields = fields.child(section(name, t)).child(input);
-    }
-    let mut art = col().w(285.).gap(9.).child(heading("Cover", 17., t));
+
+    let mut art = card(p)
+        .w(340.)
+        .padding(18.)
+        .gap(12.)
+        .child(section("Cover art", p));
     if let Some(img) = &editor.preview {
         art = art.child(
-            el().w_full()
-                .h(185.)
-                .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
+            col()
+                .w_full()
+                .py(14.)
+                .radius(12.)
+                .fill(p.surface_container_high)
+                .border(1., p.outline_variant)
+                .center()
+                .child(
+                    col()
+                        .w(128.)
+                        .h(192.)
+                        .radius(6.)
+                        .shadow(2., 10., p.shadow)
+                        .child(
+                            el().w(128.)
+                                .h(192.)
+                                .radius(6.)
+                                .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
+                        ),
+                ),
         );
     } else {
-        art = art.child(muted("No cover", t));
+        art = art.child(
+            col()
+                .w_full()
+                .h(140.)
+                .radius(12.)
+                .fill(p.surface_container_high)
+                .border(1., p.outline_variant)
+                .center()
+                .child(muted("No cover image", p)),
+        );
     }
     art = art.child(
         row()
-            .gap(5.)
-            .child(button(
-                "replace-cover",
-                "Choose image…",
-                t,
-                ready,
-                |_, tx| {
+            .w_full()
+            .gap(6.)
+            .child(
+                tonal_button("replace-cover", "Choose image…", p, ready, |_, tx| {
                     tx.open_file(
                         dialog("Choose a book cover")
                             .filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
@@ -594,14 +673,20 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
                             }
                         },
                     )
-                },
-            ))
-            .child(button("generate-cover", "Generate", t, ready, |s, _| {
-                s.change_cover("generate")
-            })),
+                })
+                .grow(1.),
+            )
+            .child(
+                button("generate-cover", "Generate", p, ready, |s, _| {
+                    s.change_cover("generate")
+                })
+                .grow(1.),
+            ),
     );
     if let Some((_, editions)) = &editor.editions {
-        art = art.child(section("Matching editions", t));
+        art = art
+            .child(subtle_divider(p))
+            .child(section("Matching editions", p));
         for (index, edition) in editions.iter().enumerate() {
             let description = ["title", "authors", "publisher", "pubdate"]
                 .into_iter()
@@ -613,20 +698,22 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
             art = art.child(button(
                 &format!("metadata-edition-{index}"),
                 &description,
-                t,
+                p,
                 ready,
                 move |s, _| s.select_edition(index),
             ));
         }
     }
     if editor.kindle_editions.len() > 1 {
-        art = art.child(section("Kindle editions", t));
+        art = art
+            .child(subtle_divider(p))
+            .child(section("Kindle editions", p));
         for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
             let selected = path.clone();
             art = art.child(button(
                 &format!("kindle-edition-{i}"),
                 label,
-                t,
+                p,
                 ready,
                 move |s, _| s.set_cover_draft(Some(selected.clone())),
             ));
@@ -636,96 +723,131 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
         art = art
             .child(
                 row()
-                    .gap(4.)
-                    .child(button("rotate", "Rotate right", t, ready, |s, _| {
-                        s.change_cover("rotate")
-                    }))
-                    .child(button("remove-cover", "Remove cover", t, ready, |s, _| {
-                        s.set_cover_draft(None)
-                    })),
-            )
-            .child(section("Crop · x, y, width, height (pixels)", t))
-            .child(
-                row()
-                    .gap(4.)
+                    .w_full()
+                    .gap(6.)
                     .child(
-                        text_input(&editor.crop_box, type_::BODY)
-                            .key("crop-box")
-                            .disabled(!ready)
-                            .label("Crop rectangle")
-                            .single_line()
-                            .grow(1.)
-                            .min_w(0.)
-                            .h(32.)
-                            .px(6.)
-                            .fill(t.card)
-                            .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.editor.as_mut().unwrap().crop_box),
+                        button("rotate", "Rotate right", p, ready, |s, _| {
+                            s.change_cover("rotate")
+                        })
+                        .grow(1.),
                     )
-                    .child(button("crop", "Crop", t, ready, |s, _| {
-                        s.change_cover("crop")
-                    })),
+                    .child(
+                        danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
+                            s.set_cover_draft(None)
+                        })
+                        .grow(1.),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(field_label("Crop (x, y, width, height in px)", p))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.)
+                            .center_y()
+                            .child(
+                                text_field(
+                                    &editor.crop_box,
+                                    "crop-box",
+                                    "Crop rectangle",
+                                    "0, 0, width, height",
+                                    p,
+                                    ready,
+                                    |s: &mut State| &mut s.editor.as_mut().unwrap().crop_box,
+                                )
+                                .grow(1.)
+                                .min_w(0.),
+                            )
+                            .child(button("crop", "Crop", p, ready, |s, _| {
+                                s.change_cover("crop")
+                            })),
+                    ),
             );
     }
     art = art
-        .child(heading("Download metadata", 16., t))
+        .child(subtle_divider(p))
+        .child(heading("Download metadata", 15., p))
+        .child(muted(
+            "Look up bibliographic fields and covers from configured sources before saving.",
+            p,
+        ))
+        .child(
+            row().w_full().child(
+                tonal_button("lookup-all", "Configured sources", p, ready, |s, _| {
+                    s.download_metadata(None)
+                })
+                .grow(1.),
+            ),
+        )
         .child(
             row()
-                .flex_wrap()
-                .gap(4.)
-                .child(button(
-                    "lookup-all",
-                    "Configured sources",
-                    t,
-                    ready,
-                    |s, _| s.download_metadata(None),
-                ))
-                .child(button("lookup-amazon", "Amazon", t, ready, |s, _| {
-                    s.download_metadata(Some("Amazon.com"))
-                }))
-                .child(button("lookup-google", "Google Books", t, ready, |s, _| {
-                    s.download_metadata(Some("Google"))
-                })),
+                .w_full()
+                .gap(6.)
+                .child(
+                    button("lookup-amazon", "Amazon", p, ready, |s, _| {
+                        s.download_metadata(Some("Amazon.com"))
+                    })
+                    .grow(1.),
+                )
+                .child(
+                    button("lookup-google", "Google Books", p, ready, |s, _| {
+                        s.download_metadata(Some("Google"))
+                    })
+                    .grow(1.),
+                ),
         )
-        .child(button(
-            "lookup-kindle-hires",
-            "Download Kindle covers",
-            t,
-            ready,
-            |s, _| s.download_metadata(Some(calibre_providers::KINDLE_COVERS)),
-        ))
-        .child(button(
-            "stores",
-            "Search bookstores…",
-            t,
-            ready,
-            |s, _| s.show_bookstores(),
+        .child(
+            row().w_full().child(
+                button(
+                    "lookup-kindle-hires",
+                    "Download Kindle covers",
+                    p,
+                    ready,
+                    |s, _| s.download_metadata(Some(calibre_providers::KINDLE_COVERS)),
+                )
+                .grow(1.),
+            ),
+        );
+
+    let title_preview = editor.fields[0].text.trim();
+    let mut bar = row()
+        .w_full()
+        .center_y()
+        .gap(10.)
+        .child(headline("Edit metadata & cover", p));
+    if !title_preview.is_empty() {
+        bar = bar.child(badge(
+            title_preview,
+            p.secondary_container,
+            p.on_secondary_container,
         ));
+    }
+    bar = bar
+        .child(el().grow(1.))
+        .child(button("cancel", "Cancel", p, ready, |s, _| {
+            s.editor = None;
+            s.message.clear();
+        }))
+        .child(filled_button("save", "Save changes", p, ready, |s, _| {
+            s.save_metadata()
+        }));
+
     let mut root = col()
+        .key("screen-metadata")
         .w_full()
         .h_full()
-        .padding(20.)
-        .gap(12.)
-        .fill(t.bg)
-        .child(
-            row()
-                .center_y()
-                .gap(8.)
-                .child(heading("Edit metadata and cover", 23., t).grow(1.))
-                .child(button("cancel", "Cancel", t, ready, |s, _| {
-                    s.editor = None;
-                    s.message.clear();
-                }))
-                .child(button("save", "Save changes", t, ready, |s, _| {
-                    s.save_metadata()
-                })),
-        )
+        .fill(p.surface)
+        .child(top_bar(bar, p))
         .child(
             row()
                 .w_full()
                 .grow(1.)
                 .min_h(0.)
-                .gap(20.)
+                .padding(16.)
+                .gap(16.)
                 .child(fields.scroll(ScrollSpec {
                     stick_bottom: false,
                 }))
@@ -734,9 +856,13 @@ pub(crate) fn view(s: &State, editor: &Editor, t: Theme) -> El {
                 })),
         );
     if !s.message.is_empty() {
-        root = root.child(muted(&s.message, t).max_h(72.).scroll(ScrollSpec {
-            stick_bottom: false,
-        }));
+        root = root.child(
+            row()
+                .w_full()
+                .px(16.)
+                .pb(12.)
+                .child(status_banner(&s.message, s.busy, p)),
+        );
     }
     root
 }

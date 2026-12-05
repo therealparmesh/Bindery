@@ -1,9 +1,10 @@
 use crate::{
     State,
-    ui::{button, heading, muted},
+    theme::Palette,
+    ui::{button, chip_button, field_label, filled_button, heading, text_field},
 };
 use calibre_catalogue::kepub_preferences::Defaults;
-use rune::{El, TextEdit, col, row, text_input, tok::Theme};
+use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
     prefs: Defaults,
@@ -30,7 +31,7 @@ impl Editor {
                 .text
                 .trim()
                 .parse::<i32>()
-                .map_err(|_| "Hyphenation values must be whole numbers")
+                .map_err(|_| "Hyphenation values must be whole numbers.")
         };
         cfg.kepub_hyphenation_min_chars = number(0)?;
         cfg.kepub_hyphenation_min_chars_before = number(1)?;
@@ -41,17 +42,17 @@ impl Editor {
             .text
             .trim()
             .parse()
-            .map_err(|_| "Flow size must be a non-negative whole number")?;
+            .map_err(|_| "Maximum chapter size must be a non-negative whole number.")?;
         cfg.save()
     }
 }
 
-pub fn view(s: &State, t: Theme) -> El {
+pub fn view(s: &State, p: Palette) -> El {
     let Some(edit) = &s.kepub_editor else {
         return button(
             "kepub-options",
-            "Kobo conversion settings",
-            t,
+            "Kobo KEPUB output settings",
+            p,
             !s.busy,
             |s, _| match Editor::load() {
                 Ok(edit) => s.kepub_editor = Some(edit),
@@ -62,17 +63,18 @@ pub fn view(s: &State, t: Theme) -> El {
     let ready = !s.busy;
     let mut pane = col()
         .w_full()
-        .gap(5.)
-        .child(heading("Kobo conversion settings", 17., t));
+        .gap(6.)
+        .child(heading("Kobo KEPUB output settings", 16., p));
     let toggle = |id: &str,
                   label: &str,
                   value: bool,
                   active: bool,
                   field: fn(&mut Defaults) -> &mut bool| {
-        button(
+        chip_button(
             id,
-            &format!("{label}: {}", if value { "on" } else { "off" }),
-            t,
+            &format!("{label}: {}", if value { "On" } else { "Off" }),
+            value,
+            p,
             ready && active,
             move |s, _| {
                 if let Some(editor) = &mut s.kepub_editor {
@@ -97,14 +99,14 @@ pub fn view(s: &State, t: Theme) -> El {
             prefs.kepub_affect_hyphenation,
             true,
             |v| &mut v.kepub_affect_hyphenation,
+        ))
+        .child(toggle(
+            "kepub-preserve-breaks",
+            "Keep page breaks inside chapters",
+            prefs.dont_split_on_page_breaks,
+            true,
+            |v| &mut v.dont_split_on_page_breaks,
         ));
-    pane = pane.child(toggle(
-        "kepub-preserve-breaks",
-        "Keep page breaks inside chapters",
-        prefs.dont_split_on_page_breaks,
-        true,
-        |v| &mut v.dont_split_on_page_breaks,
-    ));
     if prefs.kepub_affect_hyphenation {
         pane = pane.child(toggle(
             "kepub-hyphen-off",
@@ -119,7 +121,7 @@ pub fn view(s: &State, t: Theme) -> El {
         "Characters before hyphen",
         "Characters after hyphen",
         "Consecutive hyphenated lines",
-        "Maximum image size (none, profile or WIDTHxHEIGHT)",
+        "Maximum image size (none, profile, or WIDTHxHEIGHT)",
         "Maximum chapter size (KiB, 0 for unlimited)",
     ]
     .into_iter()
@@ -128,35 +130,31 @@ pub fn view(s: &State, t: Theme) -> El {
         if i < 4 && (!prefs.kepub_affect_hyphenation || prefs.kepub_disable_hyphenation) {
             continue;
         }
-        pane = pane.child(muted(label, t)).child(
-            text_input(&edit.fields[i], rune::tok::type_::BODY)
-                .key(format!("kepub-option-{i}"))
-                .label(label)
-                .single_line()
-                .w_full()
-                .h(30.)
-                .px(8.)
-                .radius(4.)
-                .color(t.text)
-                .fill(t.bg)
-                .border(1., t.card_border)
-                .on_edit(move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i]),
-        );
+        pane = pane.child(field_label(label, p)).child(text_field(
+            &edit.fields[i],
+            format!("kepub-option-{i}"),
+            label,
+            "",
+            p,
+            ready,
+            move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i],
+        ));
     }
     pane.child(
         row()
-            .gap(5.)
-            .child(button(
+            .gap(6.)
+            .pt(4.)
+            .child(filled_button(
                 "kepub-options-save",
                 "Save settings",
-                t,
+                p,
                 ready,
                 |s, _| {
                     if let Some(edit) = &s.kepub_editor {
                         match edit.save() {
                             Ok(()) => {
                                 s.kepub_editor = None;
-                                s.message = "Saved Kobo conversion settings".into();
+                                s.message = "Saved Kobo KEPUB settings.".into();
                             }
                             Err(e) => s.message = e.to_string(),
                         }
@@ -166,7 +164,7 @@ pub fn view(s: &State, t: Theme) -> El {
             .child(button(
                 "kepub-options-cancel",
                 "Cancel",
-                t,
+                p,
                 ready,
                 |s, _| s.kepub_editor = None,
             )),

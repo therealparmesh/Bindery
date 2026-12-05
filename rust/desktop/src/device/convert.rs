@@ -86,44 +86,63 @@ impl State {
     }
 }
 
-pub(super) fn view(prompt: &Prompt, t: Theme) -> El {
+pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
     let source = prompt.offer.input.to_uppercase();
     let output = prompt.offer.output.to_uppercase();
     let title = &prompt.title;
     let question = format!(
-        "Convert “{title}” from {source} to {output}, save the new format in your library and send it to the reader?"
+        "Convert “{title}” from {source} to {output}, save the new format in your library, and send it to the reader?"
     );
-    let mut panel = col()
-        .w_full()
-        .gap(10.)
-        .child(heading("Convert before sending?", 22., t))
-        .child(muted(question, t));
-    for (key, label, always) in [
-        ("device-convert-once", "Convert and send", false),
-        ("device-convert-always", "Always convert and send", true),
-    ] {
-        panel = panel.child(button(key, label, t, true, move |s, _| {
-            if always && let Err(e) = calibre_devices::conversion::set_auto_confirm(true) {
-                s.message = e.to_string();
-                return;
-            }
-            if always {
-                s.devices.auto_convert = true;
-            }
-            if let Some(p) = s.devices.conversion.take() {
-                s.convert_then_send(p)
-            }
-        }))
-    }
-    panel.child(button(
-        "device-convert-cancel",
-        "Cancel",
-        t,
-        true,
-        |s, _| {
-            s.devices.conversion = None;
-        },
-    ))
+    col().w_full().grow(1.).center().child(
+        elevated_card(p)
+            .w(520.)
+            .padding(24.)
+            .gap(12.)
+            .child(heading("Convert before sending?", 20., p))
+            .child(muted(question, p))
+            .child(
+                row()
+                    .gap(8.)
+                    .pt(4.)
+                    .flex_wrap()
+                    .child(filled_button(
+                        "device-convert-once",
+                        "Convert and send",
+                        p,
+                        true,
+                        |s, _| {
+                            if let Some(pr) = s.devices.conversion.take() {
+                                s.convert_then_send(pr)
+                            }
+                        },
+                    ))
+                    .child(tonal_button(
+                        "device-convert-always",
+                        "Always convert and send",
+                        p,
+                        true,
+                        |s, _| {
+                            if let Err(e) = calibre_devices::conversion::set_auto_confirm(true) {
+                                s.message = e.to_string();
+                                return;
+                            }
+                            s.devices.auto_convert = true;
+                            if let Some(pr) = s.devices.conversion.take() {
+                                s.convert_then_send(pr)
+                            }
+                        },
+                    ))
+                    .child(button(
+                        "device-convert-cancel",
+                        "Cancel",
+                        p,
+                        true,
+                        |s, _| {
+                            s.devices.conversion = None;
+                        },
+                    )),
+            ),
+    )
 }
 
 #[cfg(test)]

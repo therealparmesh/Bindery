@@ -1,12 +1,12 @@
 use crate::{
     State, Update, dialog,
-    ui::{button, muted, section},
+    theme::Palette,
+    ui::{
+        badge, button, card, danger_button, filled_button, heading, muted, text_field, tonal_button,
+    },
 };
 use calibre_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
-use rune::{
-    El, FileDialogOptions, TextEdit, Tx, col, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, FileDialogOptions, TextEdit, Tx, row};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -217,16 +217,18 @@ impl State {
         );
     }
 }
-pub(super) fn view(s: &State, t: Theme) -> El {
+pub(super) fn view(s: &State, p: Palette) -> El {
     let panel = &s.devices.mtp;
-    let mut section_ui = col()
-        .w_full()
-        .gap(5.)
-        .child(section("USB READERS", t))
-        .child(button(
+    let mut section_ui = card(p)
+        .child(heading("USB & MTP readers", 17., p))
+        .child(muted(
+            "Scan connected Kindle, Kobo, Sony, NOOK, Android, and MTP e-readers.",
+            p,
+        ))
+        .child(row().child(tonal_button(
             "physical",
             "Find USB and MTP readers",
-            t,
+            p,
             !s.busy,
             |s, _| {
                 s.run("Identifying USB readers…", || {
@@ -236,9 +238,9 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     )))
                 })
             },
-        ));
+        )));
     for (i, device) in panel.usb.iter().enumerate() {
-        section_ui = section_ui.child(muted(&device.label, t));
+        section_ui = section_ui.child(muted(&device.label, p));
         for (j, driver) in device.candidates.iter().enumerate() {
             let Some(profile) = &driver.profile else {
                 continue;
@@ -252,7 +254,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 section_ui = section_ui.child(button(
                     &format!("mount-db-{i}-{j}"),
                     &format!("Browse {} library (read-only)", driver.name),
-                    t,
+                    p,
                     !s.busy,
                     move |s, tx| s.open_mounted(Some(model.clone()), tx),
                 ));
@@ -261,7 +263,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             if !profile.standalone() {
                 section_ui = section_ui.child(muted(
                     format!("{} · dedicated device integration pending", driver.name),
-                    t,
+                    p,
                 ));
                 continue;
             }
@@ -281,10 +283,10 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 for (n, path) in device.mounts.iter().enumerate() {
                     let path = path.clone();
                     let model = model.clone();
-                    section_ui = section_ui.child(button(
+                    section_ui = section_ui.child(tonal_button(
                         &format!("found-mount-{i}-{j}-{slot}-{n}"),
                         &format!("Use {} as {label} for {}", path.display(), driver.name),
-                        t,
+                        p,
                         !s.busy,
                         move |s, tx| s.choose_storage(path.clone(), Some(model.clone()), tx),
                     ));
@@ -292,7 +294,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 section_ui = section_ui.child(button(
                     &format!("mount-{i}-{j}-{slot}"),
                     &format!("Choose {label} for {}", driver.name),
-                    t,
+                    p,
                     !s.busy,
                     move |s, tx| s.open_mounted(Some(model.clone()), tx),
                 ));
@@ -301,10 +303,10 @@ pub(super) fn view(s: &State, t: Theme) -> El {
     }
     for device in &panel.devices {
         let id = device.location;
-        section_ui = section_ui.child(button(
+        section_ui = section_ui.child(filled_button(
             &format!("mtp-reader-{id}"),
             &format!("Connect to {}", device.label),
-            t,
+            p,
             !s.busy,
             move |s, _| s.open_mtp(id),
         ));
@@ -313,16 +315,17 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         return section_ui;
     };
     if let Some(warning) = &browser.catalogue_warning {
-        section_ui = section_ui.child(muted(warning.clone(), t));
+        section_ui = section_ui.child(muted(warning.clone(), p));
     }
     if let Some(warning) = &browser.device.cover_warning {
-        section_ui = section_ui.child(muted(warning.clone(), t));
+        section_ui = section_ui.child(muted(warning.clone(), p));
     }
-    section_ui = section_ui.child(button(
+    section_ui = section_ui.child(danger_button(
         "mtp-disconnect",
         "Disconnect MTP reader",
-        t,
+        p,
         !s.busy,
+        false,
         |s, _| s.devices.mtp.live = None,
     ));
     let Some(volume) = &browser.volume else {
@@ -330,10 +333,10 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             let volume = volume.clone();
             let mut next = browser.clone();
             next.volume = Some(volume.clone());
-            section_ui = section_ui.child(button(
+            section_ui = section_ui.child(tonal_button(
                 &format!("mtp-volume-{}", volume.id),
                 &volume.label,
-                t,
+                p,
                 !s.busy,
                 move |s, _| {
                     let next = next.clone();
@@ -347,28 +350,30 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         .chain(browser.path.iter().map(|(_, s)| s.as_str()))
         .collect::<Vec<_>>()
         .join(" / ");
-    section_ui = section_ui.child(muted(path, t));
+    section_ui = section_ui.child(badge(path, p.secondary_container, p.on_secondary_container));
     if let Some(name) = browser.device.storage_name(volume.id) {
-        section_ui = section_ui.child(muted(format!("Storage name · {name}"), t));
+        section_ui = section_ui.child(muted(format!("Storage name · {name}"), p));
         if let Some(edit) = &panel.rename {
             section_ui = section_ui.child(
                 row()
                     .gap(6.)
+                    .center_y()
                     .child(
-                        text_input(edit, type_::BODY)
-                            .key("mtp-storage-name")
-                            .label("Storage name")
-                            .single_line()
-                            .w(180.)
-                            .h(32.)
-                            .fill(t.card)
-                            .color(t.text)
-                            .on_edit(|s: &mut State| s.devices.mtp.rename.as_mut().unwrap()),
+                        text_field(
+                            edit,
+                            "mtp-storage-name",
+                            "Storage name",
+                            "Storage name…",
+                            p,
+                            !s.busy,
+                            |s: &mut State| s.devices.mtp.rename.as_mut().unwrap(),
+                        )
+                        .w(200.),
                     )
-                    .child(button(
+                    .child(filled_button(
                         "mtp-save-name",
                         "Save name",
-                        t,
+                        p,
                         !s.busy && !edit.text.trim().is_empty(),
                         |s, _| {
                             let (Some(next), Some(edit)) =
@@ -393,45 +398,48 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             section_ui = section_ui.child(button(
                 "mtp-rename",
                 "Rename storage",
-                t,
+                p,
                 !s.busy,
                 move |s, _| s.devices.mtp.rename = Some(TextEdit::new(name.clone())),
             ));
         }
     }
 
-    section_ui = section_ui.child(button(
-        "mtp-view",
-        if browser.catalogue {
-            "Browse folders"
-        } else {
-            "Browse book catalogue"
-        },
-        t,
-        !s.busy,
-        |s, _| {
+    let mut nav_bar = row()
+        .gap(6.)
+        .flex_wrap()
+        .child(button(
+            "mtp-view",
+            if browser.catalogue {
+                "Browse folders"
+            } else {
+                "Browse book catalogue"
+            },
+            p,
+            !s.busy,
+            |s, _| {
+                let Some(mut next) = s.devices.mtp.live.clone() else {
+                    return;
+                };
+                next.catalogue = !next.catalogue;
+                next.path.clear();
+                s.run("Reading storage…", move || next.reload())
+            },
+        ))
+        .child(button("mtp-parent", "Up", p, !s.busy, |s, _| {
             let Some(mut next) = s.devices.mtp.live.clone() else {
                 return;
             };
-            next.catalogue = !next.catalogue;
-            next.path.clear();
-            s.run("Reading storage…", move || next.reload())
-        },
-    ));
-    section_ui = section_ui.child(button("mtp-parent", "Up", t, !s.busy, |s, _| {
-        let Some(mut next) = s.devices.mtp.live.clone() else {
-            return;
-        };
-        if next.path.pop().is_none() {
-            next.volume = None;
-        }
-        s.run("Reading storage…", move || next.reload());
-    }));
+            if next.path.pop().is_none() {
+                next.volume = None;
+            }
+            s.run("Reading storage…", move || next.reload());
+        }));
     if browser.catalogue {
-        section_ui = section_ui.child(button(
+        nav_bar = nav_bar.child(button(
             "mtp-refresh",
             "Refresh book catalogue",
-            t,
+            p,
             !s.busy,
             |s, _| {
                 let Some(next) = s.devices.mtp.live.clone() else {
@@ -449,17 +457,19 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             },
         ));
     }
+    section_ui = section_ui.child(nav_bar);
+
     if volume.writable
         && let Some(book) = s.book()
     {
-        section_ui = section_ui.child(button(
+        section_ui = section_ui.child(filled_button(
             "mtp-send",
             &if browser.device.is_kindle() {
                 format!("Send “{}” to Kindle", book.title)
             } else {
                 format!("Send “{}” to reader", book.title)
             },
-            t,
+            p,
             !s.busy,
             |s, _| {
                 let (Some(browser), Some(root), Some(id)) =
@@ -494,10 +504,10 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         && !browser.path.is_empty()
         && s.book().is_some()
     {
-        section_ui = section_ui.child(button(
+        section_ui = section_ui.child(tonal_button(
             "mtp-send-folder",
             "Send to this folder",
-            t,
+            p,
             !s.busy,
             |s, _| {
                 let (Some(browser), Some(root), Some(id)) =
@@ -534,7 +544,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             section_ui = section_ui.child(button(
                 &format!("mtp-dir-{id}"),
                 &format!("{name} /"),
-                t,
+                p,
                 !s.busy,
                 move |s, _| {
                     let Some(mut next) = s.devices.mtp.live.clone() else {
@@ -548,11 +558,12 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             if let Some(book) = browser.books.get(index) {
                 section_ui = section_ui.child(muted(
                     format!("{} · {}", book.title, book.authors.join(" & ")),
-                    t,
+                    p,
                 ));
             }
             let mut actions = row()
                 .gap(6.)
+                .flex_wrap()
                 .child(button(
                     &format!("mtp-save-{id}"),
                     &format!(
@@ -563,25 +574,26 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             .map(|b| b.filename.as_str())
                             .unwrap_or(&name)
                     ),
-                    t,
+                    p,
                     !s.busy,
                     move |s, tx| s.download_mtp(index, tx, false),
                 ))
-                .child(button(
+                .child(tonal_button(
                     &format!("mtp-import-{id}"),
                     "Add to library",
-                    t,
+                    p,
                     !s.busy && s.library.is_some(),
                     move |s, tx| s.download_mtp(index, tx, true),
                 ));
             if volume.writable {
                 if browser.pending_remove == Some(id) {
                     actions = actions
-                        .child(button(
+                        .child(danger_button(
                             &format!("mtp-confirm-{id}"),
                             &format!("Remove “{name}” from reader?"),
-                            t,
+                            p,
                             !s.busy,
+                            true,
                             move |s, _| {
                                 let Some(browser) = s.devices.mtp.live.clone() else {
                                     return;
@@ -613,7 +625,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                         .child(button(
                             &format!("mtp-keep-{id}"),
                             "Keep book",
-                            t,
+                            p,
                             !s.busy,
                             |s, _| {
                                 if let Some(b) = s.devices.mtp.live.as_mut() {
@@ -622,11 +634,12 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             },
                         ));
                 } else {
-                    actions = actions.child(button(
+                    actions = actions.child(danger_button(
                         &format!("mtp-remove-{id}"),
                         "Remove from reader",
-                        t,
+                        p,
                         !s.busy,
+                        false,
                         move |s, _| {
                             if let Some(b) = s.devices.mtp.live.as_mut() {
                                 b.pending_remove = Some(id);

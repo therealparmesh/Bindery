@@ -95,7 +95,7 @@ impl Editor {
         self.options.save().map_err(|e| e.to_string())
     }
 }
-pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
+pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     let Some(e) = s.devices.kobo_epub.as_ref() else {
         let product = model.profile.usb_product;
         let formats = model.profile.formats.clone();
@@ -107,7 +107,7 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
         return button(
             "kobo-epub-settings",
             "EPUB transfer settings",
-            t,
+            p,
             !s.busy,
             move |s, _| {
                 let pid = calibre_devices::kobo_send::effective_product(product, main.as_deref());
@@ -121,10 +121,11 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
     let opts = &e.options;
     let toggle =
         |key: &str, label: &str, on: bool, active: bool, field: fn(&mut Settings) -> &mut bool| {
-            button(
+            chip_button(
                 key,
-                &format!("{label} {}", if on { "on" } else { "off" }),
-                t,
+                &format!("{label}: {}", if on { "On" } else { "Off" }),
+                on,
+                p,
                 !s.busy && active,
                 move |s, _| {
                     if let Some(e) = &mut s.devices.kobo_epub {
@@ -136,77 +137,73 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
         };
     let mut controls = col().gap(6.).child(
         row()
-            .gap(5.)
+            .gap(6.)
+            .flex_wrap()
             .child(toggle(
                 "kobo-kepubify",
                 "Convert EPUB to KEPUB",
                 opts.kepubify,
                 true,
-                |p| &mut p.kepubify,
+                |o| &mut o.kepubify,
             ))
             .child(toggle(
                 "kobo-update-size",
-                "Update size when replacing a book",
+                "Update size when replacing",
                 opts.override_kobo_replace_existing,
                 true,
-                |p| &mut p.override_kobo_replace_existing,
+                |o| &mut o.override_kobo_replace_existing,
             )),
     );
-    controls = controls.child(
-        row()
-            .gap(6.)
-            .center_y()
-            .child(muted("Send formats, in order", t))
-            .child(
-                text_input(&e.formats, type_::BODY)
-                    .key("kobo-format-order")
-                    .label("Send formats, in order")
-                    .single_line()
-                    .w(330.)
-                    .h(32.)
-                    .px(8.)
-                    .radius(4.)
-                    .color(t.text)
-                    .fill(t.card)
-                    .border(1., t.card_border)
-                    .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().formats),
-            ),
-    );
+    controls = controls
+        .child(field_label("Send formats, in priority order", p))
+        .child(
+            text_field(
+                &e.formats,
+                "kobo-format-order",
+                "Send formats, in order",
+                "kepub, epub, pdf",
+                p,
+                !s.busy,
+                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().formats,
+            )
+            .w(340.),
+        );
     if opts.kepubify {
-        controls = controls.child(
-            text_input(&e.condition, type_::BODY)
-                .key("kobo-convert-condition")
-                .label("Conversion template (empty converts all)")
-                .single_line()
-                .w_full()
-                .h(32.)
-                .px(8.)
-                .radius(4.)
-                .color(t.text)
-                .fill(t.card)
-                .border(1., t.card_border)
-                .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().condition),
-        );
-        controls = controls.child(
-            row()
-                .gap(5.)
-                .child(toggle(
-                    "kobo-set-hyphenation",
-                    "Set hyphenation",
-                    opts.affect_hyphenation,
-                    true,
-                    |p| &mut p.affect_hyphenation,
-                ))
-                .child(toggle(
-                    "kobo-disable-hyphenation",
-                    "Disable hyphenation",
-                    opts.disable_hyphenation,
-                    opts.affect_hyphenation,
-                    |p| &mut p.disable_hyphenation,
-                )),
-        );
+        controls = controls
+            .child(field_label(
+                "Conversion template (leave empty to convert all)",
+                p,
+            ))
+            .child(text_field(
+                &e.condition,
+                "kobo-convert-condition",
+                "Conversion template (empty converts all)",
+                "",
+                p,
+                !s.busy,
+                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().condition,
+            ))
+            .child(
+                row()
+                    .gap(6.)
+                    .flex_wrap()
+                    .child(toggle(
+                        "kobo-set-hyphenation",
+                        "Set hyphenation",
+                        opts.affect_hyphenation,
+                        true,
+                        |o| &mut o.affect_hyphenation,
+                    ))
+                    .child(toggle(
+                        "kobo-disable-hyphenation",
+                        "Disable hyphenation",
+                        opts.disable_hyphenation,
+                        opts.affect_hyphenation,
+                        |o| &mut o.disable_hyphenation,
+                    )),
+            );
         if opts.affect_hyphenation && !opts.disable_hyphenation {
-            let mut fields = row().gap(5.);
+            let mut fields = row().gap(6.).flex_wrap();
             for (i, label) in [
                 "Word length",
                 "Before break",
@@ -216,22 +213,17 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
             .iter()
             .enumerate()
             {
-                fields = fields.child(
-                    text_input(&e.limits[i], type_::BODY)
-                        .key(format!("kobo-hyphen-{i}"))
-                        .label(*label)
-                        .single_line()
-                        .w(140.)
-                        .h(32.)
-                        .px(8.)
-                        .radius(4.)
-                        .color(t.text)
-                        .fill(t.card)
-                        .border(1., t.card_border)
-                        .on_edit(move |s: &mut State| {
-                            &mut s.devices.kobo_epub.as_mut().unwrap().limits[i]
-                        }),
-                );
+                fields = fields.child(col().gap(3.).w(140.).child(field_label(label, p)).child(
+                    text_field(
+                        &e.limits[i],
+                        format!("kobo-hyphen-{i}"),
+                        *label,
+                        "",
+                        p,
+                        !s.busy,
+                        move |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().limits[i],
+                    ),
+                ));
             }
             controls = controls.child(fields);
         }
@@ -241,44 +233,36 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
         "Use reader stylesheets",
         opts.modify_css,
         true,
-        |p| &mut p.modify_css,
+        |o| &mut o.modify_css,
     ));
     if opts.modify_css {
         controls = controls
-            .child(
-                text_input(&e.css, type_::BODY)
-                    .key("kobo-css-all")
-                    .label("Stylesheet for all Kobo readers")
-                    .w_full()
-                    .h(60.)
-                    .px(8.)
-                    .radius(4.)
-                    .color(t.text)
-                    .fill(t.card)
-                    .border(1., t.card_border)
-                    .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().css),
-            )
-            .child(
-                text_input(&e.device_css, type_::BODY)
-                    .key("kobo-css-device")
-                    .label("Stylesheet for this model")
-                    .w_full()
-                    .h(60.)
-                    .px(8.)
-                    .radius(4.)
-                    .color(t.text)
-                    .fill(t.card)
-                    .border(1., t.card_border)
-                    .on_edit(|s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().device_css),
-            );
+            .child(field_label("Stylesheet for all Kobo readers", p))
+            .child(crate::ui::multiline_field(
+                &e.css,
+                "kobo-css-all",
+                "Stylesheet for all Kobo readers",
+                p,
+                !s.busy,
+                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().css,
+            ))
+            .child(field_label("Stylesheet for this model", p))
+            .child(crate::ui::multiline_field(
+                &e.device_css,
+                "kobo-css-device",
+                "Stylesheet for this model",
+                p,
+                !s.busy,
+                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().device_css,
+            ));
     }
     controls.child(
         row()
             .gap(6.)
-            .child(button(
+            .child(filled_button(
                 "kobo-save-epub-settings",
                 "Save transfer settings",
-                t,
+                p,
                 !s.busy,
                 |s, _| {
                     if let Some(e) = &mut s.devices.kobo_epub {
@@ -295,7 +279,7 @@ pub(super) fn view(s: &State, t: Theme, model: &Mounted) -> El {
             .child(button(
                 "kobo-cancel-epub-settings",
                 "Cancel",
-                t,
+                p,
                 !s.busy,
                 |s, _| s.devices.kobo_epub = None,
             )),

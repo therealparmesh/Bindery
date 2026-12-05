@@ -1,9 +1,10 @@
 use crate::{
     State,
-    ui::{button, heading, muted},
+    theme::Palette,
+    ui::{button, chip_button, field_label, filled_button, heading, text_field},
 };
 use calibre_catalogue::epub_preferences::Defaults;
-use rune::{El, TextEdit, col, row, text_input, tok::Theme};
+use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
     prefs: Defaults,
@@ -25,17 +26,17 @@ impl Editor {
             .text
             .trim()
             .parse()
-            .map_err(|_| "Chapter size must be a non-negative whole number")?;
+            .map_err(|_| "Chapter size must be a non-negative whole number.")?;
         prefs.save()
     }
 }
-pub fn view(s: &State, t: Theme) -> El {
+pub fn view(s: &State, p: Palette) -> El {
     let ready = !s.busy;
     let Some(edit) = &s.epub_editor else {
         return button(
             "epub-options",
-            "EPUB conversion settings",
-            t,
+            "EPUB output settings",
+            p,
             ready,
             |s, _| match Editor::load() {
                 Ok(edit) => s.epub_editor = Some(edit),
@@ -45,12 +46,13 @@ pub fn view(s: &State, t: Theme) -> El {
     };
     let mut pane = col()
         .w_full()
-        .gap(5.)
-        .child(heading("EPUB conversion settings", 17., t))
-        .child(button(
+        .gap(6.)
+        .child(heading("EPUB output settings", 16., p))
+        .child(chip_button(
             "epub-version",
-            &format!("EPUB version {}", edit.prefs.epub_version),
-            t,
+            &format!("EPUB version: {}", edit.prefs.epub_version),
+            edit.prefs.epub_version == "3",
+            p,
             ready,
             |s, _| {
                 if let Some(edit) = s.epub_editor.as_mut() {
@@ -69,13 +71,13 @@ pub fn view(s: &State, t: Theme) -> El {
         ),
         (
             "epub-inline-toc",
-            "Include contents page",
+            "Include table of contents page",
             edit.prefs.epub_inline_toc,
             |p| &mut p.epub_inline_toc,
         ),
         (
             "epub-toc-end",
-            "Put contents page last",
+            "Place table of contents at end",
             edit.prefs.epub_toc_at_end,
             |p| &mut p.epub_toc_at_end,
         ),
@@ -86,10 +88,11 @@ pub fn view(s: &State, t: Theme) -> El {
             |p| &mut p.dont_split_on_page_breaks,
         ),
     ] {
-        pane = pane.child(button(
+        pane = pane.child(chip_button(
             key,
-            &format!("{label}: {}", if enabled { "on" } else { "off" }),
-            t,
+            &format!("{label}: {}", if enabled { "On" } else { "Off" }),
+            enabled,
+            p,
             ready,
             move |s, _| {
                 if let Some(edit) = s.epub_editor.as_mut() {
@@ -100,42 +103,44 @@ pub fn view(s: &State, t: Theme) -> El {
         ));
     }
     for (i, label) in [
-        "Maximum image size (none, profile or WIDTHxHEIGHT)",
+        "Maximum image size (none, profile, or WIDTHxHEIGHT)",
         "Maximum chapter size (KiB, 0 for unlimited)",
     ]
     .into_iter()
     .enumerate()
     {
-        pane = pane.child(muted(label, t)).child(
-            text_input(&edit.fields[i], rune::tok::type_::BODY)
-                .key(format!("epub-option-{i}"))
-                .label(label)
-                .single_line()
-                .w_full()
-                .h(30.)
-                .px(8.)
-                .radius(4.)
-                .color(t.text)
-                .fill(t.bg)
-                .border(1., t.card_border)
-                .on_edit(move |s: &mut State| &mut s.epub_editor.as_mut().unwrap().fields[i]),
-        );
+        pane = pane.child(field_label(label, p)).child(text_field(
+            &edit.fields[i],
+            format!("epub-option-{i}"),
+            label,
+            "",
+            p,
+            ready,
+            move |s: &mut State| &mut s.epub_editor.as_mut().unwrap().fields[i],
+        ));
     }
     pane.child(
         row()
-            .gap(5.)
-            .child(button("epub-save", "Save settings", t, ready, |s, _| {
-                if let Some(edit) = s.epub_editor.as_ref() {
-                    match edit.save() {
-                        Ok(()) => {
-                            s.epub_editor = None;
-                            s.message = "Saved EPUB conversion settings".into();
+            .gap(6.)
+            .pt(4.)
+            .child(filled_button(
+                "epub-save",
+                "Save settings",
+                p,
+                ready,
+                |s, _| {
+                    if let Some(edit) = s.epub_editor.as_ref() {
+                        match edit.save() {
+                            Ok(()) => {
+                                s.epub_editor = None;
+                                s.message = "Saved EPUB output settings.".into();
+                            }
+                            Err(e) => s.message = e.to_string(),
                         }
-                        Err(e) => s.message = e.to_string(),
                     }
-                }
-            }))
-            .child(button("epub-cancel", "Cancel", t, ready, |s, _| {
+                },
+            ))
+            .child(button("epub-cancel", "Cancel", p, ready, |s, _| {
                 s.epub_editor = None
             })),
     )

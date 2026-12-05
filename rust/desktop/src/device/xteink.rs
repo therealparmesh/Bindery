@@ -1,6 +1,5 @@
 use super::*;
 use calibre_devices::xteink::{Book, Entry, Session, Settings};
-use rune::text_input;
 use std::{
     io,
     sync::mpsc::{self, Receiver, Sender},
@@ -329,30 +328,78 @@ impl State {
         }
     }
 }
-pub(super) fn view(s: &State, t: Theme) -> El {
+pub(super) fn view(s: &State, p: Palette) -> El {
     let x = &s.devices.xteink;
-    let mut page = col().gap(6.).child(button(
-        "xteink-panel",
-        if x.expanded {
-            "Close XTEINK controls"
-        } else {
-            "XTEINK X4 · PC Transfer"
-        },
-        t,
-        true,
-        |s, _| s.devices.xteink.expanded = !s.devices.xteink.expanded,
-    ));
+    let mut page = card(p).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .child(heading("XTEINK X4 · PC Transfer", 17., p).grow(1.))
+            .child(tonal_button(
+                "xteink-panel",
+                if x.expanded {
+                    "Hide X4 controls"
+                } else {
+                    "Open X4 controls"
+                },
+                p,
+                true,
+                |s, _| s.devices.xteink.expanded = !s.devices.xteink.expanded,
+            )),
+    );
     if !x.expanded {
-        return page;
+        return page.child(muted(
+            "X4 Pro connects through Wireless reader on this page (Calibre Transfer → Search).",
+            p,
+        ));
     }
-    page=page.child(heading("X4 · PC Transfer",18.,t)).child(muted("Open PC Transfer on the X4. Join its hotspot or connect both devices to the same Wi-Fi.",t))
-        .child(row().gap(6.).center_y().child(muted("Reader address",t)).child(
-            text_input(&x.address,type_::BODY).key("xteink-address").label("X4 reader address").placeholder("Automatic discovery",t.text_secondary).single_line().w(172.).h(32.).px(6.).fill(t.card).color(t.text)
-            .on_edit(|s:&mut State|&mut s.devices.xteink.address))
-        .child(muted("Destination",t)).child(text_input(&x.directory,type_::BODY).key("xteink-directory").label("X4 destination folder").single_line().w(110.).h(32.).px(6.).fill(t.card).color(t.text).on_edit(|s:&mut State|&mut s.devices.xteink.directory))
-        .child(button("xteink-connect","Save and connect",t,!s.busy,|s,_|s.save_xteink())));
+    page = page
+        .child(muted(
+            "Open PC Transfer on the X4, then join its hotspot or connect both devices to the same Wi-Fi network.",
+            p,
+        ))
+        .child(
+            row()
+                .gap(8.)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    col().gap(4.).w(210.).child(field_label("Reader address", p)).child(
+                        text_field(
+                            &x.address,
+                            "xteink-address",
+                            "X4 reader address",
+                            "Automatic discovery",
+                            p,
+                            !s.busy,
+                            |s: &mut State| &mut s.devices.xteink.address,
+                        ),
+                    ),
+                )
+                .child(
+                    col().gap(4.).w(140.).child(field_label("Destination folder", p)).child(
+                        text_field(
+                            &x.directory,
+                            "xteink-directory",
+                            "X4 destination folder",
+                            "/",
+                            p,
+                            !s.busy,
+                            |s: &mut State| &mut s.devices.xteink.directory,
+                        ),
+                    ),
+                )
+                .child(filled_button(
+                    "xteink-connect",
+                    "Save and connect",
+                    p,
+                    !s.busy,
+                    |s, _| s.save_xteink(),
+                )),
+        );
     if !x.status.is_empty() {
-        page = page.child(muted(&x.status, t))
+        page = page.child(muted(&x.status, p))
     }
     if let Some(st) = &x.state {
         let reader = &st.session.reader;
@@ -372,47 +419,50 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 total.saturating_sub(number("usedBytes").unwrap_or(0))
             )
         }
-        page = page.child(heading(title, 16., t)).child(
-            row()
-                .gap(5.)
-                .child(button(
-                    "xteink-send",
-                    "Send selected EPUB",
-                    t,
-                    !s.busy && s.selected.is_some(),
-                    |s, _| s.xteink_send(),
-                ))
-                .child(button("xteink-refresh", "Refresh", t, !s.busy, |s, _| {
-                    s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed".into()))
-                }))
-                .child(button(
-                    "xteink-browse",
-                    if x.browse {
-                        "Show books"
-                    } else {
-                        "Browse files"
-                    },
-                    t,
-                    !s.busy,
-                    |s, _| {
+        page = page
+            .child(badge(title, p.success_container, p.on_success_container))
+            .child(
+                row()
+                    .gap(6.)
+                    .flex_wrap()
+                    .child(filled_button(
+                        "xteink-send",
+                        "Send selected EPUB",
+                        p,
+                        !s.busy && s.selected.is_some(),
+                        |s, _| s.xteink_send(),
+                    ))
+                    .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
+                        s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed".into()))
+                    }))
+                    .child(button(
+                        "xteink-browse",
+                        if x.browse {
+                            "Show books"
+                        } else {
+                            "Browse files"
+                        },
+                        p,
+                        !s.busy,
+                        |s, _| {
+                            let x = &mut s.devices.xteink;
+                            x.browse = !x.browse;
+                            x.selection = None;
+                            x.confirm = None;
+                        },
+                    ))
+                    .child(button("xteink-eject", "Eject X4", p, !s.busy, |s, _| {
                         let x = &mut s.devices.xteink;
-                        x.browse = !x.browse;
+                        if let Some(st) = x.state.take()
+                            && let Some(m) = &x.monitor
+                        {
+                            let _ = m.commands.send(Command::Eject(st.session.reader.identity));
+                        }
                         x.selection = None;
                         x.confirm = None;
-                    },
-                ))
-                .child(button("xteink-eject", "Eject X4", t, !s.busy, |s, _| {
-                    let x = &mut s.devices.xteink;
-                    if let Some(st) = x.state.take()
-                        && let Some(m) = &x.monitor
-                    {
-                        let _ = m.commands.send(Command::Eject(st.session.reader.identity));
-                    }
-                    x.selection = None;
-                    x.confirm = None;
-                    x.status = "X4 ejected".into();
-                })),
-        );
+                        x.status = "X4 ejected".into();
+                    })),
+            );
         if let Some((dir, e)) = &x.confirm {
             page = page
                 .child(muted(
@@ -425,16 +475,17 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             ""
                         }
                     ),
-                    t,
+                    p,
                 ))
                 .child(
                     row()
-                        .gap(5.)
-                        .child(button(
+                        .gap(6.)
+                        .child(danger_button(
                             "xteink-confirm",
                             "Delete permanently",
-                            t,
+                            p,
                             !s.busy,
+                            true,
                             {
                                 let dir = dir.clone();
                                 let entry = e.clone();
@@ -448,7 +499,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                                 }
                             },
                         ))
-                        .child(button("xteink-keep", "Keep", t, !s.busy, |s, _| {
+                        .child(button("xteink-keep", "Keep", p, !s.busy, |s, _| {
                             s.devices.xteink.confirm = None
                         })),
                 );
@@ -462,11 +513,12 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 .to_owned();
             page = page.child(
                 row()
-                    .gap(6.)
+                    .gap(8.)
+                    .center_y()
                     .child(button(
                         "xteink-up",
                         "Up",
-                        t,
+                        p,
                         !s.busy && st.dir != "/",
                         move |s, _| {
                             s.xteink_work("Opening folder…", Some(parent.clone()), |_| {
@@ -474,16 +526,20 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             })
                         },
                     ))
-                    .child(muted(&st.dir, t)),
+                    .child(badge(
+                        &st.dir,
+                        p.surface_container_high,
+                        p.on_surface_variant,
+                    )),
             );
             for (i, e) in st.entries.iter().enumerate() {
                 let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);
-                let mut line = row().gap(6.);
+                let mut line = row().gap(6.).center_y();
                 if e.folder {
                     line = line.child(button(
                         &format!("xteink-enter-{i}"),
                         &format!("{}/", e.name),
-                        t,
+                        p,
                         !s.busy,
                         move |s, _| {
                             s.xteink_work("Opening folder…", Some(path.clone()), |_| {
@@ -492,14 +548,15 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                         },
                     ))
                 } else {
-                    line = line.child(muted(&e.name, t))
+                    line = line.child(muted(&e.name, p))
                 }
                 let selection = (st.dir.clone(), e.clone());
-                page = page.child(line.child(button(
+                page = page.child(line.child(danger_button(
                     &format!("xteink-file-remove-{i}"),
                     "Delete…",
-                    t,
+                    p,
                     !s.busy,
+                    false,
                     move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
                 )));
             }
@@ -507,20 +564,21 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
                 let mut actions = row()
                     .gap(6.)
-                    .child(button("xteink-save", "Save copy", t, !s.busy, |s, tx| {
+                    .flex_wrap()
+                    .child(button("xteink-save", "Save copy", p, !s.busy, |s, tx| {
                         s.xteink_receive(tx, false)
                     }))
                     .child(button(
                         "xteink-match",
                         "Find in library",
-                        t,
+                        p,
                         !s.busy && s.library.is_some(),
                         |s, _| s.xteink_library_match(),
                     ))
-                    .child(button(
+                    .child(tonal_button(
                         "xteink-import",
                         "Add to library",
-                        t,
+                        p,
                         !s.busy && s.library.is_some(),
                         |s, tx| s.xteink_receive(tx, true),
                     ));
@@ -533,22 +591,25 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                             size: b.size,
                         },
                     );
-                    actions = actions.child(button(
+                    actions = actions.child(danger_button(
                         "xteink-remove",
                         "Delete book…",
-                        t,
+                        p,
                         !s.busy,
+                        false,
                         move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
                     ));
                 }
                 page = page.child(actions);
             }
             for (i, b) in st.books.iter().enumerate() {
-                page = page.child(button(
+                let selected = x.selection == Some(i);
+                page = page.child(chip_button(
                     &format!("xteink-book-{i}"),
                     &format!("{} · {}", b.title, b.authors.join(", ")),
-                    t,
-                    !s.busy && x.selection != Some(i),
+                    selected,
+                    p,
+                    !s.busy && !selected,
                     move |s, _| {
                         s.devices.xteink.selection = Some(i);
                         s.devices.xteink.confirm = None;
@@ -557,5 +618,8 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             }
         }
     }
-    page.child(muted("X4 Pro uses the wireless connection below. Open Calibre Transfer → Search on the Pro and select this computer.",t))
+    page.child(muted(
+        "X4 Pro uses the wireless connection below. Open Calibre Transfer → Search on the Pro and select this computer.",
+        p,
+    ))
 }

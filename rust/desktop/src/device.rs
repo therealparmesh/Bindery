@@ -4,16 +4,17 @@ pub(crate) mod mtp;
 pub(crate) mod xteink;
 use crate::{
     State, Update, dialog,
-    ui::{button, heading, muted, section},
+    theme::Palette,
+    ui::{
+        badge, button, card, chip_button, danger_button, elevated_card, field_label, filled_button,
+        heading, headline, muted, text_field, tonal_button,
+    },
 };
 use calibre_devices::{
     DeviceBook, Driver, TransferBook, folder,
     wireless::{Event, LibraryIdentity, Options, Wireless},
 };
-use rune::{
-    El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row};
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -568,55 +569,105 @@ impl State {
         }
     }
 }
-pub(crate) fn view(s: &State, t: Theme) -> El {
+pub(crate) fn view(s: &State, p: Palette) -> El {
     let d = &s.devices;
     if let Some(prompt) = &d.conversion {
-        return convert::view(prompt, t);
+        return convert::view(prompt, p);
     }
-    let mut page = col()
+    let page = col()
         .w_full()
         .grow(1.)
         .min_h(0.)
-        .gap(10.)
+        .gap(16.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(heading("Devices", 26., t))
-        .child(xteink::view(s, t))
-        .child(section("WIRELESS READER", t))
-        .child(button(
-            "wireless-autostart",
-            if d.wireless_autostart {
-                "Disable wireless connection at launch"
-            } else {
-                "Start wireless connection at launch"
-            },
-            t,
-            !s.busy,
-            |s, _| s.toggle_wireless_startup(),
-        ))
-        .child(button(
-            "wireless-storage-check",
-            if d.ignore_reader_space {
-                "Check available storage before sending: off"
-            } else {
-                "Check available storage before sending: on"
-            },
-            t,
-            !s.busy,
-            |s, _| {
-                let ignore = !s.devices.ignore_reader_space;
-                match calibre_devices::wireless::preferences::set_ignore_free_space(ignore) {
-                    Ok(()) => s.devices.ignore_reader_space = ignore,
-                    Err(e) => s.message = e.to_string(),
-                }
-            },
-        ));
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.)
+                .child(headline("Devices & e-readers", p).grow(1.))
+                .child(badge(
+                    format!("{} built-in drivers", d.drivers.len()),
+                    p.secondary_container,
+                    p.on_secondary_container,
+                )),
+        );
+
+    // Wireless Reader card
+    let mut wireless_card = card(p)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(heading("Wireless reader", 17., p).grow(1.))
+                .child(badge(
+                    if d.reader.is_some() {
+                        "Connected"
+                    } else if d.wireless.is_some() {
+                        "Listening"
+                    } else {
+                        "Offline"
+                    },
+                    if d.reader.is_some() {
+                        p.success_container
+                    } else if d.wireless.is_some() {
+                        p.primary_container
+                    } else {
+                        p.surface_container_high
+                    },
+                    if d.reader.is_some() {
+                        p.on_success_container
+                    } else if d.wireless.is_some() {
+                        p.on_primary_container
+                    } else {
+                        p.on_surface_variant
+                    },
+                )),
+        )
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child(chip_button(
+                    "wireless-autostart",
+                    if d.wireless_autostart {
+                        "Start at launch: On"
+                    } else {
+                        "Start at launch: Off"
+                    },
+                    d.wireless_autostart,
+                    p,
+                    !s.busy,
+                    |s, _| s.toggle_wireless_startup(),
+                ))
+                .child(chip_button(
+                    "wireless-storage-check",
+                    if d.ignore_reader_space {
+                        "Check available storage before sending: Off"
+                    } else {
+                        "Check available storage before sending: On"
+                    },
+                    !d.ignore_reader_space,
+                    p,
+                    !s.busy,
+                    |s, _| {
+                        let ignore = !s.devices.ignore_reader_space;
+                        match calibre_devices::wireless::preferences::set_ignore_free_space(ignore)
+                        {
+                            Ok(()) => s.devices.ignore_reader_space = ignore,
+                            Err(e) => s.message = e.to_string(),
+                        }
+                    },
+                )),
+        );
     if d.auto_convert {
-        page = page.child(button(
+        wireless_card = wireless_card.child(button(
             "ask-before-device-conversion",
             "Ask before converting books for a reader",
-            t,
+            p,
             !s.busy,
             |s, _| match calibre_devices::conversion::set_auto_confirm(false) {
                 Ok(()) => s.devices.auto_convert = false,
@@ -631,33 +682,35 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
             .map(|ip| format!("{ip}:{}", w.port))
             .collect::<Vec<_>>()
             .join(", ");
-        page = page.child(muted(format!("Connect from your reader to {addresses}"), t));
+        wireless_card =
+            wireless_card.child(muted(format!("Connect from your reader to {addresses}"), p));
         if let Some(warning) = &w.advertisement_warning {
-            page = page.child(muted(warning, t));
+            wireless_card = wireless_card.child(muted(warning, p));
         }
         if let Some(name) = &d.reader {
-            page = page.child(heading(
+            wireless_card = wireless_card.child(heading(
                 format!("{} · {} books", name, d.remote.len()),
-                18.,
-                t,
+                16.,
+                p,
             ));
             let mut actions = row()
                 .gap(6.)
-                .child(button(
+                .flex_wrap()
+                .child(filled_button(
                     "send-wireless",
                     "Send selected library book",
-                    t,
+                    p,
                     !s.busy && s.selected.is_some(),
                     |s, _| s.send_wireless(false),
                 ))
-                .child(button(
+                .child(tonal_button(
                     "wireless-update-metadata",
                     "Update details on reader",
-                    t,
+                    p,
                     !s.busy && s.selected.is_some(),
                     |s, _| s.send_wireless(true),
                 ))
-                .child(button("wireless-refresh", "Refresh", t, !s.busy, |s, _| {
+                .child(button("wireless-refresh", "Refresh", p, !s.busy, |s, _| {
                     let Some(w) = &s.devices.wireless else { return };
                     let c = w.connection.clone();
                     s.run("Refreshing reader…", move || {
@@ -670,23 +723,23 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                     .child(button(
                         "wireless-download",
                         "Save copy",
-                        t,
+                        p,
                         !s.busy,
                         |s, tx| s.receive_wireless(tx, false),
                     ))
-                    .child(button(
+                    .child(tonal_button(
                         "wireless-import",
                         "Add to library",
-                        t,
+                        p,
                         !s.busy,
                         |s, tx| s.receive_wireless(tx, true),
                     ));
             }
-            page = page.child(actions);
-            let mut manage = row().gap(6.).child(button(
+            wireless_card = wireless_card.child(actions);
+            let mut manage = row().gap(6.).flex_wrap().child(button(
                 "wireless-eject",
                 "Eject reader",
-                t,
+                p,
                 !s.busy,
                 |s, _| {
                     let Some(w) = &s.devices.wireless else { return };
@@ -700,37 +753,41 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
             if let Some(book) = d.selected.and_then(|i| d.remote.get(i)) {
                 if d.confirm_delete {
                     manage = manage
-                        .child(button(
+                        .child(danger_button(
                             "wireless-confirm-delete",
                             &format!("Delete “{}” from reader?", book.title),
-                            t,
+                            p,
                             !s.busy,
+                            true,
                             |s, _| s.delete_wireless(),
                         ))
                         .child(button(
                             "wireless-cancel-delete",
                             "Cancel",
-                            t,
+                            p,
                             true,
                             |s, _| s.devices.confirm_delete = false,
                         ));
                 } else {
-                    manage = manage.child(button(
+                    manage = manage.child(danger_button(
                         "wireless-delete",
                         "Delete from reader…",
-                        t,
+                        p,
                         !s.busy,
+                        false,
                         |s, _| s.devices.confirm_delete = true,
                     ));
                 }
             }
-            page = page.child(manage);
+            wireless_card = wireless_card.child(manage);
             for (i, b) in d.remote.iter().enumerate() {
-                page = page.child(button(
+                let selected = d.selected == Some(i);
+                wireless_card = wireless_card.child(chip_button(
                     &format!("reader-book-{i}"),
                     &format!("{} · {}", b.title, b.authors.join(", ")),
-                    t,
-                    d.selected != Some(i),
+                    selected,
+                    p,
+                    !selected,
                     move |s, _| {
                         s.devices.selected = Some(i);
                         s.devices.confirm_delete = false;
@@ -738,81 +795,106 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 ));
             }
         } else {
-            page = page.child(muted("Waiting for your reader", t));
+            wireless_card = wireless_card.child(muted(
+                "Waiting for a wireless reader (such as KOReader or XTEINK X4 Pro) to connect…",
+                p,
+            ));
         }
-        page = page.child(button(
+        wireless_card = wireless_card.child(danger_button(
             "stop-wireless",
             "Stop wireless connection",
-            t,
+            p,
             !s.busy,
+            false,
             |s, _| s.devices.disconnect(),
         ));
     } else {
-        let input = |edit: &TextEdit, key: &str, label: &str| {
-            text_input(edit, type_::BODY)
-                .key(key.to_string())
-                .label(label.to_string())
-                .single_line()
-                .color(t.text)
-                .w(154.)
-                .h(32.)
-                .px(7.)
-                .fill(t.card)
-        };
-        page = page
+        wireless_card = wireless_card
             .child(
                 row()
-                    .gap(9.)
+                    .w_full()
+                    .gap(10.)
                     .center_y()
-                    .child(muted("Listen address", t))
                     .child(
-                        input(&d.bind, "wireless-bind", "Listen address")
-                            .on_edit(|s: &mut State| &mut s.devices.bind),
+                        col()
+                            .gap(4.)
+                            .grow(2.)
+                            .min_w(0.)
+                            .child(field_label("Listen address", p))
+                            .child(text_field(
+                                &d.bind,
+                                "wireless-bind",
+                                "Listen address",
+                                "0.0.0.0",
+                                p,
+                                !s.busy,
+                                |s: &mut State| &mut s.devices.bind,
+                            )),
                     )
-                    .child(muted("TCP port", t))
                     .child(
-                        input(&d.port, "wireless-port", "TCP port")
-                            .on_edit(|s: &mut State| &mut s.devices.port),
+                        col()
+                            .gap(4.)
+                            .w(96.)
+                            .child(field_label("TCP port", p))
+                            .child(text_field(
+                                &d.port,
+                                "wireless-port",
+                                "TCP port",
+                                "9090",
+                                p,
+                                !s.busy,
+                                |s: &mut State| &mut s.devices.port,
+                            )),
+                    )
+                    .child(
+                        col()
+                            .gap(4.)
+                            .grow(2.)
+                            .min_w(0.)
+                            .child(field_label("Password (optional)", p))
+                            .child(text_field(
+                                &d.password,
+                                "wireless-password",
+                                "Wireless pairing password",
+                                "Optional",
+                                p,
+                                !s.busy,
+                                |s: &mut State| &mut s.devices.password,
+                            )),
                     ),
             )
-            .child(
-                row()
-                    .gap(9.)
-                    .center_y()
-                    .child(muted("Password (optional)", t))
-                    .child(
-                        input(
-                            &d.password,
-                            "wireless-password",
-                            "Wireless pairing password",
-                        )
-                        .on_edit(|s: &mut State| &mut s.devices.password),
-                    )
-                    .child(button(
-                        "wireless-device",
-                        "Start wireless connection",
-                        t,
-                        !s.busy && s.library.is_some(),
-                        |s, _| {
-                            if let Err(e) = s.start_wireless() {
-                                s.message = e
-                            }
-                        },
-                    )),
-            );
+            .child(row().child(filled_button(
+                "wireless-device",
+                "Start wireless connection",
+                p,
+                !s.busy && s.library.is_some(),
+                |s, _| {
+                    if let Err(e) = s.start_wireless() {
+                        s.message = e
+                    }
+                },
+            )));
     }
     if !d.status.is_empty() {
-        page = page.child(muted(&d.status, t));
+        wireless_card = wireless_card.child(muted(&d.status, p));
     }
-    page = page.child(section("MOUNTED FOLDER", t)).child(button(
-        "connect-folder",
-        "Connect folder",
-        t,
-        !s.busy,
-        |s, tx| s.open_device_folder(tx),
-    ));
+
+    // Mounted Folder card
+    let mut folder_card = card(p)
+        .child(heading("Mounted folder or e-reader drive", 17., p))
+        .child(muted(
+            "Connect any USB-mounted e-reader volume or local folder to send, import, or manage shelves.",
+            p,
+        ))
+        .child(row().child(tonal_button(
+            "connect-folder",
+            "Connect folder…",
+            p,
+            !s.busy,
+            |s, tx| s.open_device_folder(tx),
+        )));
     if let Some(folder) = &d.folder {
-        page = page.child(muted(
+        folder_card = folder_card.child(badge(
             format!(
                 "{}{} · {} books",
                 d.model
@@ -822,21 +904,22 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 folder.display(),
                 d.books.len()
             ),
-            t,
+            p.secondary_container,
+            p.on_secondary_container,
         ));
         if d.model.as_ref().is_some_and(|m| m.profile.kobo()) {
-            page = page.child(muted(
-                "The reader indexes new files after disconnect. Reconnect to manage their shelves.",
-                t,
+            folder_card = folder_card.child(muted(
+                "Kobo readers index newly sent files after safely disconnecting. Reconnect to organize shelves.",
+                p,
             ));
         }
         if d.model.as_ref().is_none_or(|m| m.profile.standalone())
             && let Some(b) = s.book()
         {
-            page = page.child(button(
+            folder_card = folder_card.child(filled_button(
                 "send",
                 &format!("Send “{}” to folder", b.title),
-                t,
+                p,
                 !s.busy,
                 |s, _| s.send_folder(),
             ));
@@ -861,26 +944,26 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 }
             }
             for line in details {
-                page = page.child(muted(&line, t));
+                folder_card = folder_card.child(muted(&line, p));
             }
             if !info.available_file {
-                page = page.child(muted(
+                folder_card = folder_card.child(muted(
                     "This catalogue entry has no single book file to copy.",
-                    t,
+                    p,
                 ));
             }
         }
         if selected.is_some_and(|b| b.kobo.as_ref().is_none_or(|k| k.available_file)) {
-            page = page.child(
+            folder_card = folder_card.child(
                 row()
                     .gap(6.)
-                    .child(button("mounted-save", "Save copy", t, !s.busy, |s, tx| {
+                    .child(button("mounted-save", "Save copy", p, !s.busy, |s, tx| {
                         s.receive_mounted(tx, false)
                     }))
-                    .child(button(
+                    .child(tonal_button(
                         "mounted-import",
                         "Add to library",
-                        t,
+                        p,
                         !s.busy && s.library.is_some(),
                         |s, tx| s.receive_mounted(tx, true),
                     )),
@@ -895,32 +978,34 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
         {
             let path = folder.join(&book.path);
             if d.confirm_mounted.as_ref() == Some(&path) {
-                page = page.child(
+                folder_card = folder_card.child(
                     row()
                         .gap(6.)
-                        .child(button(
+                        .child(danger_button(
                             "mounted-confirm-remove",
                             &format!("Remove “{}” and its reader files?", book.title),
-                            t,
+                            p,
                             !s.busy,
+                            true,
                             |s, _| s.remove_mounted(),
                         ))
-                        .child(button("mounted-keep", "Keep book", t, !s.busy, |s, _| {
+                        .child(button("mounted-keep", "Keep book", p, !s.busy, |s, _| {
                             s.devices.confirm_mounted = None
                         })),
                 );
             } else {
-                page = page.child(button(
+                folder_card = folder_card.child(danger_button(
                     "mounted-remove",
                     "Remove from reader",
-                    t,
+                    p,
                     !s.busy,
+                    false,
                     move |s, _| s.devices.confirm_mounted = Some(path.clone()),
                 ));
             }
         }
-        if let Some(controls) = kobo::view(s, t) {
-            page = page.child(controls);
+        if let Some(controls) = kobo::view(s, p) {
+            folder_card = folder_card.child(controls);
         }
         for (i, b) in d.books.iter().enumerate() {
             let groups = if b.collections.is_empty() {
@@ -928,29 +1013,47 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
             } else {
                 format!(" · {}", b.collections.join(", "))
             };
-            page = page.child(button(
+            let chosen = d.mounted_selected == Some(i);
+            folder_card = folder_card.child(chip_button(
                 &format!("mounted-book-{i}"),
                 &format!("{} · {}{groups}", b.title, b.path),
-                t,
-                d.mounted_selected != Some(i),
+                chosen,
+                p,
+                !chosen,
                 move |s, _| s.devices.mounted_selected = Some(i),
             ));
         }
     }
-    page = page.child(mtp::view(s, t));
-    page = page.child(button(
+    let mut inventory = card(p).child(row().child(button(
         "driver-inventory",
-        &format!("calibre driver inventory ({})", d.drivers.len()),
-        t,
+        &format!("Supported calibre device drivers ({})", d.drivers.len()),
+        p,
         true,
         |s, _| s.devices.inventory_visible = !s.devices.inventory_visible,
-    ));
+    )));
     if d.inventory_visible {
         for driver in &d.drivers {
-            page = page.child(muted(format!("{} · {}", driver.name, driver.transport), t));
+            inventory =
+                inventory.child(muted(format!("{} · {}", driver.name, driver.transport), p));
         }
     }
-    page
+
+    let left_col = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(16.)
+        .child(wireless_card)
+        .child(mtp::view(s, p));
+
+    let right_col = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(16.)
+        .child(folder_card)
+        .child(xteink::view(s, p));
+
+    page.child(row().w_full().gap(16.).child(left_col).child(right_col))
+        .child(inventory)
 }
 
 #[cfg(test)]
@@ -990,7 +1093,7 @@ mod wireless_storage_tests {
             assert_ne!(state.devices.ignore_reader_space, expected);
             let mut ui = Runtime::new(
                 state,
-                |s, cx| view(s, rune::tok::theme(cx.system_dark())),
+                |s, cx| view(s, crate::theme::palette(cx.system_dark())),
                 (1000., 700.),
                 Env {
                     scale: 1.,

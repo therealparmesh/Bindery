@@ -1,11 +1,9 @@
-//! The public NOOK collection has searchable featured editions. Full-store search is browser-only.
+//! Read metadata and cover from a selected Barnes & Noble NOOK ebook product URL.
 use crate::http::{FetchError, Providers, public_web_url};
-use crate::listings::{Listing, attr, first, parse_page, sel, text, usable_link};
-use std::collections::HashSet;
+use crate::listings::{parse_page, sel, text};
 use url::Url;
 
 const SITE: &str = "www.barnesandnoble.com";
-const COLLECTION: &str = "https://www.barnesandnoble.com/collections/ebooks-nook";
 
 fn product(s: &str) -> Option<Url> {
     let url = Url::parse(s).ok()?;
@@ -46,7 +44,7 @@ fn image(base: &Url, value: &str) -> String {
         .unwrap_or_default()
 }
 
-fn edition(base: &Url, doc: &scraper::Html) -> Result<(Listing, crate::BookMetadata), FetchError> {
+fn edition(base: &Url, doc: &scraper::Html) -> Result<(String, crate::BookMetadata), FetchError> {
     let author = doc
         .select(&sel(".product__contributor"))
         .next()
@@ -82,12 +80,6 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(Listing, crate::BookMetad
                 else {
                     continue;
                 };
-                let offer = &edition["offers"];
-                let price = match (offer["price"].as_str(), offer["priceCurrency"].as_str()) {
-                    (Some(p), Some("USD")) => format!("${p}"),
-                    (Some(p), Some(currency)) => format!("{p} {currency}"),
-                    _ => String::new(),
-                };
                 let mut metadata = crate::BookMetadata::default();
                 metadata.insert("title", title.into());
                 metadata.insert("authors", author.clone());
@@ -105,17 +97,8 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(Listing, crate::BookMetad
                 if let Some(id) = edition["sku"].as_str().and_then(crate::metadata::isbn) {
                     metadata.identifiers.insert("isbn".into(), id);
                 }
-                return Ok((
-                    Listing {
-                        title: title.into(),
-                        authors: author,
-                        formats: "Nook".into(),
-                        price,
-                        link: link.into(),
-                        cover_url: image(base, edition["image"].as_str().unwrap_or_default()),
-                    },
-                    metadata,
-                ));
+                let cover_url = image(base, edition["image"].as_str().unwrap_or_default());
+                return Ok((cover_url, metadata));
             }
         }
     }
@@ -126,64 +109,6 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(Listing, crate::BookMetad
     )
 }
 
-pub(crate) fn page(
-    base: &Url,
-    bytes: &[u8],
-    query: &str,
-    limit: usize,
-) -> Result<Vec<Listing>, FetchError> {
-    let doc = parse_page(bytes, SITE)?;
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    if product(base.as_str()).is_some() {
-        return Ok(vec![edition(base, &doc)?.0]);
-    }
-    let mut seen = HashSet::new();
-    let mut hits = Vec::new();
-    let query = query.trim().to_lowercase();
-    for item in doc.select(&sel(".carousel-product-item")) {
-        if !first(item, ".carousel-card__format").eq_ignore_ascii_case("ebook") {
-            continue;
-        }
-        let title = first(item, ".carousel-card__title");
-        let authors = first(item, ".carousel-card__author");
-        let link = usable_link(
-            base,
-            &attr(item, ".carousel-product-item__title-link", "href"),
-            SITE,
-        );
-        let Some(url) = product(&link) else { continue };
-        let fields = format!(
-            "{} {} {}",
-            title.to_lowercase(),
-            authors.to_lowercase(),
-            url.query().unwrap_or_default()
-        );
-        if title.is_empty()
-            || !query.split_whitespace().all(|term| fields.contains(term))
-            || !seen.insert(link.clone())
-        {
-            continue;
-        }
-        hits.push(Listing {
-            title,
-            authors,
-            price: first(item, ".product-item-card__current-price"),
-            formats: "Nook".into(),
-            link,
-            cover_url: image(base, &attr(item, "img", "src")),
-        });
-        if hits.len() == limit {
-            break;
-        }
-    }
-    if hits.is_empty() {
-        return Err("No match in the featured NOOK collection. Use the retailer’s search to check its full catalogue.".to_owned().into());
-    }
-    Ok(hits)
-}
-
 impl Providers {
     pub(crate) fn nook_metadata(
         &self,
@@ -192,9 +117,9 @@ impl Providers {
     ) -> Result<crate::BookMetadata, FetchError> {
         let url = product(link).ok_or("Enter a Barnes & Noble ebook product URL".to_owned())?;
         let doc = parse_page(&self.get(url.clone())?, SITE)?;
-        let (listing, mut m) = edition(&url, &doc)?;
-        if cover && !listing.cover_url.is_empty() {
-            let image = Url::parse(&listing.cover_url).map_err(|e| e.to_string())?;
+        let (cover_url, mut m) = edition(&url, &doc)?;
+        if cover && !cover_url.is_empty() {
+            let image = Url::parse(&cover_url).map_err(|e| e.to_string())?;
             if image.domain().is_some_and(|d| {
                 d == "cdn.shopify.com"
                     || d == "images.barnesandnoble.com"
@@ -208,15 +133,5 @@ impl Providers {
             }
         }
         Ok(m)
-    }
-    pub(crate) fn nook_search(&self, query: &str, limit: usize) -> Result<Vec<Listing>, String> {
-        let url = if query.contains("://") {
-            product(query.trim())
-                .ok_or("Enter a Barnes & Noble product URL or a title, author or ISBN.")?
-        } else {
-            Url::parse(COLLECTION).unwrap()
-        };
-        let data = self.get(url.clone()).map_err(|e| e.to_string())?;
-        page(&url, &data, query, limit).map_err(|e| e.to_string())
     }
 }

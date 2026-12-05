@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 mod actions;
 mod attachments;
-mod bookstores;
 mod conversion_settings;
 mod cover;
 mod device;
@@ -21,6 +20,7 @@ mod preferences;
 mod protected;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod tools;
 mod ui;
 
@@ -48,7 +48,6 @@ enum Update {
     LibraryCheck(calibre_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion),
     Notice(String),
-    Stores(bookstores::Response),
     Lookup(metadata::LookupQuery, metadata::Downloaded),
 }
 
@@ -63,7 +62,6 @@ struct State {
     tools_visible: bool,
     tools: tools::Tools,
     devices: device::Devices,
-    bookstores: bookstores::Bookstores,
     images: Option<rune::ImageCache>,
     cover: Option<rune::Image>,
     library: Option<Library>,
@@ -98,7 +96,6 @@ impl Default for State {
             tools_visible: false,
             tools: Default::default(),
             devices: Default::default(),
-            bookstores: Default::default(),
             images: None,
             cover: None,
             library: None,
@@ -560,7 +557,6 @@ fn main() {
                 Ok(Update::FullText(results)) => s.text_results(results),
                 Ok(Update::Lookup(query, result)) => s.received_lookup(query, result),
                 Ok(Update::Repair(path, result)) => s.received_repair(path, result),
-                Ok(Update::Stores(response)) => s.apply_stores(response),
                 Ok(Update::Attachments(root, id, entries)) => {
                     s.attachment_result(&root, id, entries)
                 }
@@ -568,7 +564,7 @@ fn main() {
             }
             true
         }),
-        ..AppSpec::new("calibre · Library", (1100.0, 720.0), State::init, ui::view)
+        ..AppSpec::new("Calibre · Library", (1180.0, 760.0), State::init, ui::view)
     };
     rune::App::new(spec).run();
 }

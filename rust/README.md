@@ -29,9 +29,9 @@ Use **Email to reader** to send the selected book and its current EPUB metadata 
 
 **Library tools → Repair ebook metadata** previews edition-verified changes before updating selected or matching books. You can merge verified fields or choose the wipe-and-rebuild mode. The original book files stay intact. The repair screen can also save, replace or clear an optional Google Books API key. **Download Kindle covers** in the metadata editor lets you choose among high-resolution edition covers. [Original personal tools](https://github.com/therealparmesh/calibre-plugins) · [Kindle hi-res covers](https://github.com/lbschenkel/calibre-amazon-hires-covers)
 
-## Look up books
+## Look up metadata and covers
 
-The metadata editor searches the built-in Amazon and Google Books sources. **Bookstores** searches regional Kindle stores, Google Books and Barnes & Noble. Repeated work uses caches and providers' retry deadlines. Barnes & Noble retired the listing URL used by calibre. The port can search the public NOOK collection or read a selected product URL. Full catalogue search opens on the retailer’s site. [Provider behavior and live checks](providers/README.md)
+The metadata editor searches the built-in Amazon, Google Books, Open Library and Kindle hi-res cover sources, and reads direct Barnes & Noble product URLs. Repeated work uses caches and providers' retry deadlines. [Provider behavior and live checks](providers/README.md)
 
 ## Build and verify
 
@@ -44,4 +44,4 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 
 The reference tests create disposable libraries with an independent installation of calibre 9.20. Run `python3 rust/parity/desktop_catalogue.py /path/to/calibre/bin` from the checkout to compare catalogue files and reopen generated ebooks.
 
-The edition has fixed built-ins. Its scope excludes installable plugins, local reading and annotations, editing book contents, news/RSS, social features, AI, the Content server, public CLI tools, Python templates, and legacy Sony LRF and Topaz formats. [Port status](MAP.md)
+The edition has fixed built-ins. Its scope excludes installable plugins, local reading and annotations, editing book contents, news/RSS, social features, AI, Bookstores ("Get Books" store search), PDF conversion (PDF storage/metadata/search/View/transfer/DRM import remain supported), the Content server, public CLI tools, Python templates, and legacy Sony LRF and Topaz formats. [Port status](MAP.md)

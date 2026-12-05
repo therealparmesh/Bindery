@@ -1,12 +1,13 @@
 //! Library-wide editing and creation of custom metadata columns.
 use crate::{
     State, Update,
-    ui::{button, heading, muted, section},
+    theme::Palette,
+    ui::{
+        badge, button, card, chip_button, danger_button, elevated_card, field_label, filled_button,
+        heading, headline, muted, section, sidebar_item, subtle_divider, text_field, tonal_button,
+    },
 };
-use rune::{
-    El, ScrollSpec, TextEdit, col, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, ScrollSpec, TextEdit, col, row};
 
 #[path = "repair_ui.rs"]
 mod repair_ui;
@@ -66,7 +67,6 @@ impl Default for Tools {
 impl State {
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
-        self.bookstores.visible = false;
         self.devices.visible = false;
         self.tools.confirm = None;
         self.tools.recover_folder = None;
@@ -185,371 +185,597 @@ impl State {
         });
     }
 }
-fn input(label: &str, edit: &TextEdit, field: fn(&mut State) -> &mut TextEdit, t: Theme) -> El {
-    col().gap(4.).child(section(label, t)).child(
-        text_input(edit, type_::BODY)
-            .key(format!("tools-{label}"))
-            .single_line()
-            .label(label.to_owned())
-            .color(t.text)
-            .w_full()
-            .h(34.)
-            .px(8.)
-            .fill(t.card)
-            .border(1., t.card_border)
-            .on_edit(field),
-    )
-}
-pub fn view(s: &State, t: Theme) -> El {
-    let ready = !s.busy;
-    let mut panel = col()
-        .grow(1.)
-        .min_h(0.)
-        .gap(10.)
-        .child(heading("Library tools", 26., t))
-        .child(button(
-            "export-settings",
-            "Export settings…",
-            t,
-            ready && s.library.is_some(),
-            |s, _| crate::export_settings::Editor::open(s),
+fn input(label: &str, edit: &TextEdit, field: fn(&mut State) -> &mut TextEdit, p: Palette) -> El {
+    col()
+        .w_full()
+        .gap(4.)
+        .child(field_label(label, p))
+        .child(text_field(
+            edit,
+            format!("tools-{label}"),
+            label,
+            "",
+            p,
+            true,
+            field,
         ))
-        .child(button(
-            "email-settings",
-            "Email settings…",
-            t,
-            ready,
-            |s, _| s.edit_account(None),
-        ));
-    if s.library.is_none() || s.tools.tab == Tab::Library {
-        if let Some(path) = &s.tools.recover_folder {
-            panel = panel.child(muted(format!("Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.", path.display()), t))
-                .child(row().gap(6.)
-                    .child(button("confirm-rebuild", "Rebuild database", t, ready, |s, _| s.rebuild_library()))
-                    .child(button("cancel-rebuild", "Cancel", t, ready, |s,_|s.tools.recover_folder=None)));
-        } else {
-            panel = panel.child(button(
-                "choose-rebuild",
-                "Recover a library from backups…",
-                t,
-                ready,
-                |_, tx| {
-                    tx.open_folder(
-                        crate::dialog("Choose the library folder to recover"),
-                        |s: &mut State, answer, _| {
-                            if let Some(path) = s.picked(answer) {
-                                s.tools.recover_folder = Some(path);
-                            }
-                        },
-                    );
-                },
-            ));
-        }
-    }
+}
+pub fn view(s: &State, p: Palette) -> El {
+    let ready = !s.busy;
+
     if s.library.is_none() {
-        return panel.child(button(
-            "create-library",
-            "Create library…",
-            t,
-            ready,
-            |s, tx| s.open(tx, true),
-        ));
+        let mut recovery_card = card(p)
+            .w(680.)
+            .padding(20.)
+            .child(heading("Library management", 17., p))
+            .child(muted(
+                "Create a new calibre library or rebuild an existing library database from book metadata backups.",
+                p,
+            ));
+        if let Some(path) = &s.tools.recover_folder {
+            recovery_card = recovery_card
+                .child(muted(
+                    format!(
+                        "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
+                        path.display()
+                    ),
+                    p,
+                ))
+                .child(
+                    row()
+                        .gap(8.)
+                        .child(filled_button(
+                            "confirm-rebuild",
+                            "Rebuild database",
+                            p,
+                            ready,
+                            |s, _| s.rebuild_library(),
+                        ))
+                        .child(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
+                            s.tools.recover_folder = None
+                        })),
+                );
+        } else {
+            recovery_card = recovery_card.child(
+                row()
+                    .gap(8.)
+                    .child(filled_button(
+                        "create-library",
+                        "Create library…",
+                        p,
+                        ready,
+                        |s, tx| s.open(tx, true),
+                    ))
+                    .child(tonal_button(
+                        "choose-rebuild",
+                        "Recover library from backups…",
+                        p,
+                        ready,
+                        |_, tx| {
+                            tx.open_folder(
+                                crate::dialog("Choose the library folder to recover"),
+                                |s: &mut State, answer, _| {
+                                    if let Some(path) = s.picked(answer) {
+                                        s.tools.recover_folder = Some(path);
+                                    }
+                                },
+                            );
+                        },
+                    )),
+            );
+        }
+        return col()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .gap(14.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(headline("Library tools", p).grow(1.))
+                    .child(tonal_button(
+                        "email-settings",
+                        "Email settings…",
+                        p,
+                        ready,
+                        |s, _| s.edit_account(None),
+                    )),
+            )
+            .child(recovery_card)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
     }
-    let nav = row()
-        .gap(5.)
-        .child(button("library-settings", "Library", t, ready, |s, _| {
-            s.tools.tab = Tab::Library
-        }))
-        .child(button(
+
+    let sidebar = card(p)
+        .w(228.)
+        .padding(12.)
+        .gap(4.)
+        .child(
+            row()
+                .px(8.)
+                .pt(2.)
+                .pb(4.)
+                .child(section("Library tools", p)),
+        )
+        .child(sidebar_item(
+            "library-settings",
+            "Maintenance & integrity",
+            matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
+            p,
+            ready,
+            |s, _| s.tools.tab = Tab::Library,
+        ))
+        .child(sidebar_item(
             "custom-columns",
             "Custom columns",
-            t,
+            s.tools.tab == Tab::Columns,
+            p,
             ready,
             |s, _| s.tools.tab = Tab::Columns,
         ))
-        .child(button(
+        .child(sidebar_item(
             "bulk-edit",
             "Bulk metadata edit",
-            t,
+            s.tools.tab == Tab::Bulk,
+            p,
             ready,
             |s, _| {
                 s.tools.confirm = None;
                 s.tools.tab = Tab::Bulk;
             },
+        ))
+        .child(sidebar_item(
+            "saved-searches",
+            "Saved searches",
+            s.tools.tab == Tab::Searches,
+            p,
+            ready,
+            |s, _| {
+                s.tools.tab = Tab::Searches;
+                s.tools.search_query = TextEdit::new(&s.query.text);
+            },
+        ))
+        .child(row().py(6.).child(subtle_divider(p)))
+        .child(row().px(8.).pb(4.).child(section("Preferences", p)))
+        .child(sidebar_item(
+            "export-settings",
+            "Export & plugboards…",
+            false,
+            p,
+            ready && s.library.is_some(),
+            |s, _| crate::export_settings::Editor::open(s),
+        ))
+        .child(sidebar_item(
+            "email-settings",
+            "Email to reader…",
+            false,
+            p,
+            ready,
+            |s, _| s.edit_account(None),
         ));
-    panel = panel.child(nav.child(button(
-        "saved-searches",
-        "Saved searches",
-        t,
-        ready,
-        |s, _| {
-            s.tools.tab = Tab::Searches;
-            s.tools.search_query = TextEdit::new(&s.query.text);
-        },
-    )));
+
+    let mut panel = col().w_full().grow(1.).min_w(0.).min_h(0.).gap(14.);
+
     match s.tools.tab {
         Tab::Catalogue => {
-            panel = panel
-                .child(heading("Generate catalogue", 22., t))
-                .child(muted(
-                    format!("{} books in the current search", s.matches.len()),
-                    t,
-                ))
-                .child(input(
-                    "Catalogue title",
-                    &s.tools.catalog_title,
-                    |s| &mut s.tools.catalog_title,
-                    t,
-                ))
-                .child(input(
-                    "Fields (all or comma-separated names)",
-                    &s.tools.catalog_fields,
-                    |s| &mut s.tools.catalog_fields,
-                    t,
-                ))
-                .child(input(
-                    "Sort by (id, title_sort, author_sort, rating, size or timestamp)",
-                    &s.tools.catalog_sort,
-                    |s| &mut s.tools.catalog_sort,
-                    t,
-                ))
-                .child(button(
-                    "save-catalogue",
-                    "Save catalogue…",
-                    t,
-                    ready && !s.matches.is_empty(),
-                    |s, tx| {
-                        let Some(lib) = &s.library else { return };
-                        let root = lib.root.clone();
-                        let ids: Vec<_> = s.matches.iter().map(|&i| lib.books[i].id).collect();
-                        let title = s.tools.catalog_title.text.clone();
-                        let fields = s.tools.catalog_fields.text.clone();
-                        let sort = s.tools.catalog_sort.text.clone();
-                        let options = rune::FileDialogOptions {
-                            file_name: Some("Catalogue.csv".to_owned()),
-                            ..crate::dialog("Save catalogue as CSV, XML, BIB, EPUB, AZW3 or MOBI")
-                        };
-                        tx.save_file(options, move |s: &mut State, answer, _| {
-                            if let Some(out) = s.picked(answer) {
-                                s.run("Generating catalogue…", move || {
-                                    calibre_catalogue::catalog::generate(
-                                        &root, &ids, &out, &title, &fields, &sort,
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                    Ok(Update::Notice(format!(
-                                        "Saved catalogue of {} books to {}",
-                                        ids.len(),
-                                        out.display()
-                                    )))
-                                });
-                            }
-                        });
-                    },
-                ))
-                .child(button(
-                    "leave-catalogue",
-                    "Back to library tools",
-                    t,
-                    ready,
-                    |s, _| s.tools.tab = Tab::Library,
-                ));
+            panel = panel.child(
+                card(p)
+                    .padding(20.)
+                    .gap(12.)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.)
+                            .child(heading("Generate catalogue", 18., p).grow(1.))
+                            .child(badge(
+                                format!("{} books in current search", s.matches.len()),
+                                p.secondary_container,
+                                p.on_secondary_container,
+                            )),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(12.)
+                            .child(
+                                input(
+                                    "Catalogue title",
+                                    &s.tools.catalog_title,
+                                    |s| &mut s.tools.catalog_title,
+                                    p,
+                                )
+                                .grow(2.),
+                            )
+                            .child(
+                                input(
+                                    "Sort by",
+                                    &s.tools.catalog_sort,
+                                    |s| &mut s.tools.catalog_sort,
+                                    p,
+                                )
+                                .grow(1.),
+                            ),
+                    )
+                    .child(input(
+                        "Fields (all or comma-separated names)",
+                        &s.tools.catalog_fields,
+                        |s| &mut s.tools.catalog_fields,
+                        p,
+                    ))
+                    .child(muted(
+                        "Sort options: id, title_sort, author_sort, rating, size, or timestamp.",
+                        p,
+                    ))
+                    .child(
+                        row()
+                            .gap(8.)
+                            .pt(4.)
+                            .child(filled_button(
+                                "save-catalogue",
+                                "Save catalogue…",
+                                p,
+                                ready && !s.matches.is_empty(),
+                                |s, tx| {
+                                    let Some(lib) = &s.library else { return };
+                                    let root = lib.root.clone();
+                                    let ids: Vec<_> =
+                                        s.matches.iter().map(|&i| lib.books[i].id).collect();
+                                    let title = s.tools.catalog_title.text.clone();
+                                    let fields = s.tools.catalog_fields.text.clone();
+                                    let sort = s.tools.catalog_sort.text.clone();
+                                    let options = rune::FileDialogOptions {
+                                        file_name: Some("Catalogue.csv".to_owned()),
+                                        ..crate::dialog(
+                                            "Save catalogue as CSV, XML, BIB, EPUB, AZW3 or MOBI",
+                                        )
+                                    };
+                                    tx.save_file(options, move |s: &mut State, answer, _| {
+                                        if let Some(out) = s.picked(answer) {
+                                            s.run("Generating catalogue…", move || {
+                                                calibre_catalogue::catalog::generate(
+                                                    &root, &ids, &out, &title, &fields, &sort,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                                Ok(Update::Notice(format!(
+                                                    "Saved catalogue of {} books to {}",
+                                                    ids.len(),
+                                                    out.display()
+                                                )))
+                                            });
+                                        }
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "leave-catalogue",
+                                "Back to maintenance",
+                                p,
+                                ready,
+                                |s, _| s.tools.tab = Tab::Library,
+                            )),
+                    ),
+            );
         }
         Tab::Repair => {
-            panel = panel.child(repair_ui::view(s, t));
+            panel = panel.child(repair_ui::view(s, p));
         }
         Tab::Library => {
-            panel = panel.child(button(
-                "catalogue",
-                "Generate catalogue…",
-                t,
-                ready && s.library.is_some(),
-                |s, _| s.tools.tab = Tab::Catalogue,
-            ));
-            panel = panel.child(button(
-                "edition-repair",
-                "Repair ebook metadata…",
-                t,
-                ready,
-                |s, _| {
-                    s.tools.repair.reset();
-                    s.tools.tab = Tab::Repair;
-                },
-            ));
-            panel = panel
-                .child(button(
-                    "create-library",
-                    "Create library…",
-                    t,
-                    ready,
-                    |s, tx| s.open(tx, true),
+            let mut maint = card(p)
+                .padding(18.)
+                .gap(12.)
+                .child(heading("Maintenance & integrity", 17., p))
+                .child(muted(
+                    "Verify book files on disk, back up metadata OPFs, generate catalogues, or repair bibliographic metadata.",
+                    p,
                 ))
-                .child(button(
-                    "clone-settings",
-                    "Copy settings to a new library…",
-                    t,
-                    ready,
-                    |s, tx| {
-                        let Some(root) = s.root() else {
-                            return;
-                        };
-                        tx.open_folder(
-                            crate::dialog("Choose an empty folder for the new library"),
-                            move |s: &mut State, answer, _| {
-                                if let Some(target) = s.picked(answer) {
-                                    s.run("Copying library settings…", move || {
-                                        calibre_catalogue::recovery::clone_settings(&root, &target)
+                .child(
+                    row()
+                        .gap(8.)
+                        .flex_wrap()
+                        .child(tonal_button(
+                            "catalogue",
+                            "Generate catalogue…",
+                            p,
+                            ready && s.library.is_some(),
+                            |s, _| s.tools.tab = Tab::Catalogue,
+                        ))
+                        .child(tonal_button(
+                            "edition-repair",
+                            "Repair ebook metadata…",
+                            p,
+                            ready,
+                            |s, _| {
+                                s.tools.repair.reset();
+                                s.tools.tab = Tab::Repair;
+                            },
+                        ))
+                        .child(button(
+                            "backup-library-metadata",
+                            "Back up all book metadata",
+                            p,
+                            ready,
+                            |s, _| {
+                                if let Some(root) = s.root() {
+                                    s.run("Writing book metadata backups…", move || {
+                                        let saved = calibre_catalogue::backup_metadata(&root, true)
                                             .map_err(|e| e.to_string())?;
-                                        Ok(Update::Notice(format!(
-                                            "Created an empty library at {}.",
-                                            target.display()
-                                        )))
+                                        Ok(Update::Catalogue(
+                                            crate::Library::open(&root)?,
+                                            format!("Wrote {} metadata backups", saved.len()),
+                                        ))
                                     });
                                 }
                             },
-                        );
-                    },
-                ));
-            panel = panel.child(button(
-                "backup-library-metadata",
-                "Back up all book metadata",
-                t,
-                ready,
-                |s, _| {
-                    if let Some(root) = s.root() {
-                        s.run("Writing book metadata backups…", move || {
-                            let saved = calibre_catalogue::backup_metadata(&root, true)
-                                .map_err(|e| e.to_string())?;
-                            Ok(Update::Catalogue(
-                                crate::Library::open(&root)?,
-                                format!("Wrote {} metadata backups", saved.len()),
-                            ))
-                        });
-                    }
-                },
-            ));
-            panel = panel.child(button(
-                "check-library-files",
-                "Check library files",
-                t,
-                ready && s.library.is_some(),
-                |s, _| {
-                    if let Some(root) = s.root() {
-                        s.run("Checking library files…", move || {
-                            let report = calibre_catalogue::check::library(&root)
-                                .map_err(|e| e.to_string())?;
-                            Ok(Update::LibraryCheck(report))
-                        });
-                    }
-                },
-            ));
+                        ))
+                        .child(button(
+                            "check-library-files",
+                            "Check library files",
+                            p,
+                            ready && s.library.is_some(),
+                            |s, _| {
+                                if let Some(root) = s.root() {
+                                    s.run("Checking library files…", move || {
+                                        let report = calibre_catalogue::check::library(&root)
+                                            .map_err(|e| e.to_string())?;
+                                        Ok(Update::LibraryCheck(report))
+                                    });
+                                }
+                            },
+                        )),
+                );
+
             if let Some(report) = &s.tools.check_report {
                 let total: usize = report.values().map(Vec::len).sum();
+                let mut report_box = elevated_card(p).w_full().padding(14.).gap(6.);
                 if total == 0 {
-                    panel = panel.child(muted("No problems found in library files.", t));
+                    report_box = report_box.child(row().child(badge(
+                        "No problems found in library files.",
+                        p.success_container,
+                        p.on_success_container,
+                    )));
                 } else {
-                    panel = panel.child(section("Library check report", t));
+                    report_box = report_box.child(section("Library check report", p));
                     for &(key, label) in calibre_catalogue::check::REPORTS {
                         if let Some(items) = report.get(key)
                             && !items.is_empty()
                         {
-                            panel = panel.child(muted(format!("{label} ({})", items.len()), t));
+                            report_box =
+                                report_box.child(muted(format!("{label} ({})", items.len()), p));
                             for (name, path) in items.iter().take(12) {
-                                panel = panel.child(muted(format!("  {name}: {path}"), t));
+                                report_box =
+                                    report_box.child(muted(format!("  {name}: {path}"), p));
                             }
                             if items.len() > 12 {
-                                panel = panel
-                                    .child(muted(format!("  … and {} more", items.len() - 12), t));
+                                report_box = report_box
+                                    .child(muted(format!("  … and {} more", items.len() - 12), p));
                             }
                         }
                     }
                 }
-                panel = panel.child(button(
+                report_box = report_box.child(row().child(button(
                     "dismiss-library-check",
                     "Dismiss report",
-                    t,
+                    p,
                     ready,
                     |s, _| s.tools.check_report = None,
-                ));
+                )));
+                maint = maint.child(report_box);
             }
-            for (id, fmt) in &s.tools.removed_formats {
-                let id = *id;
-                let fmt = fmt.clone();
-                panel = panel.child(button(
-                    &format!("restore-format-{id}-{fmt}"),
-                    &format!("Restore {fmt} for book {id}"),
-                    t,
-                    ready,
-                    move |s, _| {
-                        if let Some(root) = s.root() {
-                            let fmt = fmt.clone();
-                            s.run("Restoring format…", move || {
-                                calibre_catalogue::restore_format(&root, id, &fmt)
-                                    .map_err(|e| e.to_string())?;
-                                Ok(Update::Catalogue(
-                                    crate::Library::open(&root)?,
-                                    format!("Restored {fmt} for book {id}"),
-                                ))
-                            })
-                        }
-                    },
+            panel = panel.child(maint);
+
+            let mut libraries_card = card(p)
+                .padding(18.)
+                .gap(12.)
+                .child(heading("Create, clone, or recover libraries", 17., p))
+                .child(muted(
+                    "Start an empty library, copy your custom columns and preferences to a new folder, or rebuild a database from OPF backups.",
+                    p,
                 ));
+            if let Some(path) = &s.tools.recover_folder {
+                libraries_card = libraries_card
+                    .child(muted(
+                        format!(
+                            "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
+                            path.display()
+                        ),
+                        p,
+                    ))
+                    .child(
+                        row()
+                            .gap(8.)
+                            .child(filled_button(
+                                "confirm-rebuild",
+                                "Rebuild database",
+                                p,
+                                ready,
+                                |s, _| s.rebuild_library(),
+                            ))
+                            .child(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
+                                s.tools.recover_folder = None
+                            })),
+                    );
+            } else {
+                libraries_card = libraries_card.child(
+                    row()
+                        .gap(8.)
+                        .flex_wrap()
+                        .child(button(
+                            "create-library",
+                            "Create library…",
+                            p,
+                            ready,
+                            |s, tx| s.open(tx, true),
+                        ))
+                        .child(button(
+                            "clone-settings",
+                            "Copy settings to new library…",
+                            p,
+                            ready,
+                            |s, tx| {
+                                let Some(root) = s.root() else {
+                                    return;
+                                };
+                                tx.open_folder(
+                                    crate::dialog("Choose an empty folder for the new library"),
+                                    move |s: &mut State, answer, _| {
+                                        if let Some(target) = s.picked(answer) {
+                                            s.run("Copying library settings…", move || {
+                                                calibre_catalogue::recovery::clone_settings(
+                                                    &root, &target,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                                Ok(Update::Notice(format!(
+                                                    "Created an empty library at {}.",
+                                                    target.display()
+                                                )))
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        ))
+                        .child(button(
+                            "choose-rebuild",
+                            "Recover from backups…",
+                            p,
+                            ready,
+                            |_, tx| {
+                                tx.open_folder(
+                                    crate::dialog("Choose the library folder to recover"),
+                                    |s: &mut State, answer, _| {
+                                        if let Some(path) = s.picked(answer) {
+                                            s.tools.recover_folder = Some(path);
+                                        }
+                                    },
+                                );
+                            },
+                        )),
+                );
             }
-            for &id in &s.tools.removed {
-                panel = panel.child(button(
-                    &format!("restore-{id}"),
-                    &format!("Restore book {id}"),
-                    t,
-                    ready,
-                    move |s, _| s.restore_removed(id),
-                ));
+            panel = panel.child(libraries_card);
+
+            if !s.tools.removed_formats.is_empty() || !s.tools.removed.is_empty() {
+                let trash = card(p)
+                    .padding(18.)
+                    .gap(10.)
+                    .child(heading("Library trash", 17., p))
+                    .child(muted(
+                        "Recently removed books and formats can be restored cleanly.",
+                        p,
+                    ));
+                let mut items = row().w_full().gap(6.).flex_wrap();
+                for (id, fmt) in &s.tools.removed_formats {
+                    let id = *id;
+                    let fmt = fmt.clone();
+                    items = items.child(tonal_button(
+                        &format!("restore-format-{id}-{fmt}"),
+                        &format!("Restore {fmt} (book #{id})"),
+                        p,
+                        ready,
+                        move |s, _| {
+                            if let Some(root) = s.root() {
+                                let fmt = fmt.clone();
+                                s.run("Restoring format…", move || {
+                                    calibre_catalogue::restore_format(&root, id, &fmt)
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(Update::Catalogue(
+                                        crate::Library::open(&root)?,
+                                        format!("Restored {fmt} for book {id}"),
+                                    ))
+                                })
+                            }
+                        },
+                    ));
+                }
+                for &id in &s.tools.removed {
+                    items = items.child(tonal_button(
+                        &format!("restore-{id}"),
+                        &format!("Restore book #{id}"),
+                        p,
+                        ready,
+                        move |s, _| s.restore_removed(id),
+                    ));
+                }
+                panel = panel.child(trash.child(items));
             }
         }
         Tab::Searches => {
-            panel = panel
-                .child(input(
-                    "Search name",
-                    &s.tools.search_name,
-                    |s| &mut s.tools.search_name,
-                    t,
+            let mut form = card(p)
+                .padding(18.)
+                .gap(12.)
+                .child(heading("Saved searches", 17., p))
+                .child(muted(
+                    "Save frequently used library search expressions for one-click filtering.",
+                    p,
                 ))
-                .child(input(
-                    "Search expression",
-                    &s.tools.search_query,
-                    |s| &mut s.tools.search_query,
-                    t,
-                ))
-                .child(button(
-                    "save-search",
-                    "Save search",
-                    t,
-                    ready
-                        && !s.tools.search_name.text.trim().is_empty()
-                        && !s.tools.search_query.text.trim().is_empty(),
-                    |s, _| s.save_search(false),
-                ));
-            if let Some(lib) = &s.library {
-                if lib
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.)
+                        .child(
+                            input(
+                                "Search name",
+                                &s.tools.search_name,
+                                |s| &mut s.tools.search_name,
+                                p,
+                            )
+                            .grow(1.),
+                        )
+                        .child(
+                            input(
+                                "Search expression",
+                                &s.tools.search_query,
+                                |s| &mut s.tools.search_query,
+                                p,
+                            )
+                            .grow(2.),
+                        ),
+                );
+            let mut actions = row().gap(8.).child(filled_button(
+                "save-search",
+                "Save search",
+                p,
+                ready
+                    && !s.tools.search_name.text.trim().is_empty()
+                    && !s.tools.search_query.text.trim().is_empty(),
+                |s, _| s.save_search(false),
+            ));
+            if let Some(lib) = &s.library
+                && lib
                     .saved_searches
                     .contains_key(s.tools.search_name.text.trim())
-                {
-                    panel = panel.child(button(
-                        "delete-search",
-                        "Remove saved search",
-                        t,
-                        ready,
-                        |s, _| s.save_search(true),
-                    ));
-                }
+            {
+                actions = actions.child(danger_button(
+                    "delete-search",
+                    "Remove saved search",
+                    p,
+                    ready,
+                    false,
+                    |s, _| s.save_search(true),
+                ));
+            }
+            form = form.child(actions);
+            panel = panel.child(form);
+            if let Some(lib) = &s.library
+                && !lib.saved_searches.is_empty()
+            {
+                let mut list = card(p).padding(18.).child(section("Saved expressions", p));
                 for (name, query) in &lib.saved_searches {
                     let (label, value) = (name.clone(), query.clone());
                     let apply = query.clone();
-                    panel = panel.child(
+                    list = list.child(
                         row()
-                            .gap(6.)
-                            .child(button(
+                            .w_full()
+                            .center_y()
+                            .gap(8.)
+                            .child(tonal_button(
                                 &format!("open-search-{name}"),
                                 name,
-                                t,
+                                p,
                                 ready,
                                 move |s, _| {
                                     s.query = TextEdit::new(&apply);
@@ -558,10 +784,11 @@ pub fn view(s: &State, t: Theme) -> El {
                                     s.filter();
                                 },
                             ))
+                            .child(muted(query, p).truncate().grow(1.))
                             .child(button(
                                 &format!("edit-search-{name}"),
                                 "Edit",
-                                t,
+                                p,
                                 ready,
                                 move |s, _| {
                                     s.tools.search_name = TextEdit::new(&label);
@@ -570,97 +797,163 @@ pub fn view(s: &State, t: Theme) -> El {
                             )),
                     );
                 }
+                panel = panel.child(list);
             }
         }
         Tab::Columns => {
-            panel = panel
-                .child(input(
-                    "Column title",
-                    &s.tools.name,
-                    |s| &mut s.tools.name,
-                    t,
-                ))
-                .child(input(
-                    "Lookup name (lowercase)",
-                    &s.tools.label,
-                    |s| &mut s.tools.label,
-                    t,
-                ))
-                .child(input("Type", &s.tools.kind, |s| &mut s.tools.kind, t))
-                .child(muted(
-                    "Choose text, int, float, bool, datetime, comments, rating or series.",
-                    t,
-                ))
-                .child(button(
-                    "multiple-values",
-                    if s.tools.multiple {
-                        "Multiple values enabled"
-                    } else {
-                        "Allow multiple text values"
-                    },
-                    t,
-                    ready,
-                    |s, _| s.tools.multiple = !s.tools.multiple,
-                ))
-                .child(button(
-                    "save-column",
-                    "Create column",
-                    t,
-                    ready && !s.tools.name.text.is_empty() && !s.tools.label.text.is_empty(),
-                    |s, _| s.create_column(),
-                ));
+            panel = panel.child(
+                card(p)
+                    .padding(18.)
+                    .gap(12.)
+                    .child(heading("Create a custom metadata column", 17., p))
+                    .child(muted(
+                        "Add your own structured field to every book in this library.",
+                        p,
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(12.)
+                            .child(
+                                input("Column title", &s.tools.name, |s| &mut s.tools.name, p)
+                                    .grow(1.),
+                            )
+                            .child(
+                                input(
+                                    "Lookup name (lowercase)",
+                                    &s.tools.label,
+                                    |s| &mut s.tools.label,
+                                    p,
+                                )
+                                .grow(1.),
+                            )
+                            .child(
+                                input("Type", &s.tools.kind, |s| &mut s.tools.kind, p).w(150.),
+                            ),
+                    )
+                    .child(muted(
+                        "Supported types: text, int, float, bool, datetime, comments, rating, or series.",
+                        p,
+                    ))
+                    .child(
+                        row()
+                            .gap(8.)
+                            .center_y()
+                            .child(chip_button(
+                                "multiple-values",
+                                if s.tools.multiple {
+                                    "Multiple text values: On"
+                                } else {
+                                    "Multiple text values: Off"
+                                },
+                                s.tools.multiple,
+                                p,
+                                ready,
+                                |s, _| s.tools.multiple = !s.tools.multiple,
+                            ))
+                            .child(filled_button(
+                                "save-column",
+                                "Create column",
+                                p,
+                                ready
+                                    && !s.tools.name.text.is_empty()
+                                    && !s.tools.label.text.is_empty(),
+                                |s, _| s.create_column(),
+                            )),
+                    ),
+            );
         }
         Tab::Bulk => {
             if let Some((ids, field, value)) = &s.tools.confirm {
-                panel = panel
-                    .child(muted(
-                        format!("Set {field} to “{value}” for {} books?", ids.len()),
-                        t,
-                    ))
-                    .child(button(
-                        "apply-bulk",
-                        "Apply to these books",
-                        t,
-                        ready,
-                        |s, _| s.apply_bulk(),
-                    ))
-                    .child(button("cancel-bulk", "Cancel", t, ready, |s, _| {
-                        s.tools.confirm = None
-                    }));
+                panel = panel.child(
+                    elevated_card(p)
+                        .w_full()
+                        .padding(20.)
+                        .child(heading("Confirm bulk metadata update", 18., p))
+                        .child(muted(
+                            format!("Set {field} to “{value}” across {} books?", ids.len()),
+                            p,
+                        ))
+                        .child(
+                            row()
+                                .gap(8.)
+                                .pt(4.)
+                                .child(filled_button(
+                                    "apply-bulk",
+                                    "Apply to these books",
+                                    p,
+                                    ready,
+                                    |s, _| s.apply_bulk(),
+                                ))
+                                .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
+                                    s.tools.confirm = None
+                                })),
+                        ),
+                );
             } else {
                 let scope = if s.query.text.is_empty() {
                     "Entire library".to_owned()
                 } else {
-                    format!("Library search “{}”", s.query.text)
+                    format!("Current search “{}”", s.query.text)
                 };
-                panel = panel
-                    .child(muted(format!("{scope} · {} books", s.matches.len()), t))
-                    .child(input("Field", &s.tools.field, |s| &mut s.tools.field, t))
-                    .child(muted(
-                        "Use publisher, series, tags, rating, languages or a custom #lookup name.",
-                        t,
-                    ))
-                    .child(input(
-                        "New value",
-                        &s.tools.value,
-                        |s| &mut s.tools.value,
-                        t,
-                    ))
-                    .child(button(
-                        "review-bulk",
-                        "Review changes",
-                        t,
-                        ready && !s.matches.is_empty(),
-                        |s, _| s.preview_bulk(),
-                    ));
+                panel = panel.child(
+                    card(p)
+                        .padding(18.)
+                        .gap(12.)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(8.)
+                                .child(heading("Bulk metadata edit", 17., p).grow(1.))
+                                .child(badge(
+                                    format!("{scope} · {} books", s.matches.len()),
+                                    p.secondary_container,
+                                    p.on_secondary_container,
+                                )),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(12.)
+                                .child(
+                                    input("Field", &s.tools.field, |s| &mut s.tools.field, p)
+                                        .grow(1.),
+                                )
+                                .child(
+                                    input("New value", &s.tools.value, |s| &mut s.tools.value, p)
+                                        .grow(2.),
+                                ),
+                        )
+                        .child(muted(
+                            "Enter publisher, series, tags, rating, languages, or a custom #lookup name.",
+                            p,
+                        ))
+                        .child(row().child(filled_button(
+                            "review-bulk",
+                            "Review changes",
+                            p,
+                            ready && !s.matches.is_empty(),
+                            |s, _| s.preview_bulk(),
+                        ))),
+                );
             }
         }
     }
-    if s.tools.tab == Tab::Repair {
+
+    let content = if s.tools.tab == Tab::Repair {
         panel
     } else {
         panel.scroll(ScrollSpec {
             stick_bottom: false,
         })
-    }
+    };
+
+    row()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(16.)
+        .child(sidebar)
+        .child(content)
 }

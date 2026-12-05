@@ -1,13 +1,14 @@
 //! Desktop book-body search, separate from catalogue metadata filtering.
 use crate::{
     State, Update,
-    ui::{button, heading, muted},
+    theme::Palette,
+    ui::{
+        badge, button, card, chip_button, filled_button, headline, muted, status_banner,
+        text_field, title_sm, top_bar,
+    },
 };
 use calibre_catalogue::full_text::Results;
-use rune::{
-    El, ScrollSpec, TextEdit, col, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, ScrollSpec, TextEdit, col, row};
 
 pub struct Pane {
     query: TextEdit,
@@ -51,146 +52,205 @@ impl State {
     }
 }
 
-pub fn view(s: &State, p: &Pane, t: Theme) -> El {
+pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     let ready = !s.busy;
-    let mut panel = col()
-        .fill(t.bg)
-        .padding(18.)
+    let bar = row()
         .w_full()
-        .h_full()
-        .gap(12.)
-        .child(heading("Find in book text", 24., t))
-        .child(
-            text_input(&p.query, type_::BODY)
-                .key("book-text-query")
-                .label("Words or phrase")
-                .single_line()
-                .placeholder("Search within books", t.text_secondary)
-                .color(t.text)
-                .fill(t.card)
-                .border(1., t.card_border)
-                .h(38.)
-                .px(10.)
-                .on_edit(|s: &mut State| &mut s.full_text.as_mut().unwrap().query),
-        )
-        .child(
+        .center_y()
+        .gap(8.)
+        .child(headline("Find in book text", p).grow(1.))
+        .child(button(
+            "book-text-close",
+            "Back to library",
+            p,
+            ready,
+            |s, _| s.full_text = None,
+        ));
+
+    let mut content = col().w(920.).h_full().min_h(0.).gap(14.).child(
+        card(p).padding(16.).child(
             row()
+                .w_full()
+                .center_y()
                 .gap(8.)
-                .child(button(
-                    "book-text-go",
-                    "Search",
-                    t,
-                    ready && !p.query.text.trim().is_empty(),
-                    |s, _| s.find_book_text(),
-                ))
-                .child(button(
+                .child(
+                    text_field(
+                        &pane.query,
+                        "book-text-query",
+                        "Words or phrase",
+                        "Search inside all books (use quotes for an exact phrase)…",
+                        p,
+                        ready,
+                        |s: &mut State| &mut s.full_text.as_mut().unwrap().query,
+                    )
+                    .grow(1.)
+                    .min_w(0.)
+                    .on_submit(|s: &mut State, _| s.find_book_text()),
+                )
+                .child(chip_button(
                     "book-text-stem",
-                    if p.stemming {
-                        "Word forms: on"
+                    if pane.stemming {
+                        "Word forms: On"
                     } else {
-                        "Word forms: off"
+                        "Word forms: Off"
                     },
-                    t,
+                    pane.stemming,
+                    p,
                     ready,
                     |s, _| {
-                        if let Some(p) = &mut s.full_text {
-                            p.stemming = !p.stemming;
-                            p.result = None;
+                        if let Some(ft) = &mut s.full_text {
+                            ft.stemming = !ft.stemming;
+                            ft.result = None;
                         }
                     },
                 ))
-                .child(button(
-                    "book-text-close",
-                    "Back to library",
-                    t,
-                    ready,
-                    |s, _| s.full_text = None,
+                .child(filled_button(
+                    "book-text-go",
+                    "Search",
+                    p,
+                    ready && !pane.query.text.trim().is_empty(),
+                    |s, _| s.find_book_text(),
                 )),
-        );
-    if s.busy {
-        panel = panel.child(muted(&s.message, t));
-    }
-    if let Some(results) = &p.result {
+        ),
+    );
+
+    if let Some(results) = &pane.result {
         let n = results.hits.len();
         let status = if results.unreadable == 0 {
             format!("{n} matching formats")
         } else {
             format!(
-                "{n} matching formats · {} unreadable formats",
+                "{n} matching formats · {} unreadable formats skipped",
                 results.unreadable
             )
         };
-        panel = panel.child(muted(status, t));
-        let mut list = col().gap(8.).grow(1.).scroll(ScrollSpec {
+        content = content.child(row().center_y().gap(8.).child(badge(
+            status,
+            p.secondary_container,
+            p.on_secondary_container,
+        )));
+        let mut list = col().gap(8.).grow(1.).min_h(0.).scroll(ScrollSpec {
             stick_bottom: false,
         });
-        for hit in results.hits.iter().skip(25 * p.page).take(25) {
+        for hit in results.hits.iter().skip(25 * pane.page).take(25) {
             let id = hit.book_id;
             let title = s
                 .library
                 .as_ref()
                 .and_then(|lib| lib.books.iter().find(|b| b.id == id))
                 .map(|b| b.title.as_str())
-                .unwrap_or_default();
-            list = list
-                .child(button(
-                    &format!("text-hit-{id}-{}", hit.format),
-                    &format!("{title} · {}", hit.format),
-                    t,
-                    ready,
-                    move |s, _| {
-                        s.full_text = None;
-                        s.query = TextEdit::new("");
-                        s.selected = Some(id);
-                        s.filter();
-                    },
-                ))
-                .child(muted(
-                    hit.snippet.split_whitespace().collect::<Vec<_>>().join(" "),
-                    t,
-                ));
+                .unwrap_or("Untitled book");
+            let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            list = list.child(
+                card(p)
+                    .padding(14.)
+                    .gap(6.)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.)
+                            .child(button(
+                                &format!("text-hit-{id}-{}", hit.format),
+                                &format!("{title} · {}", hit.format),
+                                p,
+                                ready,
+                                move |s, _| {
+                                    s.full_text = None;
+                                    s.query = TextEdit::new("");
+                                    s.selected = Some(id);
+                                    s.filter();
+                                },
+                            ))
+                            .child(badge(
+                                &hit.format,
+                                p.surface_container_high,
+                                p.on_surface_variant,
+                            )),
+                    )
+                    .child(muted(snippet, p)),
+            );
         }
-        panel = panel.child(list);
+        if results.hits.is_empty() {
+            list = list.child(
+                card(p)
+                    .center()
+                    .py(32.)
+                    .gap(6.)
+                    .child(title_sm("No passages matched your query", p))
+                    .child(
+                        muted(
+                            "Try different keywords or toggle Word forms to broaden matches.",
+                            p,
+                        )
+                        .align(rune::Align::Center),
+                    ),
+            );
+        }
+        content = content.child(list);
         if n > 25 {
-            panel = panel.child(
+            content = content.child(
                 row()
                     .gap(8.)
                     .child(button(
                         "book-text-prev",
                         "Previous",
-                        t,
-                        ready && p.page > 0,
+                        p,
+                        ready && pane.page > 0,
                         |s, _| {
-                            if let Some(p) = &mut s.full_text {
-                                p.page -= 1
+                            if let Some(ft) = &mut s.full_text {
+                                ft.page -= 1
                             }
                         },
                     ))
                     .child(button(
                         "book-text-next",
                         "Next",
-                        t,
-                        ready && (p.page + 1) * 25 < n,
+                        p,
+                        ready && (pane.page + 1) * 25 < n,
                         |s, _| {
-                            if let Some(p) = &mut s.full_text {
-                                p.page += 1
+                            if let Some(ft) = &mut s.full_text {
+                                ft.page += 1
                             }
                         },
                     )),
             );
         }
-        if !s.busy && !s.message.is_empty() && s.message != format!("{n} matching formats") {
-            panel = panel.child(muted(&s.message, t));
-        }
     } else if !s.busy {
-        panel = panel.child(muted(
-            if s.message.is_empty() {
-                "Searches the text of your books. Use double quotes for an exact phrase."
-            } else {
-                &s.message
-            },
-            t,
-        ));
+        content = content.child(
+            card(p)
+                .center()
+                .py(36.)
+                .gap(6.)
+                .child(title_sm("Search across your entire library's text", p))
+                .child(
+                    muted(
+                        "Enter words or an exact phrase in double quotes. Newly added formats are indexed automatically.",
+                        p,
+                    )
+                    .align(rune::Align::Center),
+                ),
+        );
     }
-    panel
+
+    if !s.message.is_empty() {
+        content = content.child(status_banner(&s.message, s.busy, p));
+    }
+
+    col()
+        .key("screen-fulltext")
+        .fill(p.surface)
+        .w_full()
+        .h_full()
+        .child(top_bar(bar, p))
+        .child(
+            row()
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .padding(20.)
+                .child(rune::el().grow(1.))
+                .child(content)
+                .child(rune::el().grow(1.)),
+        )
 }

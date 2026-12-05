@@ -1,4 +1,4 @@
-//! Fixed metadata and bookstore providers for the standalone application.
+//! Fixed metadata and cover providers for the standalone application.
 mod edelweiss;
 mod http;
 mod kindle_covers;
@@ -14,7 +14,6 @@ mod nook;
 pub mod repair;
 
 pub use http::Providers;
-pub use listings::{Listing, listing_page, website_search};
 pub use metadata::{BookMetadata, Lookup};
 
 #[cfg(test)]

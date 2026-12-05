@@ -1,13 +1,14 @@
 //! Manage extra files belonging to a single selected book.
 use crate::{
     State, Update, dialog,
-    ui::{button, heading, muted, section},
+    theme::Palette,
+    ui::{
+        button, chip_button, danger_button, divider, elevated_card, field_label, filled_button,
+        heading, muted, section, text_field, tonal_button,
+    },
 };
 use calibre_catalogue::data_files::{BookData, Entry};
-use rune::{
-    El, FileDialogOptions, TextEdit, col, row, text_input,
-    tok::{Theme, type_},
-};
+use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, row};
 use std::path::{Path, PathBuf};
 
 pub struct Pane {
@@ -67,97 +68,121 @@ impl State {
         }
     }
 }
-pub fn view(s: &State, t: Theme) -> El {
-    let p = s.attachments.as_ref().unwrap();
+pub fn view(s: &State, p: Palette) -> El {
+    let pane = s.attachments.as_ref().unwrap();
     let ready = !s.busy;
-    let mut el = col()
-        .w_full()
-        .gap(7.)
-        .child(heading("Data files", 20., t))
-        .child(button("data-back", "Back to book", t, ready, |s, _| {
-            s.attachments = None
-        }));
-    for (i, file) in p.entries.iter().enumerate() {
-        let name = file.name.clone();
-        el = el.child(button(
-            &format!("data-row-{i}"),
-            &format!("{} ({} bytes)", file.name, file.size),
-            t,
+    let mut el = elevated_card(p)
+        .w(320.)
+        .min_h(0.)
+        .gap(10.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(heading("Data files", 18., p).grow(1.))
+                .child(button("data-back", "Back", p, ready, |s, _| {
+                    s.attachments = None
+                })),
+        )
+        .child(muted(
+            "Companion files stored inside this book's data/ folder.",
+            p,
+        ))
+        .child(divider(p));
+
+    if pane.entries.is_empty() {
+        el = el.child(muted("No data files attached.", p));
+    } else {
+        el = el.child(section("Attached files", p));
+        for (i, file) in pane.entries.iter().enumerate() {
+            let name = file.name.clone();
+            let active = pane.selected.as_deref() == Some(file.name.as_str());
+            el = el.child(chip_button(
+                &format!("data-row-{i}"),
+                &format!("{} ({} bytes)", file.name, file.size),
+                active,
+                p,
+                ready,
+                move |s, _| {
+                    if let Some(a) = s.attachments.as_mut() {
+                        a.selected = Some(name.clone());
+                        a.name = TextEdit::new(name.as_str());
+                        a.confirm = false;
+                    }
+                },
+            ));
+        }
+    }
+
+    el = el
+        .child(divider(p))
+        .child(field_label("File name or relative path", p))
+        .child(text_field(
+            &pane.name,
+            "data-name",
+            "File name or relative path",
+            "Optional name when adding or renaming…",
+            p,
             ready,
-            move |s, _| {
-                if let Some(p) = s.attachments.as_mut() {
-                    p.selected = Some(name.clone());
-                    p.name = TextEdit::new(name.as_str());
-                    p.confirm = false;
-                }
-            },
-        ));
-    }
-    if p.entries.is_empty() {
-        el = el.child(muted("No data files attached.", t));
-    }
-    let edit = text_input(&p.name, type_::BODY)
-        .key("data-name")
-        .single_line()
-        .label("File name or relative path")
-        .w_full()
-        .h(32.)
-        .fill(t.card)
-        .on_edit(|s: &mut State| &mut s.attachments.as_mut().unwrap().name);
-    el = el
-        .child(section("File name or relative path", t))
-        .child(edit);
-    let replace = p.replace;
-    el = el
-        .child(button(
+            |s: &mut State| &mut s.attachments.as_mut().unwrap().name,
+        ))
+        .child(chip_button(
             "data-replace",
-            if replace {
-                "Replace existing files: on"
+            if pane.replace {
+                "Replace existing files: On"
             } else {
-                "Replace existing files: off"
+                "Replace existing files: Off"
             },
-            t,
+            pane.replace,
+            p,
             ready,
             |s, _| {
-                if let Some(p) = s.attachments.as_mut() {
-                    p.replace = !p.replace;
+                if let Some(a) = s.attachments.as_mut() {
+                    a.replace = !a.replace;
                 }
             },
         ))
-        .child(button("data-add", "Add a file…", t, ready, |_, tx| {
-            tx.open_file(dialog("Add data file"), |s: &mut State, reply, _| {
-                let Some(path) = s.picked(reply) else { return };
-                let Some(p) = s.attachments.as_ref() else {
-                    return;
-                };
-                let typed = p.name.text.trim();
-                let name = if typed.is_empty() {
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    typed.to_owned()
-                };
-                let replace = p.replace;
-                s.change_attachment("Adding data file…", move |book| {
-                    book.add(&name, std::fs::File::open(path)?, replace)
+        .child(filled_button(
+            "data-add",
+            "Add a file…",
+            p,
+            ready,
+            |_, tx| {
+                tx.open_file(dialog("Add data file"), |s: &mut State, reply, _| {
+                    let Some(path) = s.picked(reply) else { return };
+                    let Some(a) = s.attachments.as_ref() else {
+                        return;
+                    };
+                    let typed = a.name.text.trim();
+                    let name = if typed.is_empty() {
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        typed.to_owned()
+                    };
+                    let replace = a.replace;
+                    s.change_attachment("Adding data file…", move |book| {
+                        book.add(&name, std::fs::File::open(path)?, replace)
+                    });
                 });
-            });
-        }));
-    if let Some(selected) = &p.selected {
+            },
+        ));
+
+    if let Some(selected) = &pane.selected {
         let name = selected.clone();
         let save = name.clone();
         let rename = name.clone();
         el = el.child(
             row()
-                .gap(5.)
-                .child(button(
-                    "data-save",
-                    "Save a copy…",
-                    t,
-                    ready,
-                    move |_, tx| {
+                .gap(6.)
+                .child(
+                    tonal_button("data-save", "Save copy…", p, ready, move |_, tx| {
                         let source = save.clone();
                         let base = Path::new(&source)
                             .file_name()
@@ -175,46 +200,51 @@ pub fn view(s: &State, t: Theme) -> El {
                                 }
                             },
                         )
-                    },
-                ))
-                .child(button(
-                    "data-rename",
-                    "Rename",
-                    t,
-                    ready && !p.name.text.trim().is_empty(),
-                    move |s, _| {
-                        let name = rename.clone();
-                        let Some(p) = s.attachments.as_ref() else {
-                            return;
-                        };
-                        let new = p.name.text.to_string();
-                        let replace = p.replace;
-                        s.change_attachment("Renaming data file…", move |book| {
-                            book.rename(&name, &new, replace)
-                        });
-                    },
-                )),
+                    })
+                    .grow(1.),
+                )
+                .child(
+                    button(
+                        "data-rename",
+                        "Rename",
+                        p,
+                        ready && !pane.name.text.trim().is_empty(),
+                        move |s, _| {
+                            let name = rename.clone();
+                            let Some(a) = s.attachments.as_ref() else {
+                                return;
+                            };
+                            let new = a.name.text.to_string();
+                            let replace = a.replace;
+                            s.change_attachment("Renaming data file…", move |book| {
+                                book.rename(&name, &new, replace)
+                            });
+                        },
+                    )
+                    .grow(1.),
+                ),
         );
-        el = el.child(button(
+        el = el.child(danger_button(
             "data-remove",
-            if p.confirm {
+            if pane.confirm {
                 "Confirm move to Trash"
             } else {
                 "Move to Trash"
             },
-            t,
+            p,
             ready,
+            pane.confirm,
             move |s, _| {
-                let Some(p) = s.attachments.as_mut() else {
+                let Some(a) = s.attachments.as_mut() else {
                     return;
                 };
-                if p.confirm {
+                if a.confirm {
                     let file = name.clone();
                     s.change_attachment("Moving data file to Trash…", move |book| {
                         book.remove(&file, false)
                     });
                 } else {
-                    p.confirm = true
+                    a.confirm = true
                 }
             },
         ));

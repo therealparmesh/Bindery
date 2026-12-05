@@ -2,10 +2,14 @@
 use crate::{
     Result, State, Update,
     library::Library,
-    ui::{button, heading, muted},
+    theme::Palette,
+    ui::{
+        badge, button, card, chip_button, elevated_card, filled_button, heading, headline, muted,
+        status_banner, tonal_button, top_bar,
+    },
 };
 use calibre_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
-use rune::{El, ScrollSpec, col, tok::Theme};
+use rune::{El, ScrollSpec, col, row};
 use std::{
     collections::VecDeque,
     fs,
@@ -160,89 +164,133 @@ impl State {
     }
 }
 
-pub fn view(s: &State, batch: &Batch, t: Theme) -> El {
+pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
     let ready = !s.busy;
     let input = &batch.pending[0];
-    let mut page = col()
-        .fill(t.bg)
+    let remaining = batch.pending.len();
+    let count_badge = if remaining == 1 {
+        "1 book to review".to_string()
+    } else {
+        format!("{remaining} books to review")
+    };
+
+    let bar = row()
         .w_full()
-        .h_full()
-        .padding(20.)
-        .grow(1.)
-        .min_h(0.)
+        .center_y()
         .gap(10.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(heading("Duplicate found", 26., t))
-        .child(heading(&input.title, 19., t))
-        .child(muted(
-            format!("{} · {}", input.authors.join(" & "), input.file.display()),
-            t,
-        ))
-        .child(button(
-            "duplicate-new",
-            "Add as a new book",
-            t,
-            ready,
-            |s, _| s.resolve_duplicate(Choice::New),
-        ))
-        .child(button(
-            "duplicate-skip",
-            "Skip this file",
-            t,
-            ready,
-            |s, _| s.resolve_duplicate(Choice::Skip),
+        .child(headline("Duplicate title detected", p).grow(1.))
+        .child(badge(
+            count_badge,
+            p.tertiary_container,
+            p.on_tertiary_container,
         ));
+
+    let mut content = col().w(880.).gap(16.).child(
+        elevated_card(p)
+            .w_full()
+            .padding(20.)
+            .child(heading(&input.title, 19., p))
+            .child(muted(
+                format!(
+                    "{} · {}",
+                    if input.authors.is_empty() {
+                        "Unknown author".to_string()
+                    } else {
+                        input.authors.join(" & ")
+                    },
+                    input.file.display()
+                ),
+                p,
+            ))
+            .child(
+                row()
+                    .gap(8.)
+                    .pt(4.)
+                    .child(filled_button(
+                        "duplicate-new",
+                        "Add as new book",
+                        p,
+                        ready,
+                        |s, _| s.resolve_duplicate(Choice::New),
+                    ))
+                    .child(button(
+                        "duplicate-skip",
+                        "Skip this file",
+                        p,
+                        ready,
+                        |s, _| s.resolve_duplicate(Choice::Skip),
+                    )),
+            ),
+    );
+
     if !input.candidates.is_empty() {
-        page=page.child(heading("Update an existing edition",18.,t))
-            .child(muted("Updating keeps the library metadata and fills in a missing cover. Replaced formats can be restored in Library tools.",t))
-            .child(button("duplicate-replace",if batch.replace {"Replace existing formats: on"}else{"Replace existing formats: off"},t,ready,|s,_|{
-                if let Some(b)=s.duplicate_review.as_mut() {
-                    let value=!b.replace;
-                    match calibre_catalogue::preferences::set_replace_duplicate_formats(value) {
-                        Ok(())=>b.replace=value,
-                        Err(e)=>s.message=e.to_string(),
+        let mut existing = card(p)
+            .padding(18.)
+            .gap(10.)
+            .child(heading("Update an existing edition", 17., p))
+            .child(muted(
+                "Updating keeps existing library metadata and fills in a missing cover. Any replaced formats can be restored from Library tools.",
+                p,
+            ))
+            .child(row().child(chip_button(
+                "duplicate-replace",
+                if batch.replace {
+                    "Replace existing formats: On"
+                } else {
+                    "Replace existing formats: Off"
+                },
+                batch.replace,
+                p,
+                ready,
+                |s, _| {
+                    if let Some(b) = s.duplicate_review.as_mut() {
+                        let value = !b.replace;
+                        match calibre_catalogue::preferences::set_replace_duplicate_formats(value) {
+                            Ok(()) => b.replace = value,
+                            Err(e) => s.message = e.to_string(),
+                        }
                     }
-                }
-            }));
+                },
+            )));
+        for (id, uuid) in &input.candidates {
+            let Some(book) = s
+                .library
+                .as_ref()
+                .and_then(|lib| lib.books.iter().find(|b| b.id == *id))
+            else {
+                continue;
+            };
+            let id = *id;
+            let uuid = uuid.clone();
+            let formats = book
+                .formats
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = format!(
+                "Update #{} · {} · {} · {}",
+                id,
+                book.title,
+                book.authors.join(" & "),
+                formats
+            );
+            existing = existing.child(row().child(tonal_button(
+                &format!("duplicate-update-{id}"),
+                &label,
+                p,
+                ready,
+                move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
+            )));
+        }
+        content = content.child(existing);
     }
-    for (id, uuid) in &input.candidates {
-        let Some(book) = s
-            .library
-            .as_ref()
-            .and_then(|lib| lib.books.iter().find(|b| b.id == *id))
-        else {
-            continue;
-        };
-        let id = *id;
-        let uuid = uuid.clone();
-        let formats = book
-            .formats
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let label = format!(
-            "Update #{} · {} · {} · {}",
-            id,
-            book.title,
-            book.authors.join(" & "),
-            formats
-        );
-        page = page.child(button(
-            &format!("duplicate-update-{id}"),
-            &label,
-            t,
-            ready,
-            move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
-        ));
-    }
+
     if batch.pending.len() > 1 {
-        page = page.child(button(
+        content = content.child(row().child(button(
             "duplicate-stop",
             "Skip remaining duplicates",
-            t,
+            p,
             ready,
             |s, _| {
                 if let Some(mut b) = s.duplicate_review.take() {
@@ -250,10 +298,33 @@ pub fn view(s: &State, batch: &Batch, t: Theme) -> El {
                     s.message = b.summary();
                 }
             },
-        ));
+        )));
     }
     if !s.message.is_empty() {
-        page = page.child(muted(&s.message, t));
+        content = content.child(status_banner(&s.message, s.busy, p));
     }
-    page
+
+    col()
+        .key("screen-duplicates")
+        .fill(p.surface)
+        .w_full()
+        .h_full()
+        .child(top_bar(bar, p))
+        .child(
+            col()
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .padding(20.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .child(rune::el().grow(1.))
+                        .child(content)
+                        .child(rune::el().grow(1.)),
+                ),
+        )
 }

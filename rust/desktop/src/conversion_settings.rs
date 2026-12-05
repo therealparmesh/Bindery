@@ -3,10 +3,11 @@
 
 use crate::{
     State,
-    ui::{button, heading, muted},
+    theme::Palette,
+    ui::{button, chip_button, field_label, filled_button, heading, text_field},
 };
 use calibre_catalogue::conversion_preferences::Defaults;
-use rune::{El, TextEdit, col, row, text_input, tok::Theme};
+use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
     prefs: Defaults,
@@ -55,7 +56,7 @@ impl Editor {
             .collect::<calibre_catalogue::Result<Vec<_>>>()?;
         if margins.len() != 4 {
             return Err(
-                "Enter four comma-separated page margins in pt (top,right,bottom,left)".into(),
+                "Enter four comma-separated page margins in pt (top, right, bottom, left).".into(),
             );
         }
         prefs.page_setup.margin_top = margins[0];
@@ -79,7 +80,7 @@ fn parse_f64(raw: &str, label: &str) -> calibre_catalogue::Result<f64> {
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("{label} must be a valid number").into())
+        .ok_or_else(|| format!("{label} must be a valid number.").into())
 }
 
 fn non_empty(raw: &str) -> Option<String> {
@@ -87,13 +88,13 @@ fn non_empty(raw: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-pub fn view(s: &State, t: Theme) -> El {
+pub fn view(s: &State, p: Palette) -> El {
     let ready = !s.busy;
     let Some(edit) = &s.conversion_editor else {
         return button(
             "conversion-options",
             "Conversion settings (Look & Feel)",
-            t,
+            p,
             ready,
             |s, _| match Editor::load() {
                 Ok(edit) => s.conversion_editor = Some(edit),
@@ -105,12 +106,37 @@ pub fn view(s: &State, t: Theme) -> El {
     let st = &edit.prefs.structure;
     let mut pane = col()
         .w_full()
-        .gap(5.)
-        .child(heading("Conversion settings", 17., t))
-        .child(button(
+        .gap(6.)
+        .child(heading("Conversion settings", 16., p))
+        .child(
+            row()
+                .gap(6.)
+                .child(filled_button(
+                    "conv-save",
+                    "Save settings",
+                    p,
+                    ready,
+                    |s, _| {
+                        if let Some(edit) = s.conversion_editor.as_ref() {
+                            match edit.save() {
+                                Ok(()) => {
+                                    s.conversion_editor = None;
+                                    s.message = "Saved conversion settings.".into();
+                                }
+                                Err(e) => s.message = e.to_string(),
+                            }
+                        }
+                    },
+                ))
+                .child(button("conv-cancel", "Close", p, ready, |s, _| {
+                    s.conversion_editor = None;
+                })),
+        )
+        .child(chip_button(
             "conv-justification",
             &format!("Text justification: {}", lf.change_justification),
-            t,
+            lf.change_justification != "original",
+            p,
             ready,
             |s, _| {
                 if let Some(edit) = s.conversion_editor.as_mut() {
@@ -182,10 +208,11 @@ pub fn view(s: &State, t: Theme) -> El {
             |p| &mut p.structure.insert_metadata,
         ),
     ] {
-        pane = pane.child(button(
+        pane = pane.child(chip_button(
             key,
-            &format!("{label}: {}", if enabled { "on" } else { "off" }),
-            t,
+            &format!("{label}: {}", if enabled { "On" } else { "Off" }),
+            enabled,
+            p,
             ready,
             move |s, _| {
                 if let Some(edit) = s.conversion_editor.as_mut() {
@@ -208,47 +235,25 @@ pub fn view(s: &State, t: Theme) -> El {
         "Minimum line height (%)",
         "Paragraph indent size (em, negative keeps existing)",
         "Blank line size (em)",
-        "Filter CSS properties (e.g. color,font-family,margin)",
+        "Filter CSS properties (e.g. color, font-family, margin)",
         "Extra CSS",
-        "Page margins pt (top,right,bottom,left)",
+        "Page margins in pt (top, right, bottom, left)",
         "Search regex (SR1)",
         "Replace text (SR1)",
     ]
     .into_iter()
     .enumerate()
     {
-        pane = pane.child(muted(label, t)).child(
-            text_input(&edit.fields[i], rune::tok::type_::BODY)
-                .key(format!("conv-option-{i}"))
-                .label(label)
-                .single_line()
-                .w_full()
-                .h(30.)
-                .px(8.)
-                .radius(4.)
-                .color(t.text)
-                .fill(t.bg)
-                .border(1., t.card_border)
-                .on_edit(move |s: &mut State| &mut s.conversion_editor.as_mut().unwrap().fields[i]),
-        );
+        pane = pane.child(field_label(label, p)).child(text_field(
+            &edit.fields[i],
+            format!("conv-option-{i}"),
+            label,
+            "",
+            p,
+            ready,
+            move |s: &mut State| &mut s.conversion_editor.as_mut().unwrap().fields[i],
+        ));
     }
 
-    pane.child(
-        row()
-            .gap(5.)
-            .child(button("conv-save", "Save settings", t, ready, |s, _| {
-                if let Some(edit) = s.conversion_editor.as_ref() {
-                    match edit.save() {
-                        Ok(()) => {
-                            s.conversion_editor = None;
-                            s.message = "Saved conversion settings.".into();
-                        }
-                        Err(e) => s.message = e.to_string(),
-                    }
-                }
-            }))
-            .child(button("conv-cancel", "Close", t, ready, |s, _| {
-                s.conversion_editor = None;
-            })),
-    )
+    pane
 }

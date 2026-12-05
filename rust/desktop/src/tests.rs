@@ -220,12 +220,10 @@ fn state_open_tools_closes_competing_panes_and_loads_trash() {
     let mut state = State::default();
     state.set_library(Library::open(&lib_path).unwrap());
     state.devices.visible = true;
-    state.bookstores.visible = true;
 
     state.open_tools();
     assert!(state.tools_visible);
     assert!(!state.devices.visible);
-    assert!(!state.bookstores.visible);
 }
 
 #[test]
@@ -285,9 +283,9 @@ fn ui_view_renders_empty_loaded_tools_and_export_states_without_panicking() {
     rt.invalidate();
     rt.frame(1. / 60.);
 
-    // Bookstores panel visible.
+    // Devices panel visible.
     rt.state.tools_visible = false;
-    rt.state.bookstores.visible = true;
+    rt.state.devices.visible = true;
     rt.invalidate();
     rt.frame(1. / 60.);
 }

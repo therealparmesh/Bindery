@@ -1,7 +1,13 @@
 use super::{State, Tab, Update};
-use crate::ui::{button, muted, section};
+use crate::{
+    theme::Palette,
+    ui::{
+        badge, button, card, chip_button, danger_button, filled_button, heading, muted, section,
+        tonal_button,
+    },
+};
 use calibre_repair::{Mode, Preview};
-use rune::{El, Image, ScrollSpec, SurfaceFit, TextEdit, col, el, row, tok::Theme};
+use rune::{El, Image, ScrollSpec, SurfaceFit, TextEdit, col, el, row};
 use std::{
     path::PathBuf,
     sync::{
@@ -165,56 +171,56 @@ impl State {
         })
     }
 }
-pub(super) fn view(s: &State, t: Theme) -> El {
+pub(super) fn view(s: &State, p: Palette) -> El {
     let pane = &s.tools.repair;
     let ready = !s.busy;
     if let Some(settings) = &pane.settings {
         let status = if settings.configured {
-            "A key is saved. Enter a new one to replace it."
+            "A Google Books API key is saved. Enter a new key below to replace it."
         } else {
-            "The key is optional. Google Books can also be queried without one."
+            "An API key is optional. Google Books can also be queried without one."
         };
-        return col()
-            .gap(8.)
-            .child(section("Repair settings", t))
-            .child(muted(status, t))
+        return card(p)
+            .child(heading("Repair settings", 17., p))
+            .child(muted(status, p))
             .child(super::input(
                 "Google Books API key",
                 &settings.key,
                 |s| &mut s.tools.repair.settings.as_mut().unwrap().key,
-                t,
+                p,
             ))
             .child(
                 row()
-                    .gap(6.)
-                    .child(button(
+                    .gap(8.)
+                    .child(filled_button(
                         "repair-key-save",
                         "Save key",
-                        t,
+                        p,
                         ready && !settings.key.text.trim().is_empty(),
                         |s, _| s.save_repair_key(false),
                     ))
-                    .child(button(
+                    .child(danger_button(
                         "repair-key-clear",
                         "Clear saved key",
-                        t,
+                        p,
                         ready && settings.configured,
+                        false,
                         |s, _| s.save_repair_key(true),
                     ))
-                    .child(button("repair-key-cancel", "Cancel", t, ready, |s, _| {
+                    .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
                         s.tools.repair.settings = None
                     })),
             );
     }
-    let mut panel = col()
+    let mut panel = card(p)
         .key("repair-scroll")
         .grow(1.)
         .min_h(0.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .gap(8.)
-        .child(section("Repair ebook metadata", t));
+        .gap(10.)
+        .child(heading("Repair ebook metadata", 18., p));
     if pane.previews.is_empty() {
         let scope = if pane.matched {
             format!(
@@ -224,155 +230,209 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         } else {
             s.book()
                 .map(|book| format!("Selected book: {}", book.title))
-                .unwrap_or_else(|| "Select a book in the library.".into())
+                .unwrap_or_else(|| "Select a book in the library first.".into())
         };
         let help = if pane.mode == Mode::Merge {
-            "Merge verifies bibliographic fields and keeps personal notes, ratings, tags and unrelated identifiers."
+            "Merge verifies bibliographic fields while preserving personal notes, ratings, tags, and unrelated identifiers."
         } else {
-            "Wipe clears personal notes, ratings, tags and unrelated identifiers on verified books. A complete lookup can also clear unconfirmed bibliographic fields."
+            "Wipe clears personal notes, ratings, tags, and unrelated identifiers on verified books, and can clear unconfirmed bibliographic fields."
         };
         let selection = row()
             .gap(6.)
-            .child(button(
+            .child(chip_button(
                 "repair-selected",
                 "Selected book",
-                t,
-                ready && pane.matched,
+                !pane.matched,
+                p,
+                ready,
                 |s, _| s.tools.repair.matched = false,
             ))
-            .child(button(
+            .child(chip_button(
                 "repair-matches",
                 "Matching books",
-                t,
-                ready && !pane.matched,
+                pane.matched,
+                p,
+                ready,
                 |s, _| s.tools.repair.matched = true,
             ));
         let mode = row()
             .gap(6.)
-            .child(button(
+            .child(chip_button(
                 "repair-merge",
                 "Merge",
-                t,
-                ready && pane.mode != Mode::Merge,
+                pane.mode == Mode::Merge,
+                p,
+                ready,
                 |s, _| s.tools.repair.mode = Mode::Merge,
             ))
-            .child(button(
+            .child(chip_button(
                 "repair-wipe",
                 "Wipe and rebuild",
-                t,
-                ready && pane.mode != Mode::Wipe,
+                pane.mode == Mode::Wipe,
+                p,
+                ready,
                 |s, _| s.tools.repair.mode = Mode::Wipe,
             ));
         panel = panel
-            .child(muted(scope, t))
+            .child(badge(
+                scope,
+                p.secondary_container,
+                p.on_secondary_container,
+            ))
+            .child(section("Scope", p))
             .child(selection)
+            .child(section("Mode", p))
             .child(mode)
-            .child(muted(help, t))
-            .child(button(
-                "repair-preview",
-                "Preview repairs",
-                t,
-                ready,
-                |s, _| s.preview_repair(),
-            ));
-        panel = panel.child(button(
-            "repair-settings",
-            "Repair settings…",
-            t,
-            ready,
-            |s, _| s.open_repair_settings(),
-        ));
-        if pane.cancel.is_some() {
-            panel = panel.child(button("repair-stop", "Cancel lookup", t, true, |s, _| {
-                if let Some(token) = &s.tools.repair.cancel {
-                    token.store(true, Ordering::Relaxed);
-                }
-                s.message = "Cancelling lookup…".into();
-            }));
-        }
-    } else {
-        let p = &pane.previews[pane.page];
-        let count = pane.previews.iter().filter(|p| p.actionable()).count();
-        panel = panel.child(section(
-            &format!("{} of {} · {}", pane.page + 1, pane.previews.len(), p.title),
-            t,
-        ));
-        panel = panel
+            .child(muted(help, p))
             .child(
                 row()
-                    .gap(6.)
-                    .child(button(
-                        "repair-previous",
-                        "Previous book",
-                        t,
-                        ready && pane.page > 0,
-                        |s, _| s.repair_page(s.tools.repair.page - 1),
-                    ))
-                    .child(button(
-                        "repair-next",
-                        "Next book",
-                        t,
-                        ready && pane.page + 1 < pane.previews.len(),
-                        |s, _| s.repair_page(s.tools.repair.page + 1),
-                    )),
-            )
-            .child(
-                row()
-                    .gap(6.)
-                    .child(button(
-                        "repair-apply",
-                        &format!("Apply {count} reviewed repairs"),
-                        t,
-                        ready && count > 0,
-                        |s, _| s.commit_repair(),
-                    ))
-                    .child(button(
-                        "repair-discard",
-                        "Discard preview",
-                        t,
+                    .gap(8.)
+                    .pt(4.)
+                    .child(filled_button(
+                        "repair-preview",
+                        "Preview repairs",
+                        p,
                         ready,
-                        |s, _| s.tools.repair.reset(),
+                        |s, _| s.preview_repair(),
+                    ))
+                    .child(tonal_button(
+                        "repair-settings",
+                        "Repair settings…",
+                        p,
+                        ready,
+                        |s, _| s.open_repair_settings(),
                     )),
             );
-        if let Some(reason) = &p.skipped {
-            panel = panel.child(muted(format!("Skipped: {reason}"), t));
-        } else if !p.actionable() {
-            panel = panel.child(muted("Up to date", t));
+        if pane.cancel.is_some() {
+            panel = panel.child(danger_button(
+                "repair-stop",
+                "Cancel lookup",
+                p,
+                true,
+                false,
+                |s, _| {
+                    if let Some(token) = &s.tools.repair.cancel {
+                        token.store(true, Ordering::Relaxed);
+                    }
+                    s.message = "Cancelling lookup…".into();
+                },
+            ));
         }
-        for description in p.descriptions() {
-            panel = panel.child(muted(description, t));
+    } else {
+        let preview = &pane.previews[pane.page];
+        let count = pane.previews.iter().filter(|x| x.actionable()).count();
+        panel = panel.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(
+                    heading(
+                        format!(
+                            "{} of {} · {}",
+                            pane.page + 1,
+                            pane.previews.len(),
+                            preview.title
+                        ),
+                        16.,
+                        p,
+                    )
+                    .grow(1.),
+                )
+                .child(badge(
+                    format!("{count} actionable"),
+                    p.primary_container,
+                    p.on_primary_container,
+                )),
+        );
+        panel = panel.child(
+            row()
+                .gap(8.)
+                .flex_wrap()
+                .child(button(
+                    "repair-previous",
+                    "Previous book",
+                    p,
+                    ready && pane.page > 0,
+                    |s, _| s.repair_page(s.tools.repair.page - 1),
+                ))
+                .child(button(
+                    "repair-next",
+                    "Next book",
+                    p,
+                    ready && pane.page + 1 < pane.previews.len(),
+                    |s, _| s.repair_page(s.tools.repair.page + 1),
+                ))
+                .child(filled_button(
+                    "repair-apply",
+                    &format!("Apply {count} reviewed repairs"),
+                    p,
+                    ready && count > 0,
+                    |s, _| s.commit_repair(),
+                ))
+                .child(button(
+                    "repair-discard",
+                    "Discard preview",
+                    p,
+                    ready,
+                    |s, _| s.tools.repair.reset(),
+                )),
+        );
+        if let Some(reason) = &preview.skipped {
+            panel = panel.child(badge(
+                format!("Skipped: {reason}"),
+                p.error_container,
+                p.on_error_container,
+            ));
+        } else if !preview.actionable() {
+            panel = panel.child(badge(
+                "Up to date",
+                p.success_container,
+                p.on_success_container,
+            ));
+        }
+        for description in preview.descriptions() {
+            panel = panel.child(muted(description, p));
         }
         if let Some((old, new)) = &pane.artwork {
             let picture = |i: &Image| el().w(110.).h(128.).pixels_fit(i.pixels(), SurfaceFit::Fit);
             let library = old
                 .as_ref()
                 .map(picture)
-                .unwrap_or_else(|| muted("No cover", t));
+                .unwrap_or_else(|| muted("No cover", p));
             panel = panel.child(
                 row()
-                    .gap(12.)
+                    .gap(16.)
                     .child(
                         col()
-                            .gap(4.)
-                            .child(section("Library cover", t))
+                            .padding(10.)
+                            .radius(10.)
+                            .fill(p.surface_container_lowest)
+                            .border(1., p.outline_variant)
+                            .gap(6.)
+                            .child(section("Library cover", p))
                             .child(library),
                     )
                     .child(
                         col()
-                            .gap(4.)
-                            .child(section("Proposed cover", t))
+                            .padding(10.)
+                            .radius(10.)
+                            .fill(p.surface_container_lowest)
+                            .border(1., p.primary.alpha(0.4))
+                            .gap(6.)
+                            .child(section("Proposed cover", p))
                             .child(picture(new)),
                     ),
             );
         }
-        for note in &p.notes {
-            panel = panel.child(muted(note, t));
+        for note in &preview.notes {
+            panel = panel.child(muted(note, p));
         }
     }
     panel.child(button(
         "repair-close",
-        "Back to library tools",
-        t,
+        "Back to maintenance",
+        p,
         ready,
         |s, _| {
             s.tools.repair.reset();
