@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FORMATS = ('azw3', 'mobi', 'docx', 'pdf-to-txt', 'snb', 'lrf')
+FORMATS = ('azw3', 'mobi', 'docx', 'pdf-to-txt', 'snb')
 START = 'The copper lantern warmed the quay.'
 END = 'The final vessel left at dawn.'
 

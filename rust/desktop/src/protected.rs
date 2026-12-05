@@ -94,7 +94,7 @@ pub fn view(s: &State, t: Theme) -> El {
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Choose key or password file".into());
-    body=body.child(muted("Use an Kobo, Adobe or NOOK key file, Mobipocket PID file, or PDF password file. The key is used for this session.",t))
+    body=body.child(muted("Use a Kobo, Adobe or NOOK key file, Kindle/Mobipocket PID or KFX key file, eReader key file, or PDF password file. The key is used for this session.",t))
     .child(row().gap(8.).child(button("choose-import-key",&key_name,t,ready,|_,tx|{
         tx.open_file(dialog("Choose an exported key or password file"),|s:&mut State,result,_|{if let Some(p)=s.picked(result){s.protected.key=Some(p)}})
     })).child(button("import-protected-files","Add book files",t,ready&&pane.key.is_some(),|_,tx|{

@@ -1,17 +1,11 @@
-use calibre_formats::{convert, edit_metadata, read_metadata};
+use calibre_formats::{edit_metadata, read_metadata};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "invoked by rust/formats/tests/rtf_odt_pdb_lrf.py"]
-fn rtf_odt_pdb_lrf_fixture() {
-    let mode = env::var("CALIBRE_FORMAT_CASE").unwrap();
+#[ignore = "invoked by rust/formats/tests/rtf_odt_pdb.py"]
+fn rtf_odt_pdb_fixture() {
     let path = PathBuf::from(env::var_os("CALIBRE_FORMAT_INPUT").unwrap());
-    if mode == "lrf-scrambled" {
-        let out = PathBuf::from(env::var_os("CALIBRE_FORMAT_OUTPUT").unwrap());
-        convert(&path, &out).unwrap();
-        return;
-    }
     let raw: Value = serde_json::from_str(&env::var("CALIBRE_FORMAT_FIELDS").unwrap()).unwrap();
     let fields: BTreeMap<String, String> = raw
         .as_object()

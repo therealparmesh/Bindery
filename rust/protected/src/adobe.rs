@@ -10,12 +10,12 @@ fn tag<'a>(doc: &'a Document<'a>, name: &str) -> Result<Node<'a, 'a>> {
         .find(|n| n.has_tag_name((ADEPT, name)))
         .ok_or_else(|| format!("Missing Adobe rights field {name}").into())
 }
-fn bookkey(rights: &str, user: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn bookkey(rights: &str, user: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let doc = Document::parse(rights)?;
     let elem = tag(&doc, "encryptedKey")?;
     let typ = elem.attribute("keyType").unwrap_or("0");
     let mut wrapped = decode64(elem.text().ok_or("Missing content key")?.as_bytes())?;
-    if wrapped.len() == 48 {
+    if wrapped.len() <= 64 && wrapped.len() >= 16 && wrapped.len().is_multiple_of(16) {
         let key = Zeroizing::new(decode64(user)?);
         aes_blocks(
             key.get(..16).ok_or("Invalid Barnes & Noble exported key")?,
@@ -23,7 +23,7 @@ fn bookkey(rights: &str, user: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
             Some([0; 16]),
         )?;
         unpad(&mut wrapped)?;
-        let offset = wrapped.len().checked_sub(16).ok_or("Invalid book key")?;
+        let offset = wrapped.len().saturating_sub(16);
         return Ok(Zeroizing::new(wrapped.split_off(offset)));
     }
     if typ.parse::<u32>()? > 2 {

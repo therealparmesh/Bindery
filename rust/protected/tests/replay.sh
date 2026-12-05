@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 : "${DEDRM_REFERENCE:?Set to noDRM/DeDRM_tools at 7379b453199ed1ba91bf3a4ce4875d5ed3c309a9}"
-: "${CALIBRE_IMPORT_CLI:?Set to the native calibre-cli executable}"
-: "${PROOF_PYTHON:=python3}"
-export DEDRM_REFERENCE CALIBRE_IMPORT_CLI PROOF_PYTHON
-[ "$(git -C "$DEDRM_REFERENCE" rev-parse HEAD)" = 7379b453199ed1ba91bf3a4ce4875d5ed3c309a9 ]
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+: "${CALIBRE_IMPORT_FIXTURE:=$here/../target/debug/examples/import_fixture}"
+: "${PROOF_PYTHON:=python3}"
+export DEDRM_REFERENCE CALIBRE_IMPORT_FIXTURE PROOF_PYTHON
+[ "$(git -C "$DEDRM_REFERENCE" rev-parse HEAD)" = 7379b453199ed1ba91bf3a4ce4875d5ed3c309a9 ]
 export PROTECTED_PROOF="$here/contracts.py"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

@@ -6,8 +6,8 @@ trap 'rm -rf "$work"' EXIT
 : "${CALIBRE_BIN_DIR:?Set CALIBRE_BIN_DIR to the calibre 9.20.0 reference executables}"
 export MAIL_CASE="$here/tests/relay_case.py" CALIBRE_CONFIG_DIRECTORY="$work/config" CALIBRE_CACHE_DIRECTORY="$work/cache"
 export SMTP_REFERENCE="$CALIBRE_BIN_DIR/calibre-smtp"
-cargo build --locked --manifest-path "$here/../app/Cargo.toml"
-export SMTP_NATIVE="${CALIBRE_CLI:-${CARGO_TARGET_DIR:-$here/../app/target}/debug/calibre-cli}"
+cargo build --locked --manifest-path "$here/Cargo.toml" --example smtp_replay
+export SMTP_NATIVE="${CARGO_TARGET_DIR:-$here/target}/debug/examples/smtp_replay"
 for case in compose filter attachment; do
     printf '{"name":"%s","args":["%s"]}\n' "$case" "$case"
 done >"$work/inputs.jsonl"

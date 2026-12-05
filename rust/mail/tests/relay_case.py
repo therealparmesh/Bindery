@@ -53,7 +53,8 @@ def main():
                 book.write_bytes(b'EPUB fixture bytes\x00')
                 command += ['-a', str(book)]
             command += ['-s', 'Sample', 'sender@example.test', 'reader@example.test', 'Hi reader.']
-        subprocess.run(command, input=data, timeout=15, check=True)
+        env = dict(os.environ, CALIBRE_CONFIG_DIRECTORY=str(Path(tmp) / 'cfg'), CALIBRE_CACHE_DIRECTORY=str(Path(tmp) / 'cache'))
+        subprocess.run(command, input=data, env=env, timeout=30, check=True)
         thread.join(timeout=5)
         envelope, raw = relay.capture
         message = BytesParser(policy=policy.default).parsebytes(raw)

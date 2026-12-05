@@ -39,8 +39,6 @@ mod kindle_metadata;
 pub use kindle_metadata::page_text::mobi_page_text;
 mod legacy;
 mod legacy_content;
-mod lrf;
-mod lrf_input;
 mod metadata;
 mod search_text;
 mod snb;
@@ -63,14 +61,14 @@ use std::{
 };
 
 pub const OUTPUT_FORMATS: &[&str] = &[
-    "azw3", "docx", "epub", "fb2", "htmlz", "kepub", "lit", "lrf", "mobi", "oeb", "pdb", "pdf",
-    "pmlz", "rb", "rtf", "snb", "tcr", "txt", "txtz", "zip",
+    "azw3", "docx", "epub", "fb2", "htmlz", "kepub", "lit", "mobi", "oeb", "pdb", "pdf", "pmlz",
+    "rb", "rtf", "snb", "tcr", "txt", "txtz", "zip",
 ];
 pub const INPUT_FORMATS: &[&str] = &[
     "azw", "azw3", "azw4", "cb7", "cbc", "cbr", "cbz", "chm", "djv", "djvu", "docm", "docx",
-    "epub", "fb2", "fbz", "htm", "html", "htmlz", "kepub", "lit", "lrf", "markdown", "md", "mobi",
-    "odt", "opf", "pdb", "pdf", "pml", "pmlz", "pobi", "prc", "rar", "rb", "rtf", "snb", "shtm",
-    "shtml", "tcr", "text", "textile", "txt", "txtz", "updb", "xhtm", "xhtml", "zip",
+    "epub", "fb2", "fbz", "htm", "html", "htmlz", "kepub", "lit", "markdown", "md", "mobi", "odt",
+    "opf", "pdb", "pdf", "pml", "pmlz", "pobi", "prc", "rar", "rb", "rtf", "snb", "shtm", "shtml",
+    "tcr", "text", "textile", "txt", "txtz", "updb", "xhtm", "xhtml", "zip",
 ];
 
 fn format(path: &Path) -> Result<String, String> {
@@ -123,7 +121,6 @@ fn open_book(path: &Path, format: &str) -> Result<Book, String> {
         "cbc" => return comics::open(path, name),
         "djv" | "djvu" => return djvu::open(path, name),
         "pml" => return legacy::open_pml(path, name),
-        "lrf" => return lrf_input::read(&fs::read(path).map_err(|e| e.to_string())?),
         "snb" => return snb::decode(&fs::read(path).map_err(|e| e.to_string())?),
         "docx" | "docm" => return word::input::open(path),
         "kepub" => return open_book(kepub_input::cleaned(path)?.path(), "epub"),
@@ -264,7 +261,6 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             "pmlz" => legacy::pmlz(&book)?,
             "rb" => legacy::rocket_book(&mut book)?,
             "snb" => snb::encode(&book)?,
-            "lrf" => lrf::encode(&book)?,
             _ => book
                 .export_format_bytes(&output)
                 .map_err(|e| e.to_string())?,

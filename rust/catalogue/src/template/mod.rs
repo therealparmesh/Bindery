@@ -568,9 +568,6 @@ impl Context<'_> {
                 .program(program, "")
                 .map(|v| v.trim_matches(' ').to_owned());
         }
-        if template.starts_with("python:") {
-            return Err("Python templates require an external interpreter".into());
-        }
         let mut rest = template;
         let mut output = String::new();
         while let Some(i) = rest.find(['{', '}']) {

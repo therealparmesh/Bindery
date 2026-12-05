@@ -139,7 +139,7 @@ def main():
         rar = scratch / 'book.rar'
         rar.write_bytes(stored_rar([('harbour.epub', epub.read_bytes())]))
         material = [rar]
-        for ext in ('lrf', 'snb'):
+        for ext in ('snb',):
             source = scratch / ('reference.'+ext)
             run([stock, epub, source])
             material.append(source)

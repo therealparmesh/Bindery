@@ -25,7 +25,7 @@ Use **Email to reader** to send the selected book and its current EPUB metadata 
 
 ## Purchased books and edition repair
 
-**Import purchased books** lists a downloaded Kobo library or imports selected files using an exported key or password. Supported files include Adobe and NOOK EPUBs, PID-bound Mobipocket and KF8 books, and standard password-protected PDFs. [Import formats and verification](protected/README.md)
+**Import purchased books** lists a downloaded Kobo library or imports selected files using an exported key or password. Supported files include Adobe and NOOK EPUBs and `/EBX_HANDLER` PDFs, PID-bound Mobipocket and KF8 books, Kindle KFX-ZIP packages, legacy eReader PDBs, and standard password-protected PDFs. [Import formats and verification](protected/README.md)
 
 **Library tools → Repair ebook metadata** previews edition-verified changes before updating selected or matching books. You can merge verified fields or choose the wipe-and-rebuild mode. The original book files stay intact. The repair screen can also save, replace or clear an optional Google Books API key. **Download Kindle covers** in the metadata editor lets you choose among high-resolution edition covers. [Original personal tools](https://github.com/therealparmesh/calibre-plugins) · [Kindle hi-res covers](https://github.com/lbschenkel/calibre-amazon-hires-covers)
 
@@ -44,4 +44,4 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 
 The reference tests create disposable libraries with an independent installation of calibre 9.20. Run `python3 rust/parity/desktop_catalogue.py /path/to/calibre/bin` from the checkout to compare catalogue files and reopen generated ebooks.
 
-The edition has fixed built-ins. Its scope excludes installable plugins, local reading and annotations, editing book contents, news/RSS, social features, AI, the Content server and public CLI tools. [Port status](MAP.md)
+The edition has fixed built-ins. Its scope excludes installable plugins, local reading and annotations, editing book contents, news/RSS, social features, AI, the Content server, public CLI tools, Python templates, and legacy Sony LRF and Topaz formats. [Port status](MAP.md)

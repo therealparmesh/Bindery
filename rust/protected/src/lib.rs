@@ -1,8 +1,11 @@
 //! Local import from explicitly selected ebook files and Kobo libraries.
 #![forbid(unsafe_code)]
 mod adobe;
+mod ereader;
+mod kfx;
 pub mod kobo;
 mod mobi;
+mod pdf;
 use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
@@ -146,17 +149,18 @@ pub fn open_book(input: &Path, key_file: &Path) -> Result<TempPath> {
         return mobi::unlock(input, &key);
     }
     if extension == "pdf" {
-        let pw = std::str::from_utf8(&key)?.trim_end_matches(['\r', '\n']);
-        let mut options = lopdf::LoadOptions::with_password(pw);
-        options.strict = true;
-        let mut doc = lopdf::Document::load_with_options(input, options)?;
-        if doc.is_encrypted() {
-            doc.decrypt(pw)?;
-        }
-        let mut tmp = temporary(".pdf")?;
-        doc.save_to(tmp.as_file_mut())?;
-        tmp.as_file().sync_all()?;
-        return Ok(tmp.into_temp_path());
+        return pdf::unlock(input, &key);
+    }
+    if extension == "pdb" {
+        return ereader::unlock(input, &key);
+    }
+    if extension == "kfx-zip"
+        || input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kfx-zip"))
+    {
+        return kfx::unlock(input, &key);
     }
     if !matches!(extension.as_str(), "epub" | "kepub") {
         return Err(format!("Purchased-book import does not support .{extension}").into());
