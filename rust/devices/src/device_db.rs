@@ -22,8 +22,8 @@ fn connection(root: &Path, path: &str) -> io::Result<Connection> {
             "Reader database is outside the mounted storage",
         ));
     }
-    Connection::open_with_flags(
-        path,
+    crate::folder::open_sqlite(
+        &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(io::Error::other)

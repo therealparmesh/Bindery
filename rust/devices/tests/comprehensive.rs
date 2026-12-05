@@ -488,3 +488,154 @@ fn xteink_settings_default_has_valid_directory() {
     let s = xteink::Settings::default();
     assert_eq!(s.directory, "/");
 }
+
+#[test]
+fn send_to_folder_sanitizes_windows_reserved_names_and_caps_total_path_at_250() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    calibre_catalogue::create(&lib).unwrap();
+    let txt = dir.path().join("r.txt");
+    fs::write(&txt, "Reserved name test.").unwrap();
+
+    // 1. Windows/FAT32 reserved device names ("CON" author, "AUX" title) are safely suffixed.
+    let id1 = calibre_catalogue::add(
+        &lib,
+        &txt,
+        &calibre_catalogue::Import {
+            title: "AUX".into(),
+            authors: vec!["CON".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let device = dir.path().join("FAT32");
+    fs::create_dir_all(&device).unwrap();
+    let sent1 = send_to_folder(&device, &lib, id1).unwrap();
+    assert!(
+        !sent1
+            .path
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("CON") || seg.eq_ignore_ascii_case("AUX")),
+        "reserved name leaked into path: {}",
+        sent1.path
+    );
+    assert!(device.join(&sent1.path).is_file());
+
+    // 2. Overlong author + title exceeding 250 chars is shortened proportionally within 250 chars.
+    let id2 = calibre_catalogue::add(
+        &lib,
+        &txt,
+        &calibre_catalogue::Import {
+            title: format!("Title {}", "B".repeat(180)),
+            authors: vec![format!("Author {}", "A".repeat(160))],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sent2 = send_to_folder(&device, &lib, id2).unwrap();
+    assert!(
+        sent2.path.chars().count() <= 250,
+        "path exceeded 250 chars ({}): {}",
+        sent2.path.chars().count(),
+        sent2.path
+    );
+    assert!(sent2.path.ends_with(".txt"), "{}", sent2.path);
+    assert!(device.join(&sent2.path).is_file());
+}
+
+#[test]
+fn shorten_components_preserves_kepub_double_extension() {
+    let parts = vec![
+        format!("Author {}", "X".repeat(120)),
+        format!("Title {}.kepub.epub", "Y".repeat(150)),
+    ];
+    let out = folder::shorten_components_to(140, &parts, true);
+    let joined = out.join("/");
+    assert!(joined.chars().count() <= 140, "{joined}");
+    assert!(joined.ends_with(".kepub.epub"), "{joined}");
+}
+
+#[test]
+fn send_mounted_rolls_back_file_when_metadata_cache_persist_fails() {
+    let (dir, lib, id) = setup_library();
+    let device = dir.path().join("Reader");
+    fs::create_dir_all(&device).unwrap();
+    // Place a directory where `.metadata.calibre` would be persisted so cache persist fails.
+    let sent_first = send_to_folder(&device, &lib, id).unwrap();
+    let original_bytes = b"ORIGINAL READER BYTES";
+    fs::write(device.join(&sent_first.path), original_bytes).unwrap();
+    fs::remove_file(device.join(".metadata.calibre")).unwrap();
+    fs::create_dir(device.join(".metadata.calibre")).unwrap();
+
+    // Re-sending must fail cleanly AND restore original bytes on disk.
+    assert!(send_to_folder(&device, &lib, id).is_err());
+    assert_eq!(
+        fs::read(device.join(&sent_first.path)).unwrap(),
+        original_bytes
+    );
+}
+
+#[test]
+fn kobo_shelves_retries_transient_sqlite_lock_instead_of_failing_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let kobo_dir = dir.path().join(".kobo");
+    fs::create_dir_all(&kobo_dir).unwrap();
+    fs::write(dir.path().join("Book.epub"), b"epub").unwrap();
+    let db_path = kobo_dir.join("KoboReader.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE dbversion (version INTEGER);
+         INSERT INTO dbversion VALUES (170);
+         CREATE TABLE content (
+             ContentID TEXT PRIMARY KEY,
+             ContentType TEXT,
+             Title TEXT,
+             Attribution TEXT,
+             BookID TEXT,
+             IsDownloaded TEXT,
+             ___UserID TEXT
+         );
+         CREATE TABLE Shelf (
+             CreationDate TEXT,
+             Id TEXT PRIMARY KEY,
+             InternalName TEXT,
+             LastModified TEXT,
+             Name TEXT,
+             Type TEXT,
+             _IsDeleted TEXT,
+             _IsVisible TEXT,
+             _IsSynced TEXT,
+             _SyncTime TEXT,
+             LastAccessed TEXT
+         );
+         CREATE TABLE ShelfContent (
+             ShelfName TEXT,
+             ContentId TEXT,
+             DateModified TEXT,
+             _IsDeleted TEXT,
+             _IsSynced TEXT,
+             PRIMARY KEY (ShelfName, ContentId)
+         );
+         INSERT INTO content VALUES ('file:///mnt/onboard/Book.epub', '6', 'Side Book', 'Author', NULL, 'true', '');",
+    )
+    .unwrap();
+    // Acquire a brief write lock in a background thread for 150ms.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+
+    let profile = driver_by_config("KOBOTOUCH").profile.as_ref().unwrap();
+    let changed = kobo_shelves::edit(
+        dir.path(),
+        profile,
+        folder::Storage::Main,
+        "Book.epub",
+        "LockRetryShelf",
+        kobo_shelves::Action::CreateAndAdd,
+    )
+    .unwrap();
+    holder.join().unwrap();
+    assert!(changed >= 1);
+}

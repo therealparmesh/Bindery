@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod check;
 mod composite;
 pub mod conversion;
+pub mod conversion_preferences;
 pub mod custom;
 pub mod data_files;
 pub mod epub_preferences;

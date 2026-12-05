@@ -5,7 +5,7 @@ use crate::{
     kindle::{subdir, write_at},
 };
 use calibre_formats::xml::{Document, Node};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -54,7 +54,7 @@ pub(crate) fn t1(
             "Sony database points outside the selected reader",
         ));
     }
-    let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let mut db = crate::folder::open_sqlite(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -674,7 +674,7 @@ pub(crate) fn reconnect(
         if !path.starts_with(root) {
             return Err(io::Error::other("Sony database points outside the reader"));
         }
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        let mut db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(io::Error::other)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

@@ -390,13 +390,18 @@ fn details(s: &State, t: Theme) -> El {
             }
             formats = formats.child(item);
         }
-        panel = panel.child(formats).child(button(
-            "convert",
-            "Convert to file…",
-            t,
-            !s.busy,
-            |s, tx| s.convert(tx),
-        ));
+        panel = panel
+            .child(formats)
+            .child(button("view-book", "View", t, !s.busy, |s, _| {
+                s.view_book()
+            }))
+            .child(button(
+                "convert",
+                "Convert to file…",
+                t,
+                !s.busy,
+                |s, tx| s.convert(tx),
+            ));
         panel = panel.child(button(
             "convert-library",
             "Convert and add a format…",
@@ -424,6 +429,7 @@ fn details(s: &State, t: Theme) -> El {
             }
             panel = panel
                 .child(choices)
+                .child(crate::conversion_settings::view(s, t))
                 .child(crate::epub_settings::view(s, t))
                 .child(crate::kepub_settings::view(s, t));
         }

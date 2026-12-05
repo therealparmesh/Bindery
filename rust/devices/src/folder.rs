@@ -14,10 +14,17 @@ fn db_error(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }
 
+/// Open a SQLite database with a 10-second busy timeout so transient reader or
+/// desktop locks retry cleanly instead of failing immediately with `SQLITE_BUSY`.
+pub(crate) fn open_sqlite(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    Ok(conn)
+}
+
 pub fn library_uuid(root: &Path) -> io::Result<String> {
-    let db =
-        Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(db_error)?;
+    let db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(db_error)?;
     db.query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| r.get(0))
         .map_err(db_error)
 }
@@ -201,9 +208,8 @@ impl TransferBook {
         opts: &Value,
     ) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        let mut db =
-            Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(db_error)?;
+        let mut db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
         let db = db.transaction().map_err(db_error)?;
         let (directory, mut m) = db.query_row("SELECT path,title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",[id],|r| {
             let get = |i| r.get::<_, Option<String>>(i);
@@ -294,12 +300,15 @@ impl TransferBook {
 
     pub fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
         let mut parts = self.template_components(template, Some(160))?;
-        let name = if use_subdirs {
-            parts.join("/")
-        } else {
-            parts.pop().unwrap_or_default()
-        };
-        Ok(format!("{name}.{}", self.format))
+        if !use_subdirs && let Some(last) = parts.pop() {
+            parts = vec![last];
+        }
+        let ext = format!(".{}", self.format);
+        if let Some(last) = parts.last_mut() {
+            last.push_str(&ext);
+        }
+        let shortened = shorten_components_to(250, &parts, true);
+        Ok(shortened.join("/"))
     }
     pub(crate) fn template_components(
         &self,
@@ -319,11 +328,12 @@ impl TransferBook {
             if maximum.is_none() {
                 return wireless_component(v);
             }
-            deunicode::deunicode(v)
+            let cleaned = deunicode::deunicode(v)
                 .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
                 .replace(|c: char| c.is_control(), "")
                 .trim_matches([' ', '.'])
-                .to_string()
+                .to_string();
+            sanitize_windows_reserved(&cleaned)
         };
         let lookup = |key: &str| {
             let key = key.to_lowercase();
@@ -370,6 +380,163 @@ const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
 
 pub fn default_name(book: &TransferBook) -> io::Result<String> {
     book.relative_name(TEMPLATE, true)
+}
+
+/// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
+pub fn sanitize_windows_reserved(component: &str) -> String {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if reserved {
+        format!("{component}_")
+    } else {
+        component.to_owned()
+    }
+}
+
+/// Faithful port of `calibre.utils.filenames.shorten_component`.
+pub fn shorten_component(s: &str, by_what: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < by_what {
+        return s.to_owned();
+    }
+    let half = (chars.len() - by_what) / 2;
+    if half == 0 {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    out.extend(&chars[..half]);
+    out.extend(&chars[chars.len() - half..]);
+    out
+}
+
+/// Faithful port of `calibre.utils.filenames.limit_component`.
+pub fn limit_component(x: &str, limit: usize) -> String {
+    fn encoded_len(s: &str) -> usize {
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            // Python's `s.encode('utf-16')` includes a 2-byte BOM plus 2 bytes per UTF-16 code unit.
+            2 + s.encode_utf16().count() * 2
+        } else {
+            s.len()
+        }
+    }
+    let mut cur = x.to_owned();
+    while encoded_len(&cur) > limit {
+        let delta = encoded_len(&cur) - limit;
+        let next = shorten_component(&cur, (delta / 2).max(2));
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Faithful port of `calibre.utils.filenames.shorten_components_to` keeping
+/// device paths within Calibre's `MAX_PATH_LEN = 250` budget.
+pub fn shorten_components_to(
+    length: usize,
+    components: &[String],
+    last_has_extension: bool,
+) -> Vec<String> {
+    fn inner(
+        length: usize,
+        components: &[String],
+        more_to_take: usize,
+        last_has_extension: bool,
+    ) -> Vec<String> {
+        let components: Vec<String> = components.iter().map(|c| limit_component(c, 254)).collect();
+        let joined_len: usize = components.iter().map(|c| c.chars().count()).sum::<usize>()
+            + components.len().saturating_sub(1);
+        let budget = length.saturating_sub(more_to_take);
+        if joined_len <= budget {
+            return components;
+        }
+        let extra = joined_len - budget;
+        let last_idx = components.len().saturating_sub(1);
+        let mut ans = Vec::with_capacity(components.len());
+        for (i, x) in components.iter().enumerate() {
+            let x_len = x.chars().count();
+            let pct = x_len as f64 / joined_len as f64;
+            let delta = (pct * extra as f64).ceil() as usize;
+            let r = if delta > x_len {
+                if i == last_idx {
+                    x.chars().next().map(|c| c.to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                let mut shortened = if last_has_extension && i == last_idx {
+                    let (base, ext) = split_ext_keep_kepub(x);
+                    let mut out = shorten_component(base, delta);
+                    out.push_str(ext);
+                    if out.starts_with('.')
+                        && let Some(first) = x.chars().next()
+                    {
+                        out.insert(0, first);
+                    }
+                    out
+                } else {
+                    shorten_component(x, delta)
+                };
+                shortened = shortened.trim().to_owned();
+                if shortened.is_empty() {
+                    x.trim()
+                        .chars()
+                        .next()
+                        .map_or_else(|| "x".into(), |c| c.to_string())
+                } else {
+                    shortened
+                }
+            };
+            ans.push(r);
+        }
+        let new_len: usize =
+            ans.iter().map(|c| c.chars().count()).sum::<usize>() + ans.len().saturating_sub(1);
+        if new_len > length && more_to_take + 2 < length {
+            inner(length, &components, more_to_take + 2, last_has_extension)
+        } else {
+            ans
+        }
+    }
+    inner(length, components, 0, last_has_extension)
+}
+
+fn split_ext_keep_kepub(name: &str) -> (&str, &str) {
+    if name.len() > ".kepub.epub".len()
+        && name[name.len() - ".kepub.epub".len()..].eq_ignore_ascii_case(".kepub.epub")
+    {
+        return name.split_at(name.len() - ".kepub.epub".len());
+    }
+    match name.rsplit_once('.') {
+        Some((base, ext)) if !base.is_empty() && !ext.is_empty() => name.split_at(base.len()),
+        _ => (name, ""),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -992,7 +1159,9 @@ pub fn send_mounted(
     };
     if let Some(copy) = &converted {
         if copy.kepub {
-            name.truncate(name.len() - ".epub".len());
+            if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".epub") {
+                name.truncate(name.len() - 5);
+            }
             name.push_str(".kepub.epub");
         }
         book.file = copy.file();
@@ -1004,9 +1173,13 @@ pub fn send_mounted(
         .find(|d| root.join(d).is_dir())
         .or_else(|| choices.first());
     let name = if let Some(directory) = directory.filter(|d| !d.is_empty()) {
-        format!("{directory}/{name}")
+        let budget = 250usize.saturating_sub(directory.chars().count() + 1);
+        let parts: Vec<String> = name.split('/').map(str::to_owned).collect();
+        let fitted = shorten_components_to(budget.max(32), &parts, true).join("/");
+        format!("{directory}/{fitted}")
     } else {
-        name
+        let parts: Vec<String> = name.split('/').map(str::to_owned).collect();
+        shorten_components_to(250, &parts, true).join("/")
     };
     let rel = Path::new(&name);
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -1097,15 +1270,22 @@ pub fn send_mounted(
     cache.flush()?;
     cache.as_file().sync_all()?;
     let target = root.join(rel);
-    if let Some(plan) = &sony_plan {
-        let previous = if target.exists() {
-            let backup = NamedTempFile::new_in(&dest)?;
-            fs::copy(&target, backup.path())?;
-            Some(backup)
+    let previous = if target.exists() {
+        let backup = NamedTempFile::new_in(&dest)?;
+        fs::copy(&target, backup.path())?;
+        Some(backup)
+    } else {
+        None
+    };
+    file.persist(&target)?;
+    let rollback = |prev: Option<NamedTempFile>, target: &Path| {
+        if let Some(backup) = prev {
+            let _ = backup.persist(target);
         } else {
-            None
-        };
-        file.persist(&target)?;
+            let _ = fs::remove_file(target);
+        }
+    };
+    if let Some(plan) = &sony_plan {
         let index = if profile.config == "PRST1" {
             crate::sony::t1(&root, rel, storage, &book, &settings, plan)
         } else {
@@ -1120,17 +1300,14 @@ pub fn send_mounted(
             )
         };
         if let Err(e) = index {
-            if let Some(backup) = previous {
-                backup.persist(&target)?;
-            } else {
-                fs::remove_file(target)?;
-            }
+            rollback(previous, &target);
             return Err(e);
         }
-    } else {
-        file.persist(&target)?;
     }
-    cache.persist(root.join(&profile.cache))?;
+    if let Err(e) = cache.persist(root.join(&profile.cache)) {
+        rollback(previous, &target);
+        return Err(e.error);
+    }
     if profile.kobo() {
         // Stock treats a cover-cache failure as optional after delivering the book.
         let _ = crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings);

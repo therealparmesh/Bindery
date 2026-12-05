@@ -34,13 +34,16 @@ fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn registries_exclude_legacy_lrf_and_topaz_and_include_all_19_outputs() {
-    assert_eq!(OUTPUT_FORMATS.len(), 19);
+fn registries_exclude_legacy_lrf_topaz_and_pdf_conversion_and_include_all_18_outputs() {
+    assert_eq!(OUTPUT_FORMATS.len(), 18);
     for excluded in ["lrf", "lrx", "tpz", "azw1"] {
         assert!(!OUTPUT_FORMATS.contains(&excluded), "output {excluded}");
         assert!(!INPUT_FORMATS.contains(&excluded), "input {excluded}");
         assert!(!WRITABLE_METADATA.contains(&excluded), "meta {excluded}");
     }
+    assert!(!OUTPUT_FORMATS.contains(&"pdf"));
+    assert!(!INPUT_FORMATS.contains(&"pdf"));
+    assert!(WRITABLE_METADATA.contains(&"pdf"));
 }
 
 #[test]
@@ -234,8 +237,33 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
     let src = dir.path().join("book.epub");
     sample_epub(&src);
 
+    // Create a minimal valid PDF directly via lopdf (PDF metadata editing stays supported
+    // even though PDF conversion is excluded).
     let pdf = dir.path().join("book.pdf");
-    convert(&src, &pdf).unwrap();
+    {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf).unwrap();
+    }
     edit_library_metadata(
         &pdf,
         fields(&[("title", "PDF Title"), ("authors", "PDF Author")]),
@@ -246,6 +274,10 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
     let pdf_meta = read_metadata(&pdf).unwrap();
     assert_eq!(pdf_meta.title, "PDF Title");
     assert_eq!(pdf_meta.authors, vec!["PDF Author"]);
+
+    // PDF conversion (both directions) is cleanly refused.
+    assert!(convert(&src, &dir.path().join("out.pdf")).is_err());
+    assert!(convert(&pdf, &dir.path().join("out.epub")).is_err());
 
     let fb2 = dir.path().join("book.fb2");
     convert(&src, &fb2).unwrap();
@@ -550,4 +582,45 @@ fn lrf_and_topaz_extensions_are_not_accepted_by_converter() {
     let tpz = dir.path().join("book.tpz");
     fs::write(&tpz, b"TPZ0").unwrap();
     assert!(convert(&tpz, &dir.path().join("out.epub")).is_err());
+}
+
+#[test]
+fn oeb_pipeline_applies_flatcss_unsmarten_linearize_jacket_and_search_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    sample_epub(&src);
+    let dst = dir.path().join("out.epub");
+    let opts = calibre_formats::oeb::PipelineOptions {
+        remove_paragraph_spacing: true,
+        remove_paragraph_spacing_indent_size: 1.5,
+        change_justification: "left".into(),
+        linearize_tables: true,
+        unsmarten_punctuation: true,
+        insert_metadata: true,
+        extra_css: "p { letter-spacing: 0.04em; }".into(),
+        search_replace: vec![("brass lantern".into(), "silver beacon".into())],
+        ..Default::default()
+    };
+    calibre_formats::convert_with_pipeline(&src, &dst, &opts).unwrap();
+    let text = searchable_text(&dst).unwrap();
+    assert!(text.contains("silver beacon"), "{text}");
+    assert!(!text.contains("brass lantern"), "{text}");
+
+    let mut z = zip::ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
+    let mut css = String::new();
+    let mut has_jacket = false;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".css") {
+            std::io::Read::read_to_string(&mut f, &mut css).unwrap();
+        }
+        if name.ends_with("jacket.xhtml") {
+            has_jacket = true;
+        }
+    }
+    assert!(has_jacket, "expected jacket.xhtml");
+    assert!(css.contains("letter-spacing: 0.04em"), "{css}");
+    assert!(css.contains("text-indent: 1.5em"), "{css}");
+    assert!(css.contains("text-align: left"), "{css}");
 }

@@ -1,0 +1,493 @@
+//! Faithful Rust port of Calibre 9.20's OEB conversion transform pipeline.
+
+pub mod dom;
+pub mod flatcss;
+pub mod transforms;
+
+use dom::Element;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+/// Conversion pipeline options matching Calibre 9.20's Look & Feel, Page Setup,
+/// Structure Detection, and Search & Replace settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipelineOptions {
+    pub base_font_size: f64,
+    pub font_size_mapping: Vec<f64>,
+    pub disable_font_rescaling: bool,
+    pub line_height: f64,
+    pub minimum_line_height: f64,
+    pub margin_top: f64,
+    pub margin_bottom: f64,
+    pub margin_left: f64,
+    pub margin_right: f64,
+    pub change_justification: String,
+    pub remove_paragraph_spacing: bool,
+    pub remove_paragraph_spacing_indent_size: f64,
+    pub insert_blank_line: bool,
+    pub insert_blank_line_size: f64,
+    pub filter_css: String,
+    pub extra_css: String,
+    pub linearize_tables: bool,
+    pub unsmarten_punctuation: bool,
+    pub smarten_punctuation: bool,
+    pub remove_fake_margins: bool,
+    pub remove_first_image: bool,
+    pub insert_metadata: bool,
+    pub search_replace: Vec<(String, String)>,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            base_font_size: 0.0,
+            font_size_mapping: Vec::new(),
+            disable_font_rescaling: false,
+            line_height: 0.0,
+            minimum_line_height: 120.0,
+            margin_top: 5.0,
+            margin_bottom: 5.0,
+            margin_left: 5.0,
+            margin_right: 5.0,
+            change_justification: "original".into(),
+            remove_paragraph_spacing: false,
+            remove_paragraph_spacing_indent_size: 1.5,
+            insert_blank_line: false,
+            insert_blank_line_size: 0.5,
+            filter_css: String::new(),
+            extra_css: String::new(),
+            linearize_tables: false,
+            unsmarten_punctuation: false,
+            smarten_punctuation: false,
+            remove_fake_margins: true,
+            remove_first_image: false,
+            insert_metadata: false,
+            search_replace: Vec::new(),
+        }
+    }
+}
+
+impl PipelineOptions {
+    pub fn from_json(v: &Value) -> Self {
+        let mut o = Self::default();
+        if let Some(n) = v["base_font_size"].as_f64() {
+            o.base_font_size = n;
+        }
+        if let Some(s) = v["font_size_mapping"].as_str() {
+            o.font_size_mapping = s
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f64>().ok())
+                .collect();
+        } else if let Some(arr) = v["font_size_mapping"].as_array() {
+            o.font_size_mapping = arr.iter().filter_map(Value::as_f64).collect();
+        }
+        if let Some(b) = v["disable_font_rescaling"].as_bool() {
+            o.disable_font_rescaling = b;
+        }
+        if let Some(n) = v["line_height"].as_f64() {
+            o.line_height = n;
+        }
+        if let Some(n) = v["minimum_line_height"].as_f64() {
+            o.minimum_line_height = n;
+        }
+        if let Some(n) = v["margin_top"].as_f64() {
+            o.margin_top = n;
+        }
+        if let Some(n) = v["margin_bottom"].as_f64() {
+            o.margin_bottom = n;
+        }
+        if let Some(n) = v["margin_left"].as_f64() {
+            o.margin_left = n;
+        }
+        if let Some(n) = v["margin_right"].as_f64() {
+            o.margin_right = n;
+        }
+        if let Some(s) = v["change_justification"].as_str() {
+            o.change_justification = s.to_owned();
+        }
+        if let Some(b) = v["remove_paragraph_spacing"].as_bool() {
+            o.remove_paragraph_spacing = b;
+        }
+        if let Some(n) = v["remove_paragraph_spacing_indent_size"].as_f64() {
+            o.remove_paragraph_spacing_indent_size = n;
+        }
+        if let Some(b) = v["insert_blank_line"].as_bool() {
+            o.insert_blank_line = b;
+        }
+        if let Some(n) = v["insert_blank_line_size"].as_f64() {
+            o.insert_blank_line_size = n;
+        }
+        if let Some(s) = v["filter_css"].as_str() {
+            o.filter_css = s.to_owned();
+        }
+        if let Some(s) = v["extra_css"].as_str() {
+            o.extra_css = s.to_owned();
+        }
+        if let Some(b) = v["linearize_tables"].as_bool() {
+            o.linearize_tables = b;
+        }
+        if let Some(b) = v["unsmarten_punctuation"].as_bool() {
+            o.unsmarten_punctuation = b;
+        }
+        if let Some(b) = v["smarten_punctuation"].as_bool() {
+            o.smarten_punctuation = b;
+        }
+        if let Some(b) = v["remove_fake_margins"].as_bool() {
+            o.remove_fake_margins = b;
+        }
+        if let Some(b) = v["remove_first_image"].as_bool() {
+            o.remove_first_image = b;
+        }
+        if let Some(b) = v["insert_metadata"].as_bool() {
+            o.insert_metadata = b;
+        }
+        if let Some(arr) = v["search_replace"].as_array() {
+            for pair in arr {
+                if let (Some(pat), Some(rep)) = (pair[0].as_str(), pair[1].as_str()) {
+                    o.search_replace.push((pat.to_owned(), rep.to_owned()));
+                }
+            }
+        }
+        o
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ManifestEntry {
+    id: String,
+    href: String,
+    media_type: String,
+    properties: Option<String>,
+}
+
+fn resolve_zip_path(base_dir: &str, href: &str) -> String {
+    let combined = if base_dir.is_empty() || href.starts_with('/') {
+        href.trim_start_matches('/').to_owned()
+    } else {
+        format!("{base_dir}/{href}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn rel_to_dir(base_dir: &str, full_path: &str) -> String {
+    if base_dir.is_empty() {
+        return full_path.to_owned();
+    }
+    let prefix = format!("{base_dir}/");
+    if let Some(stripped) = full_path.strip_prefix(&prefix) {
+        stripped.to_owned()
+    } else {
+        let depth = base_dir.split('/').count();
+        format!("{}{full_path}", "../".repeat(depth))
+    }
+}
+
+/// Run Calibre 9.20's OEB transform pipeline on an EPUB archive and write the transformed EPUB
+/// atomically to `destination`.
+pub fn transform_epub(
+    source: &Path,
+    destination: &Path,
+    opts: &PipelineOptions,
+) -> Result<(), String> {
+    let file =
+        File::open(source).map_err(|e| format!("Could not open {}: {e}", source.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Invalid EPUB archive {}: {e}", source.display()))?;
+
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
+        if f.is_dir() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let name = f.name().map_err(|e| e.to_string())?.into_owned();
+        entries.insert(name, buf);
+    }
+
+    let container_bytes = entries
+        .get("META-INF/container.xml")
+        .ok_or("EPUB missing META-INF/container.xml")?;
+    let container_xml = crate::decode_xml_text(container_bytes, "META-INF/container.xml")?;
+    let container_doc =
+        roxmltree::Document::parse(&container_xml).map_err(|e| format!("container.xml: {e}"))?;
+    let opf_path = container_doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "rootfile")
+        .and_then(|n| n.attribute("full-path"))
+        .ok_or("container.xml missing rootfile full-path")?
+        .to_owned();
+    let opf_dir = opf_path.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+
+    let opf_bytes = entries
+        .get(&opf_path)
+        .ok_or_else(|| format!("EPUB missing OPF at {opf_path}"))?;
+    let opf_xml = crate::decode_xml_text(opf_bytes, &opf_path)?;
+    let mut opf_dom = dom::parse_xml(&opf_xml)?;
+
+    // Read metadata for optional jacket insertion.
+    let meta = crate::read_metadata(source).unwrap_or_default();
+
+    // Parse manifest & spine from OPF.
+    let mut manifest: Vec<ManifestEntry> = Vec::new();
+    let mut spine_ids: Vec<String> = Vec::new();
+    if let Some(m_el) = opf_dom.find_child("manifest") {
+        for ch in &m_el.children {
+            if let dom::Node::Element(item) = ch
+                && item.local_name() == "item"
+                && let (Some(id), Some(href), Some(mt)) =
+                    (item.attr("id"), item.attr("href"), item.attr("media-type"))
+            {
+                manifest.push(ManifestEntry {
+                    id: id.to_owned(),
+                    href: href.to_owned(),
+                    media_type: mt.to_owned(),
+                    properties: item.attr("properties").map(str::to_owned),
+                });
+            }
+        }
+    }
+    if let Some(s_el) = opf_dom.find_child("spine") {
+        for ch in &s_el.children {
+            if let dom::Node::Element(ir) = ch
+                && ir.local_name() == "itemref"
+                && let Some(idref) = ir.attr("idref")
+            {
+                spine_ids.push(idref.to_owned());
+            }
+        }
+    }
+
+    // Collect existing CSS stylesheets referenced by manifest.
+    let mut linked_css = String::new();
+    let mut old_css_paths: BTreeSet<String> = BTreeSet::new();
+    for item in &manifest {
+        if item.media_type == "text/css" {
+            let full = resolve_zip_path(&opf_dir, &item.href);
+            if let Some(bytes) = entries.get(&full) {
+                linked_css.push_str(&String::from_utf8_lossy(bytes));
+                linked_css.push('\n');
+            }
+            old_css_paths.insert(full);
+        }
+    }
+
+    // Load spine XHTML documents (applying Search & Replace before parsing, as Calibre does).
+    let mut spine_docs: Vec<(String, Element)> = Vec::new();
+    let mut spine_map: BTreeMap<String, String> = BTreeMap::new(); // rel_href -> id
+    for idref in &spine_ids {
+        let Some(entry) = manifest.iter().find(|m| m.id == *idref) else {
+            continue;
+        };
+        let full = resolve_zip_path(&opf_dir, &entry.href);
+        let Some(bytes) = entries.get(&full) else {
+            continue;
+        };
+        let mut text = crate::decode_xml_text(bytes, &full)?;
+        if !opts.search_replace.is_empty() {
+            text = transforms::apply_search_replace(&text, &opts.search_replace)?;
+        }
+        if let Ok(doc) = dom::parse_xml(&text) {
+            spine_map.insert(entry.href.clone(), entry.id.clone());
+            spine_docs.push((entry.href.clone(), doc));
+        }
+    }
+
+    // 1. DataURL extraction (plumber.py:1335)
+    let existing_hrefs: BTreeSet<String> = manifest.iter().map(|m| m.href.clone()).collect();
+    let extracted_images = transforms::extract_data_urls(&mut spine_docs, &existing_hrefs);
+    for (i, (href, mime, bytes)) in extracted_images.into_iter().enumerate() {
+        let full = resolve_zip_path(&opf_dir, &href);
+        entries.insert(full, bytes);
+        manifest.push(ManifestEntry {
+            id: format!("data_url_img_{i}"),
+            href,
+            media_type: mime,
+            properties: None,
+        });
+    }
+
+    // 2. RemoveFirstImage (plumber.py:1347)
+    if opts.remove_first_image {
+        let hrefs_now: BTreeSet<String> = manifest.iter().map(|m| m.href.clone()).collect();
+        let (removed_img, removed_spine) =
+            transforms::remove_first_image(&mut spine_docs, &hrefs_now);
+        if let Some(img_href) = removed_img {
+            let full = resolve_zip_path(&opf_dir, &img_href);
+            entries.remove(&full);
+            manifest.retain(|m| m.href != img_href);
+        }
+        if let Some(sp_href) = removed_spine {
+            let full = resolve_zip_path(&opf_dir, &sp_href);
+            entries.remove(&full);
+            if let Some(id) = spine_map.get(&sp_href) {
+                spine_ids.retain(|s| s != id);
+            }
+            manifest.retain(|m| m.href != sp_href);
+        }
+    }
+
+    // 3. Jacket insertion (plumber.py:1398)
+    if opts.insert_metadata {
+        let jacket_doc = transforms::build_jacket_doc(
+            &meta.title,
+            &meta.authors,
+            meta.publisher.as_deref(),
+            &meta.tags,
+            meta.comments.as_deref(),
+        );
+        let jacket_href = "jacket.xhtml".to_owned();
+        let jacket_id = "calibre_jacket".to_owned();
+        manifest.retain(|m| m.id != jacket_id && m.href != jacket_href);
+        spine_ids.retain(|s| s != &jacket_id);
+        manifest.insert(
+            0,
+            ManifestEntry {
+                id: jacket_id.clone(),
+                href: jacket_href.clone(),
+                media_type: "application/xhtml+xml".into(),
+                properties: None,
+            },
+        );
+        spine_ids.insert(0, jacket_id);
+        spine_docs.insert(0, (jacket_href, jacket_doc));
+    }
+
+    // 4. LinearizeTables (plumber.py:1430)
+    if opts.linearize_tables {
+        for (_, doc) in &mut spine_docs {
+            transforms::linearize_tables(doc);
+        }
+    }
+
+    // 5. UnsmartenPunctuation / SmartenPunctuation (plumber.py:1435)
+    if opts.unsmarten_punctuation {
+        for (_, doc) in &mut spine_docs {
+            transforms::unsmarten_xhtml(doc);
+        }
+    } else if opts.smarten_punctuation {
+        for (_, doc) in &mut spine_docs {
+            transforms::smarten_xhtml(doc);
+        }
+    }
+
+    // 6. CSSFlattener (plumber.py:1447)
+    let mut flat_css = flatcss::flatten_spine(&mut spine_docs, &linked_css, opts);
+
+    // 7. RemoveFakeMargins (plumber.py:1467)
+    if opts.remove_fake_margins {
+        let docs_only: Vec<Element> = spine_docs.iter().map(|(_, d)| d.clone()).collect();
+        flat_css = transforms::remove_fake_margins_from_css(&docs_only, &flat_css);
+    }
+
+    // 8. RemoveAdobeMargins (plumber.py:1468)
+    for item in &manifest {
+        if matches!(
+            item.media_type.as_str(),
+            "application/vnd.adobe-page-template+xml"
+                | "application/vnd.adobe.page-template+xml"
+                | "application/adobe-page-template+xml"
+                | "application/adobe.page-template+xml"
+        ) {
+            let full = resolve_zip_path(&opf_dir, &item.href);
+            if let Some(bytes) = entries.get(&full)
+                && let Ok(xml) = crate::decode_xml_text(bytes, &full)
+                && let Ok(mut dom) = dom::parse_xml(&xml)
+            {
+                transforms::remove_adobe_margins(&mut dom);
+                entries.insert(full, dom.to_xml().into_bytes());
+            }
+        }
+    }
+
+    // Replace old CSS items with consolidated stylesheet.css.
+    for old in &old_css_paths {
+        entries.remove(old);
+    }
+    manifest.retain(|m| m.media_type != "text/css");
+    let css_full = resolve_zip_path(&opf_dir, "stylesheet.css");
+    entries.insert(css_full.clone(), flat_css.into_bytes());
+    manifest.push(ManifestEntry {
+        id: "css".into(),
+        href: rel_to_dir(&opf_dir, &css_full),
+        media_type: "text/css".into(),
+        properties: None,
+    });
+
+    // Write back transformed spine XHTML documents.
+    for (href, doc) in &spine_docs {
+        let full = resolve_zip_path(&opf_dir, href);
+        entries.insert(full, doc.to_xml().into_bytes());
+    }
+
+    // Rebuild <manifest> and <spine> inside OPF DOM cleanly.
+    if let Some(m_el) = opf_dom.find_child_mut("manifest") {
+        m_el.children.clear();
+        for item in &manifest {
+            let mut el = Element::new("item");
+            el.ns = None;
+            el.set_attr("id", &item.id);
+            el.set_attr("href", &item.href);
+            el.set_attr("media-type", &item.media_type);
+            if let Some(props) = &item.properties {
+                el.set_attr("properties", props);
+            }
+            m_el.children.push(dom::Node::Element(el));
+        }
+    }
+    if let Some(s_el) = opf_dom.find_child_mut("spine") {
+        s_el.children.clear();
+        for idref in &spine_ids {
+            let mut el = Element::new("itemref");
+            el.ns = None;
+            el.set_attr("idref", idref);
+            s_el.children.push(dom::Node::Element(el));
+        }
+    }
+    entries.insert(opf_path, opf_dom.to_xml().into_bytes());
+
+    // Write staged EPUB atomically.
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    {
+        let mut zip = ZipWriter::new(tmp.as_file_mut());
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let defl = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("mimetype", stored)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(b"application/epub+zip")
+            .map_err(|e| e.to_string())?;
+        for (name, data) in entries {
+            if name == "mimetype" {
+                continue;
+            }
+            zip.start_file(name, defl).map_err(|e| e.to_string())?;
+            zip.write_all(&data).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map_err(|e| e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(destination)
+        .map_err(|e| format!("Could not write {}: {}", destination.display(), e.error))?;
+    Ok(())
+}

@@ -1,7 +1,7 @@
 //! Select a device conversion only when none of the reader's preferred formats is attached.
 use crate::folder;
 use calibre_catalogue::{conversion, library::Book};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
     io,
@@ -22,7 +22,7 @@ pub struct Offer {
 
 fn last_input(root: &Path, id: i64) -> io::Result<Option<String>> {
     let db =
-        Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        crate::folder::open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(io::Error::other)?;
     let bytes: Option<Vec<u8>> = db
         .query_row(

@@ -6,6 +6,7 @@
 mod actions;
 mod attachments;
 mod bookstores;
+mod conversion_settings;
 mod cover;
 mod device;
 mod duplicates;
@@ -70,6 +71,7 @@ struct State {
     confirming_removal: bool,
     format: usize,
     conversion_visible: bool,
+    conversion_editor: Option<conversion_settings::Editor>,
     epub_editor: Option<epub_settings::Editor>,
     kepub_editor: Option<kepub_settings::Editor>,
     export_editor: Option<export_settings::Editor>,
@@ -104,6 +106,7 @@ impl Default for State {
             confirming_removal: false,
             format: 0,
             conversion_visible: false,
+            conversion_editor: None,
             epub_editor: None,
             kepub_editor: None,
             export_editor: None,
@@ -189,6 +192,7 @@ impl State {
         self.attachments = None;
         self.format_change = None;
         self.format = 0;
+        self.conversion_editor = None;
         self.epub_editor = None;
         self.kepub_editor = None;
         self.conversion_visible = false;
@@ -445,6 +449,7 @@ impl State {
         else {
             return;
         };
+        self.conversion_editor = None;
         self.epub_editor = None;
         self.kepub_editor = None;
         self.conversion_visible = false;
@@ -480,6 +485,19 @@ impl State {
                 });
             }
         });
+    }
+    fn view_book(&mut self) {
+        let (Some(root), Some(src)) = (self.root(), self.selected_path()) else {
+            return;
+        };
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "book".into());
+        match actions::open_with_system(&root, &src) {
+            Ok(()) => self.message = format!("Opened {name} in default reader app."),
+            Err(e) => self.message = e,
+        }
     }
 }
 

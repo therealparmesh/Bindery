@@ -27,6 +27,7 @@ mod kepub;
 mod kepub_frontmatter;
 mod kobo_css;
 mod odt_metadata;
+pub mod oeb;
 mod pdb_metadata;
 mod pdf_metadata;
 mod rtf_metadata;
@@ -61,14 +62,14 @@ use std::{
 };
 
 pub const OUTPUT_FORMATS: &[&str] = &[
-    "azw3", "docx", "epub", "fb2", "htmlz", "kepub", "lit", "mobi", "oeb", "pdb", "pdf", "pmlz",
-    "rb", "rtf", "snb", "tcr", "txt", "txtz", "zip",
+    "azw3", "docx", "epub", "fb2", "htmlz", "kepub", "lit", "mobi", "oeb", "pdb", "pmlz", "rb",
+    "rtf", "snb", "tcr", "txt", "txtz", "zip",
 ];
 pub const INPUT_FORMATS: &[&str] = &[
     "azw", "azw3", "azw4", "cb7", "cbc", "cbr", "cbz", "chm", "djv", "djvu", "docm", "docx",
     "epub", "fb2", "fbz", "htm", "html", "htmlz", "kepub", "lit", "markdown", "md", "mobi", "odt",
-    "opf", "pdb", "pdf", "pml", "pmlz", "pobi", "prc", "rar", "rb", "rtf", "snb", "shtm", "shtml",
-    "tcr", "text", "textile", "txt", "txtz", "updb", "xhtm", "xhtml", "zip",
+    "opf", "pdb", "pml", "pmlz", "pobi", "prc", "rar", "rb", "rtf", "snb", "shtm", "shtml", "tcr",
+    "text", "textile", "txt", "txtz", "updb", "xhtm", "xhtml", "zip",
 ];
 
 fn format(path: &Path) -> Result<String, String> {
@@ -178,11 +179,63 @@ fn kindle_format(ext: &str) -> Option<boko::Format> {
     }
 }
 
+/// Convert any supported input format through Calibre 9.20's OEB transform pipeline
+/// before encoding the destination format.
+pub fn convert_with_pipeline(
+    source: &Path,
+    destination: &Path,
+    pipeline: &oeb::PipelineOptions,
+) -> Result<(), String> {
+    let input = format(source)?;
+    let output = format(destination)?;
+    if input == "pdf" || output == "pdf" {
+        return Err(
+            "PDF conversion is not supported. Store, view, edit metadata, or send PDFs directly."
+                .into(),
+        );
+    }
+    if !OUTPUT_FORMATS.contains(&output.as_str()) {
+        return Err(format!("Unsupported output format: {output}"));
+    }
+    if !INPUT_FORMATS.contains(&input.as_str()) {
+        return Err(format!("Unsupported input format: {input}"));
+    }
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let staged = tmp.path().join("staged.epub");
+    let transformed = tmp.path().join("transformed.epub");
+    convert(source, &staged)?;
+    oeb::transform_epub(&staged, &transformed, pipeline)?;
+    if output == "epub" {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut out = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        io::copy(
+            &mut fs::File::open(&transformed).map_err(|e| e.to_string())?,
+            out.as_file_mut(),
+        )
+        .map_err(|e| e.to_string())?;
+        out.as_file().sync_all().map_err(|e| e.to_string())?;
+        out.persist(destination)
+            .map_err(|e| format!("Could not write {}: {}", destination.display(), e.error))?;
+        Ok(())
+    } else {
+        convert(&transformed, destination)
+    }
+}
+
 /// Convert to a sibling temporary file and replace the destination only after
 /// the entire book has been encoded and flushed.
 pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     let input = format(source)?;
     let output = format(destination)?;
+    if input == "pdf" || output == "pdf" {
+        return Err(
+            "PDF conversion is not supported. Store, view, edit metadata, or send PDFs directly."
+                .into(),
+        );
+    }
     if !OUTPUT_FORMATS.contains(&output.as_str()) {
         return Err(format!("Unsupported output format: {output}"));
     }
@@ -238,17 +291,6 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     } else {
         let mut book = open_book(source, &input)?;
-        if input == "pdf"
-            && book
-                .sections()
-                .iter()
-                .all(|s| s.plain_text.trim().is_empty())
-        {
-            return Err(
-                "This PDF has no extractable text. Scanned pages require OCR for text conversion."
-                    .into(),
-            );
-        }
         let bytes = match output.as_str() {
             "htmlz" | "zip" => {
                 word::flatten_links(&mut book)?;

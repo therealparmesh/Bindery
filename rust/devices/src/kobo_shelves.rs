@@ -1,8 +1,6 @@
 //! Scoped Kobo shelf edits. A content row must already correspond to the selected sideloaded file.
 use crate::folder::{self, Profile, Storage};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, params, types::Value as Sql,
-};
+use rusqlite::{OpenFlags, OptionalExtension, Transaction, params, types::Value as Sql};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -241,7 +239,7 @@ pub fn edit(
     if set.is_empty() {
         return Ok(0);
     }
-    let mut db = Connection::open_with_flags(dbpath, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = crate::folder::open_sqlite(&dbpath, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))

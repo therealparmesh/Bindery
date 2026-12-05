@@ -2,7 +2,7 @@
 use crate::folder::{self, Profile, Storage, TransferBook};
 use crate::kobo_covers::{self, image_id, screen, version_info};
 mod condition;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -282,7 +282,7 @@ pub(super) fn after_send(
     {
         return Ok(());
     }
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let mut db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     let ver: i64 = db
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))

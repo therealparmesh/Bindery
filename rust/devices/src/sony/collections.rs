@@ -260,8 +260,8 @@ pub(crate) fn plan(
     let db = if rules.auto {
         library
             .map(|p| {
-                rusqlite::Connection::open_with_flags(
-                    p.join("metadata.db"),
+                crate::folder::open_sqlite(
+                    &p.join("metadata.db"),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )
                 .map_err(io::Error::other)

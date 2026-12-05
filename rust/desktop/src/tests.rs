@@ -291,3 +291,44 @@ fn ui_view_renders_empty_loaded_tools_and_export_states_without_panicking() {
     rt.invalidate();
     rt.frame(1. / 60.);
 }
+
+#[test]
+fn system_open_command_and_library_boundary_validation() {
+    let (dir, lib) = make_library(1);
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, "not in library").unwrap();
+    // Refuses files outside the managed library root and missing paths.
+    assert!(actions::open_with_system(&lib, &outside).is_err());
+    assert!(actions::open_with_system(&lib, &lib.join("missing.epub")).is_err());
+
+    let sample = lib.join("sample.epub");
+    let (program, args) = actions::system_open_command(&sample);
+    assert!(!program.is_empty());
+    assert!(args.iter().any(|a| a == sample.as_os_str()));
+
+    // Verify View button renders when a book with a format is selected.
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 780.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(1. / 60.);
+    assert!(rt.find("view-book").is_some(), "missing view-book button");
+
+    // Verify Conversion settings (Look & Feel) panel opens and renders cleanly.
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
+    rt.invalidate();
+    rt.frame(1. / 60.);
+    assert!(rt.find("conv-save").is_some(), "missing conv-save button");
+    assert!(
+        rt.find("conv-justification").is_some(),
+        "missing conv-justification button"
+    );
+}

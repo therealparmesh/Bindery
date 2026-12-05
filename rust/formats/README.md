@@ -4,12 +4,12 @@ The Rune desktop uses this Rust library directly. It reads and converts books, e
 
 ## Formats and coverage
 
-Calibre 9.20.0's installed plugin inventory lists 20 output formats. Legacy Sony LRF and Topaz are excluded from this port; this crate writes all 19 retained output formats.
+Calibre 9.20.0's installed plugin inventory lists 20 output formats. Legacy Sony LRF, Topaz, and PDF conversion are excluded from this port; this crate writes all 18 retained reflowable output formats through the native Calibre 9.20 OEB conversion pipeline (`oeb/flatcss.rs`, `oeb/transforms.rs`). PDF remains fully supported for library storage, metadata read/write (Info + XMP), page-1 cover extraction, full-text search, View in the OS default PDF reader, device transfers, and purchased-book DRM import.
 
 | Format family | Outputs |
 | --- | --- |
 | EPUB and Kindle | EPUB, KEPUB, AZW3, MOBI |
-| Books and documents | DOCX, FB2, HTMLZ, OEB directory, PDF, RTF, ZIP |
+| Books and documents | DOCX, FB2, HTMLZ, OEB directory, RTF, ZIP |
 | Earlier e-readers | LIT, PalmDOC PDB, PMLZ, RocketBook RB, SNB, TCR |
 | Plain text | TXT, TXTZ |
 
@@ -19,7 +19,7 @@ Converting to KEPUB produces an EPUB 3 package with Kobo pagination JavaScript a
 
 Both `.kepub` and `.kepub.epub` inputs can be exported as clean EPUBs. A plain export removes Kobo pagination spans, body wrappers, scripts, styles and calibre-generated front matter. It also restores the publisher’s page rules and widow/orphan settings. Chapters keep their paths, and untouched illustrations, publisher scripts and navigation resources are copied byte-for-byte. Other target formats read the same cleaned content.
 
-The native input registry in `src/lib.rs` covers the retained stock ebook/document/container extensions. It includes CB7, CBC, CBR, CBZ, RAR, CHM, Palm PML, Haodoo Big5/Unicode PDB/UPDB, DjVu, SNB and Textile. Legacy Sony LRF and Topaz, along with Python news-recipe extensions (`recipe`, `downloaded_recipe`), are excluded. Multivolume RAR sets and password-protected archives are outside the current archive tests.
+The native input registry in `src/lib.rs` covers the 45 retained stock ebook/document/container conversion extensions. It includes CB7, CBC, CBR, CBZ, RAR, CHM, Palm PML, Haodoo Big5/Unicode PDB/UPDB, DjVu, SNB and Textile. Legacy Sony LRF and Topaz, PDF conversion, and Python news-recipe extensions (`recipe`, `downloaded_recipe`) are excluded. Multivolume RAR sets and password-protected archives are outside the current archive tests.
 
 DJV and DJVU extract compressed or uncompressed text layers. The native importer and calibre independently extracted identical normalized text (136,421 characters) from the 71-page public DjVu v3 specification. [DjVuLibre fixture](https://github.com/DjvuNet/DjVuLibre/blob/master/doc/djvu3spec.djvu)
 
@@ -64,7 +64,7 @@ python3 rust/formats/verify_inputs.py "$CALIBRE_920_BIN" rust/formats/target/deb
 python3 rust/formats/rust_anything.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert "$RUST_ANYTHING"
 ```
 
-The passing [recorded reference bodies](tests/fixtures/recorded-format-bodies.json) include the original EPUB SHA-256. Pass `--report FILE` to regenerate them. The Rust Anything comparison records normalized book-body output from calibre and independently replays the Rust converter. Cases cover conversion to AZW3, MOBI, DOCX and SNB, plus extraction of text from PDF. The PDF fixture is generated once and given to both text extractors. The 19-output comparison above separately covers native PDF writing. PDB and TCR text readback select their encodings explicitly because character-set guessing is unreliable for the short fixture.
+The passing [recorded reference bodies](tests/fixtures/recorded-format-bodies.json) include the original EPUB SHA-256. Pass `--report FILE` to regenerate them. The Rust Anything comparison records normalized book-body output from calibre and independently replays the Rust converter (AZW3, MOBI, DOCX and SNB), plus 28 OEB conversion pipeline cases in `tests/oeb_pipeline.py` covering CSS flattening, font mapping, filter/extra CSS, paragraph spacing, justification, table linearization, punctuation, data-URL extraction, jackets, and search & replace. PDB and TCR text readback select their encodings explicitly because character-set guessing is unreliable for the short fixture.
 
 The shared parsers and writers use [ebook-rs 0.20.0 (MIT)](https://github.com/SV-stark/ebook-rs) and [boko 0.6.0 (GPL-3.0-or-later)](https://github.com/zacharydenton/boko). Archive readers use [libchm (MIT)](https://github.com/trypsynth/libchm), [sevenz-rust2 (Apache 2.0)](https://github.com/hasenbanck/sevenz-rust2) and [rars (Apache 2.0)](https://github.com/bitplane/rars). The DjVu importer uses [djvu-bzz (MIT)](https://github.com/matyushkin/djvu-rs). Native PalmDOC, RocketBook and PML encoding corrections and SNB structure follow the calibre implementation. The cover font license is in [Inter-LICENSE.txt](assets/Inter-LICENSE.txt).
 

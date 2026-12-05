@@ -8,7 +8,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BOOK = HERE / 'tests/fixtures/harbour.epub'
-FORMATS = 'azw3 docx epub fb2 htmlz kepub lit mobi oeb pdb pdf pmlz rb rtf snb tcr txt txtz zip'.split()
+FORMATS = 'azw3 docx epub fb2 htmlz kepub lit mobi oeb pdb pmlz rb rtf snb tcr txt txtz zip'.split()
 
 
 def main() -> None:

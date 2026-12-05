@@ -109,8 +109,11 @@ fn edit_metadata(
 pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let meta = tmp.path().join("book.epub");
+    let transformed = tmp.path().join("transformed.epub");
     calibre_formats::convert(source, &meta)?;
     embed(root, id, &meta)?;
+    let pipeline = crate::conversion_preferences::Defaults::load()?.pipeline()?;
+    calibre_formats::oeb::transform_epub(&meta, &transformed, &pipeline)?;
     if dest.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
         let name = s.to_ascii_lowercase();
         name.ends_with(".kepub") || name.ends_with(".kepub.epub")
@@ -120,16 +123,21 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             size_kb: prefs.flow_size,
             dont_split_on_page_breaks: prefs.dont_split_on_page_breaks,
         };
-        calibre_formats::convert_kepub_flow(&meta, dest, &prefs.options()?, flow)?;
+        calibre_formats::convert_kepub_flow(&transformed, dest, &prefs.options()?, flow)?;
     } else if dest
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
     {
         let settings = crate::epub_preferences::Defaults::load()?;
-        calibre_formats::convert_epub_flow(&meta, dest, &settings.options()?, settings.flow())?;
+        calibre_formats::convert_epub_flow(
+            &transformed,
+            dest,
+            &settings.options()?,
+            settings.flow(),
+        )?;
     } else {
-        calibre_formats::convert(&meta, dest)?;
+        calibre_formats::convert(&transformed, dest)?;
     }
     Ok(())
 }

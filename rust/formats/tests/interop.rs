@@ -37,7 +37,7 @@ fn import_recovers_the_stock_catalogue_fields_and_original_cover() {
 #[test]
 fn ebook_flows_work_without_an_installed_runtime() {
     let dir = tempfile::tempdir().unwrap();
-    for format in ["epub", "azw3", "mobi", "pdb", "pdf", "docx", "kepub"] {
+    for format in ["epub", "azw3", "mobi", "pdb", "docx", "kepub"] {
         let out = dir.path().join(format!("book.{format}"));
         let text = dir.path().join("export.txt");
         convert(&fixture(), &out).unwrap();

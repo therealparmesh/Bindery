@@ -72,3 +72,49 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
     temp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+pub(crate) fn system_open_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
+    #[cfg(target_os = "macos")]
+    {
+        ("open", vec![path.as_os_str().to_owned()])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        (
+            "cmd",
+            vec![
+                "/C".into(),
+                "start".into(),
+                "".into(),
+                path.as_os_str().to_owned(),
+            ],
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        ("xdg-open", vec![path.as_os_str().to_owned()])
+    }
+}
+
+pub fn open_with_system(root: &Path, path: &Path) -> Result<()> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let target = path.canonicalize().map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) || !target.is_file() {
+        return Err("Selected book file is not inside the open library.".into());
+    }
+    let (program, args) = system_open_command(&target);
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open book in default reader app: {e}"))
+}

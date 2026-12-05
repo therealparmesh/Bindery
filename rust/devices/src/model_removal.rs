@@ -27,7 +27,7 @@ fn tx(root: &Path, path: &str) -> Result<Connection> {
     if path.canonicalize()? != path {
         return Err("Unexpected reader database location".into());
     }
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("BEGIN IMMEDIATE")?;
     Ok(db)
 }

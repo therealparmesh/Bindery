@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FORMATS = ('azw3', 'mobi', 'docx', 'pdf-to-txt', 'snb')
+FORMATS = ('azw3', 'mobi', 'docx', 'snb')
 START = 'The copper lantern warmed the quay.'
 END = 'The final vessel left at dawn.'
 
@@ -29,10 +29,7 @@ def project(mode: str, fmt: str) -> None:
         result = scratch / ('converted.' + fmt)
         txt = scratch / 'body.txt'
         driver = stock if mode == 'reference' else os.environ['CALIBRE_FORMAT_CONVERT']
-        if fmt == 'pdf-to-txt':
-            commands = [[driver, os.environ['CALIBRE_FORMAT_PDF_FIXTURE'], txt]]
-        else:
-            commands = [[driver, fixture, result], [stock, result, txt, '--newline', 'unix', '--txt-output-encoding', 'utf-8']]
+        commands = [[driver, fixture, result], [stock, result, txt, '--newline', 'unix', '--txt-output-encoding', 'utf-8']]
         for args in commands:
             subprocess.run(args, env=env, cwd=scratch, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         content = ' '.join(txt.read_text(encoding='utf-8-sig').split())
@@ -59,9 +56,6 @@ def main() -> None:
     tool = args.rust_anything.resolve()
     with tempfile.TemporaryDirectory() as name:
         repo = Path(name)
-        pdf = repo / 'harbour.pdf'
-        subprocess.run([env['CALIBRE_FORMAT_CONVERT'], env['CALIBRE_FORMAT_FIXTURE'], pdf], check=True)
-        env['CALIBRE_FORMAT_PDF_FIXTURE'] = str(pdf)
         shutil.copy2(__file__, repo / 'adapter.py')
         (repo / 'cases.jsonl').write_text(''.join(json.dumps({'name': fmt, 'args': [fmt]})+'\n' for fmt in FORMATS))
         subprocess.run([tool, 'app', 'record', repo, '--inputs', repo / 'cases.jsonl', '--no-traps', '--timeout', '90', '--',

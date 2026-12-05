@@ -62,8 +62,24 @@ impl Reader {
             .into_iter()
             .find(|d| d.location_id == location)
             .ok_or_else(|| io::Error::other("MTP reader disconnected"))?;
+        let mut last_err = None;
+        let mut opened = None;
+        for attempt in 0..3u64 {
+            match block_on(MtpDevice::open_by_location(location)) {
+                Ok(dev) => {
+                    opened = Some(dev);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
+                    }
+                }
+            }
+        }
         let mut device = Self {
-            device: block_on(MtpDevice::open_by_location(location)).map_err(io::Error::other)?,
+            device: opened.ok_or_else(|| io::Error::other(last_err.expect("MTP open error")))?,
             vendor: descriptor.vendor_id,
             product: descriptor.product_id,
             catalogue: Default::default(),
@@ -171,6 +187,13 @@ impl Reader {
             if !storage.info().is_writable {
                 return Err(io::Error::other("Reader storage is read-only"));
             }
+            let payload_len = book.file.metadata()?.len();
+            let free = storage.info().free_space;
+            if free > 0 && payload_len > free {
+                return Err(io::Error::other(
+                    "There is insufficient free space on reader storage",
+                ));
+            }
             let path = kindle::send(&storage, book, &settings, self.is_kindle()).await?;
             self.after_transfer(&storage, Some((&path.join("/"), book)), "sent")
                 .await
@@ -272,6 +295,13 @@ impl Reader {
             }
             path.reverse();
             let prepared = book.prepared_for("MTP_DEVICE")?;
+            let payload_len = prepared.path.metadata()?.len();
+            let free = storage.info().free_space;
+            if free > 0 && payload_len > free {
+                return Err(io::Error::other(
+                    "There is insufficient free space on reader storage",
+                ));
+            }
             let name = folder::default_name(book)?;
             let name = Path::new(&name)
                 .file_name()

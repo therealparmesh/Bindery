@@ -102,9 +102,9 @@ pub(crate) fn library_fields(
     kindle: bool,
 ) -> io::Result<()> {
     use base64::Engine;
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    use rusqlite::{OpenFlags, OptionalExtension};
     let db =
-        Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        crate::folder::open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(io::Error::other)?;
     let mut authors=db.prepare("SELECT a.name,a.sort FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=?").map_err(io::Error::other)?;
     let map = authors

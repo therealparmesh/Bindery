@@ -69,9 +69,9 @@ impl Book {
     /// Match UUID first, then normalized title and author (or author sort), as
     /// the original calibre DeviceManager does.
     pub fn library_id(&self, root: &Path) -> io::Result<Option<i64>> {
-        use rusqlite::{Connection, OpenFlags, OptionalExtension};
+        use rusqlite::{OpenFlags, OptionalExtension};
         let db =
-            Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            crate::folder::open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(io::Error::other)?;
         if let Some(uuid) = self.uuid.as_ref()
             && let Some(id) = db

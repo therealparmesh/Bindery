@@ -4,7 +4,7 @@ use crate::kindle::{subdir, write_at};
 use image::{
     DynamicImage, GrayImage, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder, imageops,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
     error::Error,
@@ -363,7 +363,7 @@ pub(crate) fn write(
     {
         return Ok(());
     }
-    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let db_version: i64 =
         db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
     let version = version_info(&main);
