@@ -42,22 +42,6 @@ pub fn last_library() -> Option<PathBuf> {
     None
 }
 
-/// The standalone Content server opens libraries in the desktop's usage order.
-pub fn known_libraries() -> Vec<PathBuf> {
-    let gui = read_json("gui.json");
-    let stats = gui["library_usage_stats"].as_object();
-    if let Some(stats) = stats.filter(|stats| !stats.is_empty()) {
-        let mut paths: Vec<_> = stats.iter().collect();
-        paths.sort_by_key(|(_, count)| std::cmp::Reverse(count.as_u64().unwrap_or(0)));
-        return paths
-            .into_iter()
-            .map(|(path, _)| PathBuf::from(path))
-            .filter(|path| path.join("metadata.db").is_file())
-            .collect();
-    }
-    last_library().into_iter().collect()
-}
-
 pub fn remember(path: &Path) -> io::Result<()> {
     let dir = config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))?;
     fs::create_dir_all(&dir)?;

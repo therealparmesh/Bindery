@@ -3,7 +3,7 @@ use calibre_catalogue::{
     catalog, check, create, custom, data_files, default_author_sort, edit, export, full_text,
     library::Library, metadata, plugboard, recovery, remove, remove_format, removed,
     removed_formats, restore_book, restore_format, same_title_editions, saved, template,
-    title_sort, trash, update_duplicate,
+    title_sort, update_duplicate,
 };
 use serde_json::{Value, json};
 use std::{
@@ -218,25 +218,6 @@ fn book_remove_and_restore_preserves_metadata_and_payload() {
             .unwrap(),
         orig_uuid
     );
-}
-
-#[test]
-fn trash_execute_lists_restores_and_empties() {
-    let (dir, lib) = new_library();
-    let id = add_txt(
-        &lib,
-        dir.path(),
-        "t.txt",
-        "trash me",
-        import("Trash Item", &["Author"], &[]),
-    );
-    remove(&lib, id).unwrap();
-    let listed = trash::execute(&lib, "list", &BTreeSet::new(), false).unwrap();
-    assert_eq!(listed[0], true);
-    assert_eq!(listed[1][0].as_array().unwrap().len(), 1);
-    trash::execute(&lib, "delete", &BTreeSet::from([id]), false).unwrap();
-    let after = trash::execute(&lib, "list", &BTreeSet::new(), false).unwrap();
-    assert!(after[1][0].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -1149,18 +1130,6 @@ fn export_options_includes_filters_requested_formats() {
         ..export::Options::default()
     };
     assert!(all.includes("AZW3"));
-}
-
-#[test]
-fn trash_empty_clears_all_removed_books() {
-    let (dir, lib) = new_library();
-    let id1 = add_txt(&lib, dir.path(), "1.txt", "a", import("One", &["A"], &[]));
-    let id2 = add_txt(&lib, dir.path(), "2.txt", "b", import("Two", &["B"], &[]));
-    remove(&lib, id1).unwrap();
-    remove(&lib, id2).unwrap();
-    assert_eq!(removed(&lib).unwrap().len(), 2);
-    trash::execute(&lib, "empty", &BTreeSet::new(), false).unwrap();
-    assert!(removed(&lib).unwrap().is_empty());
 }
 
 #[test]

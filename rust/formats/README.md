@@ -23,7 +23,7 @@ The native input registry in `src/lib.rs` covers the 45 retained stock ebook/doc
 
 DJV and DJVU extract compressed or uncompressed text layers. The native importer and calibre independently extracted identical normalized text (136,421 characters) from the 71-page public DjVu v3 specification. [DjVuLibre fixture](https://github.com/DjvuNet/DjVuLibre/blob/master/doc/djvu3spec.djvu)
 
-No OCR engine is included. Text conversion of an image-only PDF reports that it has no extractable text. Conversion of encrypted book content requires a readable input.
+No OCR engine is included. Full-text search extracts embedded text layers from PDFs without running OCR. Conversion of encrypted book content requires a readable input.
 
 Textile import preserves headings, emphasis, multilingual lists, tables, links and quotations (`python3 rust/formats/tests/textile.py`).
 
@@ -37,7 +37,7 @@ A separate input comparison checks both Haodoo encodings, Chinese vertical punct
 
 `edit_epub` edits selected metadata fields or the cover of an existing EPUB or KEPUB. It retains other ZIP members' compressed data, keeps OPF nodes outside the requested changes and preserves the OPF character encoding. Cover replacement updates existing artwork, including artwork referenced by a cover-page wrapper. Clearing a cover removes its designations and preserves page artwork. Signed EPUB edits return an error. The shared `edit_metadata` entry point also updates title, ordered authors, publisher, comments, ISBN/ASIN, tags, publication date, language and artwork in unencrypted Kindle MOBI6, standalone KF8/AZW3 and joint MOBI6/KF8 books. The Kindle writer edits the Palm record directory, metadata headers, and applicable cover/thumbnail records. It preserves unrelated record payloads, unknown EXTH values, and both halves of a dual-format book. Adding artwork without an existing cover designation allocates a separate record and preserves existing illustrations. Some Kindle software automatically displays the first image as the cover. Removing its designation cannot hide that image, so such a removal reports an error before modifying the file. Conversion and embedded edits stage outputs before replacing files.
 
-Desktop **EPUB conversion settings** writes EPUB 2 or EPUB 3 packages, flattens the archive and updates linked resources, inserts a linked table of contents at the start or end, constrains PNG, JPEG and GIF artwork to the default profile or specified pixel bounds, and controls chapter splitting (`flow_size` and `dont_split_on_page_breaks`). Embedded metadata writers for PDF and FB2/FBZ are verified in `tests/embedded_publication.py` (8/8 Rust Anything cases), and ODT, RTF and PDB writers are verified in `tests/rtf_odt_pdb.py` (5/5 Rust Anything cases).
+Desktop **EPUB conversion settings** writes EPUB 2 or EPUB 3 packages, flattens the archive and updates linked resources, inserts a linked table of contents at the start or end, constrains PNG, JPEG and GIF artwork to the default profile or specified pixel bounds, and controls chapter splitting (`flow_size` and `dont_split_on_page_breaks`). Embedded metadata read/write parity is verified with `rust-anything` across all 14 supported metadata formats: EPUB 2/3, KEPUB, AZW3, MOBI, DOCX, HTMLZ, TXTZ (`tests/core_metadata.py`, 8/8), PDF, FB2/FBZ (`tests/embedded_publication.py`, 8/8), and ODT, RTF, PDB (`tests/rtf_odt_pdb.py`, 5/5).
 
 `TextOptions` (`Plain`, `Markdown`, `Textile`) selects how headings, paragraphs, lists, emphasis, tables and quotations appear in TXT output. Link and image options control their text representation. For Textile output, `unsmarten_punctuation` calls the Rust punctuation port directly.
 
@@ -57,8 +57,10 @@ cargo build --locked --manifest-path rust/formats/Cargo.toml --example convert
 Use a separate, unmodified calibre 9.20.0 reference installation for the compatibility checks. Provide the directory containing its calibre-debug and ebook-convert executables. The application packages use neither executable.
 
 ```sh
+python3 rust/formats/tests/core_metadata.py
 python3 rust/formats/tests/embedded_publication.py
 python3 rust/formats/tests/rtf_odt_pdb.py
+python3 rust/formats/tests/oeb_pipeline.py compare
 python3 rust/formats/verify.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert
 python3 rust/formats/verify_inputs.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert
 python3 rust/formats/rust_anything.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert "$RUST_ANYTHING"

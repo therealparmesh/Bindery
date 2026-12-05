@@ -18,7 +18,6 @@ pub mod plugboard;
 mod schema;
 pub mod template;
 mod title_order;
-pub mod trash;
 use calibre_formats::languages;
 pub mod library;
 mod metadata;

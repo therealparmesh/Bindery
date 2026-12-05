@@ -2,7 +2,7 @@
 
 Rune runs its own Rust wireless server, mounted-reader transfers and MTP sessions. Open **Devices** from the library. USB enumeration starts in the Devices view. The wireless listener can also start automatically when Rune opens a library. The reader must support calibre's SmartDevice protocol for a wireless connection. An OPDS library uses a different protocol.
 
-In **Devices → Wireless reader**, select **Start wireless connection at launch** or start the wireless connection for this session and connect the reader using its calibre connection settings. On a reader that supports these options, select a Yes/No column for reading status, a date column for the last-read date, or both. The reader can separately request updated book files. Future-dated library files trigger a message on both sides. A reader that requests temporary marks can show which library rows changed during the connection.
+In **Devices → Wireless reader**, select **Start at launch** or start the wireless connection for this session and connect the reader using its calibre connection settings. On a reader that supports these options, select a Yes/No column for reading status, a date column for the last-read date, or both. The reader can separately request updated book files. Future-dated library files trigger a message on both sides. A reader that requests temporary marks can show which library rows changed during the connection.
 
 ## Compatibility matrix
 

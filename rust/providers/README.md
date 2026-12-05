@@ -25,7 +25,7 @@ A known 403, 429, 503, CAPTCHA or verification redirect ends that provider reque
 
 ## Evidence
 
-The [reference report](REFERENCE.md) records HTTP contracts, refusal handling, Kindle hi-res cover recordings, edition identification merge parity (`recordings/identify-editions.json`), and direct NOOK product lookups.
+HTTP contracts, refusal handling, Retry-After cooldowns, Kindle hi-res cover recordings ([tests/kindle/README.md](tests/kindle/README.md)), edition identification merge parity (`recordings/identify-editions.json`), direct NOOK product lookups, and Ebook Metadata Repair store contracts ([tests/repair/README.md](tests/repair/README.md)) are verified directly in Rust and via `rust-anything`.
 
 Run from the repository root:
 

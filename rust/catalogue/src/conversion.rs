@@ -141,38 +141,3 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-/// Commit updated book payloads and catalogue sizes together.
-pub fn embed_attached(root: &Path, id: i64, formats: &[String]) -> Result<usize> {
-    crate::journal::write_book(root, |db, next| {
-        let metadata = crate::read_metadata(db, id)?;
-        let dir = std::path::PathBuf::from(metadata["path"].as_str().ok_or("Missing book path")?);
-        crate::journal::stage(root, &dir, next)?;
-        let mut stmt = db.prepare("SELECT format, name FROM data WHERE book=?")?;
-        let files = stmt
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut count = 0;
-        for (format, stem) in files {
-            if !WRITABLE.iter().any(|v| v.eq_ignore_ascii_case(&format))
-                || (!formats.is_empty() && !formats.iter().any(|f| f.eq_ignore_ascii_case(&format)))
-            {
-                continue;
-            }
-            let leaf = format!("{stem}.{}", format.to_lowercase());
-            if Path::new(&leaf).file_name() != Some(leaf.as_ref()) {
-                return Err("Invalid format path".into());
-            }
-            let path = crate::journal::path_inside(next, Path::new(&leaf))?;
-            write_metadata(&metadata, next, &path)?;
-            db.execute(
-                "UPDATE data SET uncompressed_size=? WHERE book=? AND format=?",
-                rusqlite::params![i64::try_from(path.metadata()?.len())?, id, format],
-            )?;
-            count += 1;
-        }
-        Ok((count, Some(dir.clone()), dir))
-    })
-}

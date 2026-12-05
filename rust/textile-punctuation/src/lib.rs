@@ -205,30 +205,9 @@ mod py_str {
         ))
     }
 
-    #[allow(dead_code)]
     fn one(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
         obj.extract::<String>()
             .map_err(|e| if lone(obj) { refused(name) } else { e })
-    }
-
-    #[allow(dead_code)]
-    fn optional(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<String>> {
-        if obj.is_none() {
-            Ok(None)
-        } else {
-            one(obj, name).map(Some)
-        }
-    }
-
-    #[allow(dead_code)]
-    fn list(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<String>> {
-        obj.extract::<Vec<String>>().map_err(|e| {
-            let holds_lone = !obj.is_instance_of::<PyString>()
-                && obj
-                    .try_iter()
-                    .is_ok_and(|items| items.flatten().any(|x| lone(&x)));
-            if holds_lone { refused(name) } else { e }
-        })
     }
 
     pub fn one_txt(obj: &Bound<'_, PyAny>) -> PyResult<String> {
