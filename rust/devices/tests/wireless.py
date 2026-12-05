@@ -56,6 +56,7 @@ class Reader:
         self.use_cache = False
         self.cache_paths = True
         self.cache_requests = []
+        self.accepted_extensions = ['epub', 'txt']
         self.capabilities = {}
         self.inventory_requests = []
         self.messages = []
@@ -84,7 +85,7 @@ class Reader:
                         packet(stream, dict(versionOK=True, maxBookContentPacketLen=4096,
                                             canStreamBooks=True, canStreamMetadata=True, canReceiveBookBinary=True,
                                             canDeleteMultipleBooks=True, canSendOkToSendbook=self.ack, useUuidFileNames=self.uuid_names, coverHeight=20, coverWidth=10,
-                                            canAcceptLibraryInfo=True, canUseCachedMetadata=self.use_cache, cacheUsesLpaths=self.cache_paths, acceptedExtensions=['epub', 'txt'],
+                                            canAcceptLibraryInfo=True, canUseCachedMetadata=self.use_cache, cacheUsesLpaths=self.cache_paths, acceptedExtensions=self.accepted_extensions,
                                             passwordHash=hashlib.sha1((password + challenge).encode()).hexdigest() if password else '',
                                             deviceName='Fixture Reader', appName='Loopback reader', **self.capabilities))
                     elif opcode == 17:

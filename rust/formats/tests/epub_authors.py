@@ -82,8 +82,8 @@ def fixture(base, dest, credits):
             dst.writestr(info, ET.tostring(root, encoding='utf-8', xml_declaration=True) if info.filename == opf else src.read(info))
 
 
-def metadata(tool, book, env, out, credits=None):
-    args = [*tool, book, '--to-opf', out]
+def metadata(tool, book, env, out, credits=None, options=()):
+    args = [*tool, book, '--to-opf', out, *options]
     if credits:
         args.extend(['--authors', ' & '.join(a for a, _ in credits), '--author-sort', ' & '.join(s for _, s in credits)])
     out.unlink(missing_ok=True)
@@ -150,8 +150,19 @@ def main(reference, native):
                     assert metadata(stock, reference_copy, env, projection) == expected
                     assert metadata(stock, native_copy, env, projection) == expected, (ext, label, 'stock readback', expected)
                     assert metadata(rust, native_copy, env, projection) == expected, (ext, label, 'native readback', expected)
+                if label == 'authentic':
+                    for options, sorts in [
+                        (['--authors', 'Mia Wester & Nora Kent'], ['Wester, Mia', 'Kent, Nora']),
+                        (['--author-sort', 'West Shelf & North Shelf'], ['West Shelf', 'North Shelf']),
+                    ]:
+                        expected = ['Mia Wester', 'Nora Kent'], ' & '.join(sorts)
+                        assert metadata(stock, reference_copy, env, projection, options=options) == expected
+                        assert metadata(rust, native_copy, env, projection, options=options) == expected
+                        assert graph(native_copy) == graph(reference_copy) == list(zip(expected[0], ['aut', 'aut'], sorts))
+                        assert metadata(stock, native_copy, env, projection) == expected
+                        assert payloads(native_copy) == assets
                 print(ext, label, 'original roles/read order, growth and shrink matched', flush=True)
-    print('16 embedded author edits and 8 original read cases matched stock; publisher assets preserved.', flush=True)
+    print('20 embedded author edits and 8 original read cases matched stock; publisher assets preserved.', flush=True)
 
 
 if __name__ == '__main__':
