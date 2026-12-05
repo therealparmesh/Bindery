@@ -1,0 +1,323 @@
+//! Nickel's catalogue includes directory-backed audiobooks and store entries
+//! which can be listed even when there is no downloadable file on the volume.
+use crate::{DeviceBook, device_db, folder::Profile, kobo_covers};
+use rusqlite::{Connection, Row, types::ValueRef};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::BTreeSet, io, path::Path};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct KoboBook {
+    pub content_id: String,
+    pub mime: String,
+    pub available_file: bool,
+    pub sideloaded: bool,
+    pub allows_shelves: bool,
+    /// Original field names and values, including non-numeric series numbers.
+    pub metadata: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Visibility {
+    pub show_archived_books: bool,
+    pub show_previews: bool,
+    pub show_recommendations: bool,
+}
+impl Visibility {
+    const FILE: &'static str = "device_drivers_KOBOTOUCH.py.json";
+    pub fn load() -> io::Result<Self> {
+        Ok(serde_json::from_value(crate::folder::config_file(Self::FILE)?).unwrap_or_default())
+    }
+    pub fn save(self) -> io::Result<()> {
+        let dir = crate::folder::config_dir()
+            .ok_or_else(|| io::Error::other("Missing reader settings directory"))?;
+        let mut config = crate::folder::config_file(Self::FILE)?;
+        for (name, v) in serde_json::to_value(self)?.as_object().unwrap() {
+            config[name] = v.clone();
+        }
+        crate::folder::save_json(&dir.join(Self::FILE), &config)
+    }
+}
+
+fn field(r: &Row<'_>, name: &str) -> Option<String> {
+    match r.get_ref(name).ok()? {
+        ValueRef::Text(v) => Some(String::from_utf8_lossy(v).into_owned()),
+        ValueRef::Integer(n) => Some(n.to_string()),
+        ValueRef::Real(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+struct Reader {
+    legacy: bool,
+    version: i64,
+    overdrive: bool,
+    series_list: bool,
+    stats: bool,
+    tolino: bool,
+    options: Visibility,
+}
+
+impl Reader {
+    fn visible(&self, r: &Row<'_>, downloaded: bool, access: i64, userid: Option<&str>) -> bool {
+        let opt = &self.options;
+        let expiry = field(r, "___ExpirationStatus");
+        let expired = expiry.as_deref().is_none_or(|e| e == "3");
+        let type6 = field(r, "ContentType").as_deref() == Some("6");
+        if !self.legacy && (self.version >= 71 || self.overdrive) {
+            let store = matches!(access, 1 | 2) || (self.overdrive && matches!(access, 8 | 9));
+            return access == -1 && downloaded
+                || store && (downloaded || opt.show_archived_books)
+                || opt.show_previews && access == 6 && userid.is_some_and(|s| !s.is_empty())
+                || opt.show_recommendations && matches!(access, -1 | 4 | 6) && userid == Some("");
+        }
+        if !self.legacy && self.version >= 65 {
+            return (!expired || opt.show_archived_books && !type6)
+                && (access == -1 && downloaded
+                    || matches!(access, 1 | 2)
+                    || opt.show_previews && access == 6 && userid.is_some_and(|s| !s.is_empty())
+                    || opt.show_recommendations
+                        && matches!(access, -1 | 4 | 6)
+                        && userid == Some(""));
+        }
+        if self.version >= if self.legacy { 8 } else { 16 }
+            && expired
+            && (!opt.show_archived_books || type6)
+        {
+            return false;
+        }
+        self.version < 33
+            || (access != 6 || opt.show_previews) && (downloaded || opt.show_recommendations)
+    }
+
+    fn path(&self, id: &str, kind: &str, mime: &str, external: bool, card: bool) -> Option<String> {
+        let p = id.strip_prefix("file://").unwrap_or(id);
+        if p.starts_with("/mnt/") {
+            return p
+                .strip_prefix(if card { "/mnt/sd/" } else { "/mnt/onboard/" })
+                .map(str::to_string);
+        }
+        if id.contains('/') || !matches!(kind, "6" | "10") {
+            return None;
+        }
+        if card && external {
+            return Some(format!("koboExtStorage/kepub/{id}"));
+        }
+        if card || external {
+            return None;
+        }
+        match mime {
+            "Shortcover" if kind == "6" => Some(format!("{id}.kobo")),
+            "application/octet-stream" if !self.legacy => Some(format!(".kobo/audiobook/{id}")),
+            "audio/mpeg" if self.tolino => Some(format!(".kobo/audiobook/{id}")),
+            "application/x-kobo-epub+zip" => Some(format!(".kobo/kepub/{id}")),
+            "application/epub+zip" if self.tolino => Some(format!(".kobo/kepub/{id}")),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn books(
+    main: &Path,
+    root: &Path,
+    db: &Connection,
+    profile: &Profile,
+    card: bool,
+    settings: &Value,
+) -> rusqlite::Result<Vec<DeviceBook>> {
+    let legacy = profile.config == "KOBO";
+    let conf = &settings["extra_customization"];
+    let options = if legacy {
+        Visibility {
+            show_archived_books: conf[3].as_bool().unwrap_or(false),
+            show_previews: !conf[4].as_bool().unwrap_or(false),
+            show_recommendations: conf[5].as_bool().unwrap_or(false),
+        }
+    } else {
+        serde_json::from_value(settings.clone()).unwrap_or_default()
+    };
+    let fw: Vec<u32> = kobo_covers::version_info(main)
+        .split(',')
+        .nth(2)
+        .unwrap_or("")
+        .split('.')
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let version = if device_db::has(db, "dbversion", "version")? {
+        db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    let reader = Reader {
+        legacy,
+        version,
+        options,
+        tolino: kobo_covers::is_tolino(profile.usb_product, Some(main)),
+        overdrive: fw.as_slice() >= &[4, 0, 7523][..],
+        series_list: version >= 136 && fw.as_slice() >= &[4, 20, 14601][..],
+        stats: version >= 168 && fw.as_slice() >= &[4, 32, 19501][..],
+    };
+    let columns: BTreeSet<String> = db
+        .prepare("SELECT lower(name) FROM pragma_table_info('content')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut shelves = if device_db::has(db, "ShelfContent", "ShelfName")? {
+        device_db::groups(
+            db,
+            "SELECT ContentId,ShelfName FROM ShelfContent WHERE lower(CAST(_IsDeleted AS TEXT)) IN ('false','0') AND ShelfName IS NOT NULL ORDER BY ShelfName",
+        )?
+    } else {
+        Default::default()
+    };
+    let mut stmt =
+        db.prepare("SELECT * FROM content WHERE BookID IS NULL AND ContentID IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    let mut books = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id: String = r.get("ContentID")?;
+        let mime = field(r, "MimeType").unwrap_or_default();
+        let access = field(r, "Accessibility")
+            .and_then(|a| a.parse::<i64>().ok())
+            .unwrap_or(-1);
+        let downloaded = field(r, "IsDownloaded")
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true"))
+            .unwrap_or(true);
+        let userid = field(r, "___UserID");
+        if !reader.visible(r, downloaded, access, userid.as_deref()) {
+            continue;
+        }
+        let external = version >= 65 && field(r, "ExternalId").is_some_and(|s| !s.is_empty());
+        let Some(path) = reader.path(
+            &id,
+            &field(r, "ContentType").unwrap_or_else(|| "6".into()),
+            &mime,
+            external,
+            card,
+        ) else {
+            continue;
+        };
+        if !device_db::local(&path) {
+            continue;
+        }
+        let disk = root.join(&path);
+        let entry = match disk.canonicalize() {
+            Ok(real) if real.starts_with(root) => Some(real),
+            Ok(_) => continue,
+            Err(_) if disk.is_symlink() => continue,
+            Err(_) => None,
+        };
+        let available_file = entry.as_ref().is_some_and(|p| p.is_file());
+        let mut groups = Vec::new();
+        let mut allow = true;
+        let mut add = |text: &str| groups.push(text.to_string());
+        match field(r, "ReadStatus").as_deref() {
+            Some("1") => add("Im_Reading"),
+            Some("2") => add("Read"),
+            Some("3") => add("Closed"),
+            _ => (),
+        }
+        if field(r, "___ExpirationStatus").as_deref() == Some("3") {
+            add("Expired");
+            allow = false;
+        }
+        if field(r, "FavouritesIndex").as_deref() == Some("1") {
+            add("Shortlist");
+        }
+        if !legacy
+            && matches!(
+                mime.as_str(),
+                "application/octet-stream" | "application/x-kobo-mp3z"
+            )
+        {
+            add("Audiobook");
+        }
+        if !legacy && !downloaded {
+            if (version < 56 && access <= 1) || (version >= 56 && access == -1) {
+                add("Deleted");
+                allow = false;
+            } else if !legacy && version >= 71 && matches!(access, 1 | 2) {
+                add("Archived");
+                allow = true;
+            }
+        }
+        match access {
+            6 => {
+                add(if !legacy && userid.as_deref() == Some("") {
+                    "Recommendation"
+                } else {
+                    "Preview"
+                });
+                allow = false;
+            }
+            4 => {
+                add("Recommendation");
+                allow = false;
+            }
+            8 if !legacy => {
+                add("Kobo Plus");
+                allow = true;
+            }
+            9 if !legacy => {
+                add("OverDrive");
+                allow = true;
+            }
+            _ => (),
+        }
+        if allow && !legacy {
+            groups.extend(shelves.remove(&id).unwrap_or_default());
+        }
+        let mut metadata = std::collections::BTreeMap::new();
+        if !legacy {
+            for (enabled, names) in [
+                (true, &["Description", "Publisher", "DateCreated"][..]),
+                (version >= 33, &["Language"]),
+                (version >= 46, &["ISBN"]),
+                (version >= 65, &["Series", "SeriesNumber", "Subtitle"]),
+                (reader.series_list, &["SeriesID", "SeriesNumberFloat"]),
+                (
+                    reader.stats,
+                    &[
+                        "StorePages",
+                        "StoreWordCount",
+                        "StoreTimeToReadLowerEstimate",
+                        "StoreTimeToReadUpperEstimate",
+                    ],
+                ),
+            ] {
+                if enabled {
+                    for &n in names {
+                        if columns.contains(&n.to_ascii_lowercase())
+                            && let Some(s) = field(r, n)
+                        {
+                            metadata.insert(n.into(), s);
+                        }
+                    }
+                }
+            }
+        }
+        let mut title = field(r, "Title").unwrap_or_else(|| "Unknown".into());
+        if entry.is_none() && (downloaded || legacy) && !(legacy && mime == "Shortcover") {
+            title = format!("FILE MISSING: {title}");
+        }
+        books.push(DeviceBook {
+            title,
+            authors: field(r, "Attribution")
+                .unwrap_or_else(|| "Unknown".into())
+                .split('&')
+                .map(|s| s.trim().into())
+                .collect(),
+            path,
+            collections: groups,
+            kobo: Some(Box::new(KoboBook {
+                sideloaded: id.starts_with("file:///mnt/"),
+                content_id: id,
+                mime,
+                available_file,
+                allows_shelves: allow,
+                metadata,
+            })),
+        });
+    }
+    Ok(books)
+}

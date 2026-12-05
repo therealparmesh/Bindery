@@ -143,10 +143,10 @@ fn rewrite_xml(src: String, base: &str, paths: &Paths) -> Result<String, String>
         for a in n.attributes() {
             let v = a.value();
             let next = match a.name() {
-                "full-path" if n.tag_name().name() == "rootfile" => {
-                    paths.get(v).or_else(|| resolve("", v).and_then(|key| paths.get(&key)))
-                        .map(|p| uri(p))
-                }
+                "full-path" if n.tag_name().name() == "rootfile" => paths
+                    .get(v)
+                    .or_else(|| resolve("", v).and_then(|key| paths.get(&key)))
+                    .map(|p| uri(p)),
                 "URI" if n.tag_name().name() == "CipherReference" => renamed("", v, paths),
                 "href" | "src" | "poster" | "data" | "background" | "longdesc" => {
                     renamed(base, v, paths)

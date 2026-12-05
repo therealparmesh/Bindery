@@ -172,7 +172,7 @@ def desktop_startup(desktop, cli, image, root):
     print('Released KOReader paired with the generic startup listener both at app launch and after opening a library. Both UI sends arrived byte-for-byte.')
 
 
-def released_desktop_startup(desktop, cli, image, root):
+def released_desktop_startup(desktop, reference, image, root):
     config = root / "config"
     config.mkdir()
     inbox = root / "inbox"
@@ -181,7 +181,8 @@ def released_desktop_startup(desktop, cli, image, root):
     env = dict(
         os.environ, CALIBRE_CONFIG_DIRECTORY=str(config), CALIBRE_CACHE_DIRECTORY=str(root / "cache")
     )
-    subprocess.run([cli, "calibredb", "create", "--with-library", library], env=env, check=True)
+    subprocess.run([reference / "calibre-debug", "-c", "import sys; from calibre.db.legacy import LibraryDatabase; LibraryDatabase(sys.argv[1]).close()", "--", library], env=env, check=True)
+    env["CALIBRE_RUNE_LIBRARY"] = str(library)
     with sqlite3.connect(library / "metadata.db") as db:
         library_id = db.execute("SELECT uuid FROM library_id").fetchone()[0]
     with socket.socket() as reservation:
@@ -194,7 +195,7 @@ def released_desktop_startup(desktop, cli, image, root):
     store_id = None
     previous_connection = None
     for _ in range(2):
-        desktop_process = subprocess.Popen([desktop, "--library", library], env=env)
+        desktop_process = subprocess.Popen([desktop], env=env)
         try:
             with reader(image, root, port):
                 deadline = time.monotonic() + 20

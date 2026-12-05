@@ -1,0 +1,527 @@
+//! Read and edit OpenDocument Text (`meta.xml`) metadata, matching calibre 9.20's ODT writer.
+use crate::metadata::{BookMetadata, save_edited};
+use ebook_rs::dom::xml_escape as esc;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+const OFFICENS: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+const METANS: &str = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0";
+const DCNS: &str = "http://purl.org/dc/elements/1.1/";
+const MANIFESTNS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
+
+pub(crate) const FIELDS: &[&str] = &[
+    "title",
+    "title_sort",
+    "authors",
+    "author_sort",
+    "comments",
+    "tags",
+    "languages",
+    "pubdate",
+    "publisher",
+    "series",
+    "series_index",
+    "identifiers",
+    "rating",
+];
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn empty_meta(version: Option<&str>) -> String {
+    let ver = version.unwrap_or("1.3");
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}" office:version="{ver}"><office:meta/></office:document-meta>"#
+    )
+}
+
+fn iso639_1(lang: &str) -> Option<String> {
+    let code = lang.trim().to_ascii_lowercase();
+    if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(code);
+    }
+    isolang::Language::from_639_3(&code)
+        .and_then(|l| l.to_639_1())
+        .map(str::to_owned)
+}
+
+fn iso639_3(lang: &str) -> String {
+    let code = lang.trim().to_ascii_lowercase();
+    let primary = code.split(['-', '_']).next().unwrap_or(&code);
+    if primary.len() == 2
+        && let Some(l) = isolang::Language::from_639_1(primary)
+    {
+        return l.to_639_3().to_owned();
+    }
+    if primary.len() == 3
+        && let Some(l) = isolang::Language::from_639_3(primary)
+    {
+        return l.to_639_3().to_owned();
+    }
+    primary.to_owned()
+}
+
+pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let raw = match zip.by_name("meta.xml") {
+        Ok(mut entry) => {
+            let mut s = String::new();
+            entry.read_to_string(&mut s).map_err(|e| e.to_string())?;
+            s
+        }
+        Err(_) => return Ok(BookMetadata::default()),
+    };
+    let doc = roxmltree::Document::parse(&raw).map_err(|e| e.to_string())?;
+    let find = |ns: &str, name: &str| -> Option<String> {
+        doc.descendants()
+            .find(|n| n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name)
+            .and_then(|n| n.text())
+            .map(normalize_ws)
+            .filter(|s| !s.is_empty())
+    };
+    let mut user_defined: BTreeMap<String, String> = BTreeMap::new();
+    for node in doc.descendants().filter(|n| {
+        n.tag_name().namespace() == Some(METANS) && n.tag_name().name() == "user-defined"
+    }) {
+        if let Some(name) = node.attribute((METANS, "name")) {
+            let val = node.text().unwrap_or_default().trim().to_owned();
+            if !val.is_empty() {
+                user_defined.insert(name.to_ascii_lowercase(), val);
+            }
+        }
+    }
+    let opfmeta = user_defined
+        .get("opf.metadata")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+    let mut meta = BookMetadata::default();
+    if let Some(t) = find(DCNS, "title") {
+        meta.title = t;
+    }
+    let raw_authors = if opfmeta {
+        user_defined
+            .get("opf.authors")
+            .cloned()
+            .or_else(|| find(METANS, "initial-creator"))
+            .or_else(|| find(DCNS, "creator"))
+    } else {
+        find(METANS, "initial-creator").or_else(|| find(DCNS, "creator"))
+    };
+    if let Some(a) = raw_authors {
+        let list: Vec<String> = a
+            .split('&')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            meta.authors = list;
+        }
+    }
+    if let Some(d) = find(DCNS, "description") {
+        meta.comments = Some(d);
+    }
+    let mut tags = Vec::new();
+    for node in doc.descendants().filter(|n| {
+        (n.tag_name().namespace() == Some(METANS) && n.tag_name().name() == "keyword")
+            || (n.tag_name().namespace() == Some(DCNS) && n.tag_name().name() == "subject")
+    }) {
+        if let Some(text) = node.text() {
+            for part in text.split([',', ';']) {
+                let t = normalize_ws(part);
+                if !t.is_empty() && !tags.contains(&t) {
+                    tags.push(t);
+                }
+            }
+        }
+    }
+    meta.tags = tags;
+    if let Some(lang) = find(DCNS, "language") {
+        meta.languages = vec![iso639_3(&lang)];
+    }
+    if opfmeta {
+        if let Some(v) = user_defined.get("opf.titlesort") {
+            meta.title_sort = Some(v.clone());
+        }
+        if let Some(v) = user_defined.get("opf.authorsort") {
+            meta.author_sort = Some(v.clone());
+        }
+        if let Some(v) = user_defined.get("opf.pubdate") {
+            meta.pubdate = Some(v.clone());
+        }
+        if let Some(v) = user_defined.get("opf.publisher") {
+            meta.publisher = Some(v.clone());
+        }
+        if let Some(v) = user_defined.get("opf.series") {
+            meta.series = Some(v.clone());
+        }
+        if let Some(v) = user_defined
+            .get("opf.seriesindex")
+            .and_then(|s| s.parse().ok())
+        {
+            meta.series_index = Some(v);
+        }
+        if let Some(v) = user_defined.get("opf.identifiers")
+            && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(v)
+        {
+            meta.identifiers = map;
+        }
+        if let Some(v) = user_defined.get("opf.rating").and_then(|s| s.parse().ok()) {
+            meta.rating = Some(v);
+        }
+    }
+    Ok(meta)
+}
+
+fn serialize_node(
+    node: roxmltree::Node<'_, '_>,
+    skip: &dyn Fn(roxmltree::Node<'_, '_>) -> bool,
+    out: &mut String,
+) {
+    if skip(node) {
+        return;
+    }
+    match node.node_type() {
+        roxmltree::NodeType::Element => {
+            let tag = qualified_name(node);
+            out.push('<');
+            out.push_str(&tag);
+            for attr in node.attributes() {
+                let aname = qualified_attr(node, attr);
+                out.push(' ');
+                out.push_str(&aname);
+                out.push_str("=\"");
+                out.push_str(&esc(attr.value()));
+                out.push('"');
+            }
+            if node.children().next().is_none() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                for child in node.children() {
+                    serialize_node(child, skip, out);
+                }
+                out.push_str("</");
+                out.push_str(&tag);
+                out.push('>');
+            }
+        }
+        roxmltree::NodeType::Text => {
+            if let Some(t) = node.text() {
+                out.push_str(&esc(t));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prefix_for(node: roxmltree::Node<'_, '_>, ns: &str) -> Option<&'static str> {
+    match ns {
+        OFFICENS => Some("office"),
+        METANS => Some("meta"),
+        DCNS => Some("dc"),
+        MANIFESTNS => Some("manifest"),
+        _ => node.lookup_prefix(ns).map(|_| "").filter(|s| !s.is_empty()),
+    }
+}
+
+fn qualified_name(node: roxmltree::Node<'_, '_>) -> String {
+    let local = node.tag_name().name();
+    if let Some(ns) = node.tag_name().namespace() {
+        if let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns)) {
+            if !p.is_empty() {
+                return format!("{p}:{local}");
+            }
+        }
+    }
+    local.to_owned()
+}
+
+fn qualified_attr(node: roxmltree::Node<'_, '_>, attr: roxmltree::Attribute<'_, '_>) -> String {
+    let local = attr.name();
+    if let Some(ns) = attr.namespace() {
+        if let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns)) {
+            if !p.is_empty() {
+                return format!("{p}:{local}");
+            }
+        }
+    }
+    local.to_owned()
+}
+
+fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
+    let doc = roxmltree::Document::parse(raw).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    let version = root.attribute((OFFICENS, "version")).unwrap_or("1.3");
+    let mut remove_tags: Vec<(&str, &str)> = Vec::new();
+    let mut remove_um: Vec<&str> = Vec::new();
+    let mut added = String::new();
+    let mut sentinel = false;
+
+    let mut add_um = |buf: &mut String, rm: &mut Vec<&str>, name: &str, val: &str, vtype: &str| {
+        if !sentinel {
+            sentinel = true;
+            rm.push("opf.metadata");
+            buf.push_str(r#"<meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined>"#);
+        }
+        buf.push_str(&format!(
+            r#"<meta:user-defined meta:name="{}" meta:value-type="{vtype}">{}</meta:user-defined>"#,
+            esc(name),
+            esc(val)
+        ));
+    };
+
+    if let Some(v) = fields.get("title").filter(|s| !s.is_empty()) {
+        remove_tags.push((DCNS, "title"));
+        added.push_str(&format!("<dc:title>{}</dc:title>", esc(v)));
+        if let Some(ts) = fields.get("title_sort").filter(|s| !s.is_empty()) {
+            remove_um.push("opf.titlesort");
+            add_um(&mut added, &mut remove_um, "opf.titlesort", ts, "string");
+        }
+    }
+    if let Some(v) = fields.get("authors").filter(|s| !s.is_empty()) {
+        remove_tags.push((METANS, "initial-creator"));
+        remove_tags.push((DCNS, "creator"));
+        let val = v
+            .split('&')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" & ");
+        added.push_str(&format!(
+            "<meta:initial-creator>{}</meta:initial-creator><dc:creator>{}</dc:creator>",
+            esc(&val),
+            esc(&val)
+        ));
+        remove_um.push("opf.authors");
+        add_um(&mut added, &mut remove_um, "opf.authors", &val, "string");
+        if let Some(aus) = fields.get("author_sort").filter(|s| !s.is_empty()) {
+            remove_um.push("opf.authorsort");
+            add_um(&mut added, &mut remove_um, "opf.authorsort", aus, "string");
+        }
+    }
+    if let Some(v) = fields.get("comments").filter(|s| !s.is_empty()) {
+        remove_tags.push((DCNS, "description"));
+        added.push_str(&format!("<dc:description>{}</dc:description>", esc(v)));
+    }
+    if let Some(v) = fields.get("tags").filter(|s| !s.is_empty()) {
+        remove_tags.push((METANS, "keyword"));
+        let joined = v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        added.push_str(&format!("<meta:keyword>{}</meta:keyword>", esc(&joined)));
+    }
+    if let Some(v) = fields.get("languages").filter(|s| !s.is_empty()) {
+        if let Some(first) = v.split(',').map(str::trim).find(|s| !s.is_empty())
+            && let Some(lang) = iso639_1(first)
+        {
+            remove_tags.push((DCNS, "language"));
+            added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
+        }
+    }
+    if let Some(v) = fields.get("pubdate").filter(|s| !s.is_empty()) {
+        let day = v
+            .split('T')
+            .next()
+            .unwrap_or(v)
+            .split(' ')
+            .next()
+            .unwrap_or(v);
+        remove_um.push("opf.pubdate");
+        add_um(&mut added, &mut remove_um, "opf.pubdate", day, "date");
+    }
+    if let Some(v) = fields.get("publisher").filter(|s| !s.is_empty()) {
+        remove_um.push("opf.publisher");
+        add_um(&mut added, &mut remove_um, "opf.publisher", v, "string");
+    }
+    if let Some(v) = fields.get("series").filter(|s| !s.is_empty()) {
+        remove_um.push("opf.series");
+        remove_um.push("opf.seriesindex");
+        add_um(&mut added, &mut remove_um, "opf.series", v, "string");
+        let idx = fields
+            .get("series_index")
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("1.0");
+        add_um(&mut added, &mut remove_um, "opf.seriesindex", idx, "string");
+    }
+    if let Some(v) = fields.get("identifiers").filter(|s| !s.is_empty()) {
+        let mut map = BTreeMap::new();
+        for pair in v.split(',') {
+            if let Some((k, val)) = pair.split_once(':') {
+                let k = k.trim().to_ascii_lowercase();
+                let val = val.trim();
+                if !k.is_empty() && !val.is_empty() {
+                    map.insert(k, val.to_owned());
+                }
+            }
+        }
+        if !map.is_empty() {
+            remove_um.push("opf.identifiers");
+            let encoded = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+            add_um(
+                &mut added,
+                &mut remove_um,
+                "opf.identifiers",
+                &encoded,
+                "string",
+            );
+        }
+    }
+    if let Some(v) = fields.get("rating").filter(|s| !s.is_empty())
+        && let Ok(r) = v.parse::<f64>()
+    {
+        remove_um.push("opf.rating");
+        let formatted = if (r.fract()).abs() < 1e-9 {
+            format!("{}", r as i64)
+        } else {
+            format!("{r:.1}")
+        };
+        add_um(
+            &mut added,
+            &mut remove_um,
+            "opf.rating",
+            &formatted,
+            "string",
+        );
+    }
+
+    let mut inner = String::new();
+    let skip = |n: roxmltree::Node<'_, '_>| -> bool {
+        if !n.is_element() {
+            return false;
+        }
+        let ns = n.tag_name().namespace().unwrap_or_default();
+        let name = n.tag_name().name();
+        if remove_tags
+            .iter()
+            .any(|&(rns, rname)| ns == rns && name == rname)
+        {
+            return true;
+        }
+        if ns == METANS && name == "user-defined" {
+            let uname = n
+                .attribute((METANS, "name"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if remove_um.iter().any(|&u| u == uname) {
+                return true;
+            }
+        }
+        false
+    };
+    if let Some(meta_el) = doc
+        .descendants()
+        .find(|n| n.tag_name().namespace() == Some(OFFICENS) && n.tag_name().name() == "meta")
+    {
+        for child in meta_el.children() {
+            serialize_node(child, &skip, &mut inner);
+        }
+    }
+    let out = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}" office:version="{version}"><office:meta>{inner}{added}</office:meta></office:document-meta>"#
+    );
+    Ok(out.into_bytes())
+}
+
+fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return (None, None);
+    };
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return (None, None);
+    };
+    let version = doc
+        .root_element()
+        .attribute((MANIFESTNS, "version"))
+        .map(str::to_owned);
+    let has_meta = doc.descendants().any(|n| {
+        n.tag_name().namespace() == Some(MANIFESTNS)
+            && n.tag_name().name() == "file-entry"
+            && n.attribute((MANIFESTNS, "full-path")) == Some("meta.xml")
+    });
+    if has_meta {
+        return (None, version);
+    }
+    if let Some(idx) = text.rfind("</") {
+        let mut updated = String::with_capacity(text.len() + 96);
+        updated.push_str(&text[..idx]);
+        updated.push_str(
+            r#"<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>"#,
+        );
+        updated.push_str(&text[idx..]);
+        return (Some(updated.into_bytes()), version);
+    }
+    (None, version)
+}
+
+pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let names: Vec<String> = zip
+        .file_names()
+        .map(|r| r.map(|n| n.into_owned()))
+        .collect::<zip::result::ZipResult<_>>()
+        .map_err(|e| e.to_string())?;
+    let mut manifest_replacement = None;
+    let raw_meta = if names.iter().any(|n| n == "meta.xml") {
+        let mut s = String::new();
+        zip.by_name("meta.xml")
+            .map_err(|e| e.to_string())?
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
+        s
+    } else {
+        let mut version = None;
+        if names.iter().any(|n| n == "META-INF/manifest.xml") {
+            let mut m = Vec::new();
+            zip.by_name("META-INF/manifest.xml")
+                .map_err(|e| e.to_string())?
+                .read_to_end(&mut m)
+                .map_err(|e| e.to_string())?;
+            let (updated, ver) = ensure_manifest_has_meta(&m);
+            manifest_replacement = updated;
+            version = ver;
+        }
+        empty_meta(version.as_deref())
+    };
+    let updated_meta = update_meta_xml(&raw_meta, fields)?;
+
+    save_edited(path, |out_file| {
+        let mut writer = ZipWriter::new(out_file);
+        for name in &names {
+            if name == "meta.xml" {
+                continue;
+            }
+            if name == "META-INF/manifest.xml"
+                && let Some(new_manifest) = &manifest_replacement
+            {
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                writer
+                    .start_file("META-INF/manifest.xml", opts)
+                    .map_err(|e| e.to_string())?;
+                writer.write_all(new_manifest).map_err(|e| e.to_string())?;
+                continue;
+            }
+            let item = zip.by_name(name).map_err(|e| e.to_string())?;
+            writer.raw_copy_file(item).map_err(|e| e.to_string())?;
+        }
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer
+            .start_file("meta.xml", opts)
+            .map_err(|e| e.to_string())?;
+        writer.write_all(&updated_meta).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}

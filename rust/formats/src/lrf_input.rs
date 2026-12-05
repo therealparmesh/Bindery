@@ -103,7 +103,12 @@ struct Object {
     stream: Vec<u8>,
     links: Vec<u32>,
 }
-fn object(mut src: &[u8], id: u32, budget: &mut usize) -> Result<Option<Object>, String> {
+fn object(
+    mut src: &[u8],
+    id: u32,
+    xor_key: u16,
+    budget: &mut usize,
+) -> Result<Option<Object>, String> {
     let (kind, h) = tag(&mut src)?;
     if kind != 0 || d(h, 0)? != id {
         return Err("Invalid Sony BBeB object index".into());
@@ -130,17 +135,36 @@ fn object(mut src: &[u8], id: u32, budget: &mut usize) -> Result<Option<Object>,
             0x54 => result.flags = w(value, 0)?,
             5 => {
                 let data = take(&mut src, len)?;
-                if result.flags & 0x200 != 0 {
-                    return Err("Scrambled Sony BBeB streams are unsupported".into());
-                }
+                let descrambled;
+                let payload = if result.flags & 0x200 != 0 {
+                    let mut buf = data.to_vec();
+                    let raw_key = xor_key & 0xFF;
+                    let key = if raw_key != 0 && raw_key <= 0xF0 {
+                        ((buf.len() % usize::from(raw_key)) + 0xF) as u8
+                    } else {
+                        0
+                    };
+                    let limit = if buf.len() > 0x400 && matches!(kind, 0x11 | 0x17 | 0x19) {
+                        0x400
+                    } else {
+                        buf.len()
+                    };
+                    for b in &mut buf[..limit] {
+                        *b ^= key;
+                    }
+                    descrambled = buf;
+                    descrambled.as_slice()
+                } else {
+                    data
+                };
                 result.stream = if result.flags & 0x100 != 0 {
-                    let decoded = d(data, 0)? as usize;
-                    inflated(&data[4..], decoded, budget)?
+                    let decoded = d(payload, 0)? as usize;
+                    inflated(&payload[4..], decoded, budget)?
                 } else {
                     *budget = budget
-                        .checked_sub(data.len())
+                        .checked_sub(payload.len())
                         .ok_or("Sony BBeB book is too large")?;
-                    data.to_vec()
+                    payload.to_vec()
                 };
             }
             0x5c if kind == 1 => {
@@ -250,6 +274,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         return Err("Invalid Sony BBeB signature".into());
     }
     let version = w(bytes, 8)?;
+    let xor_key = w(bytes, 10)?;
     let root = d(bytes, 12)?;
     let count = q(bytes, 16)?;
     let table = q(bytes, 24)?;
@@ -289,6 +314,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
                 .get(offset..offset.checked_add(n).ok_or("Invalid BBeB object")?)
                 .ok_or("Truncated Sony BBeB object")?,
             id,
+            xor_key,
             &mut budget,
         )?;
         if let Some(obj) = obj {

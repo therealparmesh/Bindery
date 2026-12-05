@@ -1,0 +1,234 @@
+//! Resolve calculated columns from one library snapshot, including references to other columns.
+use crate::{Result, custom::Column, template::Context};
+use serde_json::{Value, json};
+use std::{cell::RefCell, collections::BTreeMap};
+
+struct Evaluator<'a> {
+    data: &'a Value,
+    columns: &'a [Column],
+    stored: &'a crate::template::Stored,
+    rendered: RefCell<BTreeMap<String, String>>,
+}
+
+impl Evaluator<'_> {
+    fn field(&self, key: &str, depth: usize) -> Result<String> {
+        let key = key.to_lowercase();
+        let key = match key.as_str() {
+            "author" => "authors",
+            "tag" => "tags",
+            "date" => "timestamp",
+            "format" => "formats",
+            "language" => "languages",
+            k => k,
+        };
+        let column = self.columns.iter().find(|c| c.key == key);
+        if let Some(c) = column.filter(|c| c.kind == "composite") {
+            if let Some(s) = self.rendered.borrow().get(key) {
+                return Ok(s.clone());
+            }
+            if depth >= 64 {
+                return Err("Calculated column nesting is too deep".into());
+            }
+            self.rendered.borrow_mut().insert(
+                key.into(),
+                format!("RECURSIVE_COMPOSITE FIELD (Metadata) {key}"),
+            );
+            let lookup = |field: &str| self.field(field, depth + 1);
+            let value = Context {
+                metadata: self.data,
+                stored: Some(self.stored),
+                field: &lookup,
+            }
+            .render(c.display["composite_template"].as_str().unwrap_or_default())
+            .unwrap_or_else(|e| format!("TEMPLATE ERROR {e}"))
+            .trim()
+            .to_owned();
+            self.rendered.borrow_mut().insert(key.into(), value.clone());
+            return Ok(value);
+        }
+        let v = &self.data[key];
+        if v.is_null() {
+            if let Some(v) = self.data["identifiers"][key].as_str() {
+                return Ok(v.to_owned());
+            }
+            if column.is_some()
+                || self.data.get(key).is_some()
+                || matches!(key, "" | "isbn" | "doi" | "lccn" | "issn")
+            {
+                return Ok(String::new());
+            }
+            return Err(format!("Value: unknown field {key}").into());
+        }
+        Ok(match v {
+            Value::String(s)
+                if key == "pubdate"
+                    || key == "timestamp"
+                    || key == "last_modified"
+                    || column.is_some_and(|c| c.kind == "datetime") =>
+            {
+                let date = s
+                    .get(..10)
+                    .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+                date.filter(|d| chrono::Datelike::year(d) > 101)
+                    .map(|d| {
+                        let pattern = column
+                            .and_then(|c| c.display["date_format"].as_str())
+                            .unwrap_or("dd MMM yyyy");
+                        let pattern = pattern
+                            .replace("yyyy", "%Y")
+                            .replace("MMMM", "%B")
+                            .replace("MMM", "%b")
+                            .replace("MM", "%m")
+                            .replace("dd", "%d");
+                        d.format(&pattern).to_string()
+                    })
+                    .unwrap_or_default()
+            }
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
+            Value::Array(list) => {
+                let mut strings: Vec<_> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if key == "authors" {
+                    strings.iter_mut().for_each(|s| *s = s.replace('&', "&&"));
+                    strings.join(" & ")
+                } else {
+                    if column.is_none() {
+                        strings.sort_by_cached_key(|s| deunicode::deunicode(s).to_lowercase());
+                    }
+                    strings.join(column.map_or(", ", Column::separator))
+                }
+            }
+            Value::Number(n) if column.is_some_and(|c| c.kind == "rating") => {
+                (n.as_f64().unwrap_or(0.) / 2.).to_string()
+            }
+            Value::Number(n) => {
+                let number = n.as_f64().unwrap_or_default().to_string();
+                if let Some(fmt) = column
+                    .and_then(|c| c.display["number_format"].as_str())
+                    .and_then(|f| f.strip_prefix("{:"))
+                    .and_then(|f| f.strip_suffix('}'))
+                {
+                    crate::export::display(fmt, &number).unwrap_or(number)
+                } else {
+                    number
+                }
+            }
+            Value::Object(items) => items
+                .iter()
+                .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::Null => String::new(),
+        })
+    }
+}
+
+/// Rendering is deferred until every stored field is available. Each composite is evaluated once.
+pub(crate) fn evaluate(data: &mut Value, columns: &[Column], stored: &crate::template::Stored) {
+    if !columns.iter().any(|c| c.kind == "composite") {
+        return;
+    }
+    let stored=stored.for_composite();
+    let evaluator = Evaluator {
+        stored:&stored,
+        data,
+        columns,
+        rendered: Default::default(),
+    };
+    for c in columns.iter().filter(|c| c.kind == "composite") {
+        let _ = evaluator.field(&c.key, 0);
+    }
+    for (key, value) in evaluator.rendered.into_inner() {
+        data[&key] = json!(value);
+        if data["user_metadata"].get(&key).is_some() {
+            data["user_metadata"][&key]["#value#"] = json!(value);
+        }
+    }
+}
+
+/// Build the renderer input from the bulk-loaded snapshot, without querying SQLite once per book.
+pub(crate) fn book_fields(book: &mut crate::library::Book, columns: &[Column],stored: &crate::template::Stored) {
+    if !columns.iter().any(|c| c.kind == "composite") {
+        return;
+    }
+    let mut data = json!({"id":book.id,"title":book.title,"authors":book.authors,"tags":book.tags,
+        "series":book.series,"last_modified":book.modified,"formats":book.formats.iter().map(|f|&f.name).collect::<Vec<_>>(),
+        "identifiers":{}});
+    for key in [
+        "publisher",
+        "comments",
+        "isbn",
+        "uuid",
+        "author_sort",
+        "title_sort",
+        "rating",
+        "series_index",
+        "timestamp",
+        "pubdate",
+        "pages",
+        "size",
+    ] {
+        data[key] = Value::Null;
+    }
+    for (key, values) in &book.extra {
+        let first = values.first().map(String::as_str).unwrap_or("");
+        match key.as_str() {
+            "identifiers" => {
+                for v in values {
+                    if let Some((k, val)) = v.split_once(':') {
+                        data["identifiers"][k] = val.into()
+                    }
+                }
+            }
+            "date" => data["timestamp"] = first.into(),
+            "languages" => data[key] = json!(values),
+            "size" | "rating" | "series_index" | "pages" => {
+                data[key] = json!(first.parse::<f64>().ok())
+            }
+            "cover" => data["has_cover"] = json!(true),
+            k if !k.starts_with('#') => data[key] = first.into(),
+            _ => {}
+        }
+    }
+    for c in columns {
+        let items = book.extra.get(&c.key);
+        let first = items.and_then(|v| v.first());
+        data[&c.key] = match (c.kind.as_str(), first) {
+            ("int" | "rating", Some(v)) => json!(v.parse::<i64>().ok()),
+            ("float", Some(v)) => json!(v.parse::<f64>().ok()),
+            ("bool", Some(v)) => json!(v != "0"),
+            ("composite", _) => Value::Null,
+            (_, _) if c.multiple => json!(items.cloned().unwrap_or_default()),
+            _ => json!(first),
+        };
+        if c.kind == "series" {
+            let key = format!("{}_index", c.key);
+            data[&key] = json!(
+                book.extra
+                    .get(&key)
+                    .and_then(|v| v.first())
+                    .and_then(|v| v.parse::<f64>().ok())
+            );
+        }
+    }
+    evaluate(&mut data, columns, stored);
+    for c in columns.iter().filter(|c| c.kind == "composite") {
+        let text = data[&c.key].as_str().unwrap_or_default();
+        let values = if c.multiple {
+            text.split(c.cache_separator())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else if text.is_empty() {
+            vec![]
+        } else {
+            vec![text.to_string()]
+        };
+        book.extra.insert(c.key.clone(), values);
+    }
+}

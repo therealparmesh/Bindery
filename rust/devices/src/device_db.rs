@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path},
 };
 
-fn local(path: &str) -> bool {
+pub(crate) fn local(path: &str) -> bool {
     !path.is_empty()
         && !path.contains('\\')
         && Path::new(path)
@@ -29,7 +29,10 @@ fn connection(root: &Path, path: &str) -> io::Result<Connection> {
     .map_err(io::Error::other)
 }
 
-fn groups(db: &Connection, sql: &str) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+pub(crate) fn groups(
+    db: &Connection,
+    sql: &str,
+) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
     let mut stmt = db.prepare(sql)?;
     let mut result: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -39,7 +42,7 @@ fn groups(db: &Connection, sql: &str) -> rusqlite::Result<BTreeMap<String, Vec<S
     Ok(result)
 }
 
-fn has(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=? COLLATE NOCASE)",
         [table, column],
@@ -47,73 +50,13 @@ fn has(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     )
 }
 
-fn kobo(root: &Path, db: &Connection, card: bool) -> rusqlite::Result<Vec<DeviceBook>> {
-    let mut shelves = if has(db, "ShelfContent", "ShelfName")? {
-        groups(
-            db,
-            "SELECT ContentId, ShelfName FROM ShelfContent WHERE lower(CAST(_IsDeleted AS TEXT)) IN ('false','0') AND ShelfName IS NOT NULL ORDER BY ShelfName",
-        )?
-    } else {
-        BTreeMap::new()
-    };
-    let mut sql = String::from(
-        "SELECT ContentID, Title, Attribution, MimeType FROM content WHERE BookID IS NULL AND ContentID IS NOT NULL",
-    );
-    if has(db, "content", "IsDownloaded")? {
-        sql.push_str(
-            " AND (IsDownloaded IS NULL OR lower(CAST(IsDownloaded AS TEXT)) NOT IN ('false','0'))",
-        )
-    }
-    let mut stmt = db.prepare(&sql)?;
-    let mut books = Vec::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let mime = r.get::<_, Option<String>>(3)?.unwrap_or_default();
-        let prefix = if card { "/mnt/sd/" } else { "/mnt/onboard/" };
-        let path = if let Some(p) = id
-            .strip_prefix("file://")
-            .unwrap_or(&id)
-            .strip_prefix(prefix)
-        {
-            p.into()
-        } else if !card && !id.contains('/') && mime == "application/x-kobo-epub+zip" {
-            format!(".kobo/kepub/{id}")
-        } else {
-            continue;
-        };
-        if !local(&path)
-            || !root
-                .join(&path)
-                .canonicalize()
-                .is_ok_and(|p| p.starts_with(root) && p.is_file())
-        {
-            continue;
-        }
-        books.push(DeviceBook {
-            path,
-            title: r
-                .get::<_, Option<String>>(1)?
-                .unwrap_or_else(|| "Unknown".into()),
-            authors: r
-                .get::<_, Option<String>>(2)?
-                .as_deref()
-                .unwrap_or("Unknown")
-                .split('&')
-                .map(|s| s.trim().to_string())
-                .collect(),
-            collections: shelves.remove(&id).unwrap_or_default(),
-        });
-    }
-    Ok(books)
-}
-
 fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
     let mut collections = groups(
         db,
         "SELECT books.file_path, collection.title FROM collections JOIN books ON books._id=collections.content_id JOIN collection ON collection._id=collections.collection_id WHERE typeof(collection.title)='text' AND typeof(books.file_path)='text' ORDER BY collection.title",
     )?;
-    let mut stmt = db.prepare("SELECT file_path,title,author FROM books WHERE typeof(file_path)='text'")?;
+    let mut stmt =
+        db.prepare("SELECT file_path,title,author FROM books WHERE typeof(file_path)='text'")?;
     let mut rows = stmt.query([])?;
     let mut books = Vec::new();
     while let Some(row) = rows.next()? {
@@ -127,6 +70,7 @@ fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
             continue;
         }
         books.push(DeviceBook {
+            kobo: None,
             collections: collections.remove(&path).unwrap_or_default(),
             path,
             title: row
@@ -144,21 +88,27 @@ fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
     Ok(books)
 }
 
-pub(crate) fn kobo_card(main: &Path, card: &Path) -> io::Result<Vec<DeviceBook>> {
-    kobo(
-        card,
+pub(crate) fn kobo(
+    main: &Path,
+    root: &Path,
+    profile: &crate::folder::Profile,
+    card: bool,
+    settings: &serde_json::Value,
+) -> io::Result<Vec<DeviceBook>> {
+    crate::kobo_catalogue::books(
+        main,
+        root,
         &connection(&main.canonicalize()?, ".kobo/KoboReader.sqlite")?,
-        true,
+        profile,
+        card,
+        settings,
     )
     .map_err(io::Error::other)
 }
-pub(crate) fn books(root: &Path, model: &str) -> io::Result<Vec<DeviceBook>> {
-    let mut books = if model == "PRST1" {
-        sony(root, &connection(root, "Sony_Reader/database/books.db")?)
-    } else {
-        kobo(root, &connection(root, ".kobo/KoboReader.sqlite")?, false)
-    }
-    .map_err(io::Error::other)?;
+
+pub(crate) fn books(root: &Path, _model: &str) -> io::Result<Vec<DeviceBook>> {
+    let mut books = sony(root, &connection(root, "Sony_Reader/database/books.db")?)
+        .map_err(io::Error::other)?;
     books.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(books)
 }
@@ -191,7 +141,16 @@ mod tests {
                 .execute_batch(setup)
                 .unwrap();
             let before = fs::read(&path).unwrap();
-            let records = books(&root, model).unwrap();
+            let records = if model == "PRST1" {
+                books(&root, model).unwrap()
+            } else {
+                let p = crate::drivers()
+                    .into_iter()
+                    .filter_map(|d| d.profile)
+                    .find(|p| p.config == model)
+                    .unwrap();
+                kobo(&root, &root, &p, false, &serde_json::Value::Null).unwrap()
+            };
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].title, "Fixture");
             assert_eq!(records[0].authors, ["A", "B"]);

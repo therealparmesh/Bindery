@@ -28,6 +28,7 @@ pub struct TransferBook {
     pub metadata: Value,
     pub format: String,
     pub plugboards: Value,
+    pub stored: calibre_catalogue::template::Stored,
     pub template_fields: serde_json::Map<String, Value>,
 }
 
@@ -87,9 +88,14 @@ impl TransferBook {
             return Ok(original());
         }
         let source = self.template_metadata();
-        let metadata =
-            calibre_catalogue::plugboard::apply(&source, &self.plugboards, &self.format, device)
-                .map_err(io::Error::other)?;
+        let metadata = calibre_catalogue::plugboard::apply_with_stored(
+            &source,
+            &self.plugboards,
+            &self.format,
+            device,
+            Some(&self.stored),
+        )
+        .map_err(io::Error::other)?;
         let mut fields = BTreeMap::new();
         for key in [
             "title",
@@ -176,6 +182,12 @@ impl TransferBook {
             path,
             _temporary: Some(dir),
         })
+    }
+
+    pub fn from_wireless_library(root: &Path, id: i64, formats: &[String]) -> io::Result<Self> {
+        let mut book = Self::from_library(root, id, formats)?;
+        book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
+        Ok(book)
     }
 
     pub fn from_library(root: &Path, id: i64, accepted: &[String]) -> io::Result<Self> {
@@ -273,6 +285,7 @@ impl TransferBook {
         Ok(Self {
             file,
             plugboards,
+            stored: calibre_catalogue::template::Stored::read(&db).map_err(io::Error::other)?,
             template_fields,
             metadata: m,
             format,
@@ -330,6 +343,7 @@ impl TransferBook {
         };
         let rendered = calibre_catalogue::template::Context {
             metadata: m,
+            stored: Some(&self.stored),
             field: &lookup,
         }
         .render(template)
@@ -606,10 +620,8 @@ pub fn mounted_books(
         ));
     }
     let root = check_root(root)?;
-    let profile = profile.configured(&config_file(&format!(
-        "device_drivers_{}.py.json",
-        profile.config
-    ))?);
+    let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
+    let profile = profile.configured(&settings);
     let cached: BTreeMap<_, _> = metadata_cache(&root, &profile.cache)?
         .iter()
         .map(DeviceBook::from_metadata)
@@ -621,14 +633,15 @@ pub fn mounted_books(
         && storage == Storage::CardA
         && let Some(main) = &profile.main_storage
     {
-        crate::device_db::kobo_card(main, &root)?
+        crate::device_db::kobo(main, &root, &profile, true, &settings)?
     } else if profile.config == "PRS505" {
         crate::sony::xml_books(&root, storage)?
-    } else if profile.config == "PRST1"
-        || (profile.kobo()
-            && storage == Storage::Main
-            && root.join(".kobo/KoboReader.sqlite").is_file())
+    } else if profile.kobo()
+        && storage == Storage::Main
+        && root.join(".kobo/KoboReader.sqlite").is_file()
     {
+        crate::device_db::kobo(&root, &root, &profile, false, &settings)?
+    } else if profile.config == "PRST1" {
         crate::device_db::books(&root, &profile.config)?
     } else {
         Vec::new()
@@ -701,6 +714,7 @@ pub fn mounted_books(
                     && !metadata.title.is_empty()
                 {
                     return DeviceBook {
+                        kobo: None,
                         collections: vec![],
                         title: metadata.title,
                         authors: metadata.authors,
@@ -708,6 +722,7 @@ pub fn mounted_books(
                     };
                 }
                 DeviceBook {
+                    kobo: None,
                     collections: vec![],
                     title: path
                         .file_stem()
@@ -758,6 +773,15 @@ pub fn remove_mounted(
     storage: Storage,
     selected: &DeviceBook,
 ) -> io::Result<Vec<DeviceBook>> {
+    if selected
+        .kobo
+        .as_ref()
+        .is_some_and(|b| !b.sideloaded || !b.available_file)
+    {
+        return Err(io::Error::other(
+            "This Kobo catalogue record is managed by the reader",
+        ));
+    }
     let folder = Profile::folder();
     let profile = model.unwrap_or(&folder);
     if !profile.can_remove() {
@@ -807,6 +831,7 @@ pub fn remove_mounted(
     if profile.config == "KINDLE2" && storage == Storage::Main {
         let mobi = crate::kindle::Mobi::read(&path)?;
         let book = TransferBook {
+            stored: Default::default(),
             plugboards: Value::Null,
             template_fields: Default::default(),
             file: path.clone(),

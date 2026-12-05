@@ -1,0 +1,247 @@
+use crate::metadata::BookMetadata;
+use ebook_rs::dom::xml_escape;
+use roxmltree::{Document, Node};
+use std::collections::BTreeMap;
+const DC: &str = crate::metadata::DC;
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const XMP: &str = "http://ns.adobe.com/xap/1.0/";
+const ID: &str = "http://ns.adobe.com/xmp/Identifier/qual/1.0/";
+const CAL: &str = "http://calibre-ebook.com/xmp-namespace";
+const SI: &str = "http://calibre-ebook.com/xmp-namespace-series-index";
+const BLANK: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"></rdf:RDF></x:xmpmeta>"#;
+fn children<'a>(n: Node<'a, 'a>, ns: &'a str, name: &'a str) -> impl Iterator<Item = Node<'a, 'a>> {
+    n.descendants().filter(move |v| v.has_tag_name((ns, name)))
+}
+fn value(n: Node<'_, '_>) -> String {
+    n.descendants()
+        .filter(Node::is_text)
+        .filter_map(|s| s.text())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+fn prop(key: &str) -> (&'static str, &'static str) {
+    match key {
+        "title" => (DC, "title"),
+        "comments" => (DC, "description"),
+        "authors" => (DC, "creator"),
+        "tags" => (DC, "subject"),
+        "pubdate" => (DC, "date"),
+        "publisher" => (DC, "publisher"),
+        "languages" => (DC, "language"),
+        "identifiers" => (XMP, "Identifier"),
+        "series" | "series_index" => (CAL, "series"),
+        "rating" => (CAL, "rating"),
+        "author_sort" => (CAL, "author_sort"),
+        "title_sort" => (CAL, "title_sort"),
+        _ => (XMP, "MetadataDate"),
+    }
+}
+fn get<'a>(doc: &'a Document<'a>, key: &str) -> Option<Node<'a, 'a>> {
+    let (ns, name) = prop(key);
+    children(doc.root(), ns, name).next()
+}
+fn values(doc: &Document<'_>, key: &str) -> Vec<String> {
+    let Some(n) = get(doc, key) else {
+        return vec![];
+    };
+    let vals: Vec<_> = children(n, RDF, "li")
+        .map(value)
+        .filter(|v| !v.is_empty())
+        .collect();
+    if vals.is_empty() {
+        [value(n)].into_iter().filter(|v| !v.is_empty()).collect()
+    } else {
+        vals
+    }
+}
+pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
+    let Ok((text, _)) = crate::metadata::decode_xml(data, "PDF XMP") else {
+        return;
+    };
+    let Ok(doc) = Document::parse(&text) else {
+        return;
+    };
+    let first = |k| values(&doc, k).into_iter().next();
+    if let Some(v) = first("title") {
+        m.title = v
+    }
+    let a = values(&doc, "authors");
+    if !a.is_empty() {
+        m.authors = a
+    }
+    if get(&doc, "tags").is_some() {
+        m.tags = values(&doc, "tags")
+    }
+    m.comments = first("comments");
+    m.publisher = first("publisher");
+    m.pubdate = first("pubdate");
+    m.title_sort = first("title_sort");
+    m.author_sort = first("author_sort");
+    m.rating = first("rating").and_then(|s| s.parse().ok());
+    m.languages = values(&doc, "languages")
+        .into_iter()
+        .map(|v| crate::languages::canonical(&v).unwrap_or(&v).to_owned())
+        .collect();
+    if let Some(n) = get(&doc, "series") {
+        m.series = children(n, RDF, "value").next().map(value);
+        m.series_index = children(n, SI, "series_index")
+            .next()
+            .and_then(|v| value(v).parse().ok());
+    }
+    if let Some(ids) = get(&doc, "identifiers") {
+        for n in children(ids, RDF, "li") {
+            if let (Some(key), Some(val)) = (
+                children(n, ID, "Scheme").next(),
+                children(n, RDF, "value").next(),
+            ) {
+                m.identifiers.insert(value(key), value(val));
+            }
+        }
+    }
+}
+fn sequence(tag: &str, kind: &str, values: impl IntoIterator<Item = String>) -> String {
+    let body = values
+        .into_iter()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            format!(
+                "<rdf:li{}>{}</rdf:li>",
+                if kind == "Alt" {
+                    " xml:lang=\"x-default\""
+                } else {
+                    ""
+                },
+                xml_escape(&v)
+            )
+        })
+        .collect::<String>();
+    format!("<dc:{tag}><rdf:{kind}>{body}</rdf:{kind}></dc:{tag}>")
+}
+pub(super) fn update(
+    before: Option<&[u8]>,
+    fields: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
+    let source = match before {
+        Some(data) => crate::metadata::decode_xml(data, "PDF XMP")?.0,
+        None => BLANK.into(),
+    };
+    let doc = Document::parse(&source).map_err(|e| format!("Invalid existing PDF XMP: {e}"))?;
+    let rdf = children(doc.root(), RDF, "RDF")
+        .next()
+        .ok_or("Missing RDF in PDF metadata")?;
+    let mut removed = Vec::new();
+    let mut new = String::new();
+    let mut old = BookMetadata::default();
+    if let Some(data) = before {
+        read(data, &mut old);
+    }
+    for (key, v) in fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain([("metadata_date", "")])
+    {
+        if key == "series_index" && fields.contains_key("series") {
+            continue;
+        }
+        let (ns, tag) = prop(key);
+        for desc in rdf
+            .children()
+            .filter(|n| n.has_tag_name((RDF, "Description")))
+        {
+            removed.extend(
+                desc.children()
+                    .filter(|n| n.has_tag_name((ns, tag)))
+                    .map(|n| n.range()),
+            );
+            removed.extend(
+                desc.attributes()
+                    .filter(|a| a.name() == tag && a.namespace() == Some(ns))
+                    .map(|a| a.range()),
+            );
+            if key == "identifiers" {
+                for n in desc.children().filter(|n| {
+                    matches!(
+                        n.tag_name().namespace(),
+                        Some(
+                            "http://prismstandard.org/namespaces/basic/2.0/"
+                                | "http://ns.adobe.com/pdfx/1.3/"
+                        )
+                    ) && matches!(n.tag_name().name(), "isbn" | "doi")
+                }) {
+                    removed.push(n.range())
+                }
+            }
+        }
+        let list = |x: &str| {
+            x.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        new += &match key {
+            "title" | "comments" => sequence(tag, "Alt", [v.into()]),
+            "authors" => sequence(tag, "Seq", crate::edit::split_authors(v)),
+            "publisher" => sequence(tag, "Bag", [v.into()]),
+            "tags" => sequence(tag, "Bag", list(v)),
+            "languages" => sequence(tag, "Bag", crate::languages::for_opf(std::iter::empty(), v)),
+            "pubdate" => sequence(tag, "Seq", [v.into()]),
+            "identifiers" => {
+                let items=list(v).into_iter().filter_map(|s|{let(k,val)=s.split_once(':')?;Some(format!("<rdf:li rdf:parseType=\"Resource\"><xmpidq:Scheme>{}</xmpidq:Scheme><rdf:value>{}</rdf:value></rdf:li>",xml_escape(k.trim()),xml_escape(val.trim())))}).collect::<String>();
+                format!("<xmp:Identifier><rdf:Bag>{items}</rdf:Bag></xmp:Identifier>")
+            }
+            "series" | "series_index" => {
+                let name = fields
+                    .get("series")
+                    .map(String::as_str)
+                    .or(old.series.as_deref())
+                    .unwrap_or_default();
+                let index = fields
+                    .get("series_index")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .or(old.series_index)
+                    .unwrap_or(1.);
+                if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<calibre:series rdf:parseType=\"Resource\"><rdf:value>{}</rdf:value><calibreSI:series_index>{index:.2}</calibreSI:series_index></calibre:series>",
+                        xml_escape(name)
+                    )
+                }
+            }
+            "metadata_date" => format!(
+                "<xmp:MetadataDate>{}</xmp:MetadataDate>",
+                chrono::Utc::now().to_rfc3339()
+            ),
+            _ if v.is_empty() => String::new(),
+            _ => format!("<calibre:{tag}>{}</calibre:{tag}>", xml_escape(v)),
+        };
+    }
+    let appended = format!(
+        "<rdf:Description xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\" xmlns:xmp=\"{XMP}\" xmlns:calibre=\"{CAL}\" xmlns:calibreSI=\"{SI}\" xmlns:xmpidq=\"{ID}\" rdf:about=\"\">{new}</rdf:Description>"
+    );
+    let original = &source[rdf.range()];
+    let mut out = source.clone();
+    if original.ends_with("/>") {
+        let name = original[1..]
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .ok_or("Invalid RDF element")?;
+        out.replace_range(
+            rdf.range().end - 2..rdf.range().end,
+            &format!(">{appended}</{name}>"),
+        );
+    } else {
+        let p = rdf.range().start + original.rfind("</").ok_or("Invalid RDF end tag")?;
+        out.insert_str(p, &appended);
+    }
+    removed.sort_by_key(|r| r.start);
+    removed.dedup();
+    for r in removed.into_iter().rev() {
+        out.replace_range(r, "")
+    }
+    Document::parse(&out).map_err(|e| e.to_string())?;
+    Ok(out.into_bytes())
+}

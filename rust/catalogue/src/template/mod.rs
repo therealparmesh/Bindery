@@ -3,11 +3,14 @@ use crate::Result;
 use serde_json::Value;
 use std::{cmp::Ordering, collections::HashMap};
 mod functions;
+mod stored;
+pub use stored::Stored;
 mod syntax;
 use syntax::Expr;
 
 pub struct Context<'a> {
     pub metadata: &'a Value,
+    pub stored: Option<&'a Stored>,
     pub field: &'a dyn Fn(&str) -> Result<String>,
 }
 impl Context<'_> {
@@ -18,6 +21,12 @@ impl Context<'_> {
     }
     fn raw(&self, key: &str, default: Option<&str>) -> String {
         match self.value(key) {
+            Value::Null if key.starts_with('#') && self.metadata.get(key).is_some() => {
+                (self.field)(key)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| default.unwrap_or("None").into())
+            }
             Value::Null => default.unwrap_or("None").into(),
             Value::Array(items) => items
                 .iter()
@@ -37,6 +46,7 @@ impl Context<'_> {
             steps: 0,
             functions: HashMap::new(),
             call_depth: 0,
+            globals: HashMap::new(),
         };
         returned(state.eval(&tree))
     }
@@ -62,6 +72,21 @@ impl Context<'_> {
                 }
             }
             values.push(text);
+        }
+        if self.stored.and_then(|s| s.get(name)).is_some() {
+            let call = Expr::Call(
+                name.to_string(),
+                values.into_iter().map(Expr::Literal).collect(),
+            );
+            let mut state = State {
+                ctx: self,
+                vars: HashMap::new(),
+                globals: HashMap::new(),
+                steps: 0,
+                functions: HashMap::new(),
+                call_depth: 0,
+            };
+            return returned(state.eval(&call));
         }
         functions::apply(self, name, &values)
     }
@@ -150,8 +175,9 @@ struct State<'a, 'b> {
     ctx: &'a Context<'b>,
     vars: HashMap<String, String>,
     steps: usize,
-    functions: HashMap<String, std::rc::Rc<syntax::Function>>,
+    functions: HashMap<String, std::sync::Arc<syntax::Function>>,
     call_depth: usize,
+    globals: HashMap<String, String>,
 }
 impl State<'_, '_> {
     fn eval(&mut self, e: &Expr) -> Result<String> {
@@ -382,7 +408,58 @@ impl State<'_, '_> {
             self.vars = outer;
             return value;
         }
+        if let Some(program) = self.ctx.stored.and_then(|s| s.get(name)) {
+            if self.call_depth >= 32 {
+                return Err("Stored template call nesting is too deep".into());
+            }
+            let program = program.as_ref().map_err(|e| e.to_string())?;
+            let mut vars = HashMap::new();
+            for (i, arg) in args.iter().enumerate() {
+                vars.insert(format!("*arg_{i}"), self.eval(arg)?);
+            }
+            let previous = std::mem::replace(&mut self.vars, vars);
+            let local_functions = std::mem::take(&mut self.functions);
+            self.call_depth += 1;
+            let result = returned(self.eval(program));
+            self.call_depth -= 1;
+            self.functions = local_functions;
+            self.vars = previous;
+            return result;
+        }
         match (name, args) {
+            ("arguments" | "globals" | "set_globals", args) => {
+                let mut last = String::new();
+                for (i, arg) in args.iter().enumerate() {
+                    let arg = match arg {
+                        Expr::Block(items) if items.len() == 1 => &items[0],
+                        other => other,
+                    };
+                    let (key, default) = match arg {
+                        Expr::Variable(k) => (k, String::new()),
+                        Expr::Assign(k, expr) => (k, self.eval(expr)?),
+                        _ => return Err(format!("Expected a variable in {name}").into()),
+                    };
+                    last = match name {
+                        "arguments" => self
+                            .vars
+                            .get(&format!("*arg_{i}"))
+                            .cloned()
+                            .unwrap_or(default),
+                        "globals" => self.globals.get(key).cloned().unwrap_or(default),
+                        _ => self.vars.get(key).cloned().unwrap_or(default),
+                    };
+                    if name == "set_globals" {
+                        self.globals.insert(key.clone(), last.clone());
+                    } else {
+                        self.vars.insert(key.clone(), last.clone());
+                    }
+                }
+                Ok(if name == "arguments" {
+                    String::new()
+                } else {
+                    last
+                })
+            }
             ("test", [cond, yes, no]) => {
                 if self.eval(cond)?.is_empty() {
                     self.eval(no)
@@ -531,6 +608,7 @@ mod tests {
         let lookup = |key: &str| Ok(m[key].as_str().unwrap_or_default().to_owned());
         let ctx = Context {
             metadata: &m,
+            stored: None,
             field: &lookup,
         };
         assert_eq!(

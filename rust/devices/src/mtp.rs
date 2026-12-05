@@ -632,6 +632,7 @@ mod tests {
             let formats: Vec<String> = serde_json::from_value(row["formats"].clone()).unwrap();
             assert_eq!(dev.formats().unwrap(), formats);
             let book = TransferBook {
+                stored: Default::default(),
                 plugboards: serde_json::Value::Null,
                 template_fields: Default::default(),
                 file: root.join("fixture.pdf"),
@@ -687,6 +688,7 @@ mod tests {
         let data = (0..400_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         std::fs::write(&source, &data).unwrap();
         let book = TransferBook {
+            stored: Default::default(),
             plugboards: serde_json::Value::Null,
             template_fields: Default::default(),
             file: source,

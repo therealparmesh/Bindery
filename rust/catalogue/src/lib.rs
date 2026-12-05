@@ -2,14 +2,18 @@
 #![forbid(unsafe_code)]
 pub mod data_files;
 pub mod export;
+pub mod catalog;
 pub mod template;
 pub mod plugboard;
 pub mod automerge;
 pub mod kepub_preferences;
+pub mod epub_preferences;
 pub mod check;
 pub mod trash;
 pub mod conversion;
 pub mod custom;
+pub mod full_text;
+mod composite;
 mod journal;
 mod schema;
 mod title_order;
@@ -21,11 +25,9 @@ mod opf;
 pub use opf::standalone as standalone_opf;
 pub mod preferences;
 pub mod recovery;
-mod remote;
 pub mod saved;
 pub mod wireless_sync;
 pub mod search;
-pub mod server;
 pub use metadata::{
     Import, add, add_checked, add_unless_same_title, attach_format, edit, edit_checked, import_file, read_import, remove, removed,
     restore_book, sort_authors, split_authors, remove_format, restore_format, removed_formats, update_duplicate, same_title_editions,
@@ -191,8 +193,9 @@ fn read_metadata_fields(db: &Connection, id: i64, definitions: bool) -> Result<s
         })?
         .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?,
     )?;
-    for col in custom::columns(db)? {
-        let (value, index) = col.read(db, id)?;
+    let columns = custom::columns(db)?;
+    for col in &columns {
+        let (value, index) = if col.kind == "composite" { (serde_json::Value::Null, serde_json::Value::Null) } else { col.read(db, id)? };
         if definitions {
             let mut definition = col.opf(value.clone(), index.clone());
             if let Some(fields) = definition.as_object_mut() {
@@ -206,6 +209,7 @@ fn read_metadata_fields(db: &Connection, id: i64, definitions: bool) -> Result<s
         }
         data[&col.key] = value;
     }
+    if columns.iter().any(|c|c.kind=="composite"){composite::evaluate(&mut data, &columns,&template::Stored::read(db)?);}
     Ok(data)
 }
 

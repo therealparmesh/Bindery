@@ -201,8 +201,9 @@ pub(super) async fn send(
     kindle: bool,
 ) -> io::Result<Vec<String>> {
     let path = default_path(storage, book, settings).await?;
+    let storage_key = super::catalogue::storage_key(storage.info());
     let ignored = (1..path.len())
-        .any(|n| super::catalogue::ignored(&path[..n], storage.id().0, kindle, settings));
+        .any(|n| super::catalogue::ignored(&path[..n], &storage_key, kindle, settings));
     if ignored {
         return Err(io::Error::other(
             "The configured MTP destination is an ignored reader folder",

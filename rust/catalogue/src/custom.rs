@@ -11,6 +11,7 @@ pub struct Column {
     pub(crate) multiple: bool,
     pub(crate) normalized: bool,
     pub editable: bool,
+    stored_editable: bool,
     pub(crate) display: Value,
 }
 pub(crate) fn columns(db: &Connection) -> Result<Vec<Column>> {
@@ -21,6 +22,7 @@ pub(crate) fn columns(db: &Connection) -> Result<Vec<Column>> {
             id: r.get(0)?,
             key: format!("#{}", r.get::<_, String>(1)?),
             name: r.get(2)?,
+            stored_editable: r.get(6)?,
             editable: r.get::<_, bool>(6)? && kind != "composite",
             kind,
             multiple: r.get(4)?,
@@ -39,7 +41,10 @@ fn from_sql(value: Sql) -> Value {
     }
 }
 impl Column {
-    fn separator(&self) -> &str {
+    pub(crate) fn cache_separator(&self) -> &str {
+        if self.kind == "composite" && self.display["is_names"] != true {","} else {"|"}
+    }
+    pub(crate) fn separator(&self) -> &str {
         if self.display["is_names"] == true {
             " & "
         } else {
@@ -107,14 +112,14 @@ impl Column {
     }
     pub(crate) fn opf(&self, value: Value, index: Value) -> Value {
         let seps = if self.multiple {
-            json!({"ui_to_list":self.separator().trim(),"list_to_ui":self.separator(),"cache_to_list":"|"})
+            json!({"ui_to_list":self.separator().trim(),"list_to_ui":self.separator(),"cache_to_list":self.cache_separator()})
         } else {
             json!({})
         };
         json!({"table":format!("custom_column_{}",self.id),"column":"value","datatype":self.kind,
-            "is_multiple":self.multiple.then_some("|"),"is_multiple2":seps,"kind":"field","name":self.name,"label":self.key.trim_start_matches('#'),
+            "is_multiple":self.multiple.then_some(self.cache_separator()),"is_multiple2":seps,"kind":"field","name":self.name,"label":self.key.trim_start_matches('#'),
             "colnum":self.id,"display":self.display,"is_custom":true,"is_category":self.normalized,"search_terms":[self.key],
-            "link_column":"value","category_sort":"value","is_csp":false,"is_editable":self.editable,"#value#":value,"#extra#":index})
+            "link_column":"value","category_sort":"value","is_csp":false,"is_editable":self.stored_editable,"#value#":value,"#extra#":index})
     }
     fn parse(&self, db: &Connection, v: &str) -> Result<Sql> {
         Ok(match self.kind.as_str() {
@@ -350,14 +355,16 @@ pub fn device_fields(
     let mut columns = columns(&snapshot)?;
     columns.sort_by(|a, b| a.key.cmp(&b.key));
     let mut fields = serde_json::Map::new();
+    let computed = if let Some(id) = book.filter(|_| columns.iter().any(|c|c.kind=="composite")) {
+        crate::read_metadata(&snapshot, id)?
+    } else { Value::Null };
     let mut rec_index = 23;
     for c in columns {
         let at = rec_index;
         rec_index += if c.kind == "series" { 2 } else { 1 };
-        if c.kind == "composite" {
-            continue;
-        }
-        let (mut value, extra) = if let Some(id) = book {
+        let (mut value, extra) = if c.kind == "composite" {
+            (computed[&c.key].clone(),Value::Null)
+        } else if let Some(id) = book {
             c.read(&snapshot, id)?
         } else {
             (Value::Null, Value::Null)
@@ -376,6 +383,7 @@ pub fn device_fields(
         }
         let mut entry = c.opf(value, extra);
         entry["rec_index"] = json!(at);
+        if c.kind == "composite" {entry.as_object_mut().unwrap().remove("#extra#");}
         if book.is_none() {
             let obj = entry.as_object_mut().unwrap();
             let multiple = obj.remove("is_multiple2").unwrap_or_default();

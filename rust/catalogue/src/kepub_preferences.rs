@@ -55,39 +55,49 @@ impl Defaults {
         })
     }
     pub fn load() -> Result<Self> {
-        let Some(dir) = config_dir() else {
-            return Ok(Self::default());
-        };
-        let contents = contents(&dir.join("conversion/kepub_output.py"))?;
-        Ok(decode_recommendations(&contents)
-            .and_then(|v| Ok(serde_json::from_value(Value::Object(v))?))
-            .unwrap_or_default())
+        load_output("kepub_output")
     }
     pub fn save(&self) -> Result<()> {
         self.options()?;
-        let dir = config_dir()
-            .ok_or("Missing calibre settings directory")?
-            .join("conversion");
-        fs::create_dir_all(&dir)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(".rune-kepub.lock"))?;
-        lock.lock()?;
-        let dest = dir.join("kepub_output.py");
-        let mut existing = decode_recommendations(&contents(&dest)?)?;
-        if let Value::Object(v) = serde_json::to_value(self)? {
-            existing.extend(v);
-        }
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        file.write_all(b"json:")?;
-        serde_json::to_writer_pretty(file.as_file_mut(), &existing)?;
-        file.as_file_mut().sync_all()?;
-        file.persist(dest)?;
-        Ok(())
+        save_output("kepub_output", self)
     }
+}
+
+pub(crate) fn load_output<T>(name: &str) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let Some(dir) = config_dir() else {
+        return Ok(T::default());
+    };
+    let data = contents(&dir.join("conversion").join(format!("{name}.py")))?;
+    let fields = decode_recommendations(&data)?;
+    Ok(serde_json::from_value(Value::Object(fields))?)
+}
+
+pub(crate) fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
+    let dir = config_dir()
+        .ok_or("Missing calibre settings directory")?
+        .join("conversion");
+    fs::create_dir_all(&dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!(".rune-{}.lock", name.trim_end_matches("_output"))))?;
+    lock.lock()?;
+    let dest = dir.join(format!("{name}.py"));
+    let mut existing = decode_recommendations(&contents(&dest)?)?;
+    if let Value::Object(v) = serde_json::to_value(prefs)? {
+        existing.extend(v);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(b"json:")?;
+    serde_json::to_writer_pretty(file.as_file_mut(), &existing)?;
+    file.as_file_mut().sync_all()?;
+    file.persist(dest)?;
+    Ok(())
 }
 fn contents(path: &Path) -> Result<Vec<u8>> {
     match fs::read(path) {

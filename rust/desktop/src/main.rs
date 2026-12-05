@@ -4,13 +4,15 @@
 )]
 #![forbid(unsafe_code)]
 mod actions;
+mod attachments;
 mod bookstores;
 mod cover;
-mod attachments;
 mod device;
 mod duplicates;
-mod kepub_settings;
+mod epub_settings;
 mod export_settings;
+mod full_text;
+mod kepub_settings;
 mod library;
 mod mail;
 mod metadata;
@@ -26,10 +28,11 @@ use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 40;
 enum Update {
-    Attachments(PathBuf,i64,Vec<calibre_catalogue::data_files::Entry>),
+    FullText(calibre_catalogue::full_text::Results),
+    Attachments(PathBuf, i64, Vec<calibre_catalogue::data_files::Entry>),
     Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<calibre_catalogue::protected::kobo::Book>),
-    Repair(PathBuf,Result<Vec<calibre_repair::Preview>>),
+    Repair(PathBuf, Result<Vec<calibre_repair::Preview>>),
     Xteink(device::xteink::Response),
     Mtp(device::mtp::Response),
     Folder(
@@ -39,6 +42,7 @@ enum Update {
         String,
     ),
     Catalogue(Library, String),
+    LibraryCheck(calibre_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion),
     Notice(String),
     Stores(bookstores::Response),
@@ -46,6 +50,7 @@ enum Update {
 }
 
 struct State {
+    full_text: Option<full_text::Pane>,
     attachments: Option<attachments::Pane>,
     format_change: Option<attachments::FormatChange>,
     duplicate_review: Option<duplicates::Batch>,
@@ -54,7 +59,6 @@ struct State {
     mail_editor: Option<mail::Editor>,
     tools_visible: bool,
     tools: tools::Tools,
-    sharing: Option<calibre_catalogue::server::Sharing>,
     devices: device::Devices,
     bookstores: bookstores::Bookstores,
     images: Option<rune::ImageCache>,
@@ -64,6 +68,7 @@ struct State {
     confirming_removal: bool,
     format: usize,
     conversion_visible: bool,
+    epub_editor: Option<epub_settings::Editor>,
     kepub_editor: Option<kepub_settings::Editor>,
     export_editor: Option<export_settings::Editor>,
     query: TextEdit,
@@ -79,15 +84,15 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            attachments:None,
-            format_change:None,
+            full_text: None,
+            attachments: None,
+            format_change: None,
             duplicate_review: None,
             protected: Default::default(),
             mail_settings: None,
             mail_editor: None,
             tools_visible: false,
             tools: Default::default(),
-            sharing: None,
             devices: Default::default(),
             bookstores: Default::default(),
             images: None,
@@ -97,6 +102,7 @@ impl Default for State {
             confirming_removal: false,
             format: 0,
             conversion_visible: false,
+            epub_editor: None,
             kepub_editor: None,
             export_editor: None,
             query: TextEdit::new(""),
@@ -114,10 +120,7 @@ impl Default for State {
 impl State {
     fn init() -> Self {
         let mut state = Self::default();
-        if let Some(path) = std::env::args_os()
-            .skip_while(|arg| arg != "--library")
-            .nth(1)
-            .or_else(|| std::env::var_os("CALIBRE_RUNE_LIBRARY"))
+        if let Some(path) = std::env::var_os("CALIBRE_RUNE_LIBRARY")
             .or_else(|| preferences::last_library().map(PathBuf::into_os_string))
         {
             match Library::open(Path::new(&path)) {
@@ -136,15 +139,16 @@ impl State {
 
     fn set_library(&mut self, lib: Library) {
         if self.root().as_deref() != Some(&lib.root) {
+            self.full_text = None;
             self.devices.disconnect();
             self.duplicate_review = None;
             self.protected = Default::default();
-            self.sharing = None;
             self.selected = None;
             self.query = TextEdit::new("");
         }
         self.library = Some(lib);
         self.library_device_connections();
+        self.tools.check_report = None;
         if self.tools_visible {
             self.refresh_trash();
         }
@@ -169,7 +173,8 @@ impl State {
         self.attachments = None;
         self.format_change = None;
         self.format = 0;
-        self.kepub_editor=None;
+        self.epub_editor = None;
+        self.kepub_editor = None;
         self.conversion_visible = false;
         self.editor = None;
     }
@@ -297,7 +302,6 @@ impl State {
         }
     }
 
-
     fn selected_path(&mut self) -> Option<PathBuf> {
         let lib = self.library.as_ref()?;
         let book = self.book()?;
@@ -310,21 +314,6 @@ impl State {
         }
     }
 
-    fn toggle_sharing(&mut self) {
-        if self.sharing.take().is_some() {
-            self.message = "Library sharing stopped".into();
-            return;
-        }
-        if let Some(root) = self.root() {
-            match calibre_catalogue::server::Sharing::start(&root, ([0, 0, 0, 0], 8080).into()) {
-                Ok(server) => {
-                    self.sharing = Some(server);
-                    self.message="Sharing this library on port 8080. Readers can open /opds at this computer’s network address.".into();
-                }
-                Err(e) => self.message = e.to_string(),
-            }
-        }
-    }
     fn restore_removed(&mut self, id: i64) {
         if let Some(root) = self.root() {
             self.run("Restoring book…", move || {
@@ -440,7 +429,8 @@ impl State {
         else {
             return;
         };
-        self.kepub_editor=None;
+        self.epub_editor = None;
+        self.kepub_editor = None;
         self.conversion_visible = false;
         self.run("Converting for the library…", move || {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -510,6 +500,15 @@ fn main() {
                     s.set_library(lib);
                     s.message = message;
                 }
+                Ok(Update::LibraryCheck(report)) => {
+                    let count: usize = report.values().map(Vec::len).sum();
+                    s.message = if count == 0 {
+                        "No problems found in library files".into()
+                    } else {
+                        format!("Found {count} library file issue(s)")
+                    };
+                    s.tools.check_report = Some(report);
+                }
                 Ok(Update::DeviceConverted(library, job)) => s.device_converted(library, job),
                 Ok(Update::Xteink(response)) => s.apply_xteink(response),
                 Ok(Update::Kobo(path, books)) => s.set_kobo_source(path, books),
@@ -521,10 +520,13 @@ fn main() {
                     s.devices.books = books;
                     s.message = msg;
                 }
+                Ok(Update::FullText(results)) => s.text_results(results),
                 Ok(Update::Lookup(query, result)) => s.received_lookup(query, result),
-                Ok(Update::Repair(path, result)) => s.received_repair(path,result),
+                Ok(Update::Repair(path, result)) => s.received_repair(path, result),
                 Ok(Update::Stores(response)) => s.apply_stores(response),
-                Ok(Update::Attachments(root,id,entries)) => s.attachment_result(&root,id,entries),
+                Ok(Update::Attachments(root, id, entries)) => {
+                    s.attachment_result(&root, id, entries)
+                }
                 Ok(Update::Notice(m)) | Err(m) => s.message = m,
             }
             true

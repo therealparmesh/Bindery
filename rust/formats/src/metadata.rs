@@ -50,6 +50,10 @@ pub(crate) struct XmlEncoding {
 }
 
 impl XmlEncoding {
+    pub(crate) fn name(&self) -> &'static str {
+        self.codec.name()
+    }
+
     pub(crate) fn encode(&self, text: &str) -> Vec<u8> {
         let mut out = Vec::new();
         if self.codec == encoding_rs::UTF_16LE || self.codec == encoding_rs::UTF_16BE {
@@ -757,6 +761,18 @@ pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
 
 pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     let ext = super::format(path)?;
+    if ext == "pdf" {
+        return crate::pdf_metadata::read(path);
+    }
+    if matches!(ext.as_str(), "fb2" | "fbz") {
+        return crate::fb2_metadata::read(path);
+    }
+    if ext == "odt" {
+        return crate::odt_metadata::read(path);
+    }
+    if ext == "rtf" {
+        return crate::rtf_metadata::read(path);
+    }
     if ext == "kfx" {
         return crate::kfx_metadata::library_metadata(path);
     }
@@ -789,7 +805,14 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     }
     let book = match super::open_book(path, &ext) {
         Ok(b) => b,
-        Err(e) => return docx.ok_or(e),
+        Err(e) => {
+            if ext == "pdb"
+                && let Ok(m) = crate::pdb_metadata::read_header_title(path)
+            {
+                return Ok(m);
+            }
+            return docx.ok_or(e);
+        }
     };
     if let Some(mut m) = docx {
         if m.title.is_empty() {
@@ -823,4 +846,29 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
         cover: book.cover_image().map(|(bytes, _)| bytes),
         ..Default::default()
     })
+}
+
+pub(crate) fn save_edited(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    write(stage.as_file_mut())?;
+    stage.as_file_mut().flush().map_err(|e| e.to_string())?;
+    stage
+        .as_file()
+        .set_permissions(
+            std::fs::metadata(path)
+                .map_err(|e| e.to_string())?
+                .permissions(),
+        )
+        .map_err(|e| e.to_string())?;
+    stage.as_file().sync_all().map_err(|e| e.to_string())?;
+    stage.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }

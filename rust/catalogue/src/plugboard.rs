@@ -42,6 +42,9 @@ pub fn apply<'a>(
     format: &str,
     device: &str,
 ) -> Result<Cow<'a, Value>> {
+    apply_with_stored(book,boards,format,device,None)
+}
+pub fn apply_with_stored<'a>(book:&'a Value,boards:&Value,format:&str,device:&str,stored:Option<&crate::template::Stored>)->Result<Cow<'a,Value>>{
     let Some(ops) = select(boards, format, device) else {
         return Ok(Cow::Borrowed(book));
     };
@@ -95,6 +98,7 @@ pub fn apply<'a>(
     };
     let ctx = Context {
         metadata: book,
+        stored,
         field: &lookup,
     };
     for op in ops {

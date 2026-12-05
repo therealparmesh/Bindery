@@ -5,8 +5,9 @@ use super::{
 };
 use crate::{EXTENSIONS, TransferBook};
 use futures_lite::future::block_on;
-use mtp_rs::{ByteRange, ObjectHandle, Storage, StorageId};
+use mtp_rs::{ByteRange, DeviceInfo, ObjectHandle, Storage, StorageId, StorageInfo, StorageType};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
@@ -31,12 +32,59 @@ pub(super) struct Session {
 }
 pub(super) type Catalogues = Arc<Session>;
 
-pub(super) fn ignored(path: &[String], volume: u64, kindle: bool, settings: &Value) -> bool {
+pub(super) fn storage_key(info: &StorageInfo) -> Cow<'_, str> {
+    info.wpd_object_id
+        .as_deref()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(info.id.0.to_string()))
+}
+
+// The Windows driver sorts writable storage by its native object ID, then makes
+// the first fixed storage the main one if a removable medium sorted ahead of it.
+fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInfo) {
+    if !rows.iter().all(|r| info(r).wpd_object_id.is_some()) {
+        return;
+    }
+    rows.sort_by(|a, b| info(a).wpd_object_id.cmp(&info(b).wpd_object_id));
+    if rows.first().is_some_and(|r| {
+        matches!(
+            info(r).storage_type,
+            StorageType::RemovableRam | StorageType::RemovableRom
+        )
+    }) && let Some(index) = rows.iter().position(|r| {
+        matches!(
+            info(r).storage_type,
+            StorageType::FixedRam | StorageType::FixedRom
+        )
+    }) {
+        rows.swap(0, index);
+    }
+}
+fn stamp_identity(info: &mut Value, device: &DeviceInfo, storage: &StorageInfo) {
+    if info["device_store_uuid"].is_null() {
+        info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
+    }
+    if info["device_name"].is_null() {
+        info["device_name"] = json!(
+            device
+                .friendly_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!device.model.is_empty()).then_some(device.model.as_str()))
+                .unwrap_or("Unknown MTP device")
+        );
+    }
+    if storage.wpd_object_id.is_some() || !cfg!(windows) || info["mtp_prefix"].is_null() {
+        info["mtp_prefix"] = json!(format!("mtp:::{}:::", storage_key(storage)));
+    }
+}
+
+pub(super) fn ignored(path: &[String], volume: &str, kindle: bool, settings: &Value) -> bool {
     let path: Vec<_> = path.iter().map(|s| s.to_lowercase()).collect();
     if kindle && path.last().is_some_and(|s| s.ends_with(".sdr")) {
         return true;
     }
-    if let Some(excluded) = settings["ignored_folders"][volume.to_string()].as_array() {
+    if let Some(excluded) = settings["ignored_folders"][volume].as_array() {
         let here = path.join("/");
         return excluded
             .iter()
@@ -258,35 +306,26 @@ impl Reader {
     pub fn connect_catalogue(&self, library_uuid: Option<&str>) -> io::Result<()> {
         let _operation = self.operation()?;
         block_on(async {
-            let storages = self.device.storages().await.map_err(io::Error::other)?;
-            for (storage, location) in storages
-                .iter()
+            let mut storages: Vec<_> = self
+                .device
+                .storages()
+                .await
+                .map_err(io::Error::other)?
+                .into_iter()
                 .filter(|s| s.info().is_writable)
-                .zip(["main", "A", "B"])
-            {
+                .collect();
+            order_storages(&mut storages, Storage::info);
+            for (storage, location) in storages.iter().zip(["main", "A", "B"]) {
                 let parent = self.cache_parent(storage).await?;
                 let mut info = json_file(storage, parent, "driveinfo.calibre").await?;
                 if !info.is_object() {
                     info = json!({});
                 }
-                if info["device_store_uuid"].is_null() {
-                    info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
-                }
-                if info["device_name"].is_null() {
-                    let model = &self.device.device_info().model;
-                    info["device_name"] = json!(if model.is_empty() {
-                        "Unknown MTP device"
-                    } else {
-                        model
-                    });
-                }
+                stamp_identity(&mut info, self.device.device_info(), storage.info());
                 info["location_code"] = json!(location);
                 info["last_library_uuid"] = json!(library_uuid);
                 info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
                 info["calibre_version"] = json!("9.20.0");
-                if !cfg!(windows) || info["mtp_prefix"].is_null() {
-                    info["mtp_prefix"] = json!(format!("mtp:::{}:::", storage.id().0));
-                }
                 self.put_catalogue_file(
                     storage,
                     parent,
@@ -362,6 +401,7 @@ impl Reader {
             .filter_map(|v| Some((v["lpath"].as_str()?.to_lowercase(), v.clone())))
             .collect();
         let settings = self.settings()?;
+        let storage_key = storage_key(storage.info());
         let pattern = super::metadata::filename_pattern(settings["send_template"].as_str());
         let sent = sent.map(|(path, b)| (path.to_lowercase(), b));
         let mut dirty = false;
@@ -383,7 +423,7 @@ impl Reader {
                 let mut path = names.clone();
                 path.push(obj.filename.clone());
                 if obj.is_folder() {
-                    if !ignored(&path, storage.id().0, self.is_kindle(), &settings)
+                    if !ignored(&path, &storage_key, self.is_kindle(), &settings)
                         && visited.insert(obj.handle)
                     {
                         let mut children = folders.clone();
@@ -469,5 +509,55 @@ impl Reader {
             .map_err(|_| io::Error::other("MTP catalogue session was interrupted"))?
             .insert(storage.id().0, books);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "run tests/wpd_identity.py for the stock WPD identity recording"]
+    fn wpd_identity_reference() {
+        let fixture =
+            std::fs::read(std::env::var_os("CALIBRE_WPD_IDENTITY_FIXTURE").unwrap()).unwrap();
+        let cases: Vec<Value> = serde_json::from_slice(&fixture).unwrap();
+        for case in cases {
+            let mut volumes: Vec<_> = case["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pair| {
+                    let mut info = StorageInfo::default();
+                    info.wpd_object_id = Some(pair[0].as_str().unwrap().to_owned());
+                    info.storage_type = match pair[1].as_str().unwrap() {
+                        "removable_ram" => StorageType::RemovableRam,
+                        "removable_rom" => StorageType::RemovableRom,
+                        "fixed_ram" => StorageType::FixedRam,
+                        _ => panic!("unknown storage type"),
+                    };
+                    info
+                })
+                .collect();
+            let mut device = DeviceInfo::default();
+            device.friendly_name = case["friendly"].as_str().map(String::from);
+            device.model = case["model"].as_str().unwrap().into();
+            order_storages(&mut volumes, |v| v);
+            let actual: Vec<_> = volumes
+                .iter()
+                .map(|v| {
+                    let mut prior = case["prior"].clone();
+                    stamp_identity(&mut prior, &device, v);
+                    if case["prior"]["device_store_uuid"].is_null() {
+                        assert!(
+                            uuid::Uuid::parse_str(prior["device_store_uuid"].as_str().unwrap())
+                                .is_ok()
+                        );
+                        prior.as_object_mut().unwrap().remove("device_store_uuid");
+                    }
+                    prior
+                })
+                .collect();
+            assert_eq!(json!(actual), case["expected"]);
+        }
     }
 }

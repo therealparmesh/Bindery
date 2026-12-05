@@ -11,7 +11,7 @@ pub(super) struct Function {
 #[derive(Debug, Clone)]
 pub(super) enum Expr {
     Literal(String),
-    Define(String, std::rc::Rc<Function>),
+    Define(String, std::sync::Arc<Function>),
     Return(Box<Expr>),
     Break,
     Continue,
@@ -224,7 +224,7 @@ impl Parser<'_> {
         self.expect("fed")?;
         Ok(Expr::Define(
             name,
-            std::rc::Rc::new(Function { parameters, body }),
+            std::sync::Arc::new(Function { parameters, body }),
         ))
     }
     fn primary(&mut self) -> Result<Expr> {

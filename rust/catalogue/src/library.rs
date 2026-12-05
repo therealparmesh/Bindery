@@ -98,9 +98,6 @@ impl Library {
     pub fn search_checked(&self, query: &str) -> Result<crate::search::Search, String> {
         crate::search::Search::checked(query, &self.search_fields, &self.saved_searches)
     }
-    pub(crate) fn virtual_library(&self, name: &str) -> crate::search::Search {
-        self.search(self.search_fields.virtual_expression(name))
-    }
     pub fn open(root: &Path) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         crate::journal::recover(&root).map_err(|e| e.to_string())?;
@@ -109,10 +106,10 @@ impl Library {
         if !path.is_file() {
             return Err(format!("No calibre metadata.db in {}", root.display()));
         }
-        Self::read(&root).map_err(|e| format!("Could not read {}: {e}", path.display()))
+        Self::read(&root,true).map_err(|e| format!("Could not read {}: {e}", path.display()))
     }
 
-    fn read(root: &Path) -> crate::Result<Self> {
+    pub(crate) fn read(root: &Path, calculate:bool) -> crate::Result<Self> {
         let mut db = crate::connect_read(root)?;
         let tx = db.transaction()?;
         let mut books = BTreeMap::new();
@@ -216,11 +213,13 @@ impl Library {
                 }
             }
         }
+        let stored = crate::template::Stored::read(&tx)?;
         let saved_searches = crate::saved::read(&tx)?;
         tx.commit()?;
         let mut books: Vec<_> = books.into_values().collect();
         let mut orders = BTreeMap::new();
         for book in &mut books {
+            if calculate {crate::composite::book_fields(book, &columns, &stored);}
             if let Some(series) = &book.series {
                 let language = book.extra.get("languages").and_then(|v| v.first()).cloned();
                 let order = orders.entry(language.clone()).or_insert_with(|| {

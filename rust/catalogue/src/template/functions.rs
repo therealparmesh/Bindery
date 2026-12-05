@@ -93,6 +93,43 @@ fn substitute(value: &str, pattern: &str, repl: &str) -> Result<String> {
 pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let value = match (name, args.as_slice()) {
+        ("field_exists", [key]) => {
+            let k = key.to_lowercase();
+            truth(ctx.metadata.get(&k).is_some() || ctx.metadata["user_metadata"].get(&k).is_some())
+        }
+        ("book_count", [query, _]) => {
+            let stored = ctx.stored.ok_or("This template requires a library")?;
+            let library = stored.library("book_count")?;
+            let search = library.search_checked(query)?;
+            library
+                .books
+                .iter()
+                .filter(|b| search.matches(b))
+                .count()
+                .to_string()
+        }
+        ("book_values", [column, query, sep, _]) => {
+            let stored = ctx.stored.ok_or("This template requires a library")?;
+            let library = stored.library("book_values")?;
+            let search = library.search_checked(query)?;
+            let mut result = std::collections::BTreeSet::new();
+            for b in library.books.iter().filter(|b| search.matches(b)) {
+                match *column {
+                    "title" => {
+                        result.insert(b.title.clone());
+                    }
+                    "id" => {
+                        result.insert(b.id.to_string());
+                    }
+                    "authors" => result.extend(b.authors.iter().cloned()),
+                    "tags" => result.extend(b.tags.iter().cloned()),
+                    "series" => result.extend(b.series.iter().cloned()),
+                    "formats" => result.extend(b.formats.iter().map(|f| f.name.clone())),
+                    field => result.extend(b.extra.get(field).into_iter().flatten().cloned()),
+                }
+            }
+            result.into_iter().collect::<Vec<_>>().join(sep)
+        }
         ("field", [k]) => (ctx.field)(k)?,
         ("raw_field", [k]) => ctx.raw(k, None),
         ("raw_field", [k, alt]) => ctx.raw(k, Some(alt)),

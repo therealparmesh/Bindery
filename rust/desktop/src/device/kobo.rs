@@ -221,12 +221,73 @@ pub(super) fn view(s: &State, t: Theme) -> Option<El> {
         .gap(5.)
         .child(cover_settings(s, t, model.profile.config == "KOBO"));
     if model.profile.config == "KOBOTOUCH" {
-        panel = panel.child(epub::view(s, t, model));
+        panel = panel.child(epub::view(s, t, model)).child(visibility(s, t));
     }
     if let Some(shelf) = shelves(s, t) {
         panel = panel.child(shelf);
     }
     Some(panel)
+}
+
+fn visibility(s: &State, t: Theme) -> El {
+    use calibre_devices::kobo_catalogue::Visibility;
+    let Some(options) = s.devices.kobo_visibility else {
+        return button(
+            "kobo-show-visibility",
+            "Store catalogue settings",
+            t,
+            !s.busy,
+            |s, _| match Visibility::load() {
+                Ok(options) => s.devices.kobo_visibility = Some(options),
+                Err(error) => s.message = error.to_string(),
+            },
+        );
+    };
+    let mut panel = row().gap(5.);
+    for (key, label, enabled) in [
+        ("archives", "Archived books", options.show_archived_books),
+        ("previews", "Previews", options.show_previews),
+        (
+            "recommendations",
+            "Recommendations",
+            options.show_recommendations,
+        ),
+    ] {
+        panel = panel.child(button(
+            key,
+            &format!("{label} {}", if enabled { "on" } else { "off" }),
+            t,
+            !s.busy,
+            move |s, _| {
+                let Some(p) = s.devices.kobo_visibility.as_mut() else {
+                    return;
+                };
+                match key {
+                    "archives" => p.show_archived_books = !enabled,
+                    "previews" => p.show_previews = !enabled,
+                    _ => p.show_recommendations = !enabled,
+                };
+            },
+        ));
+    }
+    panel.child(button(
+        "kobo-save-visibility",
+        "Apply catalogue settings",
+        t,
+        !s.busy,
+        |s, _| {
+            if let Some(p) = s.devices.kobo_visibility
+                && let Err(e) = p.save()
+            {
+                s.message = e.to_string();
+                return;
+            }
+            s.devices.kobo_visibility = None;
+            if let Some(path) = s.devices.folder.clone() {
+                s.read_mounted(path, s.devices.model.clone());
+            }
+        },
+    ))
 }
 
 fn shelves(s: &State, t: Theme) -> Option<El> {
@@ -243,7 +304,13 @@ fn shelves(s: &State, t: Theme) -> Option<El> {
         ));
     }
     let book = d.mounted_selected.and_then(|i| d.books.get(i))?;
-    if book.path.starts_with('.') || book.path.starts_with("koboExtStorage/") {
+    if book
+        .kobo
+        .as_ref()
+        .is_some_and(|k| !k.sideloaded || !k.allows_shelves)
+        || book.path.starts_with('.')
+        || book.path.starts_with("koboExtStorage/")
+    {
         return None;
     }
     let input = text_input(&d.kobo_shelf, type_::BODY)
@@ -328,7 +395,9 @@ mod tests {
             return;
         }
         fn click(rt: &mut Runtime<State>, key: &str) {
-            rt.frame(0.);
+            for _ in 0..30 {
+                rt.frame(1. / 60.);
+            }
             let (x, y) = rt
                 .find(key)
                 .unwrap_or_else(|| panic!("missing Kobo control {key}"));

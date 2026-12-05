@@ -1,0 +1,687 @@
+//! Generate a portable catalogue from one snapshot of the selected library records.
+use crate::{Result, custom, read_metadata};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
+use rusqlite::params;
+use serde_json::Value;
+use std::{
+    fmt::Write as _,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+};
+
+const STANDARD: &[&str] = &[
+    "author_sort",
+    "authors",
+    "comments",
+    "cover",
+    "formats",
+    "id",
+    "identifiers",
+    "isbn",
+    "languages",
+    "library_name",
+    "pubdate",
+    "publisher",
+    "rating",
+    "series",
+    "series_index",
+    "size",
+    "tags",
+    "timestamp",
+    "title",
+    "title_sort",
+    "uuid",
+];
+
+fn xml(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            matches!(c, '\t' | '\r' | '\n') || c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'
+        })
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn attr(s: &str) -> String {
+    xml(s)
+        .replace('"', "&quot;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
+        .replace('\t', "&#9;")
+}
+
+fn date(raw: &str) -> String {
+    let iso = raw.replacen(' ', "T", 1);
+    let time = DateTime::parse_from_rfc3339(&iso)
+        .map(|v| v.to_utc())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
+                .map(|v| Utc.from_utc_datetime(&v))
+        });
+    let Ok(time) = time else {
+        return raw.to_owned();
+    };
+    let time = time.with_timezone(&Local);
+    let offset = time.offset().local_minus_utc();
+    let secs = offset.unsigned_abs();
+    let mut s = format!(
+        "{}{}{:02}:{:02}",
+        time.format("%Y-%m-%dT%H:%M:%S"),
+        if offset < 0 { '-' } else { '+' },
+        secs / 3600,
+        secs / 60 % 60
+    );
+    if !secs.is_multiple_of(60) {
+        write!(s, ":{:02}", secs % 60).unwrap()
+    }
+    s
+}
+
+fn strings(v: &Value) -> impl Iterator<Item = &str> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str)
+}
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        Value::Array(_) => strings(v).collect::<Vec<_>>().join(", "),
+        Value::Bool(v) => if *v { "True" } else { "False" }.into(),
+        _ => v.to_string(),
+    }
+}
+
+struct Entry {
+    meta: Value,
+    paths: Vec<PathBuf>,
+    cover: Option<PathBuf>,
+}
+
+impl Entry {
+    fn field(&self, key: &str, library: &str) -> String {
+        let m = &self.meta;
+        match key {
+            "cover" => self
+                .cover
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            "library_name" => library.to_owned(),
+            "isbn" => m["identifiers"]["isbn"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_digit() || matches!(c, 'X' | '-'))
+                .collect(),
+            "identifiers" => m["identifiers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+                .collect::<Vec<_>>()
+                .join(","),
+            "formats" => strings(&m["formats"])
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join(", "),
+            "authors" => strings(&m["authors"])
+                .map(|s| s.replace('&', "&&"))
+                .collect::<Vec<_>>()
+                .join(" & "),
+            "languages" => strings(&m["languages"]).collect::<Vec<_>>().join(","),
+            "rating" => m["rating"]
+                .as_f64()
+                .filter(|v| *v != 0.)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            "timestamp" | "pubdate" => date(m[key].as_str().unwrap_or_default()),
+            _ => scalar(&m[key]),
+        }
+    }
+}
+
+fn csv_text(value: &str) -> String {
+    let value = value.trim_end_matches('\r');
+    let plain = if value.starts_with('<') && value.ends_with('>') {
+        html_to_text(value)
+    } else {
+        value.to_owned()
+    };
+    format!(
+        "\"{}\"",
+        plain
+            .replace("\r\n", " ")
+            .replace('\n', " ")
+            .replace('"', "\"\"")
+    )
+}
+fn html_to_text(value: &str) -> String {
+    let doc = scraper::Html::parse_fragment(value);
+    doc.root_element().text().collect::<Vec<_>>().join(" ")
+}
+
+fn xml_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
+    let has = |k: &str| fields.iter().any(|f| f == k);
+    let field = |k: &str| xml(&b.field(k, library));
+    let m = &b.meta;
+    out.push_str("  <record>\n");
+    for key in fields.iter().filter(|s| s.starts_with('#')) {
+        let tag = key.replace('#', "_");
+        let v = &m[key.as_str()];
+        let text = if v.is_null() {
+            "None".into()
+        } else if let Some(a) = v.as_array() {
+            format!(
+                "[{}]",
+                a.iter()
+                    .map(|x| format!("'{}'", scalar(x).replace('\\', "\\\\").replace('\'', "\\'")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            scalar(v)
+        };
+        writeln!(out, "    <{tag}>{}</{tag}>", xml(&text)).unwrap();
+    }
+    for k in [
+        "id",
+        "uuid",
+        "publisher",
+        "rating",
+        "size",
+        "isbn",
+        "identifiers",
+    ] {
+        if has(k) {
+            let v = field(k);
+            if !v.is_empty() && !(k == "size" && v == "0") {
+                writeln!(out, "    <{k}>{v}</{k}>").unwrap();
+            }
+        }
+    }
+    if has("title") {
+        writeln!(
+            out,
+            "    <title sort=\"{}\">{}</title>",
+            attr(&b.field("title_sort", library)),
+            field("title")
+        )
+        .unwrap();
+    }
+    if has("authors") {
+        writeln!(
+            out,
+            "    <authors sort=\"{}\">",
+            attr(&b.field("author_sort", library))
+        )
+        .unwrap();
+        for a in strings(&m["authors"]) {
+            writeln!(out, "      <author>{}</author>", xml(a)).unwrap();
+        }
+        out.push_str("    </authors>\n");
+    }
+    for k in ["timestamp", "pubdate"] {
+        if has(k) {
+            writeln!(out, "    <{k}>{}</{k}>", field(k)).unwrap();
+        }
+    }
+    if has("tags") && strings(&m["tags"]).next().is_some() {
+        out.push_str("    <tags>\n");
+        for tag in strings(&m["tags"]) {
+            writeln!(out, "      <tag>{}</tag>", xml(tag)).unwrap();
+        }
+        out.push_str("    </tags>\n");
+    }
+    if has("comments") && !field("comments").is_empty() {
+        writeln!(out, "    <comments>{}</comments>", field("comments")).unwrap();
+    }
+    if has("series") && !field("series").is_empty() {
+        writeln!(
+            out,
+            "    <series index=\"{}\">{}</series>",
+            attr(&b.field("series_index", library)),
+            field("series")
+        )
+        .unwrap();
+    }
+    for k in ["languages", "cover"] {
+        if has(k) && !field(k).is_empty() {
+            writeln!(out, "    <{k}>{}</{k}>", field(k)).unwrap();
+        }
+    }
+    if has("formats") && !b.paths.is_empty() {
+        out.push_str("    <formats>\n");
+        for p in &b.paths {
+            writeln!(
+                out,
+                "      <format>{}</format>",
+                xml(&p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+            )
+            .unwrap();
+        }
+        out.push_str("    </formats>\n");
+    }
+    if has("library_name") {
+        writeln!(out, "    <library_name>{}</library_name>", xml(library)).unwrap();
+    }
+    out.push_str("  </record>\n");
+}
+
+fn bibtex_escape(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let text = text
+        .replace("&mdash;", "{---}")
+        .replace("&ndash;", "{--}")
+        .replace('"', "{\"}");
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '~' => out.push_str("{\\char`\\~}"),
+            '#' | '&' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn bibtex_validate_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                ' ' | '"' | '@' | '\'' | ',' | '#' | '}' | '{' | '~' | '%' | '&' | '$' | '^'
+            )
+        })
+        .collect()
+}
+
+fn bibtex_strip_unmatched(text: &str, open: char, close: char) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut stack = Vec::new();
+    let mut remove = vec![false; chars.len()];
+    for (i, &c) in chars.iter().enumerate() {
+        if c == open {
+            stack.push(i);
+        } else if c == close {
+            if stack.pop().is_none() {
+                remove[i] = true;
+            }
+        }
+    }
+    for i in stack {
+        remove[i] = true;
+    }
+    chars
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| (!remove[i]).then_some(c))
+        .collect()
+}
+
+fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
+    let iso = raw.replacen(' ', "T", 1);
+    DateTime::parse_from_rfc3339(&iso)
+        .map(|v| v.to_utc())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
+                .map(|v| Utc.from_utc_datetime(&v))
+        })
+        .ok()
+}
+
+fn format_isbn_bibtex(raw: &str) -> String {
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if digits.len() == 10 {
+        format!(
+            "{}-{}-{}-{}",
+            &digits[..2],
+            &digits[2..6],
+            &digits[6..9],
+            &digits[9..10]
+        )
+    } else if digits.len() == 13 {
+        format!(
+            "{}-{}-{}-{}-{}",
+            &digits[..3],
+            &digits[3..5],
+            &digits[5..9],
+            &digits[9..12],
+            &digits[12..13]
+        )
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
+    let m = &b.meta;
+    let has_title = m["title"].as_str().is_some_and(|s| !s.is_empty());
+    let has_authors = strings(&m["authors"]).next().is_some();
+    let has_publisher = m["publisher"].as_str().is_some_and(|s| !s.is_empty());
+    let pubdate = m["pubdate"].as_str().and_then(parse_utc_datetime);
+    let kind = if has_title && has_authors && has_publisher && pubdate.is_some() {
+        "@book{"
+    } else {
+        "@misc{"
+    };
+    let first_author = strings(&m["authors"]).next().unwrap_or_default();
+    let raw_key = format!(
+        "{}{}",
+        deunicode::deunicode(first_author),
+        m["id"].as_i64().unwrap_or_default()
+    );
+    let citation = bibtex_escape(&bibtex_validate_key(&raw_key));
+    let mut parts = vec![format!("{kind} {citation}")];
+
+    for key in fields {
+        match key.as_str() {
+            "authors" => {
+                let list: Vec<_> = strings(&m["authors"]).collect();
+                if !list.is_empty() {
+                    parts.push(format!(
+                        "author = \"{}\"",
+                        bibtex_escape(&list.join(" and "))
+                    ));
+                }
+            }
+            "languages" => {
+                let v = b.field("languages", library);
+                if !v.is_empty() {
+                    parts.push(format!("language = \"{v}\""));
+                }
+            }
+            "id" => {
+                if let Some(id) = m["id"].as_i64() {
+                    parts.push(format!("calibreid = \"{id}\""));
+                }
+            }
+            "rating" => {
+                if let Some(r) = m["rating"].as_f64().filter(|v| *v != 0.) {
+                    parts.push(format!("rating = \"{}\"", (r * 2.0).round() as i64));
+                }
+            }
+            "size" => {
+                if let Some(sz) = m["size"].as_i64() {
+                    parts.push(format!("size = \"{sz} octets\""));
+                }
+            }
+            "tags" => {
+                let list: Vec<_> = strings(&m["tags"]).collect();
+                if !list.is_empty() {
+                    parts.push(format!("tags = \"{}\"", bibtex_escape(&list.join(", "))));
+                }
+            }
+            "comments" => {
+                let v = b.field("comments", library);
+                if !v.is_empty() {
+                    let v = v.replace("\r\n", " ").replace('\n', " ");
+                    let v = bibtex_strip_unmatched(&v, '{', '}');
+                    let v = if v.contains('<') && v.contains('>') {
+                        html_to_text(&v)
+                    } else {
+                        v
+                    };
+                    parts.push(format!("note = \"{}\"", bibtex_escape(&v)));
+                }
+            }
+            "isbn" => {
+                let v = b.field("isbn", library);
+                if !v.is_empty() {
+                    parts.push(format!("isbn = \"{}\"", format_isbn_bibtex(&v)));
+                }
+            }
+            "identifiers" => {
+                let v = b.field("identifiers", library);
+                if !v.is_empty() {
+                    parts.push(format!("identifiers = \"{}\"", bibtex_escape(&v)));
+                }
+            }
+            "formats" => {
+                if !b.paths.is_empty() {
+                    let fmts: Vec<_> = b
+                        .paths
+                        .iter()
+                        .filter_map(|p| p.extension().and_then(|e| e.to_str()))
+                        .map(str::to_ascii_lowercase)
+                        .collect();
+                    parts.push(format!("formats = \"{}\"", fmts.join(", ")));
+                    let files: Vec<_> = b
+                        .paths
+                        .iter()
+                        .map(|p| {
+                            let ext = p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or_default()
+                                .to_ascii_uppercase();
+                            format!(":{}:{ext}", p.display())
+                        })
+                        .collect();
+                    parts.push(format!("file = \"{}\"", files.join(", ")));
+                }
+            }
+            "series_index" => {
+                if let Some(idx) = m["series_index"].as_f64() {
+                    parts.push(format!("volume = \"{}\"", idx as i64));
+                }
+            }
+            "timestamp" => {
+                if let Some(dt) = m["timestamp"].as_str().and_then(parse_utc_datetime) {
+                    parts.push(format!("timestamp = \"{}\"", dt.format("%Y-%m-%d")));
+                }
+            }
+            "pubdate" => {
+                if let Some(dt) = pubdate {
+                    let local = dt.with_timezone(&Local);
+                    parts.push(format!("year = \"{}\"", local.year()));
+                    parts.push(format!(
+                        "month = \"{}\"",
+                        bibtex_escape(&local.format("%b").to_string())
+                    ));
+                }
+            }
+            k if k.starts_with('#') => {
+                let v = &m[k];
+                let s = scalar(v);
+                if !s.is_empty() {
+                    parts.push(format!("custom_{} = \"{}\"", &k[1..], bibtex_escape(&s)));
+                }
+            }
+            k => {
+                let v = b.field(k, library);
+                if !v.is_empty() {
+                    parts.push(format!("{k} = \"{}\"", bibtex_escape(&v)));
+                }
+            }
+        }
+    }
+    out.push_str(&parts.join(",\n    "));
+    out.push_str(" }\n\n");
+}
+
+pub fn generate(
+    root: &Path,
+    ids: &[i64],
+    path: &Path,
+    title: &str,
+    columns: &str,
+    sort: &str,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or("Choose a destination folder")?
+        .canonicalize()?;
+    if parent.starts_with(root.canonicalize()?) {
+        return Err("Save the catalogue outside the managed library".into());
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "csv" | "xml" | "bib" | "epub" | "azw3" | "mobi"
+    ) {
+        return Err("Choose CSV, XML, BIB, EPUB, AZW3 or MOBI".into());
+    }
+    if !matches!(
+        sort,
+        "id" | "title_sort" | "author_sort" | "rating" | "size" | "timestamp"
+    ) {
+        return Err(format!("Unknown catalogue sort field: {sort}").into());
+    }
+    let mut db = crate::connect_read(root)?;
+    let tx = db.transaction()?;
+    let mut available = STANDARD.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut custom_fields = Vec::new();
+    for col in custom::columns(&tx)? {
+        if col.kind == "series" {
+            custom_fields.push(format!("{}_index", col.key));
+        }
+        custom_fields.push(col.key);
+    }
+    custom_fields.sort();
+    available.extend(custom_fields);
+    let fields = if columns.trim() == "all" {
+        available.clone()
+    } else {
+        columns.split(',').map(|s| s.trim().to_string()).collect()
+    };
+    if let Some(key) = fields.iter().find(|s| !available.contains(s)) {
+        return Err(format!("Unknown catalogue field: {key}").into());
+    }
+    let mut books = Vec::with_capacity(ids.len());
+    let mut files =
+        tx.prepare("SELECT name, lower(format) FROM data WHERE book=? ORDER BY format")?;
+    for &id in ids {
+        let m = read_metadata(&tx, id)?;
+        let dir = root.join(m["path"].as_str().ok_or("Missing book folder")?);
+        let paths = files
+            .query_map(params![id], |r| {
+                Ok(dir.join(format!(
+                    "{}.{}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                )))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let cover = dir.join("cover.jpg");
+        books.push(Entry {
+            meta: m,
+            paths,
+            cover: cover.is_file().then_some(cover),
+        });
+    }
+    drop(files);
+    tx.commit()?;
+    books.sort_by(|a, b| {
+        let x = &a.meta[sort];
+        let y = &b.meta[sort];
+        if x.is_number() || y.is_number() {
+            x.as_f64()
+                .unwrap_or(0.)
+                .total_cmp(&y.as_f64().unwrap_or(0.))
+        } else {
+            scalar(x).to_lowercase().cmp(&scalar(y).to_lowercase())
+        }
+        .then_with(|| a.meta["id"].as_i64().cmp(&b.meta["id"].as_i64()))
+    });
+    let lib = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut out = String::new();
+    let mut tmp = tempfile::Builder::new()
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(parent)?;
+    match ext.as_str() {
+        "csv" => {
+            out.push('\u{feff}');
+            writeln!(out, "{}", fields.join(",")).unwrap();
+            for b in &books {
+                writeln!(
+                    out,
+                    "{}",
+                    fields
+                        .iter()
+                        .map(|k| csv_text(&b.field(k, lib)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+                .unwrap();
+            }
+        }
+        "xml" => {
+            out.push_str("<?xml version='1.0' encoding='utf-8'?>\n");
+            let attribute = if title.is_empty() {
+                String::new()
+            } else {
+                format!(" title=\"{}\"", attr(title))
+            };
+            writeln!(out, "<calibredb{attribute}>").unwrap();
+            for b in &books {
+                xml_record(&mut out, b, &fields, lib)
+            }
+            out.push_str("</calibredb>\n");
+        }
+        "bib" => {
+            let now = Local::now().format("%A, %d. %B %Y %H:%M");
+            writeln!(
+                out,
+                "@preamble{{\"This catalog of {} entries was generated by calibre on {now}\"}}\n",
+                books.len()
+            )
+            .unwrap();
+            for b in &books {
+                bibtex_record(&mut out, b, &fields, lib);
+            }
+        }
+        _ => {
+            if books.is_empty() {
+                return Err("No books match the catalogue selection".into());
+            }
+            let title = xml(title);
+            write!(out,"<html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><h1>{title}</h1>").unwrap();
+            for b in &books {
+                writeln!(out, "<h2>{}</h2><dl>", xml(&b.field("title", lib))).unwrap();
+                for k in fields.iter().filter(|s| s.as_str() != "title") {
+                    let mut v = b.field(k, lib);
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if k == "comments" {
+                        v = html_to_text(&v)
+                    }
+                    writeln!(out, "<dt>{}</dt><dd>{}</dd>", xml(k), xml(&v)).unwrap();
+                }
+                out.push_str("</dl>");
+            }
+            out.push_str("</body></html>");
+            let work = tempfile::tempdir()?;
+            let source = work.path().join("catalogue.html");
+            fs::write(&source, &out)?;
+            let output = work.path().join(format!("catalogue.{ext}"));
+            calibre_formats::convert(&source, &output)?;
+            std::io::copy(&mut fs::File::open(output)?, tmp.as_file_mut())?;
+            out.clear();
+        }
+    }
+    tmp.write_all(out.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}

@@ -1,6 +1,6 @@
 # Native book metadata, covers and bookstores
 
-Rune and the standalone `fetch-ebook-metadata` command call this Rust crate directly. HTTPS uses rustls through ureq. XML and HTML parsing, request policy, identifier handling and caches are implemented in Rust. The test adapter under `reference_store.py` runs only when recording new upstream examples.
+Rune calls this Rust crate directly for metadata, covers and bookstore searches. HTTPS uses rustls through ureq. XML and HTML parsing, request policy, identifier handling and caches are implemented in Rust. The test adapter under `reference_store.py` runs only when recording new upstream examples.
 
 | Flow | Native behavior verified |
 | --- | --- |

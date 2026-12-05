@@ -6,6 +6,7 @@ mod covers;
 mod device_db;
 pub mod folder;
 mod kindle;
+pub mod kobo_catalogue;
 pub mod kobo_covers;
 pub mod kobo_send;
 pub mod kobo_shelves;
@@ -45,6 +46,8 @@ pub struct DeviceBook {
     pub title: String,
     pub authors: Vec<String>,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kobo: Option<Box<kobo_catalogue::KoboBook>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
 }
@@ -52,6 +55,7 @@ pub struct DeviceBook {
 impl DeviceBook {
     pub(crate) fn from_metadata(v: &Value) -> io::Result<Self> {
         Ok(Self {
+            kobo: None,
             collections: serde_json::from_value(v["device_collections"].clone())
                 .unwrap_or_default(),
             title: v["title"].as_str().unwrap_or("Unknown").into(),

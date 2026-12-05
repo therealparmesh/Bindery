@@ -206,6 +206,7 @@ pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceB
             continue;
         }
         books.push(DeviceBook {
+            kobo: None,
             path: path.into(),
             title: text.attribute("title").unwrap_or("Unknown").into(),
             authors: text

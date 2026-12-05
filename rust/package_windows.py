@@ -1,4 +1,4 @@
-"""Build the standalone native Windows x64 Calibre Rune desktop and CLI archive."""
+"""Build the standalone native Windows x64 Calibre Rune desktop archive."""
 import argparse
 import json
 import os
@@ -14,21 +14,10 @@ from package_notices import write_notices
 RUST = Path(__file__).resolve().parent
 ROOT = RUST.parent
 NAME = 'Calibre-Rune-Standalone-Windows-x64'
-PROGRAMS = {'calibre-rune': 'desktop', 'calibre-cli': 'app'}
 README = '''Calibre Rune for Windows x64
 
-Extract this folder and open calibre-rune.exe. To select an existing library,
-open a terminal in the extracted folder and run:
-
-    calibre-rune.exe --library "D:\\Books\\Calibre Library"
-
-The desktop and command line are standalone Rust programs. To see the command-line
-tools included in this build:
-
-    calibre-cli.exe --list-tools
-
-The binaries were cross-compiled for Windows x64. Windows GUI rendering and
-physical USB/MTP/wireless transfers require testing on actual Windows systems.
+Extract the archive and open calibre-rune.exe. Choose Open library to use a
+calibre library, or Create library to start a new collection.
 '''
 
 
@@ -48,14 +37,13 @@ def check_executable(path: Path) -> None:
 def build(target: str, stage: Path) -> None:
     env = dict(os.environ, CARGO_PROFILE_RELEASE_STRIP='symbols')
     env.setdefault('CARGO_TARGET_DIR', str(RUST / 'desktop/target'))
-    for binary, crate in PROGRAMS.items():
-        manifest = RUST / crate / 'Cargo.toml'
-        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', target, '--manifest-path', manifest, '--bin', binary],
-                       env=env, check=True)
-        metadata = subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1', '--manifest-path', manifest], env=env)
-        exe = Path(json.loads(metadata)['target_directory']) / target / 'release' / (binary + '.exe')
-        check_executable(exe)
-        shutil.copy2(exe, stage / exe.name)
+    manifest = RUST / 'desktop' / 'Cargo.toml'
+    subprocess.run(['cargo', 'build', '--locked', '--release', '--target', target, '--manifest-path', manifest, '--bin', 'calibre-rune'],
+                   env=env, check=True)
+    metadata = subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1', '--manifest-path', manifest], env=env)
+    exe = Path(json.loads(metadata)['target_directory']) / target / 'release' / 'calibre-rune.exe'
+    check_executable(exe)
+    shutil.copy2(exe, stage / exe.name)
 
 
 def main() -> None:

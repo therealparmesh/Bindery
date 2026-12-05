@@ -48,7 +48,12 @@ pub(crate) fn section(value: &str, t: Theme) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(cx.system_dark());
-    if let Some(edit) = &s.export_editor {return crate::export_settings::view(edit,t);}
+    if let Some(p) = &s.full_text {
+        return crate::full_text::view(s, p, t);
+    }
+    if let Some(edit) = &s.export_editor {
+        return crate::export_settings::view(edit, t);
+    }
     if let Some(batch) = &s.duplicate_review {
         return crate::duplicates::view(s, batch, t);
     }
@@ -279,21 +284,35 @@ fn catalogue(s: &State, t: Theme) -> El {
                 .on_edit(|s: &mut State| &mut s.query)
                 .on_input_change(|s: &mut State, _| s.filter()),
         )
-        .child(button(
-            "sort-library",
-            [
-                "Sort by title",
-                "Sort by author",
-                "Sort by series",
-                "Sort by date added",
-            ][s.order],
-            t,
-            !s.busy,
-            |s, _| {
-                s.order = (s.order + 1) % 4;
-                s.filter();
-            },
-        ))
+        .child(
+            row()
+                .gap(8.)
+                .child(button(
+                    "sort-library",
+                    [
+                        "Sort by title",
+                        "Sort by author",
+                        "Sort by series",
+                        "Sort by date added",
+                    ][s.order],
+                    t,
+                    !s.busy,
+                    |s, _| {
+                        s.order = (s.order + 1) % 4;
+                        s.filter();
+                    },
+                ))
+                .child(button(
+                    "find-book-text",
+                    "Find in book text",
+                    t,
+                    !s.busy,
+                    |s, _| {
+                        s.full_text = Some(Default::default());
+                        s.message.clear();
+                    },
+                )),
+        )
         .child(list)
         .child(
             row()
@@ -319,7 +338,9 @@ fn catalogue(s: &State, t: Theme) -> El {
 }
 
 fn details(s: &State, t: Theme) -> El {
-    if s.attachments.is_some() {return crate::attachments::view(s,t); }
+    if s.attachments.is_some() {
+        return crate::attachments::view(s, t);
+    }
     let panel = col()
         .key("details")
         .w(290.)
@@ -401,7 +422,10 @@ fn details(s: &State, t: Theme) -> El {
                     ));
                 }
             }
-            panel = panel.child(choices).child(crate::kepub_settings::view(s,t));
+            panel = panel
+                .child(choices)
+                .child(crate::epub_settings::view(s, t))
+                .child(crate::kepub_settings::view(s, t));
         }
     } else {
         panel = panel.child(muted("No ebook formats attached.", t));

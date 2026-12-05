@@ -1,6 +1,6 @@
 # Native ebook formats
 
-The Rune desktop and native CLI share this Rust library. It reads and converts books, imports catalogue metadata and original cover art, generates covers, and updates embedded metadata in EPUB, KEPUB and Kindle books. Its application entry points run entirely in process.
+The Rune desktop uses this Rust library directly. It reads and converts books, extracts searchable body text, imports catalogue metadata and original cover art, generates covers, and updates embedded metadata in EPUB, KEPUB, Kindle, DOCX, HTMLZ, TXTZ, PDF, FB2/FBZ, ODT, RTF and PDB books. Its application entry points run entirely in process.
 
 ## Formats and coverage
 
@@ -19,7 +19,7 @@ Converting to KEPUB produces an EPUB 3 package with Kobo pagination JavaScript a
 
 Both `.kepub` and `.kepub.epub` inputs can be exported as clean EPUBs. A plain export removes Kobo pagination spans, body wrappers, scripts, styles and calibre-generated front matter. It also restores the publisher’s page rules and widow/orphan settings. Chapters keep their paths, and untouched illustrations, publisher scripts and navigation resources are copied byte-for-byte. Other target formats read the same cleaned content. The stock and Rust comparison covers eleven cases, including a Kobo book produced by calibre 9.20, UTF-16 chapter markup and an encrypted-content refusal. Run `tests/kepub_input.py` with the same three environment settings as the Word comparison below.
 
-The native input registry in `src/lib.rs` now covers the stock ebook/document/container extensions. It includes CB7, CBC, CBR, CBZ, RAR, CHM, Sony LRF, Palm PML, Haodoo Big5/Unicode PDB/UPDB, DjVu, SNB and Textile. Calibre also registers two Python news-recipe input extensions, `recipe` and `downloaded_recipe`, outside this crate. Multivolume RAR sets and password-protected archives are outside the current archive tests. Sony text and image conversion follows its page tree, object references and table of contents. Scrambled BBeB streams are rejected.
+The native input registry in `src/lib.rs` now covers the stock ebook/document/container extensions. It includes CB7, CBC, CBR, CBZ, RAR, CHM, Sony LRF, Palm PML, Haodoo Big5/Unicode PDB/UPDB, DjVu, SNB and Textile. Calibre also registers two Python news-recipe input extensions, `recipe` and `downloaded_recipe`, outside this crate. Multivolume RAR sets and password-protected archives are outside the current archive tests. Sony text and image conversion follows its page tree, object references, table of contents and XOR-scrambled streams (`xor_key`).
 
 DJV and DJVU extract compressed or uncompressed text layers. The native importer and calibre independently extracted identical normalized text (136,421 characters) from the 71-page public DjVu v3 specification. [DjVuLibre fixture](https://github.com/DjvuNet/DjVuLibre/blob/master/doc/djvu3spec.djvu)
 
@@ -37,7 +37,7 @@ A separate input comparison checks both Haodoo encodings, Chinese vertical punct
 
 `edit_epub` edits selected metadata fields or the cover of an existing EPUB or KEPUB. It retains other ZIP members' compressed data, keeps OPF nodes outside the requested changes and preserves the OPF character encoding. Cover replacement updates existing artwork, including artwork referenced by a cover-page wrapper. Clearing a cover removes its designations and preserves page artwork. Signed EPUB edits return an error. The shared `edit_metadata` entry point also updates title, ordered authors, publisher, comments, ISBN/ASIN, tags, publication date, language and artwork in unencrypted Kindle MOBI6, standalone KF8/AZW3 and joint MOBI6/KF8 books. The Kindle writer edits the Palm record directory, metadata headers, and applicable cover/thumbnail records. It preserves unrelated record payloads, unknown EXTH values, and both halves of a dual-format book. Adding artwork without an existing cover designation allocates a separate record and preserves existing illustrations. Some Kindle software automatically displays the first image as the cover. Removing its designation cannot hide that image, so such a removal reports an error before modifying the file. Conversion and embedded edits stage outputs before replacing files.
 
-The native `ebook-convert` CLI writes EPUB 2 or EPUB 3 packages (`--epub-version`), flattens the archive and updates linked resources (`--epub-flatten`), inserts a linked table of contents at the start or end (`--epub-inline-toc`, `--epub-toc-at-end`), and constrains PNG, JPEG and GIF artwork to the default profile or specified pixel bounds (`--epub-max-image-size`). Native completion offers these choices for EPUB output.
+Desktop **EPUB conversion settings** writes EPUB 2 or EPUB 3 packages, flattens the archive and updates linked resources, inserts a linked table of contents at the start or end, constrains PNG, JPEG and GIF artwork to the default profile or specified pixel bounds, and controls chapter splitting (`flow_size` and `dont_split_on_page_breaks`). Embedded metadata writers for PDF and FB2/FBZ are verified in `tests/embedded_publication.py` (8/8 Rust Anything cases), and ODT, RTF, PDB writers plus scrambled Sony BBeB LRF decoding are verified in `tests/rtf_odt_pdb_lrf.py` (6/6 Rust Anything cases).
 
 `--txt-output-formatting plain|markdown|textile` selects how headings, paragraphs, lists, emphasis, tables and quotations appear in TXT output. Link and image options control their text representation. For Textile output, `--unsmarten-punctuation` calls the Rust punctuation port directly. The output comparison checks the original converter’s heading, Unicode list, table, link and quotation syntax.
 
@@ -59,10 +59,8 @@ cargo build --locked --manifest-path rust/formats/Cargo.toml --example convert
 Use a separate, unmodified calibre 9.20.0 reference installation for the compatibility checks. Provide the directory containing its calibre-debug and ebook-convert executables. The application packages use neither executable.
 
 ```sh
-cargo build --locked --manifest-path rust/app/Cargo.toml
-python3 rust/formats/tests/options_kindle.py "$CALIBRE_920_BIN" rust/app/target/debug/calibre-cli
-python3 rust/formats/tests/docx_metadata.py rust/app/target/debug/calibre-cli "$CALIBRE_920_BIN"
-python3 rust/formats/tests/archive_metadata.py rust/app/target/debug/calibre-cli "$CALIBRE_920_BIN"
+python3 rust/formats/tests/embedded_publication.py
+python3 rust/formats/tests/rtf_odt_pdb_lrf.py
 python3 rust/formats/verify.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert
 python3 rust/formats/verify_inputs.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert
 python3 rust/formats/rust_anything.py "$CALIBRE_920_BIN" rust/formats/target/debug/examples/convert "$RUST_ANYTHING"

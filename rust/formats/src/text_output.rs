@@ -280,6 +280,24 @@ fn unsmarten_common(text: String) -> String {
         .replace('–', "--")
         .replace('…', "...")
 }
+/// Render the Markdown-style plain text that FictionBook stores in its annotation.
+pub(crate) fn annotation(html: &str) -> String {
+    let settings = TextOptions {
+        formatting: TextFormatting::Markdown,
+        keep_links: true,
+        keep_image_references: true,
+        use_alt_text_for_images: true,
+        ..Default::default()
+    };
+    let mut renderer = Render {
+        options: &settings,
+        list: Vec::new(),
+        in_quote: false,
+        in_list_item: false,
+        pre: false,
+    };
+    renderer.nodes(&EbookDomTree::parse(html).root_nodes)
+}
 pub fn convert_text(
     source: &Path,
     destination: &Path,

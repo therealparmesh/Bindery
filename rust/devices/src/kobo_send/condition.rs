@@ -23,6 +23,7 @@ pub(super) fn matches(template: &str, book: &TransferBook) -> io::Result<bool> {
     let result = calibre_catalogue::template::Context {
         metadata: &data,
         field: &lookup,
+        stored: Some(&book.stored),
     }
     .render(template.trim())
     .map_err(io::Error::other)?;

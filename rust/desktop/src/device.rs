@@ -37,6 +37,7 @@ pub(crate) struct Devices {
     pub mounted_selected: Option<usize>,
     confirm_mounted: Option<std::path::PathBuf>,
     kobo_shelf: TextEdit,
+    kobo_visibility: Option<calibre_devices::kobo_catalogue::Visibility>,
     kobo_cover: Option<kobo::CoverEditor>,
     kobo_epub: Option<kobo::epub::Editor>,
     pub books: Vec<DeviceBook>,
@@ -74,6 +75,7 @@ impl Default for Devices {
             mounted_selected: None,
             confirm_mounted: None,
             kobo_shelf: TextEdit::new(""),
+            kobo_visibility: None,
             kobo_cover: None,
             kobo_epub: None,
             books: vec![],
@@ -323,7 +325,12 @@ impl State {
         let library = self.root();
         self.run("Reading reader storage…", move || {
             let books = match &model {
-                Some(m) => folder::open_mounted_for_library(&dir, &m.profile, m.storage,library.as_deref()),
+                Some(m) => folder::open_mounted_for_library(
+                    &dir,
+                    &m.profile,
+                    m.storage,
+                    library.as_deref(),
+                ),
                 None => folder::folder_books(&dir),
             }
             .map_err(|e| e.to_string())?;
@@ -465,12 +472,8 @@ impl State {
         let connection = w.connection.clone();
         let accepted = formats.clone();
         let send = move || {
-            let mut book =
-                TransferBook::from_library(&root, id, &formats).map_err(|e| e.to_string())?;
-            book.metadata["user_metadata"] = serde_json::Value::Object(
-                calibre_catalogue::custom::device_fields(&root, Some(id))
-                    .map_err(|e| e.to_string())?,
-            );
+            let book = TransferBook::from_wireless_library(&root, id, &formats)
+                .map_err(|e| e.to_string())?;
             if metadata_only {
                 connection
                     .update_metadata(book)
@@ -837,7 +840,36 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                 |s, _| s.send_folder(),
             ));
         }
-        if d.mounted_selected.is_some() {
+        let selected = d.mounted_selected.and_then(|i| d.books.get(i));
+        if let Some(info) = selected.and_then(|b| b.kobo.as_deref()) {
+            let mut details = Vec::new();
+            for (key, label) in [
+                ("Series", "Series"),
+                ("SeriesNumber", "Number"),
+                ("Subtitle", "Subtitle"),
+                ("Publisher", "Publisher"),
+                ("Language", "Language"),
+                ("ISBN", "ISBN"),
+                ("StorePages", "Pages"),
+                ("StoreWordCount", "Words"),
+                ("DateCreated", "Publication date"),
+                ("Description", "Description"),
+            ] {
+                if let Some(v) = info.metadata.get(key).filter(|s| !s.is_empty()) {
+                    details.push(format!("{label} · {v}"));
+                }
+            }
+            for line in details {
+                page = page.child(muted(&line, t));
+            }
+            if !info.available_file {
+                page = page.child(muted(
+                    "This catalogue entry has no single book file to copy.",
+                    t,
+                ));
+            }
+        }
+        if selected.is_some_and(|b| b.kobo.as_ref().is_none_or(|k| k.available_file)) {
             page = page.child(
                 row()
                     .gap(6.)
@@ -853,7 +885,11 @@ pub(crate) fn view(s: &State, t: Theme) -> El {
                     )),
             );
         }
-        if let Some(book) = d.mounted_selected.and_then(|i| d.books.get(i))
+        if let Some(book) = selected
+            && book
+                .kobo
+                .as_ref()
+                .is_none_or(|k| k.sideloaded && k.available_file)
             && d.model.as_ref().is_none_or(|m| m.profile.can_remove())
         {
             let path = folder.join(&book.path);

@@ -27,7 +27,7 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 mime_guess = "2"
 chrono = { version = "0.4", default-features=false, features=["clock"] }
 if-addrs = "0.15"
-mtp-rs = "=0.41.0"
+mtp-rs = { path = "vendor/mtp-rs", version = "=0.41.0" }
 futures-lite = "2"
 bytes = "1"
 base64 = "0.22"
@@ -39,7 +39,7 @@ icu_locale_core = "2.4"
 calibre-mac-mounts = { path = "src/mounts/mac" }
 
 [dev-dependencies]
-mtp-rs = {version="=0.41.0", features=["virtual-device"]}
+mtp-rs = { path = "vendor/mtp-rs", version = "=0.41.0", features = ["virtual-device"] }
 
 [target.'cfg(windows)'.dependencies]
 calibre-win-mounts = { path = "src/mounts/win32" }

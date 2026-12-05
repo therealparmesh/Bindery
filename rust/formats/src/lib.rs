@@ -13,18 +13,23 @@ mod comics;
 mod djvu;
 mod docx_metadata;
 mod word;
-pub use word::{DocxNotes,convert_docx};
+pub use word::{DocxNotes, convert_docx};
 mod edit;
 pub use edit::{edit_epub, split_authors};
 mod epub_options;
 mod flow;
-pub use flow::{FlowOptions, extract_book};
 pub use epub_options::{EpubOptions, EpubVersion, ImageSize, convert_epub, convert_epub_flow};
+pub use flow::{FlowOptions, extract_book};
+mod fb2_metadata;
 mod haodoo;
 mod html_input;
 mod kepub;
 mod kepub_frontmatter;
 mod kobo_css;
+mod odt_metadata;
+mod pdb_metadata;
+mod pdf_metadata;
+mod rtf_metadata;
 pub use kobo_css::kobo_css_overrides;
 mod kepub_input;
 pub use kepub::{KepubOptions, convert_kepub, convert_kepub_flow, kepubify_epub};
@@ -37,8 +42,10 @@ mod legacy_content;
 mod lrf;
 mod lrf_input;
 mod metadata;
+mod search_text;
 mod snb;
 mod text_output;
+pub use search_text::searchable_text;
 mod textile;
 pub use metadata::{BookMetadata, read_metadata, read_opf_metadata};
 
@@ -192,8 +199,8 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         return convert(epub.path(), destination);
     }
     if input == "kepub" && output != "kepub" {
-        let clean=kepub_input::cleaned(source)?;
-        return convert(clean.path(),destination);
+        let clean = kepub_input::cleaned(source)?;
+        return convert(clean.path(), destination);
     }
     if input != output && matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
@@ -219,7 +226,7 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     } else if output == "kepub" {
-        return convert_kepub(source,destination,&KepubOptions::default());
+        return convert_kepub(source, destination, &KepubOptions::default());
     } else if let (Some(src), Some(dst)) = (kindle_format(&input), kindle_format(&output))
         && matches!(output.as_str(), "epub" | "azw3")
     {
@@ -248,7 +255,8 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         let bytes = match output.as_str() {
             "htmlz" | "zip" => {
                 word::flatten_links(&mut book)?;
-                book.export_format_bytes(&output).map_err(|e| e.to_string())?
+                book.export_format_bytes(&output)
+                    .map_err(|e| e.to_string())?
             }
             "docx" => word::encode(&book, DocxNotes::default())?,
             "txt" => legacy::plain_text(&book)?.into_bytes(),
@@ -271,7 +279,8 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
 /// Formats with a native embedded metadata writer. Some device drivers (notably
 /// POBI) intentionally pass formats through when stock has no registered writer.
 pub const WRITABLE_METADATA: &[&str] = &[
-    "epub", "kepub", "mobi", "prc", "pobi", "azw", "azw3", "azw4", "docx", "txtz", "htmlz",
+    "pdf", "fb2", "fbz", "odt", "rtf", "pdb", "epub", "kepub", "mobi", "prc", "pobi", "azw",
+    "azw3", "azw4", "docx", "txtz", "htmlz",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -325,6 +334,16 @@ pub fn edit_library_metadata(
                 .join(",");
         }
         return kindle_metadata::edit(path, &fields, cover, for_device);
+    } else if ext == "pdf" {
+        fields.retain(|k, _| pdf_metadata::FIELDS.contains(&k.as_str()));
+    } else if matches!(ext.as_str(), "fb2" | "fbz") {
+        fields.retain(|k, _| fb2_metadata::FIELDS.contains(&k.as_str()));
+    } else if ext == "odt" {
+        fields.retain(|k, _| odt_metadata::FIELDS.contains(&k.as_str()));
+    } else if ext == "rtf" {
+        fields.retain(|k, _| rtf_metadata::FIELDS.contains(&k.as_str()));
+    } else if ext == "pdb" {
+        fields.retain(|k, _| pdb_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "docx" {
         fields.retain(|key, _| {
             matches!(
@@ -351,6 +370,11 @@ pub fn edit_metadata(
     match format(path)?.as_str() {
         "epub" | "kepub" | "htmlz" | "txtz" => edit_epub(path, fields, cover),
         "docx" => docx_metadata::edit(path, fields, cover),
+        "fb2" | "fbz" => fb2_metadata::edit(path, fields, cover),
+        "pdf" => pdf_metadata::edit(path, fields),
+        "odt" => odt_metadata::edit(path, fields),
+        "rtf" => rtf_metadata::edit(path, fields),
+        "pdb" => pdb_metadata::edit(path, fields),
         "mobi" | "prc" | "pobi" | "azw" | "azw3" | "azw4" => {
             kindle_metadata::edit(path, fields, cover, false)
         }

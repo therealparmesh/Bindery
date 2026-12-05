@@ -13,6 +13,7 @@ fn main() {
         drivers()
     };
     let sample = TransferBook {
+        stored: Default::default(),
         plugboards: serde_json::Value::Null,
         template_fields: Default::default(),
         file: "Original.txt".into(),

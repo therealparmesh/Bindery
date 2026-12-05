@@ -8,10 +8,13 @@ use rune::{
     tok::{Theme, type_},
 };
 
-#[path="repair_ui.rs"]
+#[path = "repair_ui.rs"]
 mod repair_ui;
 pub struct Tools {
-    repair:repair_ui::RepairTools,
+    repair: repair_ui::RepairTools,
+    catalog_title: TextEdit,
+    catalog_fields: TextEdit,
+    catalog_sort: TextEdit,
     label: TextEdit,
     name: TextEdit,
     kind: TextEdit,
@@ -25,6 +28,7 @@ pub struct Tools {
     search_name: TextEdit,
     search_query: TextEdit,
     recover_folder: Option<std::path::PathBuf>,
+    pub(crate) check_report: Option<calibre_catalogue::check::Report>,
 }
 #[derive(PartialEq)]
 enum Tab {
@@ -32,12 +36,16 @@ enum Tab {
     Columns,
     Searches,
     Repair,
+    Catalogue,
     Bulk,
 }
 impl Default for Tools {
     fn default() -> Self {
         Self {
-            repair:Default::default(),
+            repair: Default::default(),
+            catalog_title: TextEdit::new("My books"),
+            catalog_fields: TextEdit::new("all"),
+            catalog_sort: TextEdit::new("id"),
             label: TextEdit::new(""),
             name: TextEdit::new(""),
             kind: TextEdit::new("text"),
@@ -51,6 +59,7 @@ impl Default for Tools {
             search_name: TextEdit::new(""),
             search_query: TextEdit::new(""),
             recover_folder: None,
+            check_report: None,
         }
     }
 }
@@ -61,6 +70,7 @@ impl State {
         self.devices.visible = false;
         self.tools.confirm = None;
         self.tools.recover_folder = None;
+        self.tools.check_report = None;
         self.message.clear();
         self.refresh_trash();
     }
@@ -196,7 +206,13 @@ pub fn view(s: &State, t: Theme) -> El {
         .grow(1.)
         .gap(10.)
         .child(heading("Library tools", 26., t))
-        .child(button("export-settings", "Export settings…", t, ready && s.library.is_some(), |s,_| crate::export_settings::Editor::open(s)))
+        .child(button(
+            "export-settings",
+            "Export settings…",
+            t,
+            ready && s.library.is_some(),
+            |s, _| crate::export_settings::Editor::open(s),
+        ))
         .child(button(
             "email-settings",
             "Email settings…",
@@ -215,7 +231,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 "choose-rebuild",
                 "Recover a library from backups…",
                 t,
-                ready && s.sharing.is_none(),
+                ready,
                 |_, tx| {
                     tx.open_folder(
                         crate::dialog("Choose the library folder to recover"),
@@ -271,16 +287,93 @@ pub fn view(s: &State, t: Theme) -> El {
         },
     )));
     match s.tools.tab {
-        Tab::Repair=>{panel=panel.child(repair_ui::view(s,t));}
+        Tab::Catalogue => {
+            panel = panel
+                .child(heading("Generate catalogue", 22., t))
+                .child(muted(
+                    &format!("{} books in the current search", s.matches.len()),
+                    t,
+                ))
+                .child(input(
+                    "Catalogue title",
+                    &s.tools.catalog_title,
+                    |s| &mut s.tools.catalog_title,
+                    t,
+                ))
+                .child(input(
+                    "Fields (all or comma-separated names)",
+                    &s.tools.catalog_fields,
+                    |s| &mut s.tools.catalog_fields,
+                    t,
+                ))
+                .child(input(
+                    "Sort by (id, title_sort, author_sort, rating, size or timestamp)",
+                    &s.tools.catalog_sort,
+                    |s| &mut s.tools.catalog_sort,
+                    t,
+                ))
+                .child(button(
+                    "save-catalogue",
+                    "Save catalogue…",
+                    t,
+                    ready && !s.matches.is_empty(),
+                    |s, tx| {
+                        let Some(lib) = &s.library else { return };
+                        let root = lib.root.clone();
+                        let ids: Vec<_> = s.matches.iter().map(|&i| lib.books[i].id).collect();
+                        let title = s.tools.catalog_title.text.clone();
+                        let fields = s.tools.catalog_fields.text.clone();
+                        let sort = s.tools.catalog_sort.text.clone();
+                        let options = rune::FileDialogOptions {
+                            file_name: Some("Catalogue.csv".to_owned()),
+                            ..crate::dialog("Save catalogue as CSV, XML, BIB, EPUB, AZW3 or MOBI")
+                        };
+                        tx.save_file(options, move |s: &mut State, answer, _| {
+                            if let Some(out) = s.picked(answer) {
+                                s.run("Generating catalogue…", move || {
+                                    calibre_catalogue::catalog::generate(
+                                        &root, &ids, &out, &title, &fields, &sort,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    Ok(Update::Notice(format!(
+                                        "Saved catalogue of {} books to {}",
+                                        ids.len(),
+                                        out.display()
+                                    )))
+                                });
+                            }
+                        });
+                    },
+                ))
+                .child(button(
+                    "leave-catalogue",
+                    "Back to library tools",
+                    t,
+                    ready,
+                    |s, _| s.tools.tab = Tab::Library,
+                ));
+        }
+        Tab::Repair => {
+            panel = panel.child(repair_ui::view(s, t));
+        }
         Tab::Library => {
-            panel=panel.child(button("edition-repair","Repair ebook metadata…",t,ready,|s,_|{
-                s.tools.repair.reset();s.tools.tab=Tab::Repair;
-            }));
-            let label = if s.sharing.is_some() {
-                "Stop sharing"
-            } else {
-                "Share library on local network"
-            };
+            panel = panel.child(button(
+                "catalogue",
+                "Generate catalogue…",
+                t,
+                ready && s.library.is_some(),
+                |s, _| s.tools.tab = Tab::Catalogue,
+            ));
+            panel = panel.child(button(
+                "edition-repair",
+                "Repair ebook metadata…",
+                t,
+                ready,
+                |s, _| {
+                    s.tools.repair.reset();
+                    s.tools.tab = Tab::Repair;
+                },
+            ));
             panel = panel
                 .child(button(
                     "create-library",
@@ -314,13 +407,6 @@ pub fn view(s: &State, t: Theme) -> El {
                             },
                         );
                     },
-                ))
-                .child(button("sharing", label, t, ready, |s, _| {
-                    s.toggle_sharing()
-                }))
-                .child(muted(
-                    "Sharing lets anyone on this network browse and download books.",
-                    t,
                 ));
             panel = panel.child(button(
                 "backup-library-metadata",
@@ -340,17 +426,68 @@ pub fn view(s: &State, t: Theme) -> El {
                     }
                 },
             ));
+            panel = panel.child(button(
+                "check-library-files",
+                "Check library files",
+                t,
+                ready && s.library.is_some(),
+                |s, _| {
+                    if let Some(root) = s.root() {
+                        s.run("Checking library files…", move || {
+                            let report = calibre_catalogue::check::library(&root)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::LibraryCheck(report))
+                        });
+                    }
+                },
+            ));
+            if let Some(report) = &s.tools.check_report {
+                let total: usize = report.values().map(Vec::len).sum();
+                if total == 0 {
+                    panel = panel.child(muted("No problems found in library files.", t));
+                } else {
+                    panel = panel.child(section("Library check report", t));
+                    for &(key, label) in calibre_catalogue::check::REPORTS {
+                        if let Some(items) = report.get(key)
+                            && !items.is_empty()
+                        {
+                            panel = panel.child(muted(format!("{label} ({})", items.len()), t));
+                            for (name, path) in items.iter().take(12) {
+                                panel = panel.child(muted(format!("  {name}: {path}"), t));
+                            }
+                            if items.len() > 12 {
+                                panel = panel
+                                    .child(muted(format!("  … and {} more", items.len() - 12), t));
+                            }
+                        }
+                    }
+                }
+                panel = panel.child(button(
+                    "dismiss-library-check",
+                    "Dismiss report",
+                    t,
+                    ready,
+                    |s, _| s.tools.check_report = None,
+                ));
+            }
             for (id, fmt) in &s.tools.removed_formats {
                 let id = *id;
                 let fmt = fmt.clone();
                 panel = panel.child(button(
-                    &format!("restore-format-{id}-{fmt}"), &format!("Restore {fmt} for book {id}"), t, ready,
+                    &format!("restore-format-{id}-{fmt}"),
+                    &format!("Restore {fmt} for book {id}"),
+                    t,
+                    ready,
                     move |s, _| {
                         if let Some(root) = s.root() {
-                            let fmt=fmt.clone();
-                            s.run("Restoring format…",move || {
-                                calibre_catalogue::restore_format(&root,id,&fmt).map_err(|e|e.to_string())?;
-                                Ok(Update::Catalogue(crate::Library::open(&root)?,format!("Restored {fmt} for book {id}")))
+                            let fmt = fmt.clone();
+                            s.run("Restoring format…", move || {
+                                calibre_catalogue::restore_format(&root, id, &fmt)
+                                    .map_err(|e| e.to_string())?;
+                                Ok(Update::Catalogue(
+                                    crate::Library::open(&root)?,
+                                    format!("Restored {fmt} for book {id}"),
+                                ))
                             })
                         }
                     },

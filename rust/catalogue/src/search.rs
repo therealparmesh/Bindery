@@ -74,12 +74,6 @@ impl Default for Fields {
     }
 }
 impl Fields {
-    pub(crate) fn virtual_expression(&self, name: &str) -> &str {
-        self.virtual_libraries
-            .get(name)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
     pub(crate) fn load(db: &Connection, columns: &[crate::custom::Column]) -> crate::Result<Self> {
         let global = crate::preferences::read_json("global.py.json");
         let mut f = Self {
@@ -132,7 +126,8 @@ impl Fields {
                 "rating" => Kind::Number(NumberKind::CustomRating),
                 "datetime" => Kind::Date,
                 "bool" => Kind::Bool,
-                "composite" => continue,
+                "composite" if c.display["composite_sort"] == "date" => Kind::Date,
+                "composite" if c.display["composite_sort"] == "number" => Kind::Number(NumberKind::Float),
                 _ if c.multiple => Kind::Multiple,
                 _ => Kind::Text,
             };
@@ -214,7 +209,6 @@ enum Test {
 pub struct Term {
     field: String,
     test: Test,
-    known: bool,
 }
 impl Term {
     fn matches(&self, book: &Book) -> bool {
@@ -349,15 +343,6 @@ impl Search {
         }
         bind(parse(query)?, fields, saved, &mut vec![], &mut 256)
     }
-    pub(crate) fn valid_access_filter(&self) -> bool {
-        match self {
-            Self::All | Self::None => false,
-            Self::Term(t) => t.known,
-            Self::Any(v) => !v.is_empty() && v.iter().all(Self::valid_access_filter),
-            Self::And(a, b) | Self::Or(a, b) => a.valid_access_filter() && b.valid_access_filter(),
-            Self::Not(a) => a.valid_access_filter(),
-        }
-    }
     pub fn matches(&self, b: &Book) -> bool {
         match self {
             Self::All => true,
@@ -446,11 +431,10 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         });
     }
     let text = |q: &str| Text::new(q, f.sensitive, f.primary);
-    let as_term = |k: &str, test, known| {
+    let as_term = |k: &str, test| {
         Search::Term(Term {
             field: k.to_owned(),
             test,
-            known,
         })
     };
     let Some(&kind) = f.types.get(canonical) else {
@@ -517,7 +501,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
             } else {
                 continue;
             };
-            terms.push(as_term(key, test, known));
+            terms.push(as_term(key, test));
         }
         return Ok(Search::Any(terms));
     };
@@ -573,7 +557,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
             }
         }
     };
-    Ok(as_term(canonical, test, true))
+    Ok(as_term(canonical, test))
 }
 
 enum Node {
@@ -719,7 +703,6 @@ mod tests {
         ] {
             assert!(Search::checked(q, &fields, &saved).is_err(), "{q}");
         }
-        assert!(!Search::parse("not unavailable:hello").valid_access_filter());
     }
 
     #[test]

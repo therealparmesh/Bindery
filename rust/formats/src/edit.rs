@@ -230,8 +230,11 @@ fn modify_fields(
                 "tags" => value.split(',').collect(),
                 "languages" => {
                     // calibre preserves an existing language when no library value was supplied.
-                    if value.is_empty(){continue;}
-                    language_codes=crate::languages::for_opf(nodes.iter().filter_map(|n|n.text()),value);
+                    if value.is_empty() {
+                        continue;
+                    }
+                    language_codes =
+                        crate::languages::for_opf(nodes.iter().filter_map(|n| n.text()), value);
                     language_codes.iter().map(String::as_str).collect()
                 }
                 "authors" => {

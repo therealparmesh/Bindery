@@ -22,17 +22,31 @@ mkdir -p /tmp/app /work/config /tmp/runtime
 chmod 700 /tmp/runtime
 tar -xzf /release.tar.gz -C /tmp/app --strip-components=1
 export PATH=/tmp/app:$PATH XDG_RUNTIME_DIR=/tmp/runtime CALIBRE_CONFIG_DIRECTORY=/work/config CALIBRE_CACHE_DIRECTORY=/tmp/cache
-{prepare_library}
-exec xvfb-run -a calibre-rune --library /work/Library
+export CALIBRE_RUNE_LIBRARY=/work/Library
+exec xvfb-run -a calibre-rune
 """
 
 
-CREATE_TEXT_LIBRARY = """calibredb create --with-library /work/Library
-calibredb add /work/Title.txt --with-library /work/Library
-calibredb add_custom_column read Read bool --with-library /work/Library"""
-
 CONTENT = b'The newer text from the packaged library.\n'
 READER_PATH = 'Shelf/Reader filename.txt'
+
+
+def prepare_text(root, reference):
+    code = """
+from pathlib import Path
+import sys
+from calibre.db.legacy import LibraryDatabase
+from calibre.ebooks.metadata.book.base import Metadata
+root = Path(sys.argv[1])
+lib = LibraryDatabase(str(root / 'Library'))
+db = lib.new_api
+book = db.create_book_entry(Metadata('Title', ['Unknown']))
+db.add_format(book, 'TXT', str(root / 'Title.txt'))
+db.create_custom_column('read','Read','bool',False)
+lib.close()
+"""
+    env = dict(os.environ, CALIBRE_CONFIG_DIRECTORY=str(root/'stock-config'), CALIBRE_CACHE_DIRECTORY=str(root/'stock-cache'))
+    subprocess.run([reference/'calibre-debug','-c',code,'--',root],env=env,check=True,timeout=60)
 
 
 def prepare_kepub(root, reference):
@@ -177,10 +191,12 @@ def verify(root, port, platform, running=lambda: True, kepub_reference=None):
         print(f'Packaged {platform} Rune GUI paired, updated the library read flag, and sent the exact newer format at the existing reader path.')
 
 
-def linux(release, platform, image, root, kepub_reference=None):
+def linux(release, platform, image, root, kepub_reference=None, text_reference=None):
     fixture(root, '0.0.0.0', 9090)
     if kepub_reference:
         prepare_kepub(root, kepub_reference)
+    else:
+        prepare_text(root, text_reference)
     container = subprocess.check_output(
         [
             'docker',
@@ -198,7 +214,7 @@ def linux(release, platform, image, root, kepub_reference=None):
             image,
             'sh',
             '-ec',
-            START.format(prepare_library='' if kepub_reference else CREATE_TEXT_LIBRARY),
+            START,
         ],
         text=True,
     ).strip()
@@ -219,7 +235,7 @@ def linux(release, platform, image, root, kepub_reference=None):
         subprocess.run(['docker', 'rm', '-f', container], stdout=subprocess.DEVNULL, check=True)
 
 
-def local(package, platform, wine, root, kepub_reference=None):
+def local(package, platform, wine, root, kepub_reference=None, text_reference=None):
     if platform == 'macos':
         folder = package / 'Contents' / 'MacOS'
         suffix = ''
@@ -233,7 +249,6 @@ def local(package, platform, wine, root, kepub_reference=None):
         else:
             folder = package
         suffix = '.exe'
-    cli = (folder / f'calibre-cli{suffix}').resolve(strict=True)
     gui = (folder / f'calibre-rune{suffix}').resolve(strict=True)
     launcher = [str(wine)] if wine else []
 
@@ -263,20 +278,10 @@ def local(package, platform, wine, root, kepub_reference=None):
         if kepub_reference:
             prepare_kepub(root, kepub_reference)
         else:
-            for args in (
-                ['create'],
-                ['add', native_path(root / 'Title.txt')],
-                ['add_custom_column', 'read', 'Read', 'bool'],
-            ):
-                subprocess.run(
-                    [*launcher, cli, 'calibredb', *args, '--with-library', lib],
-                    env=env,
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    timeout=120,
-                )
+            prepare_text(root, text_reference)
+    env['CALIBRE_RUNE_LIBRARY'] = lib
     with (root / 'desktop.log').open('w+') as log:
-        desktop = subprocess.Popen([*launcher, gui, '--library', lib], env=env, stdout=log, stderr=log)
+        desktop = subprocess.Popen([*launcher, gui], env=env, stdout=log, stderr=log)
         try:
             verify(root, port, platform, lambda: desktop.poll() is None, kepub_reference)
         except Exception:
@@ -311,7 +316,10 @@ if __name__ == '__main__':
         '--wine',
         help='Optional Wine executable for the Windows build; inherits WINEPREFIX when set',
     )
+    parser.add_argument('--reference', type=Path, default=os.environ.get('CALIBRE_BIN_DIR'), help='Stock calibre binary folder for creating a TXT test library')
     opts = parser.parse_args()
+    if not opts.reference and not opts.kepub_reference:
+        parser.error('Supply the stock calibre binary folder with --reference or --kepub-reference')
     package = opts.package.resolve(strict=True)
     reference = opts.kepub_reference.resolve(strict=True) if opts.kepub_reference else None
     platform = opts.platform or (
@@ -325,10 +333,10 @@ if __name__ == '__main__':
     )
     with tempfile.TemporaryDirectory() as temp:
         if platform.startswith('linux/'):
-            linux(package, platform, opts.image, Path(temp), reference)
+            linux(package, platform, opts.image, Path(temp), reference, opts.reference)
         elif platform in ('macos', 'windows'):
             try:
-                local(package, platform, opts.wine, Path(temp), reference)
+                local(package, platform, opts.wine, Path(temp), reference, opts.reference)
             finally:
                 if opts.wine and not os.environ.get("WINEPREFIX"):
                     # Let this test's private Wine service finish its registry writes.

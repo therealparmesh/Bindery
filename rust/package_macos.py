@@ -1,4 +1,4 @@
-"""Package the native Rust desktop and command-line programs for the current Mac."""
+"""Package the native Rust desktop for the current Mac."""
 import argparse
 import json
 import os
@@ -41,14 +41,9 @@ def main():
         resources = app / 'Contents/Resources'
         mac.mkdir(parents=True)
         resources.mkdir()
-        for crate, binary in [('desktop', 'calibre-rune'), ('app', 'calibre-cli')]:
-            shutil.copy2(build(crate, binary), mac / binary)
-            subprocess.run(['codesign', '--force', '--sign', '-', mac / binary], check=True)
-        tools = subprocess.check_output([mac / 'calibre-cli', '--list-tools'], text=True)
-        for name in tools.splitlines():
-            if Path(name).name != name:
-                raise ValueError(f'Invalid command name: {name}')
-            (mac / name).symlink_to('calibre-cli')
+        desktop = mac / 'calibre-rune'
+        shutil.copy2(build('desktop', 'calibre-rune'), desktop)
+        subprocess.run(['codesign', '--force', '--sign', '-', desktop], check=True)
         write_notices(resources / 'Third-party notices.txt')
         shutil.copy2(ROOT / 'LICENSE', resources)
         shutil.copy2(RUST / 'formats/assets/Inter-LICENSE.txt', resources)
@@ -66,8 +61,8 @@ def main():
                     CFBundleShortVersionString='0.2.0', CFBundleVersion='2',
                     CFBundleIconFile='calibre.icns', CFBundleExecutable='calibre-rune',
                     NSHighResolutionCapable=True,
-                    NSLocalNetworkUsageDescription='Connect to an ebook reader and share your library.',
-                    NSBonjourServices=['_calibresmartdeviceapp._tcp', '_calibre._tcp', '_stanza._tcp'])
+                    NSLocalNetworkUsageDescription='Discover and transfer books to your wireless ebook reader.',
+                    NSBonjourServices=['_calibresmartdeviceapp._tcp'])
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
         subprocess.run(['codesign', '--force', '--sign', '-', app], check=True)
         subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)

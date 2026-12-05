@@ -1,4 +1,4 @@
-"""Package the standalone Linux Rust desktop and command-line tools."""
+"""Package the standalone Linux Rust desktop."""
 import argparse
 import json
 import os
@@ -14,9 +14,6 @@ from pathlib import Path
 from package_notices import write_notices
 
 RUST = Path(__file__).resolve().parent
-COMMANDS = ('calibredb', 'ebook-convert', 'ebook-meta', 'fetch-ebook-metadata',
-            'calibre-server', 'calibre-smtp', 'calibre-import', 'calibre-repair', 'ebook-device', 'markdown-calibre', 'calibre-complete')
-PROGRAMS = {'calibre-rune': 'desktop', 'calibre-cli': 'app'}
 MACHINES = {'aarch64': 183, 'x86_64': 62}
 
 
@@ -52,14 +49,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
         stage = Path(scratch) / folder
         stage.mkdir()
-        for name, crate in PROGRAMS.items():
-            binary = args.bin_dir / name if args.bin_dir else build(name, crate, args.target)
-            check_elf(binary, arch)
-            dest = stage / name
-            shutil.copyfile(binary, dest)
-            dest.chmod(0o755)
-        for command in COMMANDS:
-            (stage / command).symlink_to('calibre-cli')
+        binary = args.bin_dir / 'calibre-rune' if args.bin_dir else build('calibre-rune', 'desktop', args.target)
+        check_elf(binary, arch)
+        dest = stage / 'calibre-rune'
+        shutil.copyfile(binary, dest)
+        dest.chmod(0o755)
         shutil.copyfile(RUST.parent / 'LICENSE', stage / 'LICENSE')
         shutil.copyfile(RUST / 'LINUX.md', stage / 'README.md')
         write_notices(stage / 'Third-party notices.txt', args.target or f'{arch}-unknown-linux-gnu')

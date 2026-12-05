@@ -1,30 +1,20 @@
-# Standalone Linux application
+# Calibre Rune for Linux
 
-Find the archive in `rust/dist/Standalone/Linux/`, extract it, change into its directory, and run `./calibre-rune` from an X11 or Wayland desktop session. Run `./calibre-cli --list-tools` to list the installed commands. The command names in the directory are symlinks to that executable. Desktop and command-line features run inside the native Rust binaries.
-
-```sh
-tar -xzf calibre-rune-standalone-linux-aarch64.tar.gz
-cd calibre-rune-standalone-linux-aarch64
-./calibre-rune
-```
-
-The ARM64 build targets 64-bit GNU/Linux. The desktop uses system graphics and font libraries, a Vulkan/OpenGL-capable driver, and the session's X11 or Wayland connection. On Debian these are normally present in a desktop installation. X11 sessions need the X11, Xcursor, X11-XCB and XInput runtime libraries. Access to a physical USB device also depends on the user's device permissions and the reader's connection mode.
+Extract the archive for your CPU and open `calibre-rune`. Choose **Create library** or **Open library**. Linux needs an X11 or Wayland session, a graphics driver, D-Bus and the usual desktop runtime libraries. USB access depends on device permissions and the connection mode selected on the reader.
 
 ## Build
 
-On a native Debian ARM64 build host, install a recent Rust toolchain, a C/C++ compiler, pkg-config and development headers for Wayland, X11/xkbcommon, libudev and D-Bus. From the repository root:
+On a native Debian build host, install Rust, a C/C++ compiler, pkg-config and development headers for Wayland, X11/xkbcommon, libudev and D-Bus. For ARM64 run the following from the repository root. For x86-64, substitute `x86_64-unknown-linux-gnu`.
 
 ```sh
 python3 rust/package_linux.py --target aarch64-unknown-linux-gnu
 ```
 
-The packaging command builds the desktop and CLI using their checked-in Cargo locks, verifies that both files are Linux ELF binaries for the requested CPU, and creates `rust/dist/Standalone/Linux/calibre-rune-standalone-linux-aarch64.tar.gz`. When using a cross compiler, supply the target's compiler and pkg-config sysroot through Cargo's normal environment variables. To package an existing build, add `--bin-dir /path/to/target/release`. Python is used by the packager on the build host.
+The packager checks the executable's architecture and includes the licenses. To use an existing target build, specify `--bin-dir /path/to/target/release`.
 
-## Verification
+## Verify
 
-Run the release checks with a new library and a virtual display using `rust/parity/linux_standalone.sh`. It checks shared library dependencies, the installed notices, conversion from TXT to EPUB and back, adding and tagging a book, catalogue search, USB discovery, byte-for-byte transfers to simulated reader and card storage, local-only SMTP failure with Maildir storage, authenticated catalogue access, the OPDS feed and an exact download, and the title and rendered pixels of the Rune window on a software-rendered X11 session. Physical readers and a Wayland display require separate testing.
-
-To reproduce on Docker with the standalone archive as the only application input, run the following from the repository root. The test image uses Debian's Xvfb and Mesa software Vulkan driver.
+Run the archive in a disposable Debian container with a virtual display. The check verifies the executable inventory, linked libraries, notices, window title and rendered pixels.
 
 ```sh
 docker build --platform linux/arm64 -t calibre-rune-linux-test - < rust/parity/linux-standalone.Dockerfile
@@ -34,4 +24,4 @@ docker run --rm --platform linux/arm64 \
   calibre-rune-linux-test sh /check.sh /release.tar.gz
 ```
 
-The release checks run on Debian 12.15 without Python, Qt or the original calibre. A prior build also passed live desktop email-settings and loopback SMTP delivery checks.
+The wireless protocol and reader-specific results are recorded in the [device report](devices/README.md).
