@@ -273,9 +273,9 @@ fn epub3_native_series_title_sort_rating_modified_and_targeting() {
     assert!(!updated.contains(r#"name="calibre:title_sort""#));
     assert!(updated.contains(r#"<meta property="calibre:rating">8</meta>"#));
     assert!(updated.contains(r#"prefix="calibre: https://calibre-ebook.com""#));
-    assert!(updated.contains(r#"<dc:date opf:event="creation">2019-01-01</dc:date>"#));
-    assert!(updated.contains(r#"<dc:date opf:event="modification">2020-02-02</dc:date>"#));
-    assert!(updated.contains(r#"<dc:date opf:event="publication">2025-06-15</dc:date>"#));
+    assert!(!updated.contains(r#"opf:event="creation""#));
+    assert!(!updated.contains(r#"opf:event="modification""#));
+    assert!(updated.contains(">2025-06-15</dc:date>"));
     assert!(!updated.contains("2020-01-01T00:00:00Z"));
     assert!(updated.contains(r#"property="dcterms:modified""#));
 

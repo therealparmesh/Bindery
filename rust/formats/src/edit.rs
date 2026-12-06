@@ -636,7 +636,7 @@ fn modify_fields(
             if dc == "title" {
                 nodes = select_main_title(metadata, is_epub3).into_iter().collect();
             }
-            if dc == "date" {
+            if dc == "date" && !is_epub3 {
                 nodes.retain(|n| {
                     n.attribute((OPF, "event"))
                         .or_else(|| n.attribute("event"))
@@ -678,8 +678,12 @@ fn modify_fields(
             // Keep IDs, role refinements and attributes on retained lowercase elements.
             // OPF 1.2 mixed-case elements (e.g. <dc:Title>, <dc:Language>) are replaced with lowercase.
             for (i, n) in nodes.iter().enumerate() {
+                let stale_epub3_date_event = is_epub3
+                    && dc == "date"
+                    && (n.attribute((OPF, "event")).is_some() || n.attribute("event").is_some());
                 if let Some(val) = values.get(i)
                     && n.tag_name().name() == dc
+                    && !stale_epub3_date_event
                 {
                     replace_element_text(edits, src, *n, val);
                 } else {

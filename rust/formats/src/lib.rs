@@ -582,6 +582,24 @@ fn collect_book_toc(book: &Book) -> Vec<(String, usize, u32)> {
         .collect();
     let mut out = Vec::new();
     walk(book.toc(), 0, &paths, &mut out);
+    if out.is_empty() {
+        let fallback_title = book.metadata().title.trim().to_owned();
+        let total = book.sections().len();
+        for (idx, section) in book.sections().iter().enumerate() {
+            let label = if total == 1 && !fallback_title.is_empty() {
+                fallback_title.clone()
+            } else {
+                Path::new(&section.href)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Section {}", idx + 1))
+            };
+            out.push((label, idx, 0));
+        }
+    }
     out
 }
 
