@@ -1702,7 +1702,8 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
         stored: None,
         field: &lookup,
     };
-    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "1");
+    assert_eq!(ctx.render("program: ('a' & 'b') == 'ab'").unwrap(), "1");
+    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "a");
     assert_eq!(ctx.render("program: 'don\\'t'").unwrap(), "don't");
     assert_eq!(
         ctx.render("{title:'if $title == \"}\" then \"a|b\" else \"ok\" fi'}")
@@ -1712,7 +1713,7 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
     assert_eq!(
         ctx.render("program: r=''; for x in 'title': r=r&x rof; r")
             .unwrap(),
-        "title"
+        "Harbor"
     );
     assert_eq!(
         ctx.render("program: 'Grace Hopper' inlist_field 'authors'")
@@ -1720,6 +1721,43 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
         "1"
     );
     assert_eq!(ctx.render("{series_index:02d}").unwrap(), "01");
+    assert_eq!(
+        ctx.render("program: titlecase('the lord of the rings')")
+            .unwrap(),
+        "The Lord of the Rings"
+    );
+    assert_eq!(
+        ctx.render("program: format_number(1234.5, '{:,.1f}')")
+            .unwrap(),
+        "1,234.5"
+    );
+    assert_eq!(
+        ctx.render("program: human_readable(1536)").unwrap(),
+        "1.5 KB"
+    );
+    assert_eq!(
+        ctx.render("program: human_readable(2097152)").unwrap(),
+        "2 MB"
+    );
+    assert_eq!(
+        ctx.render("program: list_sort('c,a,b', 0, ',')").unwrap(),
+        "a, b, c"
+    );
+    assert_eq!(
+        ctx.render("program: list_intersection('a,b,c', 'b,c,d', ',')")
+            .unwrap(),
+        "b, c"
+    );
+    assert_eq!(
+        ctx.render("program: list_difference('a,b,c', 'b', ',')")
+            .unwrap(),
+        "a, c"
+    );
+    assert_eq!(
+        ctx.render("program: swap_around_articles('The Expanse', ';')")
+            .unwrap(),
+        "Expanse; The"
+    );
 
     // 3. Custom #<series>_index editing, merge_books preserving custom columns, deleted custom
     //    column OPF cleanup, and Trash restore tolerating deleted custom column

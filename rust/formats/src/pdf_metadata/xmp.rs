@@ -275,25 +275,46 @@ pub(super) fn update(
     let appended = format!(
         "<rdf:Description xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\" xmlns:xmp=\"{XMP}\" xmlns:calibre=\"{CAL}\" xmlns:calibreSI=\"{SI}\" xmlns:xmpidq=\"{ID}\" rdf:about=\"\">{new}</rdf:Description>"
     );
-    let original = &source[rdf.range()];
     let mut out = source.clone();
+    removed.sort_by_key(|r| r.start);
+    removed.dedup();
+    for r in removed.into_iter().rev() {
+        out.replace_range(r, "");
+    }
+    // Drop now-empty <rdf:Description> blocks so readers (including stock Calibre's
+    // XMP parser) never stop on an empty earlier block declaring the same namespace.
+    let cleaned_doc = Document::parse(&out).map_err(|e| e.to_string())?;
+    let mut empty_descs: Vec<_> = cleaned_doc
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name((RDF, "Description"))
+                && !n.children().any(|c| c.is_element())
+                && n.attributes()
+                    .all(|a| a.name() == "about" && a.namespace() == Some(RDF))
+        })
+        .map(|n| n.range())
+        .collect();
+    empty_descs.sort_by_key(|r| r.start);
+    empty_descs.dedup();
+    for r in empty_descs.into_iter().rev() {
+        out.replace_range(r, "");
+    }
+    let cleaned_doc = Document::parse(&out).map_err(|e| e.to_string())?;
+    let rdf = children(cleaned_doc.root(), RDF, "RDF")
+        .next()
+        .ok_or("Missing RDF in PDF metadata")?;
+    let original = &out[rdf.range()];
     if original.ends_with("/>") {
         let name = original[1..]
             .split(|c: char| c.is_whitespace() || c == '/')
             .next()
-            .ok_or("Invalid RDF element")?;
-        out.replace_range(
-            rdf.range().end - 2..rdf.range().end,
-            &format!(">{appended}</{name}>"),
-        );
+            .ok_or("Invalid RDF element")?
+            .to_owned();
+        let end = rdf.range().end;
+        out.replace_range(end - 2..end, &format!(">{appended}</{name}>"));
     } else {
         let p = rdf.range().start + original.rfind("</").ok_or("Invalid RDF end tag")?;
         out.insert_str(p, &appended);
-    }
-    removed.sort_by_key(|r| r.start);
-    removed.dedup();
-    for r in removed.into_iter().rev() {
-        out.replace_range(r, "")
     }
     Document::parse(&out).map_err(|e| e.to_string())?;
     Ok(out.into_bytes())

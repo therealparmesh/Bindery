@@ -419,7 +419,12 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                     m.authors.push(val)
                 }
                 "subject" => m.tags.push(val),
-                "language" => m.languages.push(language(&val)),
+                "language" => {
+                    let norm = language(&val);
+                    if !m.languages.iter().any(|l| l == &norm) {
+                        m.languages.push(norm);
+                    }
+                }
                 "publisher" if m.publisher.is_none() => m.publisher = Some(val),
                 "description" if m.comments.is_none() => m.comments = Some(val),
                 "date" if m.pubdate.is_none() => m.pubdate = Some(val),

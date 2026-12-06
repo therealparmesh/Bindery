@@ -290,21 +290,20 @@ impl State<'_, '_> {
                 if sep.is_empty() {
                     return Err("Empty template list separator".into());
                 }
-                let items = if separator.is_none()
-                    && let Expr::Field(field_key, _) = source.as_ref()
-                    && let Value::Array(v) = self.ctx.value(field_key)
-                {
-                    v.iter()
+                let items = match self.ctx.value(&value) {
+                    Value::Array(v) => v
+                        .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                } else {
-                    value
+                        .collect::<Vec<_>>(),
+                    v => v
+                        .as_str()
+                        .unwrap_or(&value)
                         .split(&sep)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .collect()
+                        .collect(),
                 };
                 self.iterate(var, items.into_iter(), body)?
             }

@@ -74,7 +74,7 @@ pub struct BulkReport {
     pub errors: Vec<String>,
 }
 
-fn format_title_case(input: &str, mode: TitleCase) -> String {
+pub(crate) fn format_title_case(input: &str, mode: TitleCase) -> String {
     match mode {
         TitleCase::Upper => input.to_uppercase(),
         TitleCase::Lower => input.to_lowercase(),

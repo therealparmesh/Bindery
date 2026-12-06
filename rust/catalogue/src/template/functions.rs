@@ -152,6 +152,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                 .map(|c| c.to_uppercase().to_string() + &chars.as_str().to_lowercase())
                 .unwrap_or_default()
         }
+        ("titlecase", [s]) => crate::bulk::format_title_case(s, crate::bulk::TitleCase::Title),
         ("strlen", [s]) => s.chars().count().to_string(),
         ("strcat", xs) => xs.concat(),
         ("first_non_empty", xs) => xs
@@ -199,6 +200,117 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             .split_once(',')
             .map(|(a, b)| format!("{} {}", b.trim(), a.trim()))
             .unwrap_or_else(|| s.to_string()),
+        ("swap_around_articles", [s, sep]) => items(s, sep)?
+            .into_iter()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                let sorted = crate::title_sort(v);
+                if sorted != v
+                    && let Some((head, tail)) = sorted.rsplit_once(", ")
+                {
+                    format!("{head}; {tail}")
+                } else {
+                    sorted
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(sep),
+        ("human_readable", [s]) => {
+            if let Ok(mut n) = s.trim().parse::<f64>()
+                && n.is_finite()
+            {
+                let units = ["B", "KB", "MB", "GB", "TB", "PB"];
+                let mut idx = 0usize;
+                while n.abs() >= 1024.0 && idx + 1 < units.len() {
+                    n /= 1024.0;
+                    idx += 1;
+                }
+                if idx == 0 {
+                    format!("{} B", n.round() as i64)
+                } else {
+                    let formatted = format!("{n:.1}");
+                    let clean = formatted.strip_suffix(".0").unwrap_or(&formatted);
+                    format!("{clean} {}", units[idx])
+                }
+            } else {
+                String::new()
+            }
+        }
+        ("list_union", [a, b, sep]) => {
+            let joiner = if *sep == "," { ", " } else { sep };
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: Vec<String> = Vec::new();
+            for item in items(a, sep)?
+                .into_iter()
+                .chain(items(b, sep)?)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let key = item.to_lowercase();
+                if let Some(pos) = seen.iter().position(|k| k == &key) {
+                    out[pos] = item.to_owned();
+                } else {
+                    seen.push(key);
+                    out.push(item.to_owned());
+                }
+            }
+            out.join(joiner)
+        }
+        ("list_intersection", [a, b, sep]) => {
+            let joiner = if *sep == "," { ", " } else { sep };
+            let b_set: std::collections::HashSet<String> = items(b, sep)?
+                .into_iter()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            items(a, sep)?
+                .into_iter()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .filter(|v| {
+                    let low = v.to_lowercase();
+                    b_set.contains(&low) && seen.insert(low)
+                })
+                .collect::<Vec<_>>()
+                .join(joiner)
+        }
+        ("list_difference", [a, b, sep]) => {
+            let joiner = if *sep == "," { ", " } else { sep };
+            let b_set: std::collections::HashSet<String> = items(b, sep)?
+                .into_iter()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            items(a, sep)?
+                .into_iter()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .filter(|v| {
+                    let low = v.to_lowercase();
+                    !b_set.contains(&low) && seen.insert(low)
+                })
+                .collect::<Vec<_>>()
+                .join(joiner)
+        }
+        ("list_sort", [s, dir, sep]) => {
+            let joiner = if *sep == "," { ", " } else { sep };
+            let desc = number(dir).unwrap_or(0.0) != 0.0;
+            let mut vals: Vec<&str> = items(s, sep)?
+                .into_iter()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect();
+            vals.sort_by(|x, y| {
+                let ord = compare(x, y);
+                if desc { ord.reverse() } else { ord }
+            });
+            vals.join(joiner)
+        }
         ("substr", [s, start, end]) => {
             let chars: Vec<_> = s.chars().collect();
             let n = chars.len();
@@ -257,7 +369,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                 format!("{prefix}{}{suffix}", crate::export::display(fmt, s)?)
             }
         }
-        ("format_number", [s, fmt]) => crate::export::display(fmt, s).unwrap_or_default(),
+        ("format_number", [s, fmt]) => format_number_template(s, fmt),
         ("character", [s]) => match *s {
             "newline" => "\n",
             "return" => "\r",
@@ -270,4 +382,23 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         _ => return Err(format!("Unsupported template function or argument count: {name}").into()),
     };
     Ok(value)
+}
+
+fn format_number_template(s: &str, fmt: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.parse::<f64>().is_err() {
+        return String::new();
+    }
+    if let (Some(open), Some(close)) = (fmt.find('{'), fmt.find('}'))
+        && close > open
+    {
+        let inside = &fmt[open + 1..close];
+        let spec = inside.split_once(':').map_or("", |(_, sp)| sp);
+        match crate::export::display(spec, trimmed) {
+            Ok(formatted) => format!("{}{formatted}{}", &fmt[..open], &fmt[close + 1..]),
+            Err(_) => String::new(),
+        }
+    } else {
+        crate::export::display(fmt, trimmed).unwrap_or_default()
+    }
 }

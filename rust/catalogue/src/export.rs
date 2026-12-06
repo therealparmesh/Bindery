@@ -188,11 +188,39 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
         .filter(|c| c.is_ascii_alphabetic() || *c == '%')
         .unwrap_or('s');
     let rest = rest.strip_suffix(ty).unwrap_or(rest);
-    let (digits, prec) = rest
+    let (digits_raw, prec) = rest
         .split_once('.')
         .map_or((rest, None), |(w, p)| (w, Some(p)));
+    let (digits, grouping) = match digits_raw.strip_suffix(',') {
+        Some(d) => (d, true),
+        None => (digits_raw, false),
+    };
     let w = width(digits)?;
     let p = prec.map(width).transpose()?;
+    let group_int = |s: &str| -> String {
+        if !grouping {
+            return s.to_owned();
+        }
+        let (sign, rest) = match s.strip_prefix('-') {
+            Some(r) => ("-", r),
+            None => ("", s),
+        };
+        let (int_part, frac_part) = rest.split_once('.').map_or((rest, ""), |(i, f)| (i, f));
+        let mut out = String::with_capacity(s.len() + int_part.len() / 3);
+        out.push_str(sign);
+        let len = int_part.len();
+        for (idx, ch) in int_part.chars().enumerate() {
+            if idx > 0 && (len - idx).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        if !frac_part.is_empty() {
+            out.push('.');
+            out.push_str(frac_part);
+        }
+        out
+    };
     let string = match ty {
         's' => value.chars().take(p.unwrap_or(usize::MAX)).collect(),
         'd' | 'x' | 'X' | 'o' | 'b' => {
@@ -212,19 +240,24 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
                 'b' => format!("{magnitude:b}"),
                 _ => magnitude.to_string(),
             };
-            if n < 0 {
+            let formatted = if n < 0 {
                 format!("-{magnitude}")
             } else {
                 magnitude
+            };
+            if ty == 'd' {
+                group_int(&formatted)
+            } else {
+                formatted
             }
         }
         'f' | 'F' | '%' => {
             let v: f64 = value.parse()?;
             let p = p.unwrap_or(6);
             if ty == '%' {
-                format!("{:.p$}%", 100. * v)
+                format!("{}%", group_int(&format!("{:.p$}", 100. * v)))
             } else {
-                format!("{v:.p$}")
+                group_int(&format!("{v:.p$}"))
             }
         }
         _ => return Err(format!("Unsupported save template format: {fmt}").into()),

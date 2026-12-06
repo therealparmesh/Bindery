@@ -693,4 +693,74 @@ fn parity_metadata_and_conversion_fixes_roundtrip() {
     convert(&fbz, &fbz_epub).unwrap();
     let ru_text = searchable_text(&fbz_epub).unwrap();
     assert!(ru_text.contains("Привет мир"), "{ru_text}");
+
+    // 5. FB2 writes <lang> cleanly
+    let fb2_lang = dir.path().join("lang.fb2");
+    fs::write(&fb2_lang, fb2_utf8.replace("windows-1251", "utf-8")).unwrap();
+    edit_metadata(&fb2_lang, &fields(&[("languages", "fr")]), None).unwrap();
+    let fb2_after = read_metadata(&fb2_lang).unwrap();
+    assert_eq!(fb2_after.languages, vec!["fra"]);
+
+    // 6. OPF deduplicates equivalent dc:language tags (en + eng -> ["eng"])
+    let dup_opf = dir.path().join("dup.opf");
+    fs::write(
+        &dup_opf,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Dup Lang</dc:title>
+    <dc:language>en</dc:language>
+    <dc:language>eng</dc:language>
+  </metadata>
+</package>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        bindery_formats::read_opf_metadata(&dup_opf)
+            .unwrap()
+            .languages,
+        vec!["eng"]
+    );
+
+    // 7. PDF XMP edit drops empty leftover <rdf:Description> blocks so calibre:series stays readable
+    let pdf_path = dir.path().join("series.pdf");
+    {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf_path).unwrap();
+    }
+    edit_metadata(
+        &pdf_path,
+        &fields(&[("series", "Old"), ("series_index", "1")]),
+        None,
+    )
+    .unwrap();
+    edit_metadata(
+        &pdf_path,
+        &fields(&[("series", "Earthsea"), ("series_index", "2.5")]),
+        None,
+    )
+    .unwrap();
+    let pdf_meta = read_metadata(&pdf_path).unwrap();
+    assert_eq!(pdf_meta.series.as_deref(), Some("Earthsea"));
+    assert_eq!(pdf_meta.series_index, Some(2.5));
 }

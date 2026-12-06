@@ -247,6 +247,7 @@ pub(crate) const FIELDS: &[&str] = &[
     "publisher",
     "pubdate",
     "tags",
+    "languages",
 ];
 pub(crate) fn edit(
     path: &Path,
@@ -297,6 +298,16 @@ pub(crate) fn edit(
                     .collect(),
                 false,
             ),
+            "languages" => {
+                let code = crate::languages::for_opf(std::iter::empty(), val)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let short = isolang::Language::from_639_3(&code)
+                    .and_then(|l| l.to_639_1())
+                    .unwrap_or(&code);
+                ("lang", member("lang", short, ns), false)
+            }
             "publisher" => ("publisher", member("publisher", val, ns), true),
             "pubdate" => {
                 let y = val.split('-').next().unwrap_or_default();
