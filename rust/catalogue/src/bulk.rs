@@ -1053,6 +1053,108 @@ pub fn rename_category(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub reason: String,
+    pub book_ids: Vec<i64>,
+}
+
+/// Scan the library for duplicate book records sharing an ISBN or normalized title + author.
+pub fn find_duplicates(lib: &crate::library::Library) -> Vec<DuplicateGroup> {
+    let mut by_isbn = BTreeMap::<String, Vec<i64>>::new();
+    let mut by_title_author = BTreeMap::<String, (String, Vec<i64>)>::new();
+    for book in &lib.books {
+        if let Some(isbns) = book.extra.get("isbn") {
+            for raw in isbns {
+                let norm: String = raw
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                if norm.len() >= 10 {
+                    by_isbn.entry(norm).or_default().push(book.id);
+                }
+            }
+        }
+        let norm_title: String = book
+            .title
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !norm_title.is_empty() {
+            let norm_author: String = book
+                .authors
+                .iter()
+                .map(|a| {
+                    a.to_lowercase()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join(" & ");
+            let key = format!("{norm_title}||{norm_author}");
+            let label = if book.authors.is_empty() {
+                book.title.clone()
+            } else {
+                format!("{} — {}", book.title, book.authors.join(" & "))
+            };
+            by_title_author
+                .entry(key)
+                .or_insert_with(|| (label, Vec::new()))
+                .1
+                .push(book.id);
+        }
+    }
+    let mut groups = Vec::new();
+    let mut seen_sets = std::collections::BTreeSet::<Vec<i64>>::new();
+    for (isbn, mut ids) in by_isbn {
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() >= 2 && seen_sets.insert(ids.clone()) {
+            groups.push(DuplicateGroup {
+                reason: format!("Same ISBN ({isbn})"),
+                book_ids: ids,
+            });
+        }
+    }
+    for (_, (label, mut ids)) in by_title_author {
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() >= 2 && seen_sets.insert(ids.clone()) {
+            groups.push(DuplicateGroup {
+                reason: format!("Same title & author: {label}"),
+                book_ids: ids,
+            });
+        }
+    }
+    groups
+}
+
+/// Permanently remove all trashed books and formats under `<root>/.caltrash`.
+pub fn empty_trash(root: &Path) -> Result<usize> {
+    let trash = crate::journal::path_inside(root, Path::new(".caltrash"))?;
+    let mut removed = 0usize;
+    for sub in ["b", "f"] {
+        let dir = trash.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,5 +1259,27 @@ mod tests {
         .unwrap();
         assert_eq!(rep2.updated, 1);
         assert_eq!(metadata(&root, id1).unwrap()["series"], "");
+
+        // Duplicate detection (same title & author)
+        let dup_id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "The First Volume".into(),
+                authors: vec!["Ada Lovelace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lib = crate::library::Library::open(&root).unwrap();
+        let dups = find_duplicates(&lib);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].book_ids, vec![id1, dup_id]);
+
+        // Remove + empty trash
+        crate::remove(&root, dup_id).unwrap();
+        assert!(!crate::removed(&root).unwrap().is_empty());
+        assert!(empty_trash(&root).unwrap() >= 1);
+        assert!(crate::removed(&root).unwrap().is_empty());
     }
 }

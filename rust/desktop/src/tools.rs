@@ -35,6 +35,8 @@ pub struct Tools {
     vl_query: TextEdit,
     recover_folder: Option<std::path::PathBuf>,
     pub(crate) check_report: Option<bindery_catalogue::check::Report>,
+    pub(crate) duplicate_groups: Option<Vec<bindery_catalogue::bulk::DuplicateGroup>>,
+    confirm_empty_trash: bool,
 }
 #[derive(PartialEq)]
 enum Tab {
@@ -76,6 +78,8 @@ impl Default for Tools {
             vl_query: TextEdit::new(""),
             recover_folder: None,
             check_report: None,
+            duplicate_groups: None,
+            confirm_empty_trash: false,
         }
     }
 }
@@ -116,6 +120,8 @@ impl State {
         self.tools.bulk.confirm = None;
         self.tools.recover_folder = None;
         self.tools.check_report = None;
+        self.tools.duplicate_groups = None;
+        self.tools.confirm_empty_trash = false;
         self.tools.prefs.reload();
         self.message.clear();
         self.refresh_trash();
@@ -650,8 +656,92 @@ pub fn view(s: &State, p: Palette) -> El {
                                     });
                                 }
                             },
+                        ))
+                        .child(button(
+                            "find-duplicates",
+                            "Find duplicate books",
+                            p,
+                            ready && s.library.is_some(),
+                            |s, _| {
+                                if let Some(lib) = &s.library {
+                                    let groups = bindery_catalogue::bulk::find_duplicates(lib);
+                                    s.message = if groups.is_empty() {
+                                        "No duplicate books found.".into()
+                                    } else {
+                                        format!("Found {} duplicate group(s).", groups.len())
+                                    };
+                                    s.tools.duplicate_groups = Some(groups);
+                                }
+                            },
                         )),
                 );
+
+            if let Some(groups) = &s.tools.duplicate_groups {
+                let mut dup_box = elevated_card(p)
+                    .key("duplicate-groups-box")
+                    .w_full()
+                    .padding(14.)
+                    .gap(8.);
+                if groups.is_empty() {
+                    dup_box = dup_box.child(row().child(badge(
+                        "No duplicate books found in this library.",
+                        p.success_container,
+                        p.on_success_container,
+                    )));
+                } else {
+                    dup_box = dup_box.child(section(
+                        &format!("Duplicate book groups ({})", groups.len()),
+                        p,
+                    ));
+                    for (i, group) in groups.iter().take(20).enumerate() {
+                        let ids = group.book_ids.clone();
+                        dup_box = dup_box.child(
+                            row()
+                                .key(format!("dup-group-{i}"))
+                                .w_full()
+                                .center_y()
+                                .gap(8.)
+                                .child(
+                                    muted(
+                                        format!(
+                                            "{} ({} books: {})",
+                                            group.reason,
+                                            ids.len(),
+                                            ids.iter()
+                                                .map(|id| format!("#{id}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        p,
+                                    )
+                                    .grow(1.),
+                                )
+                                .child(tonal_button(
+                                    &format!("dup-select-{i}"),
+                                    "Select to merge",
+                                    p,
+                                    ready,
+                                    move |s, _| {
+                                        s.selected_books = ids.iter().copied().collect();
+                                        s.selected = ids.first().copied();
+                                        s.tools_visible = false;
+                                        s.confirming_merge = true;
+                                        s.confirming_bulk_removal = false;
+                                        s.bulk_convert_visible = false;
+                                    },
+                                )),
+                        );
+                    }
+                }
+                dup_box = dup_box.child(row().child(button(
+                    "dismiss-duplicates",
+                    "Dismiss",
+                    p,
+                    ready,
+                    |s, _| s.tools.duplicate_groups = None,
+                )));
+                maint = maint.child(dup_box);
+            }
 
             if let Some(report) = &s.tools.check_report {
                 let total: usize = report.values().map(Vec::len).sum();
@@ -729,6 +819,25 @@ pub fn view(s: &State, p: Palette) -> El {
                         .gap(8.)
                         .flex_wrap()
                         .child(button(
+                            "import-folder-recursive",
+                            "Add folder recursively…",
+                            p,
+                            ready && s.library.is_some(),
+                            |_, tx| {
+                                tx.open_folder(
+                                    crate::dialog(
+                                        "Choose a folder of ebooks to import recursively",
+                                    ),
+                                    |s: &mut State, answer, _| {
+                                        if let Some(dir) = s.picked(answer) {
+                                            s.tools_visible = false;
+                                            s.import_folder_recursive(&dir);
+                                        }
+                                    },
+                                );
+                            },
+                        ))
+                        .child(button(
                             "create-library",
                             "Create library…",
                             p,
@@ -784,12 +893,12 @@ pub fn view(s: &State, p: Palette) -> El {
             panel = panel.child(libraries_card);
 
             if !s.tools.removed_formats.is_empty() || !s.tools.removed.is_empty() {
-                let trash = card(p)
+                let mut trash = card(p)
                     .padding(18.)
                     .gap(10.)
                     .child(heading("Library trash", 17., p))
                     .child(muted(
-                        "Recently removed books and formats can be restored cleanly.",
+                        "Recently removed books and formats can be restored cleanly or permanently purged.",
                         p,
                     ));
                 let mut items = row().w_full().gap(6.).flex_wrap();
@@ -825,7 +934,86 @@ pub fn view(s: &State, p: Palette) -> El {
                         move |s, _| s.restore_removed(id),
                     ));
                 }
-                panel = panel.child(trash.child(items));
+                trash = trash.child(items);
+                if s.tools.confirm_empty_trash {
+                    trash = trash.child(
+                        row()
+                            .key("trash-confirm-empty")
+                            .gap(8.)
+                            .child(danger_button(
+                                "trash-empty-yes",
+                                "Permanently empty trash",
+                                p,
+                                ready,
+                                true,
+                                |s, _| {
+                                    s.tools.confirm_empty_trash = false;
+                                    if let Some(root) = s.root() {
+                                        s.run("Emptying library trash…", move || {
+                                            let n = bindery_catalogue::bulk::empty_trash(&root)
+                                                .map_err(|e| e.to_string())?;
+                                            Ok(Update::Catalogue(
+                                                crate::Library::open(&root)?,
+                                                format!("Permanently removed {n} trashed item(s)."),
+                                            ))
+                                        });
+                                    }
+                                },
+                            ))
+                            .child(button("trash-empty-no", "Cancel", p, ready, |s, _| {
+                                s.tools.confirm_empty_trash = false
+                            })),
+                    );
+                } else {
+                    trash = trash.child(
+                        row()
+                            .gap(8.)
+                            .child(button(
+                                "trash-restore-all",
+                                "Restore all",
+                                p,
+                                ready,
+                                |s, _| {
+                                    if let Some(root) = s.root() {
+                                        let books = s.tools.removed.clone();
+                                        let fmts = s.tools.removed_formats.clone();
+                                        s.run("Restoring all trashed items…", move || {
+                                            let mut restored = 0usize;
+                                            for id in books {
+                                                if bindery_catalogue::restore_book(&root, id)
+                                                    .is_ok()
+                                                {
+                                                    restored += 1;
+                                                }
+                                            }
+                                            for (id, fmt) in fmts {
+                                                if bindery_catalogue::restore_format(
+                                                    &root, id, &fmt,
+                                                )
+                                                .is_ok()
+                                                {
+                                                    restored += 1;
+                                                }
+                                            }
+                                            Ok(Update::Catalogue(
+                                                crate::Library::open(&root)?,
+                                                format!("Restored {restored} item(s) from trash."),
+                                            ))
+                                        });
+                                    }
+                                },
+                            ))
+                            .child(danger_button(
+                                "trash-empty-start",
+                                "Empty trash…",
+                                p,
+                                ready,
+                                false,
+                                |s, _| s.tools.confirm_empty_trash = true,
+                            )),
+                    );
+                }
+                panel = panel.child(trash);
             }
         }
         Tab::Searches => {

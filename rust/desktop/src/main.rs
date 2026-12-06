@@ -98,6 +98,11 @@ struct State {
     tag_filters: BTreeMap<(String, String), bool>,
     tag_browser_expanded: BTreeSet<String>,
     details_visible: bool,
+    cover_grid: bool,
+    grid_covers: BTreeMap<i64, rune::Image>,
+    list_columns: BTreeSet<String>,
+    on_device_only: bool,
+    shortcuts_open: bool,
     drop_hover_library: bool,
     theme_override: Option<bool>,
     active_virtual_library: Option<String>,
@@ -157,6 +162,14 @@ impl Default for State {
                 .map(str::to_owned)
                 .collect(),
             details_visible: true,
+            cover_grid: false,
+            grid_covers: BTreeMap::new(),
+            list_columns: ["series", "rating", "format"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            on_device_only: false,
+            shortcuts_open: false,
             drop_hover_library: false,
             theme_override: None,
             active_virtual_library: None,
@@ -227,6 +240,8 @@ impl State {
             self.tag_filters.clear();
             self.tag_browser_filter = TextEdit::new("");
             self.tag_browser_show_all.clear();
+            self.grid_covers.clear();
+            self.on_device_only = false;
             self.drop_hover_library = false;
             self.active_virtual_library = None;
             self.pending_edit_book = None;
@@ -241,6 +256,7 @@ impl State {
             }
         }
         self.library = Some(lib);
+        self.grid_covers.clear();
         self.library_device_connections();
         self.tools.check_report = None;
         if self.tools_visible {
@@ -248,6 +264,7 @@ impl State {
         }
         self.editor = None;
         self.filter();
+        self.refresh_grid_covers();
         if let Some(target_id) = self.pending_edit_book.take()
             && self
                 .library
@@ -283,6 +300,70 @@ impl State {
         self.kepub_editor = None;
         self.conversion_visible = false;
         self.editor = None;
+    }
+
+    pub(crate) fn refresh_grid_covers(&mut self) {
+        if !self.cover_grid {
+            return;
+        }
+        let (Some(lib), Some(cache)) = (&self.library, &self.images) else {
+            return;
+        };
+        let page_ids: Vec<(i64, PathBuf)> = self
+            .matches
+            .iter()
+            .copied()
+            .skip(self.page * PAGE_SIZE)
+            .take(PAGE_SIZE)
+            .filter_map(|i| {
+                let b = &lib.books[i];
+                if self.grid_covers.contains_key(&b.id) {
+                    return None;
+                }
+                Some((b.id, b.cover(&lib.root)?))
+            })
+            .collect();
+        for (id, path) in page_ids {
+            if let Ok(bytes) = std::fs::read(path) {
+                self.grid_covers
+                    .insert(id, cache.load_scaled(bytes, 140., 2.));
+            }
+        }
+    }
+
+    pub(crate) fn import_folder_recursive(&mut self, dir: &Path) {
+        let mut files = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if !entry.file_name().to_string_lossy().starts_with('.') {
+                        stack.push(path);
+                    }
+                } else if ft.is_file()
+                    && let Some(ext) = path.extension().and_then(|e| e.to_str())
+                    && (bindery_formats::INPUT_FORMATS
+                        .iter()
+                        .any(|i| i.eq_ignore_ascii_case(ext))
+                        || ext.eq_ignore_ascii_case("pdf"))
+                {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        if files.is_empty() {
+            self.message = format!("No supported ebook files found in {}.", dir.display());
+            return;
+        }
+        self.import(files);
     }
 
     fn load_cover(&mut self) {
@@ -601,6 +682,7 @@ impl State {
             }
         }
         let match_any = self.tag_browser_match_any;
+        let on_device_filter = self.on_device_only && self.devices.is_connected();
 
         self.matches = base
             .into_iter()
@@ -613,7 +695,10 @@ impl State {
                 } else {
                     include_queries.iter().all(|q| q.matches(b))
                 };
-                user_query.matches(b) && inc_ok && exclude_queries.iter().all(|q| q.matches(b))
+                user_query.matches(b)
+                    && inc_ok
+                    && exclude_queries.iter().all(|q| q.matches(b))
+                    && (!on_device_filter || self.devices.book_on_device(b))
             })
             .collect();
         match self.order {
@@ -707,6 +792,7 @@ impl State {
         if let Some(&index) = self.matches.get(next * PAGE_SIZE) {
             self.page = next;
             self.select(Some(lib.books[index].id));
+            self.refresh_grid_covers();
         }
     }
 

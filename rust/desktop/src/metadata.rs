@@ -115,6 +115,8 @@ pub(crate) struct Editor {
     scratch: TempDir,
     generation: usize,
     last_lookup: Option<(LookupQuery, std::time::Instant, Downloaded)>,
+    lookup_diff: Vec<(String, String, String, String)>,
+    lookup_prev_cover: Option<Option<PathBuf>>,
     pub(crate) confirm_discard: bool,
     drop_hover_cover: bool,
 }
@@ -475,6 +477,8 @@ impl Editor {
             crop_box: TextEdit::new(crop_box),
             generation: 0,
             last_lookup: None,
+            lookup_diff: Vec::new(),
+            lookup_prev_cover: None,
             confirm_discard: false,
             drop_hover_cover: false,
             scratch: tempfile::tempdir().map_err(|e| e.to_string())?,
@@ -518,6 +522,8 @@ impl Editor {
             .and_then(|p| image::image_dimensions(p).ok());
         self.editions = None;
         self.kindle_editions.clear();
+        self.lookup_diff.clear();
+        self.lookup_prev_cover = None;
         self.crop_box = TextEdit::new("");
     }
 
@@ -974,13 +980,16 @@ impl State {
             return;
         }
         e.editions = None;
-        for ((key, _), field) in FIELDS.iter().zip(&mut e.fields) {
+        e.lookup_diff.clear();
+        let prev_cover = e.cover_path.clone();
+        for ((key, label), field) in FIELDS.iter().zip(&mut e.fields) {
             if result.preferences.ignored.contains(*key)
                 || (*key == "series_index" && result.preferences.ignored.contains("series"))
             {
                 continue;
             }
             if let Some(value) = result.values.get(*key) {
+                let before = field.text.clone();
                 if *key == "identifiers" {
                     let mut ids = BTreeMap::new();
                     for pair in field.text.split(',').chain(value.split(',')) {
@@ -1027,11 +1036,22 @@ impl State {
                 } else {
                     *field = TextEdit::new(value);
                 }
+                if field.text != before {
+                    e.lookup_diff.push((
+                        (*key).to_owned(),
+                        (*label).to_owned(),
+                        before,
+                        field.text.clone(),
+                    ));
+                }
             }
         }
         e.kindle_editions = result.kindle_editions;
         if let Some(image) = result.cover {
+            e.lookup_prev_cover = Some(prev_cover);
             self.set_cover_draft(Some(image))
+        } else {
+            e.lookup_prev_cover = None;
         }
         self.message = if result.notices.is_empty() {
             "Review the downloaded metadata and cover, then save.".into()
@@ -1365,7 +1385,98 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
         .min_w(0.)
         .shrink_by(0.)
         .padding(20.)
-        .gap(12.)
+        .gap(12.);
+    if !editor.lookup_diff.is_empty() || editor.lookup_prev_cover.is_some() {
+        let mut diff_box = col()
+            .key("lookup-diff-box")
+            .w_full()
+            .padding(12.)
+            .gap(8.)
+            .radius(10.)
+            .fill(p.secondary_container.alpha(0.55))
+            .border(1., p.outline_variant)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(section("Downloaded metadata changes (click to toggle)", p).grow(1.))
+                    .child(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
+                        if let Some(ed) = s.editor.as_mut() {
+                            ed.lookup_diff.clear();
+                            ed.lookup_prev_cover = None;
+                        }
+                    })),
+            );
+        for (i, (key, label, before, after)) in editor.lookup_diff.iter().enumerate() {
+            let current = editor.value(key);
+            let using_new = current == after;
+            let k = key.clone();
+            let b_val = before.clone();
+            let a_val = after.clone();
+            let short = |s: &str| {
+                if s.is_empty() {
+                    "(empty)".to_owned()
+                } else if s.chars().count() > 48 {
+                    let prefix: String = s.chars().take(48).collect();
+                    format!("{prefix}…")
+                } else {
+                    s.to_owned()
+                }
+            };
+            diff_box = diff_box.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(chip_button(
+                        &format!("lookup-diff-toggle-{i}"),
+                        &format!(
+                            "{label}: {}",
+                            if using_new { "Downloaded" } else { "Original" }
+                        ),
+                        using_new,
+                        p,
+                        ready,
+                        move |s, _| {
+                            if let Some(ed) = s.editor.as_mut() {
+                                let target = if ed.value(&k) == a_val {
+                                    b_val.clone()
+                                } else {
+                                    a_val.clone()
+                                };
+                                ed.set_field_text(&k, target);
+                            }
+                        },
+                    ))
+                    .child(
+                        muted(format!("{} → {}", short(before), short(after)), p)
+                            .truncate()
+                            .grow(1.),
+                    ),
+            );
+        }
+        if let Some(prev) = &editor.lookup_prev_cover {
+            let prev_path = prev.clone();
+            let kept = editor.cover_path == prev_path;
+            diff_box = diff_box.child(row().child(chip_button(
+                "lookup-diff-cover",
+                if kept {
+                    "Cover: Original"
+                } else {
+                    "Cover: Downloaded (click to keep original)"
+                },
+                !kept,
+                p,
+                ready,
+                move |s, _| {
+                    s.set_cover_draft(prev_path.clone());
+                },
+            )));
+        }
+        fields = fields.child(diff_box);
+    }
+    fields = fields
         .child(
             row()
                 .w_full()

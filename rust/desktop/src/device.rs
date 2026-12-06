@@ -75,6 +75,7 @@ pub(crate) struct Devices {
     kobo_cover: Option<kobo::CoverEditor>,
     kobo_epub: Option<kobo::epub::Editor>,
     pub books: Vec<DeviceBook>,
+    pub(crate) mounted_filter: TextEdit,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
     wireless_autostart: bool,
@@ -83,6 +84,7 @@ pub(crate) struct Devices {
     reader: Option<String>,
     accepted: Vec<String>,
     remote: Vec<DeviceBook>,
+    pub(crate) wireless_filter: TextEdit,
     selected: Option<usize>,
     confirm_delete: bool,
     password: TextEdit,
@@ -114,6 +116,7 @@ impl Default for Devices {
             kobo_cover: None,
             kobo_epub: None,
             books: vec![],
+            mounted_filter: TextEdit::new(""),
             waker: None,
             wireless: None,
             wireless_autostart: false,
@@ -122,6 +125,7 @@ impl Default for Devices {
             reader: None,
             accepted: vec![],
             remote: vec![],
+            wireless_filter: TextEdit::new(""),
             selected: None,
             confirm_delete: false,
             password: TextEdit::new("").secure(),
@@ -157,8 +161,46 @@ impl Devices {
         self.kobo_epub = None;
         self.confirm_mounted = None;
     }
+    pub(crate) fn is_connected(&self) -> bool {
+        self.reader.is_some() || self.folder.is_some()
+    }
+    pub(crate) fn connected_label(&self) -> Option<String> {
+        if let Some(r) = &self.reader {
+            return Some(r.clone());
+        }
+        if let Some(m) = &self.model {
+            return Some(m.name.clone());
+        }
+        self.folder.as_ref().map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+    }
+    pub(crate) fn book_on_device(&self, book: &crate::Book) -> bool {
+        let matches_list = |list: &[DeviceBook]| {
+            list.iter().any(|db| {
+                db.title.eq_ignore_ascii_case(&book.title)
+                    && (book.authors.is_empty()
+                        || db.authors.is_empty()
+                        || db
+                            .authors
+                            .iter()
+                            .any(|a| book.authors.iter().any(|ba| ba.eq_ignore_ascii_case(a))))
+            })
+        };
+        (self.reader.is_some() && matches_list(&self.remote))
+            || (self.folder.is_some() && matches_list(&self.books))
+    }
 }
 impl State {
+    pub(crate) fn send_current_to_connected(&mut self) {
+        if self.devices.reader.is_some() {
+            self.send_wireless(false);
+        } else if self.devices.folder.is_some() {
+            self.send_folder();
+        }
+    }
     pub fn show_devices(&mut self) {
         self.devices.visible = true;
         self.message.clear();
@@ -905,7 +947,28 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 }
             }
             wireless_card = wireless_card.child(manage);
+            if d.remote.len() > 5 {
+                wireless_card = wireless_card.child(text_field(
+                    &d.wireless_filter,
+                    "wireless-book-filter",
+                    "Filter wireless books",
+                    "Filter books on reader…",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.wireless_filter,
+                ));
+            }
+            let w_needle = d.wireless_filter.text.trim().to_lowercase();
             for (i, b) in d.remote.iter().enumerate() {
+                if !w_needle.is_empty()
+                    && !b.title.to_lowercase().contains(&w_needle)
+                    && !b
+                        .authors
+                        .iter()
+                        .any(|a| a.to_lowercase().contains(&w_needle))
+                {
+                    continue;
+                }
                 let selected = d.selected == Some(i);
                 wireless_card = wireless_card.child(chip_button(
                     &format!("reader-book-{i}"),
@@ -1242,7 +1305,29 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 },
             )));
         }
+        if d.books.len() > 5 {
+            folder_card = folder_card.child(text_field(
+                &d.mounted_filter,
+                "mounted-book-filter",
+                "Filter reader books",
+                "Filter books on reader…",
+                p,
+                !s.busy,
+                |s: &mut State| &mut s.devices.mounted_filter,
+            ));
+        }
+        let m_needle = d.mounted_filter.text.trim().to_lowercase();
         for (i, b) in d.books.iter().enumerate() {
+            if !m_needle.is_empty()
+                && !b.title.to_lowercase().contains(&m_needle)
+                && !b.path.to_lowercase().contains(&m_needle)
+                && !b
+                    .authors
+                    .iter()
+                    .any(|a| a.to_lowercase().contains(&m_needle))
+            {
+                continue;
+            }
             let groups = if b.collections.is_empty() {
                 String::new()
             } else {

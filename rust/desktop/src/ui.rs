@@ -195,13 +195,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Some(false) => "Light",
         Some(true) => "Dark",
     };
-    bar = bar.child(button("toggle-theme", theme_label, p, ready, |s, _| {
-        s.theme_override = match s.theme_override {
-            None => Some(false),
-            Some(false) => Some(true),
-            Some(true) => None,
-        };
-    }));
+    bar = bar
+        .child(button("toggle-theme", theme_label, p, ready, |s, _| {
+            s.theme_override = match s.theme_override {
+                None => Some(false),
+                Some(false) => Some(true),
+                Some(true) => None,
+            };
+        }))
+        .child(button("toggle-shortcuts", "?", p, ready, |s, _| {
+            s.shortcuts_open = !s.shortcuts_open;
+        }));
 
     let workspace = if s.tools_visible {
         col()
@@ -316,6 +320,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if s.popup_menu.is_some() && matches!(k.key, rune::Key::Escape) {
                 s.popup_menu = None;
                 tx.resolve_popup_menu(None);
+                return true;
+            }
+            if s.shortcuts_open && matches!(k.key, rune::Key::Escape) {
+                s.shortcuts_open = false;
                 return true;
             }
             if s.cover_lightbox && matches!(k.key, rune::Key::Escape) {
@@ -453,6 +461,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(status_banner(&s.message, s.busy, p)),
         );
     }
+    if s.shortcuts_open {
+        root = root.child(shortcuts_overlay(p));
+    }
     if s.cover_lightbox
         && let (Some(cover), Some(book)) = (&s.cover, s.book())
     {
@@ -462,6 +473,66 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(popup_menu_overlay(req, p));
     }
     root
+}
+
+fn shortcuts_overlay(p: Palette) -> El {
+    let entries = [
+        ("↑ / ↓", "Move book selection"),
+        ("Double-click", "View book in default reader app"),
+        ("Right-click", "Open book or category context menu"),
+        ("E", "Edit metadata (or Bulk edit when 2+ books checked)"),
+        ("V", "View selected book"),
+        ("C", "Toggle Convert & add formats"),
+        ("O", "Open book folder on disk"),
+        ("M", "Merge checked books (2+)"),
+        ("Delete / Backspace", "Remove selected or checked books"),
+        ("/ or Cmd/Ctrl+F", "Focus library search box"),
+        ("Cmd/Ctrl+A", "Select all matching books"),
+        ("Shift+Click", "Select range of books"),
+        ("Cmd/Ctrl+Click", "Toggle book checkbox"),
+        ("Cmd/Ctrl+S", "Save inside Edit metadata"),
+        ("Esc", "Close open dialog, menu, or prompt"),
+    ];
+    let mut list = col().w_full().gap(6.);
+    for (key, desc) in entries {
+        list = list.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.)
+                .child(
+                    row()
+                        .w(150.)
+                        .child(badge(key, p.surface_container_high, p.on_surface)),
+                )
+                .child(muted(desc, p).grow(1.)),
+        );
+    }
+    col()
+        .key("shortcuts-overlay")
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.55))
+        .center()
+        .on_background_press(|s: &mut State| s.shortcuts_open = false)
+        .child(
+            elevated_card(p)
+                .w(480.)
+                .padding(20.)
+                .gap(12.)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(heading("Keyboard shortcuts & gestures", 17., p).grow(1.))
+                        .child(button("close-shortcuts", "Close", p, true, |s, _| {
+                            s.shortcuts_open = false
+                        })),
+                )
+                .child(subtle_divider(p))
+                .child(list),
+        )
 }
 
 fn cover_lightbox_overlay(cover: &rune::Image, book: &crate::Book, p: Palette) -> El {
@@ -993,13 +1064,121 @@ pub(crate) fn strip_html_description(raw: &str) -> String {
         .join("\n")
 }
 
+fn book_column_text(book: &crate::Book, col_key: &str) -> String {
+    match col_key {
+        "pubdate" => book
+            .extra
+            .get("pubdate")
+            .and_then(|v| v.first())
+            .map(|s| bindery_catalogue::display_date(s))
+            .unwrap_or_default(),
+        "date" => book
+            .extra
+            .get("date")
+            .and_then(|v| v.first())
+            .map(|s| bindery_catalogue::display_date(s))
+            .unwrap_or_default(),
+        "publisher" => book
+            .extra
+            .get("publisher")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default(),
+        "tags" => book.tags.join(", "),
+        "size" => book
+            .extra
+            .get("size")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .map(format_file_size)
+            .unwrap_or_default(),
+        custom if custom.starts_with('#') => book
+            .extra
+            .get(custom)
+            .map(|v| v.join(", "))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx: &mut rune::Tx) {
+    if s.busy {
+        return;
+    }
+    s.select(Some(id));
+    let has_formats = s.book().is_some_and(|b| !b.formats.is_empty());
+    let connected = s.devices.is_connected();
+    let mut menu = rune::PopupMenu::new()
+        .item(rune::PopupItem::new("view", "View in default app").enabled(has_formats))
+        .item(rune::PopupItem::new("edit", "Edit metadata & cover"))
+        .separator()
+        .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_formats))
+        .item(rune::PopupItem::new("embed", "Embed metadata").enabled(has_formats))
+        .item(rune::PopupItem::new("save", "Save to disk…"))
+        .item(rune::PopupItem::new("copy", "Copy to library…"))
+        .item(rune::PopupItem::new("move", "Move to library…"))
+        .item(rune::PopupItem::new("folder", "Open book folder"));
+    if connected {
+        menu = menu.item(rune::PopupItem::new(
+            "send-device",
+            "Send to connected reader",
+        ));
+    }
+    menu = menu
+        .separator()
+        .item(rune::PopupItem::new("remove", "Remove from library…"));
+    tx.popup_menu(menu, press, move |s: &mut State, picked, tx| {
+        let Some(action) = picked else { return };
+        match action {
+            "view" => s.view_book(),
+            "edit" => s.edit(),
+            "convert" => {
+                s.details_visible = true;
+                s.conversion_visible = true;
+            }
+            "embed" => s.embed_metadata_for(vec![id]),
+            "save" => s.save_to_disk(tx),
+            "copy" => s.copy_books_to_library(tx, vec![id], false),
+            "move" => s.copy_books_to_library(tx, vec![id], true),
+            "folder" => s.open_book_folder(),
+            "send-device" => s.send_current_to_connected(),
+            "remove" => {
+                s.details_visible = true;
+                s.confirming_removal = true;
+            }
+            _ => {}
+        }
+    });
+}
+
 fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
     let (series_w, rating_w, format_w) = if s.tag_browser_open {
         (106., 68., 58.)
     } else {
         (148., 68., 78.)
     };
-    let mut list_inner = col().w_full().shrink_by(0.);
+    let show_series = s.list_columns.contains("series");
+    let show_rating = s.list_columns.contains("rating");
+    let show_format = s.list_columns.contains("format");
+    let extra_cols: Vec<(String, String, f32)> = [
+        ("pubdate", "PUBLISHED", 84.),
+        ("date", "ADDED", 84.),
+        ("publisher", "PUBLISHER", 110.),
+        ("tags", "TAGS", 120.),
+        ("size", "SIZE", 64.),
+    ]
+    .into_iter()
+    .filter(|(k, _, _)| s.list_columns.contains(*k))
+    .map(|(k, l, w)| (k.to_owned(), l.to_owned(), w))
+    .chain(
+        lib.custom_columns
+            .iter()
+            .filter(|c| s.list_columns.contains(&c.key))
+            .map(|c| (c.key.clone(), c.name.to_uppercase(), 96.)),
+    )
+    .collect();
+    let device_connected = s.devices.is_connected();
 
     let page_items: Vec<usize> = s
         .matches
@@ -1009,246 +1188,367 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         .take(PAGE_SIZE)
         .collect();
 
-    for (idx, i) in page_items.iter().copied().enumerate() {
-        let book = &lib.books[i];
-        let id = book.id;
-        let chosen = s.selected == Some(id);
-        let title_color = if chosen {
-            p.on_primary_container
-        } else {
-            p.on_surface
-        };
-        let sub_color = if chosen {
-            p.on_primary_container.alpha(0.82)
-        } else {
-            p.on_surface_variant
-        };
-        let author_line = if book.authors.is_empty() {
-            "Unknown author".to_string()
-        } else {
-            book.authors.join(" & ")
-        };
-        let mut title_block = col()
-            .grow(1.)
-            .min_w(0.)
-            .gap(2.)
-            .child(
-                text(&book.title)
-                    .font(TextStyle::new(14., if chosen { 640. } else { 580. }))
-                    .color(title_color)
-                    .truncate(),
-            )
-            .child(
-                text(author_line)
-                    .font(TextStyle::new(12., 430.))
-                    .color(sub_color)
-                    .truncate(),
-            );
-        if s.devices.sync_marks.contains(&id) {
-            title_block = title_block.child(row().pt(2.).child(badge(
-                "Reading status updated",
-                p.tertiary_container,
-                p.on_tertiary_container,
-            )));
-        }
-
-        let checked = s.selected_books.contains(&id);
-        let series_label = format_series_label(book);
-        let series_text = series_label.as_deref().unwrap_or("—");
-        let series_cell = row().w(series_w).min_w(0.).center_y().child(
-            text(series_text)
-                .font(TextStyle::new(12.5, 450.))
-                .color(if series_label.is_some() {
-                    sub_color
-                } else {
-                    sub_color.alpha(0.45)
-                })
-                .truncate(),
-        );
-
-        let rating_stars = format_rating_stars(book);
-        let rating_cell = row().w(rating_w).min_w(0.).center_y().child(
-            text(rating_stars.as_deref().unwrap_or("—"))
-                .font(TextStyle::new(12., 540.))
-                .color(if rating_stars.is_some() {
-                    if chosen {
-                        p.on_primary_container
-                    } else {
-                        p.primary
-                    }
-                } else {
-                    sub_color.alpha(0.4)
-                })
-                .truncate(),
-        );
-
-        let mut format_cell = row().w(format_w).center_y().child(el().grow(1.));
-        if let Some(first_fmt) = book.formats.first() {
-            let label = if book.formats.len() > 1 {
-                format!("{} +{}", first_fmt.name, book.formats.len() - 1)
+    let list_body = if s.cover_grid {
+        let mut grid = row()
+            .w_full()
+            .padding(14.)
+            .gap(12.)
+            .flex_wrap()
+            .shrink_by(0.);
+        for &i in &page_items {
+            let book = &lib.books[i];
+            let id = book.id;
+            let chosen = s.selected == Some(id);
+            let checked = s.selected_books.contains(&id);
+            let on_dev = device_connected && s.devices.book_on_device(book);
+            let cover_el = if let Some(img) = s.grid_covers.get(&id) {
+                el().w(120.)
+                    .h(168.)
+                    .radius(8.)
+                    .fill(p.surface_container_highest)
+                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fit)
             } else {
-                first_fmt.name.clone()
+                col()
+                    .w(120.)
+                    .h(168.)
+                    .radius(8.)
+                    .padding(10.)
+                    .fill(p.surface_container_high)
+                    .border(1., p.outline_variant)
+                    .center()
+                    .child(
+                        text(&book.title)
+                            .font(TextStyle::new(11.5, 620.))
+                            .color(p.on_surface_variant)
+                            .wrap()
+                            .align(rune::Align::Center),
+                    )
             };
-            format_cell = format_cell.child(badge(
-                label,
-                if chosen {
-                    p.primary.alpha(0.18)
+            let author_line = if book.authors.is_empty() {
+                "Unknown".to_owned()
+            } else {
+                book.authors.join(", ")
+            };
+            let mut card_item = col()
+                .key(format!("book-{id}"))
+                .role("button")
+                .label(book.title.clone())
+                .focusable(true)
+                .focus_highlight(p.primary)
+                .w(140.)
+                .padding(10.)
+                .gap(6.)
+                .radius(12.)
+                .fill(if chosen {
+                    p.primary_container
+                } else if checked {
+                    p.secondary_container.alpha(0.55)
+                } else {
+                    p.surface_container_low
+                })
+                .border(
+                    if chosen { 2. } else { 1. },
+                    if chosen { p.primary } else { p.outline_variant },
+                )
+                .hover(if chosen {
+                    p.primary_container
                 } else {
                     p.surface_container_high
-                },
-                if chosen {
-                    p.on_primary_container
-                } else {
-                    p.on_surface_variant
-                },
-            ));
+                })
+                .child(cover_el)
+                .child(
+                    text(&book.title)
+                        .font(TextStyle::new(12.5, 600.))
+                        .color(if chosen {
+                            p.on_primary_container
+                        } else {
+                            p.on_surface
+                        })
+                        .truncate(),
+                )
+                .child(
+                    text(author_line)
+                        .font(TextStyle::new(11., 440.))
+                        .color(if chosen {
+                            p.on_primary_container.alpha(0.8)
+                        } else {
+                            p.on_surface_variant
+                        })
+                        .truncate(),
+                );
+            if on_dev {
+                card_item = card_item.child(badge(
+                    "On device",
+                    p.success_container,
+                    p.on_success_container,
+                ));
+            }
+            card_item = card_item
+                .on_press_tx(move |s: &mut State, tx| {
+                    if !s.busy {
+                        let mods = tx.mods();
+                        if mods.shift {
+                            s.select_range_checked(id);
+                        } else if mods.cmd || mods.ctrl {
+                            s.toggle_book_checked(id);
+                        } else {
+                            s.select(Some(id));
+                        }
+                    }
+                })
+                .on_double_press(move |s: &mut State| {
+                    if !s.busy {
+                        s.select(Some(id));
+                        s.view_book();
+                    }
+                })
+                .on_secondary_press(move |s: &mut State, press, tx| {
+                    open_book_context_menu(id, s, press, tx);
+                });
+            grid = grid.child(card_item);
         }
-
-        let checkbox = row()
-            .key(format!("select-book-{id}"))
-            .role("checkbox")
-            .label(format!("Select {}", book.title))
-            .focusable(true)
-            .focus_highlight(p.primary)
-            .w(20.)
-            .h(20.)
-            .radius(5.)
-            .center()
-            .fill(if checked {
-                p.primary
+        col().w_full().shrink_by(0.).child(grid)
+    } else {
+        let mut list_inner = col().w_full().shrink_by(0.);
+        for (idx, i) in page_items.iter().copied().enumerate() {
+            let book = &lib.books[i];
+            let id = book.id;
+            let chosen = s.selected == Some(id);
+            let title_color = if chosen {
+                p.on_primary_container
             } else {
-                p.surface_container_lowest
-            })
-            .border(
-                1.,
-                if checked {
+                p.on_surface
+            };
+            let sub_color = if chosen {
+                p.on_primary_container.alpha(0.82)
+            } else {
+                p.on_surface_variant
+            };
+            let author_line = if book.authors.is_empty() {
+                "Unknown author".to_string()
+            } else {
+                book.authors.join(" & ")
+            };
+            let mut title_block = col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(2.)
+                .child(
+                    text(&book.title)
+                        .font(TextStyle::new(14., if chosen { 640. } else { 580. }))
+                        .color(title_color)
+                        .truncate(),
+                )
+                .child(
+                    text(author_line)
+                        .font(TextStyle::new(12., 430.))
+                        .color(sub_color)
+                        .truncate(),
+                );
+            let on_dev = device_connected && s.devices.book_on_device(book);
+            if s.devices.sync_marks.contains(&id) || on_dev {
+                let mut badges = row().pt(2.).gap(4.).flex_wrap();
+                if on_dev {
+                    badges = badges.child(badge(
+                        "On device",
+                        p.success_container,
+                        p.on_success_container,
+                    ));
+                }
+                if s.devices.sync_marks.contains(&id) {
+                    badges = badges.child(badge(
+                        "Reading status updated",
+                        p.tertiary_container,
+                        p.on_tertiary_container,
+                    ));
+                }
+                title_block = title_block.child(badges);
+            }
+
+            let checked = s.selected_books.contains(&id);
+            let checkbox = row()
+                .key(format!("select-book-{id}"))
+                .role("checkbox")
+                .label(format!("Select {}", book.title))
+                .focusable(true)
+                .focus_highlight(p.primary)
+                .w(20.)
+                .h(20.)
+                .radius(5.)
+                .center()
+                .fill(if checked {
                     p.primary
                 } else {
-                    p.outline_variant
-                },
-            )
-            .child(
-                text(if checked { "✓" } else { "" })
-                    .font(TextStyle::new(12., 700.))
-                    .color(p.on_primary),
-            )
-            .on_press_tx(move |s: &mut State, tx| {
-                if !s.busy {
-                    if tx.mods().shift {
-                        s.select_range_checked(id);
+                    p.surface_container_lowest
+                })
+                .border(
+                    1.,
+                    if checked {
+                        p.primary
                     } else {
-                        s.toggle_book_checked(id);
-                    }
-                }
-            });
-
-        let accent = el().w(3.).h(30.).radius(2.).fill(if chosen {
-            p.primary
-        } else {
-            Color::TRANSPARENT
-        });
-
-        let book_btn = row()
-            .key(format!("book-{id}"))
-            .role("button")
-            .label(book.title.clone())
-            .focusable(true)
-            .focus_highlight(p.primary)
-            .grow(1.)
-            .min_w(0.)
-            .center_y()
-            .gap(10.)
-            .child(title_block)
-            .child(series_cell)
-            .child(rating_cell)
-            .child(format_cell)
-            .on_press_tx(move |s: &mut State, tx| {
-                if !s.busy {
-                    let mods = tx.mods();
-                    if mods.shift {
-                        s.select_range_checked(id);
-                    } else if mods.cmd || mods.ctrl {
-                        s.toggle_book_checked(id);
-                    } else {
-                        s.select(Some(id));
-                    }
-                }
-            })
-            .on_double_press(move |s: &mut State| {
-                if !s.busy {
-                    s.select(Some(id));
-                    s.view_book();
-                }
-            })
-            .on_secondary_press(move |s: &mut State, press, tx| {
-                if s.busy {
-                    return;
-                }
-                s.select(Some(id));
-                let has_formats = s.book().is_some_and(|b| !b.formats.is_empty());
-                let menu = rune::PopupMenu::new()
-                    .item(rune::PopupItem::new("view", "View in default app").enabled(has_formats))
-                    .item(rune::PopupItem::new("edit", "Edit metadata & cover"))
-                    .separator()
-                    .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_formats))
-                    .item(rune::PopupItem::new("embed", "Embed metadata").enabled(has_formats))
-                    .item(rune::PopupItem::new("save", "Save to disk…"))
-                    .item(rune::PopupItem::new("copy", "Copy to library…"))
-                    .item(rune::PopupItem::new("move", "Move to library…"))
-                    .item(rune::PopupItem::new("folder", "Open book folder"))
-                    .separator()
-                    .item(rune::PopupItem::new("remove", "Remove from library…"));
-                tx.popup_menu(menu, press, move |s: &mut State, picked, tx| {
-                    let Some(action) = picked else { return };
-                    match action {
-                        "view" => s.view_book(),
-                        "edit" => s.edit(),
-                        "convert" => {
-                            s.details_visible = true;
-                            s.conversion_visible = true;
+                        p.outline_variant
+                    },
+                )
+                .child(
+                    text(if checked { "✓" } else { "" })
+                        .font(TextStyle::new(12., 700.))
+                        .color(p.on_primary),
+                )
+                .on_press_tx(move |s: &mut State, tx| {
+                    if !s.busy {
+                        if tx.mods().shift {
+                            s.select_range_checked(id);
+                        } else {
+                            s.toggle_book_checked(id);
                         }
-                        "embed" => s.embed_metadata_for(vec![id]),
-                        "save" => s.save_to_disk(tx),
-                        "copy" => s.copy_books_to_library(tx, vec![id], false),
-                        "move" => s.copy_books_to_library(tx, vec![id], true),
-                        "folder" => s.open_book_folder(),
-                        "remove" => {
-                            s.details_visible = true;
-                            s.confirming_removal = true;
-                        }
-                        _ => {}
                     }
                 });
-            });
 
-        let item = row()
-            .key(format!("book-row-{id}"))
-            .w_full()
-            .center_y()
-            .px(12.)
-            .py(9.)
-            .gap(10.)
-            .fill(if chosen {
-                p.primary_container
-            } else if checked {
-                p.secondary_container.alpha(0.45)
+            let accent = el().w(3.).h(30.).radius(2.).fill(if chosen {
+                p.primary
             } else {
                 Color::TRANSPARENT
-            })
-            .hover(if chosen {
-                p.primary_container
-            } else {
-                p.surface_container_low
-            })
-            .child(accent)
-            .child(checkbox)
-            .child(book_btn);
+            });
 
-        list_inner = list_inner.child(item);
-        if idx + 1 < page_items.len() {
-            list_inner = list_inner.child(subtle_divider(p));
+            let mut book_btn = row()
+                .key(format!("book-{id}"))
+                .role("button")
+                .label(book.title.clone())
+                .focusable(true)
+                .focus_highlight(p.primary)
+                .grow(1.)
+                .min_w(0.)
+                .center_y()
+                .gap(10.)
+                .child(title_block);
+            if show_series {
+                let series_label = format_series_label(book);
+                let series_text = series_label.as_deref().unwrap_or("—");
+                book_btn = book_btn.child(
+                    row().w(series_w).min_w(0.).center_y().child(
+                        text(series_text)
+                            .font(TextStyle::new(12.5, 450.))
+                            .color(if series_label.is_some() {
+                                sub_color
+                            } else {
+                                sub_color.alpha(0.45)
+                            })
+                            .truncate(),
+                    ),
+                );
+            }
+            if show_rating {
+                let rating_stars = format_rating_stars(book);
+                book_btn = book_btn.child(
+                    row().w(rating_w).min_w(0.).center_y().child(
+                        text(rating_stars.as_deref().unwrap_or("—"))
+                            .font(TextStyle::new(12., 540.))
+                            .color(if rating_stars.is_some() {
+                                if chosen {
+                                    p.on_primary_container
+                                } else {
+                                    p.primary
+                                }
+                            } else {
+                                sub_color.alpha(0.4)
+                            })
+                            .truncate(),
+                    ),
+                );
+            }
+            for (col_key, _, col_w) in &extra_cols {
+                let val = book_column_text(book, col_key);
+                let display = if val.is_empty() { "—" } else { val.as_str() };
+                book_btn = book_btn.child(
+                    row().w(*col_w).min_w(0.).center_y().child(
+                        text(display)
+                            .font(TextStyle::new(12., 440.))
+                            .color(if val.is_empty() {
+                                sub_color.alpha(0.4)
+                            } else {
+                                sub_color
+                            })
+                            .truncate(),
+                    ),
+                );
+            }
+            if show_format {
+                let mut format_cell = row().w(format_w).center_y().child(el().grow(1.));
+                if let Some(first_fmt) = book.formats.first() {
+                    let label = if book.formats.len() > 1 {
+                        format!("{} +{}", first_fmt.name, book.formats.len() - 1)
+                    } else {
+                        first_fmt.name.clone()
+                    };
+                    format_cell = format_cell.child(badge(
+                        label,
+                        if chosen {
+                            p.primary.alpha(0.18)
+                        } else {
+                            p.surface_container_high
+                        },
+                        if chosen {
+                            p.on_primary_container
+                        } else {
+                            p.on_surface_variant
+                        },
+                    ));
+                }
+                book_btn = book_btn.child(format_cell);
+            }
+            book_btn = book_btn
+                .on_press_tx(move |s: &mut State, tx| {
+                    if !s.busy {
+                        let mods = tx.mods();
+                        if mods.shift {
+                            s.select_range_checked(id);
+                        } else if mods.cmd || mods.ctrl {
+                            s.toggle_book_checked(id);
+                        } else {
+                            s.select(Some(id));
+                        }
+                    }
+                })
+                .on_double_press(move |s: &mut State| {
+                    if !s.busy {
+                        s.select(Some(id));
+                        s.view_book();
+                    }
+                })
+                .on_secondary_press(move |s: &mut State, press, tx| {
+                    open_book_context_menu(id, s, press, tx);
+                });
+
+            let item = row()
+                .key(format!("book-row-{id}"))
+                .w_full()
+                .center_y()
+                .px(12.)
+                .py(9.)
+                .gap(10.)
+                .fill(if chosen {
+                    p.primary_container
+                } else if checked {
+                    p.secondary_container.alpha(0.45)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if chosen {
+                    p.primary_container
+                } else {
+                    p.surface_container_low
+                })
+                .child(accent)
+                .child(checkbox)
+                .child(book_btn);
+
+            list_inner = list_inner.child(item);
+            if idx + 1 < page_items.len() {
+                list_inner = list_inner.child(subtle_divider(p));
+            }
         }
-    }
+        list_inner
+    };
 
     let list = if s.matches.is_empty() {
         col()
@@ -1280,14 +1580,14 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             )
     } else {
         col()
-            .key(format!("books-{}", s.page))
+            .key(format!("books-{}-{}", s.page, s.cover_grid))
             .w_full()
             .grow(1.)
             .min_h(0.)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(list_inner)
+            .child(list_body)
     };
 
     let from = if s.matches.is_empty() {
@@ -1370,12 +1670,79 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             |s, _| s.saved_searches_open = !s.saved_searches_open,
         ));
     }
+    if device_connected {
+        filter_bar = filter_bar.child(chip_button(
+            "filter-on-device",
+            "On device",
+            s.on_device_only,
+            p,
+            !s.busy,
+            |s, _| {
+                s.on_device_only = !s.on_device_only;
+                s.filter();
+            },
+        ));
+    }
     filter_bar = filter_bar
         .child(button("sort-library", &sort_label, p, !s.busy, |s, _| {
             s.order = (s.order + 1) % 6;
             s.sort_desc = false;
             s.filter();
         }))
+        .child(chip_button(
+            "toggle-cover-grid",
+            if s.cover_grid { "List" } else { "Grid" },
+            s.cover_grid,
+            p,
+            !s.busy,
+            |s, _| {
+                s.cover_grid = !s.cover_grid;
+                s.refresh_grid_covers();
+            },
+        ));
+    if !s.cover_grid {
+        filter_bar = filter_bar.child(button(
+            "choose-columns",
+            "Columns…",
+            p,
+            !s.busy,
+            |s, tx| {
+                let mut menu = rune::PopupMenu::new();
+                for (id, title) in [
+                    ("series", "Series"),
+                    ("rating", "Rating"),
+                    ("format", "Format"),
+                    ("pubdate", "Published"),
+                    ("date", "Date added"),
+                    ("publisher", "Publisher"),
+                    ("tags", "Tags"),
+                    ("size", "Size"),
+                ] {
+                    menu = menu
+                        .item(rune::PopupItem::new(id, title).checked(s.list_columns.contains(id)));
+                }
+                if let Some(lib) = &s.library
+                    && !lib.custom_columns.is_empty()
+                {
+                    menu = menu.separator();
+                    for c in &lib.custom_columns {
+                        menu = menu.item(
+                            rune::PopupItem::new(&c.key, &c.name)
+                                .checked(s.list_columns.contains(&c.key)),
+                        );
+                    }
+                }
+                tx.popup_menu(menu, "choose-columns", |s: &mut State, picked, _| {
+                    if let Some(key) = picked
+                        && !s.list_columns.remove(key)
+                    {
+                        s.list_columns.insert(key.to_owned());
+                    }
+                });
+            },
+        ));
+    }
+    filter_bar = filter_bar
         .child(tonal_button(
             "find-book-text",
             "Find in book text",
@@ -1395,7 +1762,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             |s, _| s.details_visible = !s.details_visible,
         ));
 
-    let column_header = row()
+    let mut column_header = row()
         .key("catalogue-column-header")
         .w_full()
         .center_y()
@@ -1416,26 +1783,44 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .child(sort_header("sort-col-author", "AUTHOR", 1, s, p))
                 .child(muted("·", p))
                 .child(sort_header("sort-col-date", "DATE", 3, s, p)),
-        )
-        .child(
-            row()
-                .w(series_w)
-                .min_w(0.)
-                .child(sort_header("sort-col-series", "SERIES", 2, s, p)),
-        )
-        .child(
-            row()
-                .w(rating_w)
-                .min_w(0.)
-                .child(sort_header("sort-col-rating", "RATING", 4, s, p)),
-        )
-        .child(
+        );
+    if show_series {
+        column_header = column_header.child(row().w(series_w).min_w(0.).child(sort_header(
+            "sort-col-series",
+            "SERIES",
+            2,
+            s,
+            p,
+        )));
+    }
+    if show_rating {
+        column_header = column_header.child(row().w(rating_w).min_w(0.).child(sort_header(
+            "sort-col-rating",
+            "RATING",
+            4,
+            s,
+            p,
+        )));
+    }
+    for (_, col_label, col_w) in &extra_cols {
+        column_header = column_header.child(
+            row().w(*col_w).min_w(0.).child(
+                text(col_label)
+                    .font(TextStyle::new(11.5, 620.))
+                    .color(p.on_surface_variant)
+                    .truncate(),
+            ),
+        );
+    }
+    if show_format {
+        column_header = column_header.child(
             row()
                 .w(format_w)
                 .min_w(0.)
                 .child(el().grow(1.))
                 .child(sort_header("sort-col-format", "FORMAT", 5, s, p)),
         );
+    }
 
     let footer = row()
         .key("catalogue-footer")
@@ -1789,9 +2174,12 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             .child(subtle_divider(p).key("div-after-bulk"));
     }
 
+    if !s.cover_grid {
+        card_box = card_box
+            .child(column_header)
+            .child(subtle_divider(p).key("div-after-header"));
+    }
     card_box
-        .child(column_header)
-        .child(subtle_divider(p).key("div-after-header"))
         .child(list)
         .child(subtle_divider(p).key("div-before-footer"))
         .child(footer)
@@ -2031,6 +2419,22 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                 ),
             )
             .child(muted("No ebook formats attached yet.", p));
+    }
+    if let Some(dev_name) = s.devices.connected_label() {
+        let on_dev = s.devices.book_on_device(book);
+        let send_label = if on_dev {
+            format!("Re-send to {dev_name}")
+        } else {
+            format!("Send to {dev_name}")
+        };
+        panel = panel.child(
+            row().w_full().child(
+                tonal_button("detail-send-device", &send_label, p, !s.busy, |s, _| {
+                    s.send_current_to_connected()
+                })
+                .grow(1.),
+            ),
+        );
     }
 
     // Rich book details (publication date, languages, identifiers, custom columns, description)
