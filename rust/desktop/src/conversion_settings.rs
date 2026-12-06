@@ -11,28 +11,16 @@ use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
     prefs: Defaults,
-    fields: [TextEdit; 9],
+    fields: [TextEdit; 2],
 }
 
 impl Editor {
     pub(crate) fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
         let lf = &prefs.look_and_feel;
-        let ps = &prefs.page_setup;
-        let sr = &prefs.search_replace;
         let fields = [
             TextEdit::new(lf.base_font_size.to_string()),
-            TextEdit::new(lf.minimum_line_height.to_string()),
-            TextEdit::new(lf.remove_paragraph_spacing_indent_size.to_string()),
-            TextEdit::new(lf.insert_blank_line_size.to_string()),
-            TextEdit::new(lf.filter_css.clone().unwrap_or_default()),
             TextEdit::new(lf.extra_css.clone().unwrap_or_default()),
-            TextEdit::new(format!(
-                "{},{},{},{}",
-                ps.margin_top, ps.margin_right, ps.margin_bottom, ps.margin_left
-            )),
-            TextEdit::new(sr.sr1_search.clone().unwrap_or_default()),
-            TextEdit::new(sr.sr1_replace.clone().unwrap_or_default()),
         ];
         Ok(Self { prefs, fields })
     }
@@ -40,32 +28,7 @@ impl Editor {
     pub(crate) fn save(&self) -> bindery_catalogue::Result<()> {
         let mut prefs = self.prefs.clone();
         prefs.look_and_feel.base_font_size = parse_f64(&self.fields[0].text, "Base font size")?;
-        prefs.look_and_feel.minimum_line_height =
-            parse_f64(&self.fields[1].text, "Minimum line height")?;
-        prefs.look_and_feel.remove_paragraph_spacing_indent_size =
-            parse_f64(&self.fields[2].text, "Paragraph indent size")?;
-        prefs.look_and_feel.insert_blank_line_size =
-            parse_f64(&self.fields[3].text, "Blank line size")?;
-        prefs.look_and_feel.filter_css = non_empty(&self.fields[4].text);
-        prefs.look_and_feel.extra_css = non_empty(&self.fields[5].text);
-
-        let margins: Vec<f64> = self.fields[6]
-            .text
-            .split(',')
-            .map(|p| parse_f64(p, "Page margins (top,right,bottom,left)"))
-            .collect::<bindery_catalogue::Result<Vec<_>>>()?;
-        if margins.len() != 4 {
-            return Err(
-                "Enter four comma-separated page margins in pt (top, right, bottom, left).".into(),
-            );
-        }
-        prefs.page_setup.margin_top = margins[0];
-        prefs.page_setup.margin_right = margins[1];
-        prefs.page_setup.margin_bottom = margins[2];
-        prefs.page_setup.margin_left = margins[3];
-
-        prefs.search_replace.sr1_search = non_empty(&self.fields[7].text);
-        prefs.search_replace.sr1_replace = non_empty(&self.fields[8].text);
+        prefs.look_and_feel.extra_css = non_empty(&self.fields[1].text);
         prefs.save()
     }
 
@@ -173,34 +136,16 @@ pub fn view(s: &State, p: Palette) -> El {
             |p| &mut p.look_and_feel.insert_blank_line,
         ),
         (
-            "conv-linearize-tables",
-            "Linearize tables",
-            lf.linearize_tables,
-            |p| &mut p.look_and_feel.linearize_tables,
-        ),
-        (
-            "conv-unsmarten",
-            "Unsmarten punctuation",
-            lf.unsmarten_punctuation,
-            |p| &mut p.look_and_feel.unsmarten_punctuation,
-        ),
-        (
             "conv-smarten",
             "Smarten punctuation",
             lf.smarten_punctuation,
             |p| &mut p.look_and_feel.smarten_punctuation,
         ),
         (
-            "conv-remove-fake-margins",
-            "Remove fake margins",
-            st.remove_fake_margins,
-            |p| &mut p.structure.remove_fake_margins,
-        ),
-        (
-            "conv-remove-first-image",
-            "Remove first image",
-            st.remove_first_image,
-            |p| &mut p.structure.remove_first_image,
+            "conv-unsmarten",
+            "Unsmarten punctuation",
+            lf.unsmarten_punctuation,
+            |p| &mut p.look_and_feel.unsmarten_punctuation,
         ),
         (
             "conv-insert-jacket",
@@ -231,19 +176,9 @@ pub fn view(s: &State, p: Palette) -> El {
         ));
     }
 
-    for (i, label) in [
-        "Base font size (pt, 0 for profile default)",
-        "Minimum line height (%)",
-        "Paragraph indent size (em, negative keeps existing)",
-        "Blank line size (em)",
-        "Filter CSS properties (e.g. color, font-family, margin)",
-        "Extra CSS",
-        "Page margins in pt (top, right, bottom, left)",
-        "Search regex (SR1)",
-        "Replace text (SR1)",
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, label) in ["Base font size (pt, 0 for calibre default)", "Extra CSS"]
+        .into_iter()
+        .enumerate()
     {
         pane = pane.child(field_label(label, p)).child(text_field(
             &edit.fields[i],

@@ -118,13 +118,13 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         ));
     }
 
-    card(p)
+    let card_el = card(p)
         .key("prefs-adding-card")
         .padding(20.)
         .gap(12.)
         .child(heading("Adding books & devices", 18., p))
         .child(muted(
-            "Control how Bindery handles duplicate books on import and automatic format conversion when sending to readers.",
+            "Essential import and device-transfer preferences. All other adding options use standard calibre defaults.",
             p,
         ))
         .child(section("Duplicate handling on Add books", p))
@@ -142,29 +142,20 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 s.tools.prefs.adding.add_formats_to_existing =
                     !s.tools.prefs.adding.add_formats_to_existing
             },
-        )))
-        .child(
+        )));
+    let card_el = if st.adding.add_formats_to_existing {
+        card_el.child(
             col()
+                .key("pref-automerge-modes")
                 .w_full()
                 .gap(4.)
                 .child(field_label("When auto-merging an existing format", p))
                 .child(mode_row),
         )
-        .child(row().child(chip_button(
-            "pref-replace-dup-formats",
-            if st.adding.replace_duplicate_formats {
-                "Replace existing format when resolving duplicates manually: On"
-            } else {
-                "Replace existing format when resolving duplicates manually: Off"
-            },
-            st.adding.replace_duplicate_formats,
-            p,
-            ready,
-            |s, _| {
-                s.tools.prefs.adding.replace_duplicate_formats =
-                    !s.tools.prefs.adding.replace_duplicate_formats
-            },
-        )))
+    } else {
+        card_el
+    };
+    card_el
         .child(subtle_divider(p))
         .child(section("Device send behavior", p))
         .child(row().child(chip_button(
@@ -179,21 +170,19 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             ready,
             |s, _| s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert,
         )))
-        .child(
-            row().pt(4.).child(filled_button(
-                "pref-save-adding",
-                "Save preferences",
-                p,
-                ready,
-                |s, _| match s.tools.prefs.save_adding() {
-                    Ok(()) => {
-                        s.devices.auto_convert = s.tools.prefs.auto_convert;
-                        s.message = "Saved adding books & device preferences.".into();
-                    }
-                    Err(e) => s.message = e,
-                },
-            )),
-        )
+        .child(row().pt(4.).child(filled_button(
+            "pref-save-adding",
+            "Save preferences",
+            p,
+            ready,
+            |s, _| match s.tools.prefs.save_adding() {
+                Ok(()) => {
+                    s.devices.auto_convert = s.tools.prefs.auto_convert;
+                    s.message = "Saved adding books & device preferences.".into();
+                }
+                Err(e) => s.message = e,
+            },
+        )))
 }
 
 pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
@@ -311,72 +300,24 @@ pub(crate) fn metadata_view(s: &State, p: Palette) -> El {
         .child(section("Active metadata & cover sources", p))
         .child(source_chips)
         .child(subtle_divider(p))
-        .child(section("Amazon region & identifiers", p))
+        .child(section("Amazon store region", p))
         .child(region_chips)
+        .child(subtle_divider(p))
+        .child(section("Result merging", p))
         .child(row().child(chip_button(
-            "pref-amazon-mobi-asin",
-            if m.use_mobi_asin {
-                "Look up books using MOBI-ASIN: On"
+            "pref-md-append-comments",
+            if m.append_comments {
+                "Append downloaded description: On"
             } else {
-                "Look up books using MOBI-ASIN: Off"
+                "Append downloaded description: Off"
             },
-            m.use_mobi_asin,
+            m.append_comments,
             p,
             ready,
             |s, _| {
-                s.tools.prefs.metadata.use_mobi_asin = !s.tools.prefs.metadata.use_mobi_asin
+                s.tools.prefs.metadata.append_comments = !s.tools.prefs.metadata.append_comments
             },
         )))
-        .child(subtle_divider(p))
-        .child(section("Result merging", p))
-        .child(
-            row()
-                .w_full()
-                .gap(6.)
-                .flex_wrap()
-                .child(chip_button(
-                    "pref-md-swap-authors",
-                    if m.swap_author_names {
-                        "Swap author names (Last, First): On"
-                    } else {
-                        "Swap author names (Last, First): Off"
-                    },
-                    m.swap_author_names,
-                    p,
-                    ready,
-                    |s, _| {
-                        s.tools.prefs.metadata.swap_author_names =
-                            !s.tools.prefs.metadata.swap_author_names
-                    },
-                ))
-                .child(chip_button(
-                    "pref-md-append-comments",
-                    if m.append_comments {
-                        "Append downloaded description: On"
-                    } else {
-                        "Append downloaded description: Off"
-                    },
-                    m.append_comments,
-                    p,
-                    ready,
-                    |s, _| {
-                        s.tools.prefs.metadata.append_comments =
-                            !s.tools.prefs.metadata.append_comments
-                    },
-                ))
-                .child(chip_button(
-                    "pref-md-keep-dups",
-                    if m.keep_dups {
-                        "Keep duplicate source matches: On"
-                    } else {
-                        "Keep duplicate source matches: Off"
-                    },
-                    m.keep_dups,
-                    p,
-                    ready,
-                    |s, _| s.tools.prefs.metadata.keep_dups = !s.tools.prefs.metadata.keep_dups,
-                )),
-        )
         .child(
             col()
                 .w_full()

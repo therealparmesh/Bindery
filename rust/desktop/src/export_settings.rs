@@ -14,7 +14,7 @@ use std::path::PathBuf;
 type Field = (TextEdit, TextEdit);
 pub struct Editor {
     prefs: Options,
-    fields: [TextEdit; 3],
+    fields: [TextEdit; 2],
     root: PathBuf,
     target: [TextEdit; 2],
     existing: Vec<(String, String, usize)>,
@@ -32,7 +32,7 @@ impl Editor {
     pub fn open(s: &mut State) {
         if let Some(root) = s.root() {
             let prefs = Options::desktop();
-            let fields = [&prefs.template, &prefs.formats, &prefs.timefmt].map(TextEdit::new);
+            let fields = [&prefs.template, &prefs.formats].map(TextEdit::new);
             let existing = existing_plugboards(&root);
             s.export_editor = Some(Self {
                 prefs,
@@ -258,26 +258,15 @@ pub fn view(e: &Editor, p: Palette) -> El {
         content = content.child(rules_card);
     } else {
         type Flag = fn(&mut Options) -> &mut bool;
-        let flags: [(&str, bool, Flag); 7] = [
+        let flags: [(&str, bool, Flag); 4] = [
             ("Update embedded metadata", e.prefs.update, |o| {
                 &mut o.update
             }),
             ("Save cover image", e.prefs.cover, |o| &mut o.cover),
             ("Save metadata OPF file", e.prefs.opf, |o| &mut o.opf),
-            ("Save companion data files", e.prefs.extra_files, |o| {
-                &mut o.extra_files
-            }),
             ("Convert filenames to ASCII", e.prefs.asciiize, |o| {
                 &mut o.asciiize
             }),
-            ("Use lowercase filenames", e.prefs.lowercase, |o| {
-                &mut o.lowercase
-            }),
-            (
-                "Replace spaces with underscores",
-                e.prefs.underscores,
-                |o| &mut o.underscores,
-            ),
         ];
         let mut toggles = row().w_full().gap(6.).flex_wrap();
         for (i, (label, value, field)) in flags.into_iter().enumerate() {
@@ -318,37 +307,17 @@ pub fn view(e: &Editor, p: Palette) -> El {
                     )),
             )
             .child(
-                row()
+                col()
                     .w_full()
-                    .gap(12.)
-                    .child(
-                        col()
-                            .grow(2.)
-                            .min_w(0.)
-                            .gap(4.)
-                            .child(field_label("Formats (all or comma-separated)", p))
-                            .child(input(
-                                p,
-                                "export-pref-1",
-                                "Formats (all or comma-separated)",
-                                &e.fields[1],
-                                |s| &mut s.export_editor.as_mut().unwrap().fields[1],
-                            )),
-                    )
-                    .child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .gap(4.)
-                            .child(field_label("Date format", p))
-                            .child(input(
-                                p,
-                                "export-pref-2",
-                                "Date format",
-                                &e.fields[2],
-                                |s| &mut s.export_editor.as_mut().unwrap().fields[2],
-                            )),
-                    ),
+                    .gap(4.)
+                    .child(field_label("Formats (all or comma-separated)", p))
+                    .child(input(
+                        p,
+                        "export-pref-1",
+                        "Formats (all or comma-separated)",
+                        &e.fields[1],
+                        |s| &mut s.export_editor.as_mut().unwrap().fields[1],
+                    )),
             )
             .child(section("Export options", p))
             .child(toggles)
@@ -361,7 +330,6 @@ pub fn view(e: &Editor, p: Palette) -> El {
                     if let Some(ed) = s.export_editor.as_mut() {
                         ed.prefs.template = ed.fields[0].text.to_string();
                         ed.prefs.formats = ed.fields[1].text.to_string();
-                        ed.prefs.timefmt = ed.fields[2].text.to_string();
                         match ed.prefs.save_desktop() {
                             Ok(()) => ed.message = "Saved export settings.".into(),
                             Err(err) => ed.message = err.to_string(),

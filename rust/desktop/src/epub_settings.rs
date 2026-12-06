@@ -1,33 +1,22 @@
 use crate::{
     State,
     theme::Palette,
-    ui::{button, chip_button, field_label, filled_button, heading, text_field},
+    ui::{button, chip_button, filled_button, heading},
 };
 use bindery_catalogue::epub_preferences::Defaults;
-use rune::{El, TextEdit, col, row};
+use rune::{El, col, row};
 
 pub struct Editor {
     prefs: Defaults,
-    fields: [TextEdit; 2],
 }
 impl Editor {
     fn load() -> bindery_catalogue::Result<Self> {
-        let prefs = Defaults::load()?;
-        let fields = [
-            TextEdit::new(&prefs.epub_max_image_size),
-            TextEdit::new(prefs.flow_size.to_string()),
-        ];
-        Ok(Self { prefs, fields })
+        Ok(Self {
+            prefs: Defaults::load()?,
+        })
     }
     fn save(&self) -> bindery_catalogue::Result<()> {
-        let mut prefs = self.prefs.clone();
-        prefs.epub_max_image_size = self.fields[0].text.trim().into();
-        prefs.flow_size = self.fields[1]
-            .text
-            .trim()
-            .parse()
-            .map_err(|_| "Chapter size must be a non-negative whole number.")?;
-        prefs.save()
+        self.prefs.save()
     }
 }
 pub fn view(s: &State, p: Palette) -> El {
@@ -65,22 +54,10 @@ pub fn view(s: &State, p: Palette) -> El {
     type Setting = fn(&mut Defaults) -> &mut bool;
     for (key, label, enabled, field) in [
         (
-            "epub-flatten",
-            "Flatten book folders",
-            edit.prefs.epub_flatten,
-            (|p| &mut p.epub_flatten) as Setting,
-        ),
-        (
             "epub-inline-toc",
             "Include table of contents page",
             edit.prefs.epub_inline_toc,
-            |p| &mut p.epub_inline_toc,
-        ),
-        (
-            "epub-toc-end",
-            "Place table of contents at end",
-            edit.prefs.epub_toc_at_end,
-            |p| &mut p.epub_toc_at_end,
+            (|p: &mut Defaults| &mut p.epub_inline_toc) as Setting,
         ),
         (
             "epub-preserve-breaks",
@@ -103,21 +80,22 @@ pub fn view(s: &State, p: Palette) -> El {
             },
         ));
     }
-    for (i, label) in [
-        "Maximum image size (none, profile, or WIDTHxHEIGHT)",
-        "Maximum chapter size (KiB, 0 for unlimited)",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        pane = pane.child(field_label(label, p)).child(text_field(
-            &edit.fields[i],
-            format!("epub-option-{i}"),
-            label,
-            "",
+    if edit.prefs.epub_inline_toc {
+        let at_end = edit.prefs.epub_toc_at_end;
+        pane = pane.child(chip_button(
+            "epub-toc-end",
+            &format!(
+                "Place table of contents at end: {}",
+                if at_end { "On" } else { "Off" }
+            ),
+            at_end,
             p,
             ready,
-            move |s: &mut State| &mut s.epub_editor.as_mut().unwrap().fields[i],
+            |s, _| {
+                if let Some(edit) = s.epub_editor.as_mut() {
+                    edit.prefs.epub_toc_at_end = !edit.prefs.epub_toc_at_end;
+                }
+            },
         ));
     }
     pane.child(

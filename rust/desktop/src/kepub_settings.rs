@@ -1,49 +1,22 @@
 use crate::{
     State,
     theme::Palette,
-    ui::{button, chip_button, field_label, filled_button, heading, text_field},
+    ui::{button, chip_button, filled_button, heading},
 };
 use bindery_catalogue::kepub_preferences::Defaults;
-use rune::{El, TextEdit, col, row};
+use rune::{El, col, row};
 
 pub struct Editor {
     prefs: Defaults,
-    fields: [TextEdit; 6],
 }
 impl Editor {
     fn load() -> bindery_catalogue::Result<Self> {
-        let prefs = Defaults::load()?;
-        let fields = [
-            prefs.kepub_hyphenation_min_chars.to_string(),
-            prefs.kepub_hyphenation_min_chars_before.to_string(),
-            prefs.kepub_hyphenation_min_chars_after.to_string(),
-            prefs.kepub_hyphenation_limit_lines.to_string(),
-            prefs.kepub_max_image_size.clone(),
-            prefs.flow_size.to_string(),
-        ]
-        .map(|s| TextEdit::new(s.as_str()));
-        Ok(Self { prefs, fields })
+        Ok(Self {
+            prefs: Defaults::load()?,
+        })
     }
     fn save(&self) -> bindery_catalogue::Result<()> {
-        let mut cfg = self.prefs.clone();
-        let number = |i: usize| {
-            self.fields[i]
-                .text
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| "Hyphenation values must be whole numbers.")
-        };
-        cfg.kepub_hyphenation_min_chars = number(0)?;
-        cfg.kepub_hyphenation_min_chars_before = number(1)?;
-        cfg.kepub_hyphenation_min_chars_after = number(2)?;
-        cfg.kepub_hyphenation_limit_lines = number(3)?;
-        cfg.kepub_max_image_size = self.fields[4].text.trim().to_owned();
-        cfg.flow_size = self.fields[5]
-            .text
-            .trim()
-            .parse()
-            .map_err(|_| "Maximum chapter size must be a non-negative whole number.")?;
-        cfg.save()
+        self.prefs.save()
     }
 }
 
@@ -108,57 +81,16 @@ pub fn view(s: &State, p: Palette) -> El {
             true,
             |v| &mut v.dont_split_on_page_breaks,
         ));
-    let labels = [
-        "Minimum word length",
-        "Characters before hyphen",
-        "Characters after hyphen",
-        "Consecutive hyphenated lines",
-        "Maximum image size (none, profile, or WIDTHxHEIGHT)",
-        "Maximum chapter size (KiB, 0 for unlimited)",
-    ];
     if prefs.kepub_affect_hyphenation {
-        let mut hyphen = col()
-            .key("kepub-hyphen-options")
-            .w_full()
-            .gap(6.)
-            .child(toggle(
-                "kepub-hyphen-off",
-                "Disable hyphenation",
-                prefs.kepub_disable_hyphenation,
-                true,
-                |v| &mut v.kepub_disable_hyphenation,
-            ));
-        if !prefs.kepub_disable_hyphenation {
-            let mut limits = col().key("kepub-hyphen-limits").w_full().gap(6.);
-            for (i, label) in labels.iter().take(4).enumerate() {
-                limits = limits.child(field_label(label, p)).child(text_field(
-                    &edit.fields[i],
-                    format!("kepub-option-{i}"),
-                    *label,
-                    "",
-                    p,
-                    ready,
-                    move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i],
-                ));
-            }
-            hyphen = hyphen.child(limits);
-        }
-        pane = pane.child(hyphen);
-    }
-    let mut fixed = col().key("kepub-fixed-fields").w_full().gap(6.);
-    for (offset, label) in labels.iter().skip(4).enumerate() {
-        let i = offset + 4;
-        fixed = fixed.child(field_label(label, p)).child(text_field(
-            &edit.fields[i],
-            format!("kepub-option-{i}"),
-            *label,
-            "",
-            p,
-            ready,
-            move |s: &mut State| &mut s.kepub_editor.as_mut().unwrap().fields[i],
+        pane = pane.child(toggle(
+            "kepub-hyphen-off",
+            "Disable hyphenation",
+            prefs.kepub_disable_hyphenation,
+            true,
+            |v| &mut v.kepub_disable_hyphenation,
         ));
     }
-    pane.child(fixed).child(
+    pane.child(
         row()
             .key("kepub-actions")
             .gap(6.)

@@ -1240,3 +1240,70 @@ fn preferred_convertible_format_respects_input_format_order() {
     }];
     assert!(crate::preferred_convertible_format(&pdf_only, &["PDF".into()]).is_none());
 }
+
+#[test]
+fn waves_1_to_4_cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
+    let (_dir, lib) = make_library(4);
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+        .unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 820.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Toggle Cover Grid & back to List
+    assert!(!rt.state.cover_grid);
+    click(&mut rt, "toggle-cover-grid");
+    assert!(rt.state.cover_grid);
+    assert!(rt.find("catalogue-column-header").is_none());
+    click(&mut rt, "toggle-cover-grid");
+    assert!(!rt.state.cover_grid);
+    assert!(rt.find("catalogue-column-header").is_some());
+
+    // 2. Toggle Details pane & Shortcuts overlay
+    assert!(rt.state.details_visible);
+    click(&mut rt, "toggle-details-pane");
+    assert!(!rt.state.details_visible);
+    click(&mut rt, "toggle-details-pane");
+    assert!(rt.state.details_visible);
+
+    click(&mut rt, "toggle-shortcuts");
+    assert!(rt.find("shortcuts-overlay").is_some());
+    click(&mut rt, "close-shortcuts");
+    assert!(rt.find("shortcuts-overlay").is_none());
+
+    // 3. Tag Browser filter, sort-by-count, and match-any mode
+    click(&mut rt, "toggle-tag-browser");
+    assert!(rt.find("tb-filter").is_some());
+    click(&mut rt, "tb-sort-toggle");
+    assert!(rt.state.tag_browser_sort_count);
+    click(&mut rt, "tb-match-mode");
+    assert!(rt.state.tag_browser_match_any);
+
+    // 4. Bulk Edit: Custom metadata tab & S&R destination controls
+    rt.state.open_bulk_editor();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-clear-series").is_some());
+    assert!(rt.find("bulk-auto-author-sort").is_some());
+    click(&mut rt, "bulk-tab-custom");
+    assert!(rt.find("bulk-custom-row-#shelf").is_some());
+    click(&mut rt, "bulk-tab-sr");
+    assert!(rt.find("bulk-sr-dest-same").is_some());
+    assert!(rt.find("bulk-sr-mode-append").is_some());
+}
