@@ -67,6 +67,7 @@ struct State {
     devices: device::Devices,
     images: Option<rune::ImageCache>,
     cover: Option<rune::Image>,
+    cover_natural_size: [f32; 2],
     library: Option<Library>,
     selected: Option<i64>,
     selected_books: BTreeSet<i64>,
@@ -136,6 +137,7 @@ impl Default for State {
             devices: Default::default(),
             images: None,
             cover: None,
+            cover_natural_size: [380.0, 560.0],
             library: None,
             selected: None,
             selected_books: BTreeSet::new(),
@@ -383,20 +385,49 @@ impl State {
     }
 
     fn load_cover(&mut self) {
-        self.cover = self
+        self.cover_natural_size = [380.0, 560.0];
+        let Some(path) = self
             .library
             .as_ref()
             .zip(self.book())
-            .and_then(|(lib, book)| {
-                let path = book.cover(&lib.root)?;
-                // Bindery replaces cover.jpg in place. Key this preview by its bytes so
-                // an older rendered frame cannot keep the previous cover on screen.
-                Some(
-                    self.images
-                        .as_ref()?
-                        .load_scaled(std::fs::read(path).ok()?, 190., 2.),
-                )
-            });
+            .and_then(|(lib, book)| book.cover(&lib.root))
+        else {
+            self.cover = None;
+            return;
+        };
+        if let Ok((w, h)) = cover::dimensions(&path)
+            && w > 0
+            && h > 0
+        {
+            self.cover_natural_size = [w as f32, h as f32];
+        }
+        // Bindery replaces cover.jpg in place. Key this preview by its bytes so
+        // an older rendered frame cannot keep the previous cover on screen.
+        self.cover = self
+            .images
+            .as_ref()
+            .and_then(|cache| Some(cache.load_scaled(std::fs::read(&path).ok()?, 190., 2.)));
+    }
+
+    pub(crate) fn can_leave_editor(&mut self) -> bool {
+        if let Some(ed) = self.editor.as_mut()
+            && ed.is_dirty()
+            && !ed.confirm_discard
+        {
+            ed.confirm_discard = true;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn leave_transient_screens(&mut self) {
+        self.full_text = None;
+        self.export_editor = None;
+        self.duplicate_review = None;
+        self.protected = Default::default();
+        self.editor = None;
+        self.cover_lightbox = false;
+        self.popup_menu = None;
     }
 
     pub(crate) fn virtual_library_indices(&self) -> Vec<usize> {
@@ -1438,7 +1469,7 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Open Library…",
             Some("mod+o"),
             |s, tx| {
-                if !s.busy {
+                if !s.busy && s.can_leave_editor() {
                     s.open(tx, false);
                 }
             },
@@ -1449,7 +1480,7 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Create Library…",
             Some("mod+shift+n"),
             |s, tx| {
-                if !s.busy {
+                if !s.busy && s.can_leave_editor() {
                     s.open(tx, true);
                 }
             },
@@ -1461,7 +1492,10 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Add Books…",
             Some("mod+i"),
             |s, tx| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
+                    s.tools_visible = false;
+                    s.devices.visible = false;
                     tx.open_files(
                         dialog("Add books to the library"),
                         |s: &mut State, result, _| {
@@ -1479,7 +1513,10 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Add Folder Recursively…",
             None,
             |s, tx| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
+                    s.tools_visible = false;
+                    s.devices.visible = false;
                     tx.open_folder(
                         dialog("Choose a folder of books to import recursively"),
                         |s: &mut State, result, _| {
@@ -1492,7 +1529,10 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             },
         ),
         menu_action("File", "menu-add-empty", "Add Empty Book", None, |s, _| {
-            if s.library.is_some() && !s.busy {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.devices.visible = false;
                 s.add_empty_book();
             }
         }),
@@ -1502,7 +1542,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Import Purchased Books…",
             None,
             |s, _| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.open_protected();
                 }
             },
@@ -1514,7 +1555,7 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Refresh Library",
             Some("mod+r"),
             |s, _| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
                     s.refresh();
                 }
             },
@@ -1531,7 +1572,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Edit Metadata…",
             None,
             |s, _| {
-                if !s.busy && s.selected.is_some() {
+                if !s.busy && s.selected.is_some() && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.tools_visible = false;
                     s.devices.visible = false;
                     s.edit();
@@ -1544,7 +1586,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Bulk Edit Selected…",
             None,
             |s, _| {
-                if !s.busy && !s.selected_books.is_empty() {
+                if !s.busy && !s.selected_books.is_empty() && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.open_bulk_editor();
                 }
             },
@@ -1556,7 +1599,11 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Convert & Add Formats…",
             None,
             |s, _| {
-                if !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()) {
+                if !s.busy
+                    && s.book().is_some_and(|b| !b.formats.is_empty())
+                    && s.can_leave_editor()
+                {
+                    s.leave_transient_screens();
                     s.tools_visible = false;
                     s.devices.visible = false;
                     s.details_visible = true;
@@ -1617,7 +1664,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Toggle Tag Browser",
             Some("mod+shift+t"),
             |s, _| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.tools_visible = false;
                     s.devices.visible = false;
                     s.tag_browser_open = !s.tag_browser_open;
@@ -1630,7 +1678,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Toggle Cover Grid",
             Some("mod+shift+g"),
             |s, _| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.tools_visible = false;
                     s.devices.visible = false;
                     s.cover_grid = !s.cover_grid;
@@ -1644,7 +1693,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Toggle Book Details",
             Some("mod+shift+d"),
             |s, _| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.tools_visible = false;
                     s.devices.visible = false;
                     s.details_visible = !s.details_visible;
@@ -1658,7 +1708,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Find in Book Text…",
             Some("mod+shift+f"),
             |s, _| {
-                if s.library.is_some() && !s.busy {
+                if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.full_text = Some(Default::default());
                     s.message.clear();
                 }
@@ -1682,16 +1733,16 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Library Tools",
             None,
             |s, _| {
-                if !s.busy {
-                    s.protected = Default::default();
+                if !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.open_tools();
                 }
             },
         ),
         menu_action("Tools", "menu-devices", "Devices", None, |s, _| {
-            if !s.busy {
+            if !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
                 s.tools_visible = false;
-                s.protected = Default::default();
                 s.show_devices();
             }
         }),
@@ -1702,8 +1753,8 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             "Preferences…",
             Some("mod+comma"),
             |s, _| {
-                if !s.busy {
-                    s.protected = Default::default();
+                if !s.busy && s.can_leave_editor() {
+                    s.leave_transient_screens();
                     s.open_tools();
                     s.tools.open_preferences_tab();
                 }

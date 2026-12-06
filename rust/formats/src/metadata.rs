@@ -254,6 +254,16 @@ pub(crate) fn epub3_creator_has_role(metadata: Node<'_, '_>, creator: Node<'_, '
     })
 }
 
+pub(crate) fn parse_xml_dtd(src: &str) -> Result<Document<'_>, roxmltree::Error> {
+    Document::parse_with_options(
+        src,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+}
+
 fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
     #[derive(Clone, Eq, Hash, PartialEq)]
     struct Author {
@@ -327,14 +337,13 @@ fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
     chosen.sort_by_key(|v| v.sequence);
     let sorts: Vec<_> = chosen
         .iter()
-        .filter_map(|v| v.sort.as_ref())
-        .map(|s| s.replace('&', "&&"))
+        .filter_map(|v| v.sort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .collect();
-    book.author_sort = Some(if sorts.is_empty() {
-        "Unknown".into()
-    } else {
-        sorts.join(" & ")
-    });
+    if !sorts.is_empty() {
+        book.author_sort = Some(sorts.join(" & "));
+    }
     book.authors = chosen.into_iter().map(|v| v.name).collect();
     if book.authors.is_empty() {
         book.authors.push("Unknown".into());
@@ -422,8 +431,8 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 Some("calibre:rating") => {
                     m.rating = n
                         .attribute("content")
-                        .and_then(|v| v.parse().ok())
-                        .filter(|v| (0.0..=10.0).contains(v))
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 }
                 Some("calibre:title_sort") => {
                     m.title_sort = n.attribute("content").map(str::to_owned)
@@ -433,15 +442,19 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 }
                 Some("calibre:series") => m.series = n.attribute("content").map(str::to_owned),
                 Some("calibre:series_index") => {
-                    m.series_index = n.attribute("content").and_then(|i| i.parse().ok())
+                    m.series_index = n
+                        .attribute("content")
+                        .and_then(|i| i.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                 }
                 _ if n.attribute("property") == Some("belongs-to-collection")
                     && m.series.is_none()
                     && refined(node, n, "collection-type").as_deref() == Some("series") =>
                 {
                     m.series = Some(val);
-                    m.series_index =
-                        refined(node, n, "group-position").and_then(|i| i.parse().ok());
+                    m.series_index = refined(node, n, "group-position")
+                        .and_then(|i| i.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
                 }
                 _ => {}
             }
@@ -495,16 +508,30 @@ fn find_cover_resource(
     let bytes = load(&path)?;
     if image::guess_format(&bytes).is_err() {
         let html = ebook_rs::decode_bytes_with_encoding(&bytes, None);
-        let document = Document::parse(&html).ok()?;
-        let node = document
-            .descendants()
-            .find(|n| matches!(n.tag_name().name(), "image" | "img"))?;
-        let src = node.attribute("src").or_else(|| {
-            node.attributes()
-                .find(|a| a.name() == "href")
-                .map(|a| a.value())
-        })?;
-        return resolve(&path, src);
+        if let Ok(document) = parse_xml_dtd(&html)
+            && let Some(node) = document
+                .descendants()
+                .find(|n| matches!(n.tag_name().name(), "image" | "img"))
+            && let Some(src) = node.attribute("src").or_else(|| {
+                node.attributes()
+                    .find(|a| a.name() == "href")
+                    .map(|a| a.value())
+            })
+        {
+            return resolve(&path, src);
+        }
+        let parsed = scraper::Html::parse_document(&html);
+        if let Ok(sel) = scraper::Selector::parse("img, image")
+            && let Some(el) = parsed.select(&sel).next()
+            && let Some(src) = el
+                .value()
+                .attr("src")
+                .or_else(|| el.value().attr("xlink:href"))
+                .or_else(|| el.value().attr("href"))
+        {
+            return resolve(&path, src);
+        }
+        return None;
     }
     Some(path)
 }
@@ -523,7 +550,7 @@ pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
     if z.by_name("rights.xml").is_ok_and(|f| f.size() > 0) {
         let opf = package_path(&mut z)?;
         let package = xml(&mut z, &opf)?;
-        let doc = Document::parse(&package).map_err(|e| e.to_string())?;
+        let doc = parse_xml_dtd(&package).map_err(|e| e.to_string())?;
         for spine in doc
             .descendants()
             .filter(|n| n.tag_name().name() == "itemref")
@@ -560,7 +587,7 @@ pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let source = xml(&mut z, "META-INF/encryption.xml")?;
-    let doc = Document::parse(&source).map_err(|e| e.to_string())?;
+    let doc = parse_xml_dtd(&source).map_err(|e| e.to_string())?;
     for node in doc
         .descendants()
         .filter(|n| n.tag_name().name() == "EncryptedData")
@@ -581,7 +608,7 @@ pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
 
 pub(crate) fn package_path(archive: &mut ZipArchive<File>) -> Result<String, String> {
     let container = xml(archive, "META-INF/container.xml")?;
-    let root = Document::parse(&container).map_err(|e| e.to_string())?;
+    let root = parse_xml_dtd(&container).map_err(|e| e.to_string())?;
     let mut roots = root
         .descendants()
         .filter(|n| n.tag_name().name() == "rootfile");
@@ -641,7 +668,7 @@ pub(crate) fn epub(path: &Path) -> Result<BookMetadata, String> {
     let extz = matches!(super::format(path)?.as_str(), "txtz" | "htmlz");
     let path = archive_package(&mut archive, extz)?;
     let package = xml(&mut archive, &path)?;
-    let doc = Document::parse(&package).map_err(|e| e.to_string())?;
+    let doc = parse_xml_dtd(&package).map_err(|e| e.to_string())?;
     let node = doc
         .root_element()
         .children()
@@ -729,7 +756,7 @@ pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
         return Err("OPF is too large".into());
     }
     let source = decode_xml(&bytes, "OPF")?.0;
-    let doc = Document::parse(&source).map_err(|e| e.to_string())?;
+    let doc = parse_xml_dtd(&source).map_err(|e| e.to_string())?;
     let node = doc
         .descendants()
         .find(|n| n.tag_name().name() == "metadata")
@@ -787,8 +814,10 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if matches!(ext.as_str(), "epub" | "kepub") {
         return epub(path);
     }
-    if matches!(ext.as_str(), "mobi" | "azw" | "azw3" | "prc" | "pobi")
-        && let Ok(info) = super::kindle_metadata::read(path)
+    if matches!(
+        ext.as_str(),
+        "mobi" | "azw" | "azw3" | "azw4" | "prc" | "pobi"
+    ) && let Ok(info) = super::kindle_metadata::read(path)
     {
         return Ok(info);
     }

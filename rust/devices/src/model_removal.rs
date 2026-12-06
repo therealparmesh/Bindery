@@ -208,8 +208,9 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 |r| r.get(0),
             )?;
             if !shared {
+                let tolino = crate::kobo_covers::is_tolino(profile.usb_product, Some(&main));
                 let mut variants = vec![image.clone()];
-                if matches!(profile.usb_product, 0x5237..=0x5239) {
+                if tolino {
                     variants.push(image.replace('.', "_"));
                     if let Some((stem, ext)) = image.rsplit_once('.') {
                         variants.push(format!("{}.{ext}", stem.replace('.', "_")));
@@ -246,6 +247,15 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                                 let p = dir.join(format!("{name} - {suffix}.parsed"));
                                 if p.try_exists()? {
                                     files.push(p);
+                                }
+                            }
+                            if tolino {
+                                for candidate in
+                                    [dir.join(format!("{name}.parsed")), dir.join(&name)]
+                                {
+                                    if candidate.try_exists()? {
+                                        files.push(candidate);
+                                    }
                                 }
                             }
                         }

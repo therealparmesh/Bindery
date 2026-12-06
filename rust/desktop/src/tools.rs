@@ -1,13 +1,14 @@
 //! Library-wide editing and creation of custom metadata columns.
 use crate::{
     State, Update,
-    theme::Palette,
+    theme::{self, Palette},
     ui::{
         badge, button, card, chip_button, danger_button, elevated_card, field_label, filled_button,
-        heading, headline, muted, section, sidebar_item, subtle_divider, text_field, tonal_button,
+        heading, headline, muted, section, text_field, tonal_button,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
+use rune_kit::{Sidebar, SidebarRow, SidebarSection};
 
 #[path = "repair_ui.rs"]
 mod repair_ui;
@@ -110,6 +111,7 @@ impl Tools {
         self.cat_new = TextEdit::new("");
     }
     pub(crate) fn open_preferences_tab(&mut self) {
+        self.prefs.reload();
         self.tab = Tab::AddingPrefs;
     }
 }
@@ -376,122 +378,130 @@ pub fn view(s: &State, p: Palette) -> El {
         );
     }
 
-    let sidebar = card(p)
-        .w(228.)
-        .padding(12.)
-        .gap(4.)
-        .child(
-            row()
-                .px(8.)
-                .pt(2.)
-                .pb(4.)
-                .child(section("Organize & edit", p)),
-        )
-        .child(sidebar_item(
-            "bulk-edit",
-            "Bulk metadata edit",
-            s.tools.tab == Tab::Bulk,
-            p,
-            ready,
-            |s, _| {
-                s.tools.bulk.confirm = None;
-                s.tools.tab = Tab::Bulk;
-            },
-        ))
-        .child(sidebar_item(
-            "manage-categories",
-            "Manage categories",
-            s.tools.tab == Tab::Categories,
-            p,
-            ready,
-            |s, _| s.tools.tab = Tab::Categories,
-        ))
-        .child(sidebar_item(
-            "virtual-libraries",
-            "Virtual libraries",
-            s.tools.tab == Tab::VirtualLibraries,
-            p,
-            ready,
-            |s, _| {
-                let q = s.query.text.clone();
-                s.tools.open_virtual_libraries_tab(&q);
-            },
-        ))
-        .child(sidebar_item(
-            "saved-searches",
-            "Saved searches",
-            s.tools.tab == Tab::Searches,
-            p,
-            ready,
-            |s, _| {
-                s.tools.tab = Tab::Searches;
-                s.tools.search_query = TextEdit::new(&s.query.text);
-            },
-        ))
-        .child(sidebar_item(
-            "custom-columns",
-            "Custom columns",
-            s.tools.tab == Tab::Columns,
-            p,
-            ready,
-            |s, _| {
-                s.tools.confirm_delete_column = None;
-                s.tools.tab = Tab::Columns;
-            },
-        ))
-        .child(row().py(6.).child(subtle_divider(p)))
-        .child(row().px(8.).pb(4.).child(section("Maintenance", p)))
-        .child(sidebar_item(
-            "library-settings",
-            "Maintenance & integrity",
-            matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
-            p,
-            ready,
-            |s, _| s.tools.tab = Tab::Library,
-        ))
-        .child(row().py(6.).child(subtle_divider(p)))
-        .child(row().px(8.).pb(4.).child(section("Preferences", p)))
-        .child(sidebar_item(
-            "prefs-adding",
-            "Adding books",
-            s.tools.tab == Tab::AddingPrefs,
-            p,
-            ready,
-            |s, _| {
-                s.tools.prefs.reload();
-                s.tools.tab = Tab::AddingPrefs;
-            },
-        ))
-        .child(sidebar_item(
-            "prefs-conversion",
-            "Conversion",
-            s.tools.tab == Tab::ConversionPrefs,
-            p,
-            ready,
-            |s, _| {
-                s.tools.prefs.reload();
-                s.tools.tab = Tab::ConversionPrefs;
-            },
-        ))
-        .child(sidebar_item(
-            "prefs-metadata",
-            "Metadata download",
-            s.tools.tab == Tab::MetadataPrefs,
-            p,
-            ready,
-            |s, _| {
-                s.tools.prefs.reload();
-                s.tools.tab = Tab::MetadataPrefs;
-            },
-        ))
-        .child(sidebar_item(
-            "export-settings",
-            "Export & plugboards…",
-            false,
-            p,
-            ready && s.library.is_some(),
-            |s, _| crate::export_settings::Editor::open(s),
-        ));
+    let kit = theme::kit_ref(p);
+    let nav_row =
+        |key: &str, label: &str, active: bool, enabled: bool, action: fn(&mut State)| -> El {
+            let mut r = SidebarRow::new(label).height(34.0).selected(active);
+            if enabled {
+                r = r.on_select(move |s: &mut State, _| action(s));
+            }
+            let el = r.build(kit).key(key.to_owned());
+            if enabled {
+                el
+            } else {
+                el.disabled(true).opacity(0.42)
+            }
+        };
+    let sidebar = card(p).w(232.).min_h(0.).padding(4.).child(
+        Sidebar::new()
+            .label("Library tools")
+            .inset(6.0)
+            .row_gap(2.0)
+            .section(
+                SidebarSection::new("Organize & edit")
+                    .key("sec-organize")
+                    .row(nav_row(
+                        "bulk-edit",
+                        "Bulk metadata edit",
+                        s.tools.tab == Tab::Bulk,
+                        ready,
+                        |s| {
+                            s.tools.bulk.confirm = None;
+                            s.tools.tab = Tab::Bulk;
+                        },
+                    ))
+                    .row(nav_row(
+                        "manage-categories",
+                        "Manage categories",
+                        s.tools.tab == Tab::Categories,
+                        ready,
+                        |s| s.tools.tab = Tab::Categories,
+                    ))
+                    .row(nav_row(
+                        "virtual-libraries",
+                        "Virtual libraries",
+                        s.tools.tab == Tab::VirtualLibraries,
+                        ready,
+                        |s| {
+                            let q = s.query.text.clone();
+                            s.tools.open_virtual_libraries_tab(&q);
+                        },
+                    ))
+                    .row(nav_row(
+                        "saved-searches",
+                        "Saved searches",
+                        s.tools.tab == Tab::Searches,
+                        ready,
+                        |s| {
+                            s.tools.tab = Tab::Searches;
+                            s.tools.search_query = TextEdit::new(&s.query.text);
+                        },
+                    ))
+                    .row(nav_row(
+                        "custom-columns",
+                        "Custom columns",
+                        s.tools.tab == Tab::Columns,
+                        ready,
+                        |s| {
+                            s.tools.confirm_delete_column = None;
+                            s.tools.tab = Tab::Columns;
+                        },
+                    )),
+            )
+            .section(
+                SidebarSection::new("Maintenance")
+                    .key("sec-maintenance")
+                    .row(nav_row(
+                        "library-settings",
+                        "Maintenance & integrity",
+                        matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
+                        ready,
+                        |s| s.tools.tab = Tab::Library,
+                    )),
+            )
+            .section(
+                SidebarSection::new("Preferences")
+                    .key("sec-preferences")
+                    .row(nav_row(
+                        "prefs-adding",
+                        "Adding books",
+                        s.tools.tab == Tab::AddingPrefs,
+                        ready,
+                        |s| {
+                            s.tools.prefs.reload();
+                            s.tools.tab = Tab::AddingPrefs;
+                        },
+                    ))
+                    .row(nav_row(
+                        "prefs-conversion",
+                        "Conversion",
+                        s.tools.tab == Tab::ConversionPrefs,
+                        ready,
+                        |s| {
+                            s.tools.prefs.reload();
+                            s.tools.tab = Tab::ConversionPrefs;
+                        },
+                    ))
+                    .row(nav_row(
+                        "prefs-metadata",
+                        "Metadata download",
+                        s.tools.tab == Tab::MetadataPrefs,
+                        ready,
+                        |s| {
+                            s.tools.prefs.reload();
+                            s.tools.tab = Tab::MetadataPrefs;
+                        },
+                    ))
+                    .row(nav_row(
+                        "export-settings",
+                        "Export & plugboards…",
+                        false,
+                        ready && s.library.is_some(),
+                        crate::export_settings::Editor::open,
+                    )),
+            )
+            .build(kit),
+    );
 
     let mut panel = col().w_full().grow(1.).min_w(0.).min_h(0.).gap(14.);
 

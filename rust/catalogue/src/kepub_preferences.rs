@@ -1,7 +1,7 @@
 //! Read and write calibre's saved KEPUB conversion defaults.
 use crate::{Result, preferences::config_dir};
 use bindery_formats::KepubOptions;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs,
@@ -9,19 +9,49 @@ use std::{
     path::Path,
 };
 
+fn null_as_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+fn null_as_kepub_flow<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
+    Ok(Option::<usize>::deserialize(d)?.unwrap_or(bindery_formats::FlowOptions::KEPUB.size_kb))
+}
+fn null_as_6<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    Ok(Option::<i32>::deserialize(d)?.unwrap_or(6))
+}
+fn null_as_3<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    Ok(Option::<i32>::deserialize(d)?.unwrap_or(3))
+}
+fn null_as_2<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    Ok(Option::<i32>::deserialize(d)?.unwrap_or(2))
+}
+fn null_as_none_str<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "none".into()))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
+    #[serde(deserialize_with = "null_as_kepub_flow")]
     pub flow_size: usize,
+    #[serde(deserialize_with = "null_as_false")]
     pub dont_split_on_page_breaks: bool,
+    #[serde(deserialize_with = "null_as_false")]
     pub kepub_prefer_justification: bool,
+    #[serde(deserialize_with = "null_as_false")]
     pub kepub_affect_hyphenation: bool,
+    #[serde(deserialize_with = "null_as_false")]
     pub kepub_disable_hyphenation: bool,
+    #[serde(deserialize_with = "null_as_6")]
     pub kepub_hyphenation_min_chars: i32,
+    #[serde(deserialize_with = "null_as_3")]
     pub kepub_hyphenation_min_chars_before: i32,
+    #[serde(deserialize_with = "null_as_3")]
     pub kepub_hyphenation_min_chars_after: i32,
+    #[serde(deserialize_with = "null_as_2")]
     pub kepub_hyphenation_limit_lines: i32,
+    #[serde(deserialize_with = "null_as_none_str")]
     pub kepub_max_image_size: String,
+    pub extra_css: Option<String>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -37,6 +67,7 @@ impl Default for Defaults {
             kepub_hyphenation_min_chars_after: k.min_chars_after,
             kepub_hyphenation_limit_lines: k.limit_lines,
             kepub_max_image_size: "none".into(),
+            extra_css: None,
         }
     }
 }
@@ -50,8 +81,8 @@ impl Defaults {
             min_chars_before: self.kepub_hyphenation_min_chars_before,
             min_chars_after: self.kepub_hyphenation_min_chars_after,
             limit_lines: self.kepub_hyphenation_limit_lines,
+            extra_css: self.extra_css.clone().unwrap_or_default(),
             max_image_size: self.kepub_max_image_size.parse()?,
-            ..Default::default()
         })
     }
     pub fn load() -> Result<Self> {

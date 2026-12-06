@@ -138,26 +138,14 @@ pub(crate) fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result
         let mut names = files
             .keys()
             .filter(|path| {
-                !path
-                    .split('/')
-                    .any(|p| p.starts_with('.') || p == "__MACOSX")
-                    && EpubArchive::get_mime_type(path).starts_with("image/")
+                let norm = path.replace('\\', "/");
+                !norm.split('/').any(|p| {
+                    p.starts_with('.') || p == "__MACOSX" || p.eq_ignore_ascii_case("thumbs.db")
+                }) && EpubArchive::get_mime_type(&norm).starts_with("image/")
             })
             .cloned()
             .collect::<Vec<_>>();
-        let mixed = names
-            .windows(2)
-            .any(|pair| pair[0].matches('/').count() != pair[1].matches('/').count());
-        names.sort_by(|a, b| {
-            if mixed {
-                number_key(
-                    a.rsplit('/').next().unwrap_or(a),
-                    b.rsplit('/').next().unwrap_or(b),
-                )
-            } else {
-                number_key(a, b)
-            }
-        });
+        names.sort_by(|a, b| number_key(&a.replace('\\', "/"), &b.replace('\\', "/")));
         if names.is_empty() {
             return Err(format!("Comic contains no pages: {label}"));
         }

@@ -1673,3 +1673,110 @@ fn pubdate_and_datetime_normalize_to_calibre_utc_without_day_shift() {
     edit(&lib, id, &fields(&[("pubdate", "")]), None).unwrap();
     assert_eq!(metadata(&lib, id).unwrap()["pubdate"], UNDEFINED_DATE);
 }
+
+#[test]
+fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
+    // 1. Unmatched leading quote is not stripped after article reorder
+    assert_eq!(title_sort("The \"Great\" Gatsby"), "\"Great\" Gatsby, The");
+    assert_eq!(title_sort("\"The Odyssey\""), "Odyssey, The");
+
+    // 2. GPM operator precedence, escaped quotes, nested braces/pipes, for-loop non-collision,
+    //    and inlist_field on multi-author lists
+    let meta = json!({
+        "title": "Harbor",
+        "authors": ["Ada Lovelace", "Grace Hopper"],
+        "series": "Arc",
+        "series_index": 1.5,
+    });
+    let lookup = |k: &str| -> bindery_catalogue::Result<String> {
+        Ok(match k {
+            "title" => "Harbor".into(),
+            "authors" => "Ada Lovelace & Grace Hopper".into(),
+            "series" => "Arc".into(),
+            "series_index" => "1.5".into(),
+            _ => String::new(),
+        })
+    };
+    let ctx = template::Context {
+        metadata: &meta,
+        stored: None,
+        field: &lookup,
+    };
+    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "1");
+    assert_eq!(ctx.render("program: 'don\\'t'").unwrap(), "don't");
+    assert_eq!(
+        ctx.render("{title:'if $title == \"}\" then \"a|b\" else \"ok\" fi'}")
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        ctx.render("program: r=''; for x in 'title': r=r&x rof; r")
+            .unwrap(),
+        "title"
+    );
+    assert_eq!(
+        ctx.render("program: 'Grace Hopper' inlist_field 'authors'")
+            .unwrap(),
+        "1"
+    );
+    assert_eq!(ctx.render("{series_index:02d}").unwrap(), "01");
+
+    // 3. Custom #<series>_index editing, merge_books preserving custom columns, deleted custom
+    //    column OPF cleanup, and Trash restore tolerating deleted custom column
+    let (dir, lib) = new_library();
+    custom::create(&lib, "arc", "Arc", "series", false, json!({})).unwrap();
+    custom::create(&lib, "note", "Note", "text", false, json!({})).unwrap();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "b1.txt",
+        "One",
+        import("First", &["Author (42)"], &[]),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "b2.txt",
+        "Two",
+        import(
+            "Second",
+            &["Author (42)"],
+            &[
+                ("#arc", "Chronicles"),
+                ("#arc_index", "3.5"),
+                ("#note", "kept"),
+            ],
+        ),
+    );
+    let m2 = metadata(&lib, id2).unwrap();
+    assert_eq!(m2["#arc"], "Chronicles");
+    assert_eq!(m2["#arc_index"], 3.5);
+
+    bindery_catalogue::bulk::merge_books(&lib, id1, &[id2], true).unwrap();
+    let merged = metadata(&lib, id1).unwrap();
+    assert_eq!(merged["#arc"], "Chronicles");
+    assert_eq!(merged["#arc_index"], 3.5);
+    assert_eq!(merged["#note"], "kept");
+
+    // Delete custom column while id2 is in Trash; OPF backup removes stale user_metadata,
+    // and restoring id2 from Trash still succeeds cleanly.
+    custom::delete(&lib, "#note").unwrap();
+    let opf = String::from_utf8(backup_opf(&lib, id1).unwrap()).unwrap();
+    assert!(!opf.contains("calibre:user_metadata:#note"), "{opf}");
+    restore_book(&lib, id2).unwrap();
+
+    // Recovery handles top-level author folders ending in " (42)" cleanly.
+    backup_metadata(&lib, true).unwrap();
+    fs::remove_file(lib.join("metadata.db")).unwrap();
+    let rec = recovery::restore(&lib).unwrap();
+    assert_eq!(rec.books, 2);
+
+    // Windows reserved filename sanitization in Save to disk
+    let export_dir = dir.path().join("out");
+    let opts = export::Options {
+        template: "CON/{title}".into(),
+        ..Default::default()
+    };
+    let dest = export::Destination::new(&export_dir, &json!({"title": "NUL"}), 1, &opts).unwrap();
+    assert!(dest.directory.ends_with("CON_"), "{:?}", dest.directory);
+}

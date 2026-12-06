@@ -77,10 +77,7 @@ impl Peer {
                     marks_changed = true;
                     self.sync.initialized_marks = true;
                 }
-                if decision.marked {
-                    if !self.sync.marks.insert(id) {
-                        self.sync.marks.remove(&id);
-                    }
+                if decision.marked && self.sync.marks.insert(id) {
                     marks_changed = true;
                 }
             }

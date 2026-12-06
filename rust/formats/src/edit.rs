@@ -172,6 +172,175 @@ fn write_epub3_authors(
         }
     }
 }
+/// Split a comma-separated `scheme:value` identifier list while keeping commas inside values
+/// (e.g. `uri:https://example.com/a,b,isbn:9780140449136`).
+pub fn split_identifier_pairs(value: &str) -> Result<Vec<(String, String)>, String> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for raw in value.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let is_new = part.split_once(':').is_some_and(|(k, _)| {
+            let k = k.trim();
+            !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+        if is_new {
+            let (kind, val) = part.split_once(':').unwrap_or_default();
+            pairs.push((kind.trim().to_ascii_lowercase(), val.trim().to_owned()));
+        } else if let Some(last) = pairs.last_mut() {
+            last.1.push(',');
+            last.1.push_str(raw);
+        } else {
+            return Err(format!("Identifier needs a type: {part}"));
+        }
+    }
+    Ok(pairs)
+}
+
+fn remove_property_token(edits: &mut Edits, src: &str, node: Node<'_, '_>, token: &str) {
+    let Some(attr) = node.attributes().find(|a| a.name() == "properties") else {
+        return;
+    };
+    let remaining: Vec<_> = attr
+        .value()
+        .split_whitespace()
+        .filter(|v| *v != token)
+        .collect();
+    if remaining.is_empty() {
+        let mut start = attr.range().start;
+        while start > node.range().start && src.as_bytes()[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        edits.push((start..attr.range().end, String::new()));
+    } else {
+        edits.push((attr.range_value(), xml_escape(&remaining.join(" "))));
+    }
+}
+
+fn write_epub2_authors(
+    src: &str,
+    metadata: Node<'_, '_>,
+    fields: &BTreeMap<String, String>,
+    edits: &mut Edits,
+    added: &mut String,
+) {
+    let mut nodes: Vec<_> = metadata
+        .children()
+        .filter(|n| {
+            n.tag_name().namespace() == Some(DC)
+                && n.tag_name().name().eq_ignore_ascii_case("creator")
+                && n.attribute((OPF, "role"))
+                    .or_else(|| n.attribute("role"))
+                    .is_none_or(|r| r == "aut")
+                && crate::metadata::refined(metadata, *n, "role").is_none_or(|r| r == "aut")
+        })
+        .collect();
+    let author_sort = fields.get("author_sort").map(|s| s.trim());
+    if let Some(authors_raw) = fields.get("authors") {
+        let values: Vec<String> = split_authors(authors_raw.trim())
+            .into_iter()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .collect();
+        let mut sort_applied = false;
+        let opf_prefix = metadata.lookup_prefix(OPF);
+        let file_as_attrs = |sort_val: Option<&str>| -> String {
+            let Some(sv) = sort_val.filter(|s| !s.is_empty()) else {
+                return String::new();
+            };
+            if let Some(prefix) = opf_prefix {
+                format!(" {prefix}:file-as=\"{}\"", xml_escape(sv))
+            } else {
+                format!(
+                    " xmlns:runeopf=\"{OPF}\" runeopf:file-as=\"{}\"",
+                    xml_escape(sv)
+                )
+            }
+        };
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(val) = values.get(i)
+                && let Some(first) = n.first_child()
+                && let Some(last) = n.last_child()
+            {
+                edits.push((first.range().start..last.range().end, xml_escape(val)));
+                if i == 0
+                    && let Some(sv) = author_sort
+                    && !sv.is_empty()
+                {
+                    apply_file_as(edits, src, metadata, *n, sv);
+                    sort_applied = true;
+                }
+            } else {
+                remove(edits, *n, metadata);
+                if let Some(val) = values.get(i) {
+                    let extra = if !sort_applied && i == 0 {
+                        sort_applied = author_sort.is_some_and(|s| !s.is_empty());
+                        file_as_attrs(author_sort)
+                    } else {
+                        String::new()
+                    };
+                    added.push_str(&write_dc("creator", val, &extra));
+                }
+            }
+        }
+        for (offset, val) in values.iter().skip(nodes.len()).enumerate() {
+            let extra = if !sort_applied && nodes.is_empty() && offset == 0 {
+                sort_applied = author_sort.is_some_and(|s| !s.is_empty());
+                file_as_attrs(author_sort)
+            } else {
+                String::new()
+            };
+            added.push_str(&write_dc("creator", val, &extra));
+        }
+    } else if let Some(sv) = author_sort
+        && !sv.is_empty()
+        && let Some(first) = nodes.drain(..).next()
+    {
+        apply_file_as(edits, src, metadata, first, sv);
+    }
+}
+
+fn apply_file_as(
+    edits: &mut Edits,
+    src: &str,
+    metadata: Node<'_, '_>,
+    n: Node<'_, '_>,
+    value: &str,
+) {
+    if let Some(a) = n.attributes().find(|a| a.name() == "file-as") {
+        edits.push((a.range_value(), xml_escape(value)));
+    } else {
+        let pos = n.range().start
+            + src[n.range()][1..]
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .unwrap_or(0)
+            + 1;
+        let prefix = n.lookup_prefix(OPF).unwrap_or("runeopf");
+        let decl = if n.lookup_prefix(OPF).is_some() {
+            String::new()
+        } else {
+            format!(" xmlns:{prefix}=\"{OPF}\"")
+        };
+        edits.push((
+            pos..pos,
+            format!("{decl} {prefix}:file-as=\"{}\"", xml_escape(value)),
+        ));
+    }
+    if let Some(id) = n.attribute("id") {
+        for item in metadata.children().filter(|m| {
+            m.attribute("property") == Some("file-as")
+                && m.attribute("refines").and_then(|r| r.strip_prefix('#')) == Some(id)
+        }) {
+            if let Some(t) = item.first_child() {
+                edits.push((t.range(), xml_escape(value)));
+            }
+        }
+    }
+}
+
 fn modify_fields(
     doc: &Document<'_>,
     src: &str,
@@ -180,19 +349,23 @@ fn modify_fields(
     edits: &mut Edits,
 ) -> Result<(), String> {
     let mut added = String::new();
-    let epub3_authors = doc
+    let is_epub3 = doc
         .root_element()
         .attribute("version")
-        .is_some_and(|v| v.split('.').next() == Some("3"))
-        && (fields.contains_key("authors") || fields.contains_key("author_sort"));
-    if epub3_authors {
-        write_epub3_authors(metadata, fields, edits, &mut added);
+        .is_some_and(|v| v.split('.').next() == Some("3"));
+    let handles_authors = fields.contains_key("authors") || fields.contains_key("author_sort");
+    if handles_authors {
+        if is_epub3 {
+            write_epub3_authors(metadata, fields, edits, &mut added);
+        } else {
+            write_epub2_authors(src, metadata, fields, edits, &mut added);
+        }
     }
     let named = |n: Node<'_, '_>, key: &str| {
         n.tag_name().name() == "meta" && n.attribute("name") == Some(key)
     };
     for (key, value) in fields {
-        if epub3_authors && matches!(key.as_str(), "authors" | "author_sort") {
+        if handles_authors && matches!(key.as_str(), "authors" | "author_sort") {
             continue;
         }
         let value = value.trim();
@@ -321,12 +494,8 @@ fn modify_fields(
                     values.insert("isbn".to_owned(), value.to_owned());
                 }
                 if key == "identifiers" {
-                    for part in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        let (kind, val) = part
-                            .split_once(':')
-                            .filter(|(k, _)| !k.trim().is_empty())
-                            .ok_or_else(|| format!("Identifier needs a type: {part}"))?;
-                        values.insert(kind.trim().to_ascii_lowercase(), val.trim().to_owned());
+                    for (kind, val) in split_identifier_pairs(value)? {
+                        values.insert(kind, val);
                     }
                 }
                 let unique = doc.root_element().attribute("unique-identifier");
@@ -451,19 +620,8 @@ fn modify_cover(
         for n in metas {
             edits.push((n.range(), String::new()));
         }
-        if let Some(item) = old
-            && let Some(p) = item.attribute("properties")
-        {
-            attribute(
-                edits,
-                src,
-                item,
-                "properties",
-                &p.split_whitespace()
-                    .filter(|v| *v != "cover-image")
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
+        if let Some(item) = old {
+            remove_property_token(edits, src, item, "cover-image");
         }
         for n in doc
             .descendants()
@@ -501,19 +659,8 @@ fn modify_cover(
     });
     if let Some(previous) = old
         && Some(previous) != actual
-        && let Some(properties) = previous.attribute("properties")
     {
-        attribute(
-            edits,
-            src,
-            previous,
-            "properties",
-            &properties
-                .split_whitespace()
-                .filter(|p| *p != "cover-image")
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        remove_property_token(edits, src, previous, "cover-image");
     }
     if let Some(item) = actual
         && let Some(id) = item.attribute("id")
@@ -602,14 +749,7 @@ fn extz_cover(
                 if n.attribute("properties")
                     .is_some_and(|v| v.split_whitespace().any(|s| s == "cover-image")) =>
             {
-                let props = n
-                    .attribute("properties")
-                    .unwrap()
-                    .split_whitespace()
-                    .filter(|s| *s != "cover-image")
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                attribute(edits, src, n, "properties", &props);
+                remove_property_token(edits, src, n, "cover-image");
             }
             _ => (),
         }
@@ -666,7 +806,7 @@ pub fn edit_epub(
     }
     let package = archive_package(&mut archive, extz)?;
     let (mut src, encoding) = xml_source(&mut archive, &package)?;
-    let doc = Document::parse(&src).map_err(|e| e.to_string())?;
+    let doc = crate::metadata::parse_xml_dtd(&src).map_err(|e| e.to_string())?;
     let metadata = doc
         .root_element()
         .children()
@@ -675,6 +815,9 @@ pub fn edit_epub(
             doc.root_element()
                 .children()
                 .find(|n| n.tag_name().name() == "dc-metadata")
+        })
+        .or_else(|| {
+            (doc.root_element().tag_name().name() == "metadata").then(|| doc.root_element())
         })
         .ok_or("Missing EPUB metadata")?;
     let mut edits = vec![];

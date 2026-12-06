@@ -17,8 +17,12 @@ pub(super) fn filename_pattern(template: Option<&str>) -> regex::Regex {
         .next()
         .unwrap_or_default();
     let mut seen = HashSet::new();
-    let pattern = FIELD.replace_all(template, |m: &regex::Captures<'_>| {
-        let field = match &m[1] {
+    let mut pattern = String::new();
+    let mut last = 0usize;
+    for caps in FIELD.captures_iter(template) {
+        let full = caps.get(0).unwrap();
+        pattern.push_str(&regex::escape(&template[last..full.start()]));
+        let field = match &caps[1] {
             "authors" | "author_sort" => "author",
             s => s,
         };
@@ -27,11 +31,13 @@ pub(super) fn filename_pattern(template: Option<&str>) -> regex::Regex {
             "title" | "series" | "series_index" | "isbn" | "author"
         ) && seen.insert(field.to_owned())
         {
-            format!("(?P<{field}>.+?)")
+            pattern.push_str(&format!("(?P<{field}>.+?)"));
         } else {
-            "(.+?)".into()
+            pattern.push_str("(.+?)");
         }
-    });
+        last = full.end();
+    }
+    pattern.push_str(&regex::escape(&template[last..]));
     regex::Regex::new(&format!("{pattern}[_\\d]*$"))
         .unwrap_or_else(|_| regex::Regex::new(r"(?P<title>.+?) - (?P<author>.+?)[_\d]*$").unwrap())
 }

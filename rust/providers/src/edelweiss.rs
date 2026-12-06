@@ -75,12 +75,12 @@ impl Providers {
         m.identifiers.insert("edelweiss".into(), sku.clone());
         m.insert(
             "authors",
-            row.select(&sel("[class*=pev_contributor][title]"))
-                .filter_map(|e| e.attr("title"))
-                .flat_map(|s| s.split(','))
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" & "),
+            crate::metadata::join_authors(
+                row.select(&sel("[class*=pev_contributor][title]"))
+                    .filter_map(|e| e.attr("title"))
+                    .flat_map(|s| s.split(','))
+                    .map(str::trim),
+            ),
         );
         m.insert("publisher", value("[class*=headerPublisher]"));
         m.insert(

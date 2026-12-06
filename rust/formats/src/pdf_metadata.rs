@@ -104,7 +104,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .filter(|s| !s.trim().is_empty())
     };
     let mut m = BookMetadata {
-        title: value(b"Title").unwrap_or_else(|| "Unknown".into()),
+        title: value(b"Title").unwrap_or_default(),
         authors: value(b"Author")
             .map(|s| crate::edit::split_authors(&s))
             .unwrap_or_else(|| vec!["Unknown".into()]),
@@ -150,10 +150,21 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
         ("tags", "Keywords"),
     ] {
         if let Some(value) = fields.get(key) {
-            if value.is_empty() {
+            if value.trim().is_empty() {
                 properties.remove(pdf_key.as_bytes());
+                if key == "tags" {
+                    properties.remove(b"Subject");
+                }
             } else {
-                properties.set(pdf_key, lopdf::text_string(value));
+                let stored = if key == "authors" {
+                    crate::edit::split_authors(value).join(" & ")
+                } else {
+                    value.clone()
+                };
+                properties.set(pdf_key, lopdf::text_string(&stored));
+                if key == "tags" {
+                    properties.remove(b"Subject");
+                }
             }
         }
     }

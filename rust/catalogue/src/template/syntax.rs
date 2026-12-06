@@ -32,9 +32,9 @@ enum Kind {
     Op,
 }
 
-struct Token<'a> {
+struct Token {
     kind: Kind,
-    text: &'a str,
+    text: String,
 }
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\$\$?#?\w+|\$|\w+)").unwrap());
 const OPS: &[&str] = &[
@@ -42,7 +42,7 @@ const OPS: &[&str] = &[
     "(", ")", ",", ";", ":", "+", "-", "*", "/", "&",
 ];
 
-fn tokens(mut s: &str) -> Result<Vec<Token<'_>>> {
+fn tokens(mut s: &str) -> Result<Vec<Token>> {
     let mut result = Vec::new();
     while let Some(c) = s.chars().next() {
         if c.is_whitespace() {
@@ -54,21 +54,45 @@ fn tokens(mut s: &str) -> Result<Vec<Token<'_>>> {
             continue;
         }
         let (kind, text, used) = if matches!(c, '\'' | '"') {
-            let end = s[1..]
-                .char_indices()
-                .find(|(i, x)| *x == c && !s[..i + 1].ends_with('\\'))
-                .map(|(i, _)| i + 1)
-                .ok_or("Unterminated string in template")?;
-            (Kind::Literal, &s[1..end], end + 1)
+            let mut decoded = String::new();
+            let mut chars = s[1..].char_indices();
+            let mut end = None;
+            while let Some((i, ch)) = chars.next() {
+                if ch == '\\' {
+                    if let Some((_, esc)) = chars.next() {
+                        match esc {
+                            'n' => decoded.push('\n'),
+                            't' => decoded.push('\t'),
+                            'r' => decoded.push('\r'),
+                            '\\' => decoded.push('\\'),
+                            '\'' => decoded.push('\''),
+                            '"' => decoded.push('"'),
+                            other => {
+                                decoded.push('\\');
+                                decoded.push(other);
+                            }
+                        }
+                    } else {
+                        return Err("Unterminated string in template".into());
+                    }
+                } else if ch == c {
+                    end = Some(1 + i + ch.len_utf8());
+                    break;
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            let used = end.ok_or("Unterminated string in template")?;
+            (Kind::Literal, decoded, used)
         } else if c.is_ascii_digit() || c == '.' {
             let end = s
                 .find(|x: char| !x.is_ascii_digit() && x != '.')
                 .unwrap_or(s.len());
-            (Kind::Literal, &s[..end], end)
+            (Kind::Literal, s[..end].to_owned(), end)
         } else if let Some(op) = OPS.iter().find(|op| s.starts_with(**op)) {
-            (Kind::Op, *op, op.len())
+            (Kind::Op, (*op).to_owned(), op.len())
         } else if let Some(m) = WORD.find(s) {
-            (Kind::Word, m.as_str(), m.end())
+            (Kind::Word, m.as_str().to_owned(), m.end())
         } else {
             return Err(format!("Unexpected template character {c:?}").into());
         };
@@ -80,8 +104,8 @@ fn tokens(mut s: &str) -> Result<Vec<Token<'_>>> {
     }
     Ok(result)
 }
-struct Parser<'a> {
-    input: Vec<Token<'a>>,
+struct Parser {
+    input: Vec<Token>,
     at: usize,
     depth: usize,
 }
@@ -97,12 +121,12 @@ pub(super) fn parse(s: &str) -> Result<Expr> {
     }
     Ok(program)
 }
-impl Parser<'_> {
+impl Parser {
     fn peek(&self) -> &str {
         self.input
             .get(self.at)
             .filter(|t| t.kind != Kind::Literal)
-            .map_or("", |t| t.text)
+            .map_or("", |t| t.text.as_str())
     }
     fn eat(&mut self, token: &str) -> bool {
         if self.peek() == token {
@@ -169,9 +193,9 @@ impl Parser<'_> {
             let precedence = match op {
                 "||" => 1,
                 "&&" => 2,
-                "&" => 4,
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "==#" | "!=#" | "<#" | ">#" | "<=#"
-                | ">=#" | "in" | "inlist" | "inlist_field" => 5,
+                | ">=#" | "in" | "inlist" | "inlist_field" => 4,
+                "&" => 5,
                 "+" | "-" => 6,
                 "*" | "/" => 7,
                 _ => break,
@@ -232,20 +256,20 @@ impl Parser<'_> {
             .input
             .get(self.at)
             .ok_or("Missing template expression")?;
-        let name = token.text;
+        let name = token.text.clone();
         let kind = token.kind;
         self.at += 1;
         if kind == Kind::Literal {
-            return Ok(Expr::Literal(name.into()));
+            return Ok(Expr::Literal(name));
         }
-        match name {
+        match name.as_str() {
             "(" => {
                 let e = self.block()?;
                 self.expect(")")?;
                 Ok(e)
             }
             "!" | "+" | "-" => Ok(Expr::Unary(
-                name.into(),
+                name.clone(),
                 Box::new(self.expr(if name == "!" { 3 } else { 8 })?),
             )),
             "if" => self.conditional(),
@@ -259,7 +283,8 @@ impl Parser<'_> {
                     .get(self.at)
                     .filter(|t| t.kind == Kind::Word)
                     .ok_or("Expected loop variable")?
-                    .text;
+                    .text
+                    .clone();
                 self.at += 1;
                 self.expect("in")?;
                 let list = self.expr(0)?;
@@ -271,14 +296,14 @@ impl Parser<'_> {
                 self.expect(":")?;
                 let body = self.block()?;
                 self.expect("rof")?;
-                Ok(Expr::For(var.into(), Box::new(list), sep, Box::new(body)))
+                Ok(Expr::For(var, Box::new(list), sep, Box::new(body)))
             }
             _ if kind != Kind::Word => Err(format!("Unexpected template operator {name}").into()),
             _ if name.starts_with('$') && name.len() > 1 => Ok(Expr::Field(
                 name.trim_start_matches('$').into(),
                 name.starts_with("$$"),
             )),
-            _ if self.eat("=") => Ok(Expr::Assign(name.into(), Box::new(self.expr(0)?))),
+            _ if self.eat("=") => Ok(Expr::Assign(name, Box::new(self.expr(0)?))),
             _ if self.eat("(") => {
                 let mut args = Vec::new();
                 if !self.eat(")") {
@@ -290,9 +315,9 @@ impl Parser<'_> {
                     }
                     self.expect(")")?;
                 }
-                Ok(Expr::Call(name.into(), args))
+                Ok(Expr::Call(name, args))
             }
-            _ => Ok(Expr::Variable(name.into())),
+            _ => Ok(Expr::Variable(name)),
         }
     }
 }

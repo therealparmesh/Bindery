@@ -196,7 +196,14 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
     let string = match ty {
         's' => value.chars().take(p.unwrap_or(usize::MAX)).collect(),
         'd' | 'x' | 'X' | 'o' | 'b' => {
-            let n: i64 = value.parse()?;
+            let n: i64 = value.parse::<i64>().or_else(|e| {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+                    .ok_or(e)
+            })?;
             let magnitude = n.unsigned_abs();
             let magnitude = match ty {
                 'x' => format!("{magnitude:x}"),
@@ -300,6 +307,34 @@ fn sanitize(raw: &str, opts: &Options) -> String {
     if opts.underscores {
         s = s.replace(' ', "_")
     }
+    let stem = s.split('.').next().unwrap_or(&s);
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        s.push('_');
+    }
     s
 }
 
@@ -354,7 +389,9 @@ fn components(
         loop {
             for (p, original) in parts.iter_mut().zip(&originals) {
                 let delta = (original.chars().count() * excess).div_ceil(full);
-                *p = shortened(original, delta).trim().to_owned();
+                *p = shortened(original, delta)
+                    .trim_matches(|c: char| c.is_whitespace() || c == '.')
+                    .to_owned();
                 if p.is_empty() {
                     *p = "x".into()
                 }
@@ -511,7 +548,7 @@ impl Options {
         let m = crate::metadata(root, book.id)?;
         let stored = crate::template::Stored::for_library(root)?;
         let dest = Destination::with_stored(out, &m, book.id, self, Some(&stored))?;
-        let cover = if self.cover {
+        let cover = if self.cover || self.update {
             book.cover(root).map(fs::read).transpose()?
         } else {
             None
@@ -521,7 +558,10 @@ impl Options {
         } else {
             None
         };
-        dest.companions(cover.as_deref(), opf.as_deref())?;
+        dest.companions(
+            if self.cover { cover.as_deref() } else { None },
+            opf.as_deref(),
+        )?;
         if self.extra_files {
             BookData::open(root, book.id)?.export(&dest.directory)?;
         }

@@ -271,13 +271,7 @@ impl Header {
             .collect()
     }
     fn encode(&self, s: &str) -> Result<Vec<u8>, String> {
-        let (bytes, _, invalid) = self.codec.encode(s);
-        if invalid {
-            return Err(format!(
-                "This book uses {} and cannot store the supplied characters.",
-                self.codec.name()
-            ));
-        }
+        let (bytes, _, _) = self.codec.encode(s);
         Ok(bytes.into_owned())
     }
     fn set(&mut self, code: u32, values: Vec<Vec<u8>>) {
@@ -364,11 +358,11 @@ impl Header {
                         .collect(),
                 ),
                 "identifiers" => {
-                    for pair in value.split(',').filter(|s| !s.trim().is_empty()) {
-                        let (kind, val) = pair
-                            .split_once(':')
-                            .ok_or("Expected a Kindle identifier of type isbn or mobi-asin")?;
-                        let codes: &[u32] = match kind.trim().to_ascii_lowercase().as_str() {
+                    self.set(104, vec![]);
+                    self.set(113, vec![]);
+                    self.set(504, vec![]);
+                    for (kind, val) in crate::edit::split_identifier_pairs(value)? {
+                        let codes: &[u32] = match kind.as_str() {
                             "isbn" => &[104],
                             "amazon" | "asin" | "mobi-asin" => &[113, 504],
                             other => {
@@ -376,10 +370,10 @@ impl Header {
                             }
                         };
                         for code in codes {
-                            let values = if val.trim().is_empty() {
+                            let values = if val.is_empty() {
                                 vec![]
                             } else {
-                                vec![self.encode(val.trim())?]
+                                vec![self.encode(&val)?]
                             };
                             self.set(*code, values);
                         }
@@ -406,11 +400,11 @@ impl Header {
             );
             ext.extend(data);
         }
-        let len = ext.len();
-        put32(&mut ext, 4, len)?;
         while !ext.len().is_multiple_of(4) {
             ext.push(0);
         }
+        let len = ext.len();
+        put32(&mut ext, 4, len)?;
         let mut result = self.raw[..self.start].to_vec();
         let flags = read32(&result, 128)? | 0x40;
         put32(&mut result, 128, flags as usize)?;
@@ -467,10 +461,14 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             .into_owned()
     });
     let mut identifiers = BTreeMap::new();
-    for (key, code) in [("isbn", 104), ("mobi-asin", 113)] {
-        if let Some(s) = first(code) {
-            identifiers.insert(key.into(), s);
-        }
+    if let Some(s) = first(104).filter(|s| !s.trim().is_empty()) {
+        identifiers.insert("isbn".into(), s);
+    }
+    if let Some(s) = first(113)
+        .or_else(|| first(504))
+        .filter(|s| !s.trim().is_empty())
+    {
+        identifiers.insert("mobi-asin".into(), s);
     }
     let tags = header
         .strings(105)
@@ -483,11 +481,8 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let mut languages: Vec<_> = header
         .strings(524)
         .into_iter()
-        .map(|s| {
-            isolang::Language::from_639_1(&s)
-                .map(|l| l.to_639_3().to_string())
-                .unwrap_or(s)
-        })
+        .map(|s| crate::metadata::language(&s))
+        .filter(|s| !s.is_empty())
         .collect();
     if languages.is_empty() {
         let code = read32(&header.raw, 92)?;
@@ -568,7 +563,6 @@ pub(crate) fn edit(
                 }
                 slot
             };
-            let offset = slot - image_base;
             let image = image::ImageReader::new(Cursor::new(bytes))
                 .with_guessed_format()
                 .map_err(|e| e.to_string())?
@@ -605,7 +599,13 @@ pub(crate) fn edit(
                 changes.insert(thumb, data.into_inner());
             }
             for (_, h) in &mut headers {
-                h.set(201, vec![(offset as u32).to_be_bytes().to_vec()]);
+                let mut h_base = read32(&h.raw, 108)? as usize;
+                if h_base > slot {
+                    h_base = slot;
+                    put32(&mut h.raw, 108, slot)?;
+                }
+                let h_offset = slot - h_base;
+                h.set(201, vec![(h_offset as u32).to_be_bytes().to_vec()]);
                 h.set(203, vec![vec![0; 4]]);
             }
         } else {

@@ -4,7 +4,7 @@
 
 use super::{
     dom::{Element, Node},
-    flatcss::parse_declarations,
+    flatcss::{parse_declarations, scan_css_blocks},
 };
 use base64::Engine as _;
 use regex::RegexBuilder;
@@ -111,26 +111,62 @@ fn unsmarten_node(el: &mut Element) {
 /// `<pre>`, `<code>`, `<script>`, and `<style>`.
 pub fn smarten_xhtml(root: &mut Element) {
     if let Some(body) = root.find_child_mut("body") {
-        smarten_node(body);
+        let mut prev = None;
+        smarten_node(body, &mut prev);
     }
 }
 
-fn smarten_node(el: &mut Element) {
-    if matches!(
-        el.local_name().to_ascii_lowercase().as_str(),
-        "pre" | "code" | "script" | "style"
-    ) {
+fn smarten_node(el: &mut Element, prev: &mut Option<char>) {
+    let local = el.local_name().to_ascii_lowercase();
+    if matches!(local.as_str(), "pre" | "code" | "script" | "style") {
         return;
+    }
+    let is_block = matches!(
+        local.as_str(),
+        "body"
+            | "p"
+            | "div"
+            | "li"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "td"
+            | "th"
+            | "dd"
+            | "dt"
+            | "figcaption"
+            | "section"
+            | "article"
+            | "br"
+    );
+    if is_block {
+        *prev = None;
     }
     for ch in &mut el.children {
         match ch {
-            Node::Text(t) => *t = smarten_text(t),
-            Node::Element(c) => smarten_node(c),
+            Node::Text(t) => {
+                *t = smarten_text_with_prev(t, *prev);
+                if let Some(last) = t.chars().last() {
+                    *prev = Some(last);
+                }
+            }
+            Node::Element(c) => smarten_node(c, prev),
         }
+    }
+    if is_block {
+        *prev = None;
     }
 }
 
 pub fn smarten_text(input: &str) -> String {
+    smarten_text_with_prev(input, None)
+}
+
+fn smarten_text_with_prev(input: &str, initial_prev: Option<char>) -> String {
     let s = input
         .replace("---", "\u{2014}")
         .replace("--", "\u{2013}")
@@ -138,7 +174,11 @@ pub fn smarten_text(input: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
-        let prev = i.checked_sub(1).and_then(|j| chars.get(j).copied());
+        let prev = if i == 0 {
+            initial_prev
+        } else {
+            chars.get(i - 1).copied()
+        };
         let opening = prev.is_none_or(|p| {
             p.is_whitespace() || matches!(p, '(' | '[' | '{' | '\u{2014}' | '\u{2013}')
         });
@@ -259,13 +299,27 @@ pub fn remove_fake_margins(
     }
 }
 
+fn is_zero_or_auto_margin(val: &str) -> bool {
+    let v = val.trim().to_ascii_lowercase();
+    if v.is_empty() || v == "auto" {
+        return true;
+    }
+    let num_part = v
+        .trim_end_matches("rem")
+        .trim_end_matches("em")
+        .trim_end_matches("pt")
+        .trim_end_matches("px")
+        .trim_end_matches('%');
+    num_part.parse::<f64>().is_ok_and(|n| n.abs() < 1e-9)
+}
+
 fn dominant_margin(stats: &BTreeMap<String, usize>) -> Option<String> {
     let total: usize = stats.values().sum();
     if total == 0 {
         return None;
     }
     let (val, count) = stats.iter().max_by_key(|&(_, c)| *c)?;
-    if val.is_empty() || val == "0" || val == "0pt" {
+    if is_zero_or_auto_margin(val) {
         return None;
     }
     ((*count as f64) / (total as f64) > 0.95).then(|| val.clone())
@@ -310,45 +364,45 @@ fn collect_levels(el: &Element, depth: usize, levels: &mut BTreeMap<String, Vec<
 
 /// Apply `RemoveFakeMargins` directly on a flattened CSS stylesheet string.
 pub fn remove_fake_margins_from_css(spine_docs: &[Element], css: &str) -> String {
-    let mut rules_order: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    enum Entry {
+        Raw(String),
+        Rule(String, BTreeMap<String, String>),
+    }
+    let mut entries: Vec<Entry> = Vec::new();
     let mut class_rules: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut page_block = String::new();
 
-    let mut rest = css;
-    while let Some(open) = rest.find('{') {
-        let header = rest[..open].trim();
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let body = &after[..close];
-        rest = &after[close + 1..];
-        if header.starts_with("@page") {
-            page_block.push_str(&format!("{header} {{{body}}}\n"));
+    for (header, body) in scan_css_blocks(css) {
+        if header.starts_with('@') || header.contains(':') {
+            entries.push(Entry::Raw(format!("{header} {{{body}}}\n")));
             continue;
         }
-        let decls = parse_declarations(body);
+        let decls = parse_declarations(&body);
         if let Some(cls) = header.strip_prefix('.')
             && !cls.contains([' ', ',', ':', '>', '+', '~', '#'])
         {
             class_rules.insert(cls.to_owned(), decls.clone());
         }
-        rules_order.push((header.to_owned(), decls));
+        entries.push(Entry::Rule(header, decls));
     }
 
     remove_fake_margins(spine_docs, &mut class_rules);
 
-    let mut out = page_block;
-    for (sel, orig_decls) in rules_order {
-        let decls = sel
-            .strip_prefix('.')
-            .and_then(|cls| class_rules.get(cls))
-            .unwrap_or(&orig_decls);
-        out.push_str(&format!("{sel} {{\n"));
-        for (k, v) in decls {
-            out.push_str(&format!("  {k}: {v};\n"));
+    let mut out = String::new();
+    for entry in entries {
+        match entry {
+            Entry::Raw(raw) => out.push_str(&raw),
+            Entry::Rule(sel, orig_decls) => {
+                let decls = sel
+                    .strip_prefix('.')
+                    .and_then(|cls| class_rules.get(cls))
+                    .unwrap_or(&orig_decls);
+                out.push_str(&format!("{sel} {{\n"));
+                for (k, v) in decls {
+                    out.push_str(&format!("  {k}: {v};\n"));
+                }
+                out.push_str("}\n");
+            }
         }
-        out.push_str("}\n");
     }
     out
 }
@@ -481,10 +535,12 @@ fn is_jacket_doc(doc: &Element) -> bool {
 }
 
 fn resolve_rel_href(dir: &str, href: &str) -> String {
-    let combined = if dir.is_empty() || href.starts_with('/') {
-        href.trim_start_matches('/').to_owned()
+    let raw = href.split(['#', '?']).next().unwrap_or(href);
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let combined = if dir.is_empty() || decoded.starts_with('/') {
+        decoded.trim_start_matches('/').to_owned()
     } else {
-        format!("{dir}/{href}")
+        format!("{dir}/{decoded}")
     };
     let mut parts: Vec<&str> = Vec::new();
     for p in combined.split('/') {
@@ -499,6 +555,27 @@ fn resolve_rel_href(dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
+fn svg_image_href(svg: &Element) -> Option<&str> {
+    for ch in &svg.children {
+        if let Node::Element(c) = ch {
+            if c.local_name().eq_ignore_ascii_case("image")
+                && let Some(href) = c.attr("xlink:href").or_else(|| c.attr("href")).or_else(|| {
+                    c.attrs
+                        .iter()
+                        .find(|(k, _)| k.ends_with(":href"))
+                        .map(|(_, v)| v.as_str())
+                })
+            {
+                return Some(href);
+            }
+            if let Some(href) = svg_image_href(c) {
+                return Some(href);
+            }
+        }
+    }
+    None
+}
+
 fn remove_first_img_in(
     el: &mut Element,
     doc_dir: &str,
@@ -507,15 +584,21 @@ fn remove_first_img_in(
     let mut remove_idx = None;
     let mut removed_href = None;
     for (i, ch) in el.children.iter().enumerate() {
-        if let Node::Element(c) = ch
-            && c.local_name().eq_ignore_ascii_case("img")
-            && let Some(src) = c.attr("src")
-        {
-            let full = resolve_rel_href(doc_dir, src);
-            if manifest_hrefs.contains(&full) {
-                remove_idx = Some(i);
-                removed_href = Some(full);
-                break;
+        if let Node::Element(c) = ch {
+            let candidate = if c.local_name().eq_ignore_ascii_case("img") {
+                c.attr("src")
+            } else if c.local_name().eq_ignore_ascii_case("svg") {
+                svg_image_href(c)
+            } else {
+                None
+            };
+            if let Some(src) = candidate {
+                let full = resolve_rel_href(doc_dir, src);
+                if manifest_hrefs.contains(&full) {
+                    remove_idx = Some(i);
+                    removed_href = Some(full);
+                    break;
+                }
             }
         }
     }
@@ -541,6 +624,27 @@ pub fn build_jacket_doc(
     tags: &[String],
     comments: Option<&str>,
 ) -> Element {
+    let meta = crate::BookMetadata {
+        title: title.to_owned(),
+        authors: authors.to_vec(),
+        publisher: publisher.map(str::to_owned),
+        tags: tags.to_vec(),
+        comments: comments.map(str::to_owned),
+        ..Default::default()
+    };
+    build_jacket_doc_from_meta(&meta)
+}
+
+pub(crate) fn build_jacket_doc_from_meta(meta: &crate::BookMetadata) -> Element {
+    let title = meta.title.as_str();
+    let authors = &meta.authors;
+    let publisher = meta.publisher.as_deref();
+    let tags = &meta.tags;
+    let comments = meta.comments.as_deref();
+    let series = meta.series.as_deref();
+    let series_index = meta.series_index;
+    let rating = meta.rating;
+    let pubdate = meta.pubdate.as_deref();
     let mut html = Element::new("html");
     let mut head = Element::new("head");
     let mut title_el = Element::new("title");
@@ -565,10 +669,43 @@ pub fn build_jacket_doc(
         p.children.push(Node::Text(authors.join(" & ")));
         banner.children.push(Node::Element(p));
     }
-    if let Some(pub_name) = publisher.filter(|s| !s.trim().is_empty()) {
+    if let Some(ser) = series.filter(|s| !s.trim().is_empty()) {
+        let mut p = Element::new("p");
+        p.set_attr("class", "cbj_series");
+        let text = match series_index.filter(|n| n.is_finite()) {
+            Some(idx) if (idx - idx.round()).abs() < 1e-6 => {
+                format!("Book {} of {ser}", idx.round() as i64)
+            }
+            Some(idx) => format!("Book {idx} of {ser}"),
+            None => ser.to_owned(),
+        };
+        p.children.push(Node::Text(text));
+        banner.children.push(Node::Element(p));
+    }
+    if let Some(r) = rating.filter(|r| r.is_finite() && *r > 0.0) {
+        let stars = (r / 2.0).round().clamp(0.0, 5.0) as usize;
+        if stars > 0 {
+            let mut p = Element::new("p");
+            p.set_attr("class", "cbj_rating");
+            p.children.push(Node::Text("★".repeat(stars)));
+            banner.children.push(Node::Element(p));
+        }
+    }
+    let pub_text = match (
+        publisher.map(str::trim).filter(|s| !s.is_empty()),
+        pubdate
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("0101-")),
+    ) {
+        (Some(p), Some(d)) => Some(format!("{p} ({})", d.get(..10).unwrap_or(d))),
+        (Some(p), None) => Some(p.to_owned()),
+        (None, Some(d)) => Some(d.get(..10).unwrap_or(d).to_owned()),
+        (None, None) => None,
+    };
+    if let Some(pub_line) = pub_text {
         let mut p = Element::new("p");
         p.set_attr("class", "cbj_pubdata");
-        p.children.push(Node::Text(pub_name.to_owned()));
+        p.children.push(Node::Text(pub_line));
         banner.children.push(Node::Element(p));
     }
     if !tags.is_empty() {
@@ -582,13 +719,80 @@ pub fn build_jacket_doc(
     if let Some(desc) = comments.filter(|s| !s.trim().is_empty()) {
         let mut div = Element::new("div");
         div.set_attr("class", "cbj_comments");
-        div.children.push(Node::Text(desc.to_owned()));
+        if desc.contains('<') && desc.contains('>') {
+            let wrapped = format!(
+                "<div xmlns=\"http://www.w3.org/1999/xhtml\">{}</div>",
+                ebook_rs::dom::sanitize_and_repair_xml(desc)
+            );
+            if let Ok(parsed) = super::dom::parse_xml(&wrapped) {
+                div.children = parsed.children;
+            } else {
+                div.children.push(Node::Text(desc.to_owned()));
+            }
+        } else {
+            div.children.push(Node::Text(desc.to_owned()));
+        }
         body.children.push(Node::Element(div));
     }
 
     html.children.push(Node::Element(head));
     html.children.push(Node::Element(body));
     html
+}
+
+fn translate_python_replacement(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                'r' => {
+                    out.push('\r');
+                    i += 2;
+                    continue;
+                }
+                'g' if i + 2 < chars.len() && chars[i + 2] == '<' => {
+                    if let Some(end) = chars[i + 3..].iter().position(|&c| c == '>') {
+                        let name: String = chars[i + 3..i + 3 + end].iter().collect();
+                        if !name.is_empty() {
+                            out.push_str("${");
+                            out.push_str(&name);
+                            out.push('}');
+                            i = i + 3 + end + 1;
+                            continue;
+                        }
+                    }
+                }
+                d if d.is_ascii_digit() && d != '0' => {
+                    out.push_str("${");
+                    out.push(d);
+                    out.push('}');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Apply Calibre-style multiline Unicode regex search-and-replace pairs.
@@ -603,7 +807,8 @@ pub fn apply_search_replace(input: &str, rules: &[(String, String)]) -> Result<S
             .unicode(true)
             .build()
             .map_err(|e| format!("Invalid search-and-replace regex {pattern:?}: {e}"))?;
-        text = re.replace_all(&text, replacement.as_str()).into_owned();
+        let rep = translate_python_replacement(replacement);
+        text = re.replace_all(&text, rep.as_str()).into_owned();
     }
     Ok(text)
 }

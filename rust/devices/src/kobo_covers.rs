@@ -207,6 +207,7 @@ impl Preferences {
         let name = Self::filename(legacy);
         let dir = crate::folder::config_dir()
             .ok_or_else(|| Error::other("No Bindery settings directory"))?;
+        let _lock = crate::folder::driver_config_lock(&dir)?;
         let mut settings = crate::folder::config_file(name)?;
         self.update(&mut settings, legacy)?;
         crate::folder::save_json(&dir.join(name), &settings)
@@ -401,8 +402,8 @@ pub(crate) fn write(
         )
         .optional()?;
     let image = match row {
-        Some(Some(id)) => id,
-        None if !legacy => image_id(&id, tolino, db_version),
+        Some(Some(id)) if !id.is_empty() => id,
+        _ if !legacy => image_id(&id, tolino, db_version),
         _ => return Ok(()),
     };
     if image.contains(['/', '\\'])

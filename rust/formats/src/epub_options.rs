@@ -283,16 +283,33 @@ fn read_navigation(src: &str, base: &str, ncx: bool) -> Result<Vec<NavPoint>, St
     };
     Ok(list.map(|n| entries(n, base, ncx)).unwrap_or_default())
 }
+fn first_descendant_target(nodes: &[NavPoint]) -> Option<(&str, &str)> {
+    for node in nodes {
+        if !node.href.is_empty() || !node.full_path.is_empty() {
+            return Some((node.href.as_str(), node.full_path.as_str()));
+        }
+        if let Some(found) = first_descendant_target(&node.subitems) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn nav_to(nodes: &[NavPoint], file: &str, ncx: bool, order: &mut usize) -> String {
     let mut body = String::new();
     for node in nodes {
         *order += 1;
         let i = *order;
-        let suffix = node.href.find(['#', '?']).map_or("", |p| &node.href[p..]);
-        let href = if node.href.contains(':') {
-            node.href.clone()
+        let (eff_href, eff_full) = if ncx && node.href.is_empty() && node.full_path.is_empty() {
+            first_descendant_target(&node.subitems).unwrap_or(("", ""))
         } else {
-            uri(&relative(file, &node.full_path)) + suffix
+            (node.href.as_str(), node.full_path.as_str())
+        };
+        let suffix = eff_href.find(['#', '?']).map_or("", |p| &eff_href[p..]);
+        let href = if eff_href.contains(':') || eff_full.is_empty() {
+            eff_href.to_owned()
+        } else {
+            uri(&relative(file, eff_full)) + suffix
         };
         let href = xml_escape(&href);
         let label = xml_escape(&node.label);
@@ -435,13 +452,18 @@ fn package(
                 let title = parse(&chapter)
                     .ok()
                     .and_then(|d| {
-                        d.descendants()
-                            .find(|n| {
-                                matches!(n.tag_name().name(), "h1" | "h2" | "title")
-                                    && n.text().is_some()
-                            })
-                            .and_then(|n| n.text())
-                            .map(str::to_owned)
+                        ["h1", "h2", "title"].into_iter().find_map(|tag| {
+                            d.descendants()
+                                .filter(|n| n.tag_name().name() == tag)
+                                .map(|n| {
+                                    n.descendants()
+                                        .filter(|c| c.is_text())
+                                        .filter_map(|c| c.text())
+                                        .collect::<String>()
+                                })
+                                .map(|s| s.trim().to_owned())
+                                .find(|s| !s.is_empty())
+                        })
                     })
                     .unwrap_or_else(|| i.id.clone());
                 toc.push(NavPoint {
@@ -545,10 +567,7 @@ fn package(
         }
         additions.insert(path, body.into_bytes());
         let tag = qualified(spine, "itemref");
-        let item = format!(
-            r#"<{tag} idref="{id}" linear="{}"/>"#,
-            if opts.toc_at_end { "no" } else { "yes" }
-        );
+        let item = format!(r#"<{tag} idref="{id}" linear="yes"/>"#);
         if let Some(first) = spine.children().find(|n| n.is_element())
             && !opts.toc_at_end
         {
@@ -641,15 +660,11 @@ fn package(
                 };
                 for a in attrs {
                     edits.push((a.range(), String::new()));
-                    let property = match a.name() {
-                        "role" => "role",
-                        "file-as" => "file-as",
+                    let (property, scheme) = match a.name() {
+                        "role" => ("role", r#" scheme="marc:relators""#),
+                        "file-as" => ("file-as", ""),
+                        "scheme" => ("identifier-type", ""),
                         _ => continue,
-                    };
-                    let scheme = if property == "role" {
-                        r#" scheme="marc:relators""#
-                    } else {
-                        ""
                     };
                     refines += &format!(
                         r##"<{mt} refines="#{}" property="{property}"{scheme}>{}</{mt}>"##,
@@ -823,7 +838,10 @@ fn transform(
                 .iter()
                 .any(|s| name.ends_with(s));
         let raster = opts.max_image_size != ImageSize::None
-            && matches!(mime, "image/jpeg" | "image/jpg" | "image/png" | "image/gif");
+            && matches!(
+                mime,
+                "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp"
+            );
         let new_name = paths.get(name).unwrap_or(name);
         if !changes.contains_key(name) && !(opts.flatten && (css || markup)) && !raster {
             let entry = zip.by_name(name).map_err(|e| e.to_string())?;

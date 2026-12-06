@@ -175,7 +175,7 @@ pub fn synchronize(
                     || (mode != Some(2) && previous.as_ref() != Some(&reader))
                 {
                     if device["setTempMarkWhenReadInfoSynced"] == true {
-                        result.marked = !result.marked;
+                        result.marked = true;
                     }
                     if current.as_ref() != Some(&reader) {
                         writes.insert(column.key.clone(), column.text(&reader));

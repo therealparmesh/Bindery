@@ -115,6 +115,14 @@ impl Column {
         ))
     }
     pub(crate) fn opf(&self, value: Value, index: Value) -> Value {
+        let value = if self.kind == "datetime" {
+            match value {
+                Value::String(s) if !s.is_empty() => Value::String(s.replace(' ', "T")),
+                other => other,
+            }
+        } else {
+            value
+        };
         let seps = if self.multiple {
             json!({"ui_to_list":self.separator().trim(),"list_to_ui":self.separator(),"cache_to_list":self.cache_separator()})
         } else {
@@ -179,6 +187,27 @@ impl Column {
         )
     }
 
+    pub(crate) fn set_series_index(&self, db: &Connection, book: i64, input: &str) -> Result<()> {
+        if !self.editable {
+            return Err(format!("{} is read-only", self.name).into());
+        }
+        if self.kind != "series" {
+            return Err(format!("{} is not a series column", self.name).into());
+        }
+        let n: f64 = input.trim().parse()?;
+        if !n.is_finite() {
+            return Err("Invalid series number".into());
+        }
+        db.execute(
+            &format!(
+                "UPDATE books_custom_column_{}_link SET extra=? WHERE book=?",
+                self.id
+            ),
+            params![n, book],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn restore(
         &self,
         db: &Connection,
@@ -186,10 +215,18 @@ impl Column {
         value: &Value,
         extra: &Value,
     ) -> Result<()> {
-        if self.kind == "composite" || value.is_null() {
+        let is_unset = |v: &Value| {
+            v.is_null()
+                || v.as_str()
+                    .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
+        };
+        if self.kind == "composite" || is_unset(value) {
             return Ok(());
         }
         let value = value.get("__value__").unwrap_or(value);
+        if is_unset(value) {
+            return Ok(());
+        }
         let text;
         let values = if let Some(list) = value.as_array() {
             list.iter()
@@ -202,6 +239,7 @@ impl Column {
         self.write_values(db, book, values)?;
         if self.kind == "series"
             && let Some(index) = extra.as_f64()
+            && index.is_finite()
         {
             db.execute(
                 &format!(
@@ -232,6 +270,9 @@ impl Column {
             db.execute(&format!("DELETE FROM {links} WHERE book=?"), [book])?;
             for s in values.into_iter().filter(|s| !s.is_empty()) {
                 let v = self.parse(s)?;
+                if self.kind == "rating" && matches!(v, Sql::Integer(0)) {
+                    continue;
+                }
                 db.execute(
                     &format!("INSERT OR IGNORE INTO {table}(value) VALUES(?)"),
                     [&v],

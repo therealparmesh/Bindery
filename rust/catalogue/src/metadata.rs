@@ -207,14 +207,10 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             }
             "identifiers" => {
                 db.execute("DELETE FROM identifiers WHERE book=?", [id])?;
-                for pair in csv(v) {
-                    let (k, v) = pair.split_once(':').ok_or("Invalid identifier")?;
-                    if k.trim().is_empty() || v.trim().is_empty() {
-                        return Err("Empty identifier type or value".into());
-                    }
+                for (kind, val) in bindery_formats::split_identifier_pairs(v)? {
                     db.execute(
                         "INSERT OR REPLACE INTO identifiers(book,type,val) VALUES(?,?,?)",
-                        params![id, k.trim().to_lowercase(), v.trim()],
+                        params![id, kind, val],
                     )?;
                 }
             }
@@ -226,16 +222,35 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                     params![normalized, id],
                 )?;
             }
-            k if k.starts_with('#') => crate::custom::columns(db)?
-                .into_iter()
-                .find(|c| c.key == k)
-                .ok_or_else(|| format!("Unknown custom column {k}"))?
-                .set(db, id, v)?,
+            k if k.starts_with('#') => {
+                let cols = crate::custom::columns(db)?;
+                if let Some(col) = cols.iter().find(|c| c.key == k) {
+                    col.set(db, id, v)?;
+                } else if let Some(base) = k.strip_suffix("_index")
+                    && let Some(col) = cols.iter().find(|c| c.key == base && c.kind == "series")
+                {
+                    col.set_series_index(db, id, v)?;
+                } else {
+                    return Err(format!("Unknown custom column {k}").into());
+                }
+            }
             _ => return Err(format!("Unknown metadata field {k}").into()),
         }
     }
     // Explicit sort overrides must follow title/author triggers.
     if let Some(sort) = fields.get("title_sort") {
+        db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
+    } else if fields.contains_key("title") || fields.contains_key("languages") {
+        let title: String =
+            db.query_row("SELECT title FROM books WHERE id=?", [id], |r| r.get(0))?;
+        let lang: Option<String> = db
+            .query_row(
+                "SELECT l.lang_code FROM languages l JOIN books_languages_link b ON l.id=b.lang_code WHERE b.book=? ORDER BY b.item_order LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let sort = crate::title_order::TitleOrder::for_language(lang.as_deref()).sort(&title);
         db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
     }
     if let Some(sort) = fields.get("author_sort") {
@@ -726,7 +741,7 @@ fn edit_validated(
                     next,
                     Path::new(&format!("{stem}.{}", ext.to_ascii_lowercase())),
                 )?;
-                if from != to {
+                if from != to && from.exists() {
                     if to.exists() && !same_file::is_same_file(&to, &from)? {
                         return Err(format!("Format filename collision: {}", to.display()).into());
                     }
@@ -923,6 +938,9 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 continue;
             }
             if !valid.contains(&t.name) {
+                if t.name.starts_with("custom_column_") {
+                    continue;
+                }
                 return Err(
                     format!("Library schema changed while book was in Trash: {}", t.name).into(),
                 );

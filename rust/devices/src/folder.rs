@@ -41,6 +41,7 @@ pub struct TransferBook {
 
 pub(crate) struct PreparedBook {
     pub path: PathBuf,
+    pub metadata: Value,
     _temporary: Option<tempfile::TempDir>,
 }
 pub(crate) fn wireless_component(text: &str) -> String {
@@ -73,11 +74,33 @@ impl TransferBook {
         data["user_metadata"] = Value::Object(self.template_fields.clone());
         std::borrow::Cow::Owned(data)
     }
+    /// Compute plugboard-transformed metadata for a given device & format.
+    pub(crate) fn plugboarded(&self, device: &str, format: &str) -> io::Result<Value> {
+        let source = self.template_metadata();
+        let metadata = bindery_catalogue::plugboard::apply_with_stored(
+            &source,
+            &self.plugboards,
+            format,
+            device,
+            Some(&self.stored),
+        )
+        .map_err(io::Error::other)?;
+        Ok(metadata.into_owned())
+    }
     /// DeviceManager writes the library's current metadata into a disposable
     /// book before invoking any transport. The library format itself stays intact.
     pub(crate) fn prepared_for(&self, device: &str) -> io::Result<PreparedBook> {
-        let original = || PreparedBook {
+        self.prepared_for_format(device, &self.format)
+    }
+    pub(crate) fn prepared_for_format(
+        &self,
+        device: &str,
+        format: &str,
+    ) -> io::Result<PreparedBook> {
+        let metadata = self.plugboarded(device, format)?;
+        let original = |metadata: Value| PreparedBook {
             path: self.file.clone(),
+            metadata,
             _temporary: None,
         };
         // POBI uses the same container as MOBI but stock registers no device
@@ -85,24 +108,15 @@ impl TransferBook {
         if self.format == "pobi"
             || !bindery_formats::WRITABLE_METADATA.contains(&self.format.as_str())
         {
-            return Ok(original());
+            return Ok(original(metadata));
         }
         let Ok(dir) = tempfile::tempdir() else {
-            return Ok(original());
+            return Ok(original(metadata));
         };
         let path = dir.path().join(format!("book.{}", self.format));
         if fs::copy(&self.file, &path).is_err() {
-            return Ok(original());
+            return Ok(original(metadata));
         }
-        let source = self.template_metadata();
-        let metadata = bindery_catalogue::plugboard::apply_with_stored(
-            &source,
-            &self.plugboards,
-            &self.format,
-            device,
-            Some(&self.stored),
-        )
-        .map_err(io::Error::other)?;
         let mut fields = BTreeMap::new();
         for key in [
             "title",
@@ -183,10 +197,11 @@ impl TransferBook {
             bindery_formats::edit_library_metadata(&path, fields, None, target)
         };
         if written.is_err() {
-            return Ok(original());
+            return Ok(original(metadata));
         }
         Ok(PreparedBook {
             path,
+            metadata,
             _temporary: Some(dir),
         })
     }
@@ -342,6 +357,18 @@ impl TransferBook {
                 "title" | "series" if maximum.is_some() => {
                     m[&key].as_str().unwrap_or_default().to_owned()
                 }
+                "rating" => m["rating"]
+                    .as_f64()
+                    .filter(|n| *n > 0.0)
+                    .map(|n| {
+                        let stars = n / 2.0;
+                        if stars.fract() == 0.0 {
+                            format!("{stars:.1}")
+                        } else {
+                            stars.to_string()
+                        }
+                    })
+                    .unwrap_or_default(),
                 _ => bindery_catalogue::export::filename_field(
                     m,
                     &key,
@@ -362,11 +389,20 @@ impl TransferBook {
         for component in rendered.split('/') {
             let part = clean(component);
             if !part.is_empty() {
-                parts.push(if let Some(limit) = maximum {
-                    part.chars().take(limit).collect()
+                let truncated = if let Some(limit) = maximum {
+                    let s: String = part.chars().take(limit).collect();
+                    let trimmed = s.trim_matches([' ', '.']);
+                    if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        sanitize_windows_reserved(trimmed)
+                    }
                 } else {
                     part
-                });
+                };
+                if !truncated.is_empty() {
+                    parts.push(truncated);
+                }
             }
         }
         if parts.is_empty() {
@@ -486,33 +522,45 @@ pub fn shorten_components_to(
             let delta = (pct * extra as f64).ceil() as usize;
             let r = if delta > x_len {
                 if i == last_idx {
-                    x.chars().next().map(|c| c.to_string()).unwrap_or_default()
+                    if last_has_extension {
+                        let (_, ext) = split_ext_keep_kepub(x);
+                        let first = x.trim_matches([' ', '.']).chars().next().unwrap_or('x');
+                        format!("{first}{ext}")
+                    } else {
+                        x.trim_matches([' ', '.'])
+                            .chars()
+                            .next()
+                            .map_or_else(|| "x".into(), |c| c.to_string())
+                    }
                 } else {
-                    String::new()
+                    x.trim_matches([' ', '.'])
+                        .chars()
+                        .next()
+                        .map_or_else(|| "x".into(), |c| c.to_string())
                 }
             } else {
                 let mut shortened = if last_has_extension && i == last_idx {
                     let (base, ext) = split_ext_keep_kepub(x);
                     let mut out = shorten_component(base, delta);
-                    out.push_str(ext);
-                    if out.starts_with('.')
-                        && let Some(first) = x.chars().next()
-                    {
-                        out.insert(0, first);
+                    out = out.trim_matches([' ', '.']).to_owned();
+                    if out.is_empty() {
+                        out.push(x.trim_matches([' ', '.']).chars().next().unwrap_or('x'));
                     }
+                    out.push_str(ext);
                     out
                 } else {
                     shorten_component(x, delta)
+                        .trim_matches([' ', '.'])
+                        .to_owned()
                 };
-                shortened = shortened.trim().to_owned();
                 if shortened.is_empty() {
-                    x.trim()
+                    shortened = x
+                        .trim_matches([' ', '.'])
                         .chars()
                         .next()
-                        .map_or_else(|| "x".into(), |c| c.to_string())
-                } else {
-                    shortened
+                        .map_or_else(|| "x".into(), |c| c.to_string());
                 }
+                sanitize_windows_reserved(&shortened)
             };
             ans.push(r);
         }
@@ -1096,15 +1144,15 @@ pub fn remove_mounted(
     })();
     if let Err(e) = edit {
         for file in written {
-            fs::remove_file(file)?;
+            let _ = fs::remove_file(file);
         }
         for (temp, source) in moved.into_iter().rev() {
-            fs::rename(temp, source)?;
+            let _ = fs::rename(temp, source);
         }
         if let Some(s) = main_stage {
-            fs::remove_dir(s)?;
+            let _ = fs::remove_dir(s);
         }
-        fs::remove_dir(&stage)?;
+        let _ = fs::remove_dir(&stage);
         return Err(e);
     }
     fs::remove_dir_all(stage)?;
@@ -1160,7 +1208,7 @@ pub fn send_mounted(
     };
     let profile = profile.configured(&settings);
     let library_cover = book.file.with_file_name("cover.jpg");
-    let prepared = book.prepared_for(&profile.config)?;
+    let mut prepared = book.prepared_for(&profile.config)?;
     let mut name = profile.book_name(&book, &settings)?;
     let converted = if profile.config == "KOBOTOUCH" {
         let main = if storage == Storage::Main {
@@ -1178,9 +1226,24 @@ pub fn send_mounted(
                 name.truncate(name.len() - 5);
             }
             name.push_str(".kepub.epub");
+            // Match "kepub" plugboard rules (falling back to "epub" / "any format") on kepubified sends.
+            if book.plugboards.get("kepub").is_some() {
+                let mut kepub_book = book.clone();
+                kepub_book.file = copy.file();
+                kepub_book.format = "kepub".into();
+                let pb = kepub_book.prepared_for_format(&profile.config, "kepub")?;
+                if pb.path != copy.file() {
+                    fs::copy(&pb.path, copy.file())?;
+                }
+                prepared.metadata = pb.metadata;
+            }
         }
         book.file = copy.file();
         book.metadata["size"] = json!(book.file.metadata()?.len());
+    }
+    book.metadata = prepared.metadata;
+    if !book.template_fields.is_empty() {
+        book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     }
     let choices = profile.dirs(storage);
     let directory = choices
@@ -1252,20 +1315,9 @@ pub fn send_mounted(
         records.retain(|v| v["lpath"] != name);
         None
     };
-    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
-        crate::kindle::upload(
-            &root,
-            &profile.config,
-            profile.usb_product,
-            rel,
-            &book,
-            payload,
-            &settings,
-        )?;
-    }
-    crate::reader_covers::write(&root, rel, &book, &profile.config)?;
     // These two scalar inputs are only used to choose Kindle page offsets.
     // Device metadata caches encode custom fields separately in user_metadata.
+    let apnx_book = book.clone();
     if crate::kindle::newer(&profile.config)
         && let Some(fields) = book.metadata.as_object_mut()
     {
@@ -1285,12 +1337,20 @@ pub fn send_mounted(
     cache.flush()?;
     cache.as_file().sync_all()?;
     let target = root.join(rel);
-    let previous = if target.exists() {
-        let backup = NamedTempFile::new_in(&dest)?;
-        fs::copy(&target, backup.path())?;
-        Some(backup)
-    } else {
-        None
+    let previous = match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Refusing to overwrite a symlink on the reader",
+                ));
+            }
+            let backup = NamedTempFile::new_in(&dest)?;
+            fs::copy(&target, backup.path())?;
+            Some(backup)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
     };
     file.persist(&target)?;
     let rollback = |prev: Option<NamedTempFile>, target: &Path| {
@@ -1323,6 +1383,18 @@ pub fn send_mounted(
         rollback(previous, &target);
         return Err(e.error);
     }
+    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
+        crate::kindle::upload(
+            &root,
+            &profile.config,
+            profile.usb_product,
+            rel,
+            &apnx_book,
+            &target,
+            &settings,
+        )?;
+    }
+    crate::reader_covers::write(&root, rel, &book, &profile.config)?;
     if profile.kobo() {
         // Stock treats a cover-cache failure as optional after delivering the book.
         let _ = crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings);
@@ -1395,6 +1467,18 @@ impl DriverPreferences {
         }
         save_json(&dir.join(name), &settings)
     }
+}
+
+pub(crate) fn driver_config_lock(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".bindery-device-driver.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {

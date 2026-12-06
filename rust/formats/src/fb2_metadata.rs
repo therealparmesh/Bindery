@@ -141,10 +141,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .push(crate::languages::canonical(&l).unwrap_or(&l).to_owned());
     }
     if let Some(id) = first(&[pi], "isbn") {
-        m.identifiers.insert(
-            "isbn".into(),
-            id.split(',').next().unwrap_or_default().trim().into(),
-        );
+        let cleaned = id.split(',').next().unwrap_or_default().trim();
+        if !cleaned.is_empty() {
+            m.identifiers.insert("isbn".into(), cleaned.into());
+        }
     }
     for s in [ti, src].into_iter().flatten() {
         m.tags = named(s, "genre")
@@ -166,8 +166,9 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
                 .take(2)
                 .collect::<Vec<_>>()
                 .join(".")
-                .parse()
+                .parse::<f64>()
                 .ok()
+                .filter(|v| v.is_finite())
         });
     }
     if let Some(id) = [ti, src].into_iter().flatten().find_map(cover_id)
@@ -292,7 +293,6 @@ pub(crate) fn edit(
                 val.split(',')
                     .map(str::trim)
                     .filter(|x| !x.is_empty())
-                    .rev()
                     .map(|s| member("genre", s, ns))
                     .collect(),
                 false,
@@ -337,12 +337,11 @@ pub(crate) fn edit(
             }
             _ => continue,
         };
-        for s in desc.into_iter().flat_map(|d| d.children()).filter(|n| {
-            matches!(
-                n.tag_name().name(),
-                "title-info" | "src-title-info" | "publish-info"
-            )
-        }) {
+        for s in desc
+            .into_iter()
+            .flat_map(|d| d.children())
+            .filter(|n| matches!(n.tag_name().name(), "title-info" | "publish-info"))
+        {
             for old in named(s, element) {
                 changes.edits.push((old.range(), String::new()));
             }
@@ -356,7 +355,17 @@ pub(crate) fn edit(
         }
     }
     let mut extra = String::new();
-    if let Some(Some(image)) = cover {
+    if let Some(None) = cover {
+        if let Some(old_cp) = ti.and_then(|n| child(n, "coverpage")) {
+            let old_id = ti.and_then(cover_id);
+            changes.edits.push((old_cp.range(), String::new()));
+            if let Some(cid) = old_id {
+                for bin in named(r, "binary").filter(|v| v.attribute("id") == Some(cid)) {
+                    changes.edits.push((bin.range(), String::new()));
+                }
+            }
+        }
+    } else if let Some(Some(image)) = cover {
         let a = if matches!(image::guess_format(image), Ok(image::ImageFormat::Jpeg)) {
             image.to_vec()
         } else {
@@ -449,4 +458,383 @@ pub(crate) fn edit(
         }
         Ok(())
     })
+}
+
+fn render_fb2_inline(node: Node<'_, '_>, out: &mut String, binaries: &BTreeMap<String, String>) {
+    for ch in node.children() {
+        if ch.is_text() {
+            if let Some(t) = ch.text() {
+                out.push_str(&xml_escape(t));
+            }
+            continue;
+        }
+        if !ch.is_element() {
+            continue;
+        }
+        match ch.tag_name().name() {
+            "emphasis" => {
+                out.push_str("<em>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</em>");
+            }
+            "strong" => {
+                out.push_str("<strong>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</strong>");
+            }
+            "strikethrough" => {
+                out.push_str("<s>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</s>");
+            }
+            "sup" => {
+                out.push_str("<sup>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</sup>");
+            }
+            "sub" => {
+                out.push_str("<sub>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</sub>");
+            }
+            "code" => {
+                out.push_str("<code>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</code>");
+            }
+            "a" => {
+                let href = ch
+                    .attribute((XL, "href"))
+                    .or_else(|| ch.attribute("href"))
+                    .unwrap_or("#");
+                out.push_str(&format!("<a href=\"{}\">", xml_escape(href)));
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</a>");
+            }
+            "image" => {
+                let raw = ch
+                    .attribute((XL, "href"))
+                    .or_else(|| ch.attribute("href"))
+                    .unwrap_or("");
+                let id = raw.trim_start_matches('#');
+                if let Some(path) = binaries.get(id) {
+                    let alt = ch.attribute("alt").unwrap_or("");
+                    out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\"/>",
+                        xml_escape(path),
+                        xml_escape(alt)
+                    ));
+                }
+            }
+            _ => render_fb2_inline(ch, out, binaries),
+        }
+    }
+}
+
+fn render_fb2_blocks(
+    node: Node<'_, '_>,
+    out: &mut String,
+    binaries: &BTreeMap<String, String>,
+    depth: usize,
+) {
+    for ch in node.children().filter(|n| n.is_element()) {
+        match ch.tag_name().name() {
+            "title" => {
+                let h = format!("h{}", (depth + 1).clamp(1, 6));
+                out.push_str(&format!("<{h}>"));
+                let mut first = true;
+                for p in ch.children().filter(|n| n.is_element()) {
+                    if !first {
+                        out.push_str("<br/>");
+                    }
+                    first = false;
+                    render_fb2_inline(p, out, binaries);
+                }
+                if first {
+                    render_fb2_inline(ch, out, binaries);
+                }
+                out.push_str(&format!("</{h}>"));
+            }
+            "subtitle" => {
+                out.push_str("<h3>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</h3>");
+            }
+            "p" => {
+                out.push_str("<p>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</p>");
+            }
+            "empty-line" => out.push_str("<p>&#160;</p>"),
+            "epigraph" | "cite" => {
+                out.push_str("<blockquote>");
+                render_fb2_blocks(ch, out, binaries, depth + 1);
+                out.push_str("</blockquote>");
+            }
+            "text-author" => {
+                out.push_str("<p class=\"author\"><em>");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</em></p>");
+            }
+            "poem" => {
+                out.push_str("<div class=\"poem\">");
+                render_fb2_blocks(ch, out, binaries, depth + 1);
+                out.push_str("</div>");
+            }
+            "stanza" => {
+                out.push_str("<div class=\"stanza\">");
+                render_fb2_blocks(ch, out, binaries, depth + 1);
+                out.push_str("</div>");
+            }
+            "v" => {
+                out.push_str("<p class=\"verse\">");
+                render_fb2_inline(ch, out, binaries);
+                out.push_str("</p>");
+            }
+            "image" => {
+                let raw = ch
+                    .attribute((XL, "href"))
+                    .or_else(|| ch.attribute("href"))
+                    .unwrap_or("");
+                let id = raw.trim_start_matches('#');
+                if let Some(path) = binaries.get(id) {
+                    let alt = ch.attribute("alt").unwrap_or("");
+                    out.push_str(&format!(
+                        "<div class=\"image\"><img src=\"{}\" alt=\"{}\"/></div>",
+                        xml_escape(path),
+                        xml_escape(alt)
+                    ));
+                }
+            }
+            "table" => {
+                out.push_str("<table>");
+                for row in ch
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "tr")
+                {
+                    out.push_str("<tr>");
+                    for cell in row.children().filter(|n| n.is_element()) {
+                        let tag = if cell.tag_name().name() == "th" {
+                            "th"
+                        } else {
+                            "td"
+                        };
+                        out.push_str(&format!("<{tag}>"));
+                        render_fb2_inline(cell, out, binaries);
+                        out.push_str(&format!("</{tag}>"));
+                    }
+                    out.push_str("</tr>");
+                }
+                out.push_str("</table>");
+            }
+            "section" => {
+                out.push_str("<section>");
+                render_fb2_blocks(ch, out, binaries, depth + 1);
+                out.push_str("</section>");
+            }
+            _ => render_fb2_blocks(ch, out, binaries, depth),
+        }
+    }
+}
+
+fn fb2_section_title(section: Node<'_, '_>, fallback: &str) -> String {
+    if let Some(title) = child(section, "title") {
+        let label = title
+            .descendants()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    fallback.to_owned()
+}
+
+/// Open an `.fb2` or zipped `.fbz` book (including non-UTF-8 encodings such as
+/// Windows-1251/KOI8-R) into a well-formed `ebook_rs::Book` with coverpage,
+/// inline `<binary>` images, and `<title>`-derived TOC labels.
+pub(crate) fn open_book(path: &Path, fallback_title: &str) -> Result<ebook_rs::Book> {
+    let (raw, _) = input(path)?;
+    let (decoded, _) = decode_xml(&raw, "FB2")?;
+    let repaired;
+    let xml = match Document::parse_with_options(
+        &decoded,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => decoded.as_str(),
+        Err(_) => {
+            repaired = ebook_rs::dom::sanitize_and_repair_xml(&decoded);
+            repaired.as_str()
+        }
+    };
+    let doc = Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .map_err(err)?;
+    let root = doc.root_element();
+    let meta = read(path).unwrap_or_default();
+    let book_title = if meta.title.trim().is_empty() {
+        fallback_title.to_owned()
+    } else {
+        meta.title.clone()
+    };
+
+    let mut archive = ebook_rs::EpubArchive::empty();
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut binaries: BTreeMap<String, String> = BTreeMap::new();
+    let mut cover_manifest_id: Option<String> = None;
+
+    let cover_bin_id = child(root, "description")
+        .and_then(|d| child(d, "title-info"))
+        .and_then(|ti| child(ti, "coverpage"))
+        .and_then(|cp| child(cp, "image"))
+        .and_then(|img| {
+            img.attribute((XL, "href"))
+                .or_else(|| img.attribute("href"))
+        })
+        .map(|h| h.trim_start_matches('#').to_owned());
+
+    for (idx, bin) in named(root, "binary").enumerate() {
+        let Some(id) = bin.attribute("id") else {
+            continue;
+        };
+        let mime = bin.attribute("content-type").unwrap_or("image/jpeg");
+        let b64: String = bin
+            .text()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let Ok(bytes) = STANDARD.decode(b64.as_bytes()) else {
+            continue;
+        };
+        let ext = match mime.to_ascii_lowercase().as_str() {
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/svg+xml" => "svg",
+            _ => "jpg",
+        };
+        let img_href = format!("images/img{idx}.{ext}");
+        let item_id = format!("img{idx}");
+        archive.insert(&img_href, bytes);
+        manifest.push_str(&format!(
+            "<item id=\"{item_id}\" href=\"{img_href}\" media-type=\"{}\"/>",
+            xml_escape(mime)
+        ));
+        if cover_bin_id.as_deref() == Some(id) {
+            cover_manifest_id = Some(item_id);
+        }
+        binaries.insert(id.to_owned(), img_href);
+    }
+
+    let mut chapters: Vec<(String, String, String)> = Vec::new();
+    let mut chap_idx = 0usize;
+    for body in named(root, "body") {
+        let top_sections: Vec<_> = named(body, "section").collect();
+        if top_sections.is_empty() {
+            let mut html_body = String::new();
+            render_fb2_blocks(body, &mut html_body, &binaries, 0);
+            if !html_body.trim().is_empty() {
+                let label = fb2_section_title(body, &book_title);
+                let href = format!("chapter{chap_idx}.xhtml");
+                chap_idx += 1;
+                chapters.push((href, label, html_body));
+            }
+        } else {
+            for sec in top_sections {
+                let mut html_body = String::new();
+                render_fb2_blocks(sec, &mut html_body, &binaries, 0);
+                let label = fb2_section_title(sec, &format!("Section {}", chap_idx + 1));
+                let href = format!("chapter{chap_idx}.xhtml");
+                chap_idx += 1;
+                chapters.push((href, label, html_body));
+            }
+        }
+    }
+    if chapters.is_empty() {
+        chapters.push((
+            "chapter0.xhtml".into(),
+            book_title.clone(),
+            "<p></p>".into(),
+        ));
+    }
+
+    let mut nav_points = String::new();
+    for (i, (href, label, html_body)) in chapters.iter().enumerate() {
+        let id = format!("chap{i}");
+        let xhtml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{html_body}</body></html>",
+            xml_escape(label)
+        );
+        archive.insert(href, xhtml.into_bytes());
+        manifest.push_str(&format!(
+            "<item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>"
+        ));
+        spine.push_str(&format!("<itemref idref=\"{id}\"/>"));
+        let order = i + 1;
+        nav_points.push_str(&format!(
+            "<navPoint id=\"np{order}\" playOrder=\"{order}\"><navLabel><text>{}</text></navLabel><content src=\"{href}\"/></navPoint>",
+            xml_escape(label)
+        ));
+    }
+
+    let ncx = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head><meta name=\"dtb:uid\" content=\"fb2-book\"/></head><docTitle><text>{}</text></docTitle><navMap>{nav_points}</navMap></ncx>",
+        xml_escape(&book_title)
+    );
+    archive.insert("toc.ncx", ncx.into_bytes());
+    manifest
+        .push_str("<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>");
+
+    let mut meta_xml = format!("<dc:title>{}</dc:title>", xml_escape(&book_title));
+    for a in &meta.authors {
+        meta_xml.push_str(&format!("<dc:creator>{}</dc:creator>", xml_escape(a)));
+    }
+    if let Some(lang) = meta.languages.first() {
+        meta_xml.push_str(&format!("<dc:language>{}</dc:language>", xml_escape(lang)));
+    } else {
+        meta_xml.push_str("<dc:language>en</dc:language>");
+    }
+    if let Some(pub_name) = &meta.publisher {
+        meta_xml.push_str(&format!(
+            "<dc:publisher>{}</dc:publisher>",
+            xml_escape(pub_name)
+        ));
+    }
+    if let Some(desc) = &meta.comments {
+        meta_xml.push_str(&format!(
+            "<dc:description>{}</dc:description>",
+            xml_escape(desc)
+        ));
+    }
+    for tag in &meta.tags {
+        meta_xml.push_str(&format!("<dc:subject>{}</dc:subject>", xml_escape(tag)));
+    }
+    if let Some(cover_id) = cover_manifest_id {
+        meta_xml.push_str(&format!("<meta name=\"cover\" content=\"{cover_id}\"/>"));
+    }
+
+    let opf = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{meta_xml}</metadata><manifest>{manifest}</manifest><spine toc=\"ncx\">{spine}</spine></package>"
+    );
+    archive.insert("package.opf", opf.into_bytes());
+    archive.insert(
+        "META-INF/container.xml",
+        br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#
+            .to_vec(),
+    );
+    ebook_rs::Book::from_archive_with_passphrase(archive, None).map_err(err)
 }

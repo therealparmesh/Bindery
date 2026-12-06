@@ -197,9 +197,10 @@ impl Session {
             return Err(io::Error::other("Send an EPUB to this reader."));
         }
         self.reader.check(3)?;
-        let title = book.metadata["title"].as_str().unwrap_or("Untitled");
-        let authors: Vec<String> =
-            serde_json::from_value(book.metadata["authors"].clone()).map_err(io::Error::other)?;
+        let prepared = book.prepared_for("XteinkCalibrePlugin")?;
+        let title = prepared.metadata["title"].as_str().unwrap_or("Untitled");
+        let authors: Vec<String> = serde_json::from_value(prepared.metadata["authors"].clone())
+            .map_err(io::Error::other)?;
         let label = [title, &authors.join(" & ")]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -207,10 +208,9 @@ impl Session {
             .join(" - ");
         let leaf = filename(&label);
         let path = transport::join(&folder_path(dir)?, &leaf);
-        let prepared = book.prepared_for("XteinkCalibrePlugin")?;
         let size = self.reader.upload(dir, &leaf, &prepared.path)?;
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
-        cache.insert(path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":book.metadata["uuid"],"size":size}));
+        cache.insert(path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":prepared.metadata["uuid"],"size":size}));
         folder::save_json(&self.catalog, &cache)?;
         Ok(path)
     }

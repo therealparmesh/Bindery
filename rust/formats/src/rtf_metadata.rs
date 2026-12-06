@@ -59,10 +59,20 @@ fn detect_codepage(src: &[u8]) -> Option<&'static Encoding> {
 fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
-        if (c as u32) < 128 {
-            out.push(c);
-        } else {
-            out.push_str(&format!("\\u{}?", c as u32));
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\line "),
+            '\r' => {}
+            _ if (c as u32) < 128 => out.push(c),
+            _ => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    let signed = *u as i16;
+                    out.push_str(&format!("\\u{signed}?"));
+                }
+            }
         }
     }
     out
@@ -79,45 +89,144 @@ fn decode(raw: &str, codec: Option<&'static Encoding>) -> String {
             && bytes[i + 1] == b'\''
             && bytes[i + 2].is_ascii_hexdigit()
             && bytes[i + 3].is_ascii_hexdigit()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
-            let single = [byte];
-            let (decoded, _, _) = codec.decode(&single);
+            // Collect consecutive \'xx bytes so multi-byte codepages (Shift-JIS, GBK, UTF-8) decode intact.
+            let mut run = Vec::new();
+            while i + 3 < bytes.len()
+                && bytes[i] == b'\\'
+                && bytes[i + 1] == b'\''
+                && bytes[i + 2].is_ascii_hexdigit()
+                && bytes[i + 3].is_ascii_hexdigit()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                run.push(byte);
+                i += 4;
+            }
+            let (decoded, _, _) = codec.decode(&run);
             step1.push_str(&decoded);
-            i += 4;
             continue;
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
         step1.push(ch);
         i += ch.len_utf8();
     }
     let mut out = String::with_capacity(step1.len());
     let chars: Vec<char> = step1.chars().collect();
     let mut j = 0;
+    let mut pending_surrogate: Option<u16> = None;
+    let flush_surrogate = |pending: &mut Option<u16>, out: &mut String| {
+        if pending.take().is_some() {
+            out.push('\u{FFFD}');
+        }
+    };
     while j < chars.len() {
-        if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == 'u' {
-            let mut k = j + 2;
-            while k < chars.len() && chars[k].is_ascii_digit() && k - (j + 2) < 5 {
-                k += 1;
-            }
-            let digits = k - (j + 2);
-            if (3..=5).contains(&digits) && k < chars.len() {
-                let num_str: String = chars[j + 2..k].iter().collect();
-                let ch = num_str
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .unwrap_or('?');
-                out.push(ch);
-                j = k + 1; // skip the fallback placeholder character
-                continue;
+        if chars[j] == '\\' && j + 1 < chars.len() {
+            match chars[j + 1] {
+                '\\' | '{' | '}' => {
+                    flush_surrogate(&mut pending_surrogate, &mut out);
+                    out.push(chars[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                'u' => {
+                    let mut k = j + 2;
+                    if k < chars.len() && chars[k] == '-' {
+                        k += 1;
+                    }
+                    let digit_start = k;
+                    while k < chars.len() && chars[k].is_ascii_digit() && k - digit_start < 6 {
+                        k += 1;
+                    }
+                    if k > digit_start {
+                        let num_str: String = chars[j + 2..k].iter().collect();
+                        if let Ok(val) = num_str.parse::<i32>() {
+                            let next = if k < chars.len() && chars[k] == ' ' {
+                                k + 1
+                            } else {
+                                k
+                            };
+                            // Skip the 1-char replacement glyph (`?` or `\'xx`-decoded char).
+                            let after = if next < chars.len() { next + 1 } else { next };
+                            if (-32768..=65535).contains(&val) {
+                                let u = val as u16;
+                                if (0xD800..=0xDBFF).contains(&u) {
+                                    flush_surrogate(&mut pending_surrogate, &mut out);
+                                    pending_surrogate = Some(u);
+                                } else if (0xDC00..=0xDFFF).contains(&u)
+                                    && let Some(hi) = pending_surrogate.take()
+                                {
+                                    let cp = 0x10000
+                                        + (((u32::from(hi) - 0xD800) << 10)
+                                            | (u32::from(u) - 0xDC00));
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    flush_surrogate(&mut pending_surrogate, &mut out);
+                                    out.push(char::from_u32(u32::from(u)).unwrap_or('?'));
+                                }
+                                j = after;
+                                continue;
+                            } else if val > 65535
+                                && let Some(ch) = char::from_u32(val as u32)
+                            {
+                                flush_surrogate(&mut pending_surrogate, &mut out);
+                                out.push(ch);
+                                j = after;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        flush_surrogate(&mut pending_surrogate, &mut out);
         out.push(chars[j]);
         j += 1;
     }
+    flush_surrogate(&mut pending_surrogate, &mut out);
     out
+}
+
+fn find_info_insert_offset(raw: &[u8]) -> usize {
+    // Advance past `{\rtf[N]` and immediate header control words (`\ansi`, `\ansicpgN`, `\deffN`, etc.)
+    let mut pos = 5.min(raw.len()); // past "{\rtf"
+    while pos < raw.len() && raw[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    loop {
+        while pos < raw.len() && raw[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= raw.len() || raw[pos] != b'\\' {
+            break;
+        }
+        let start = pos + 1;
+        let mut end = start;
+        while end < raw.len() && raw[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        let word = &raw[start..end];
+        if !matches!(
+            word,
+            b"ansi" | b"mac" | b"pc" | b"pca" | b"ansicpg" | b"deff" | b"deflang" | b"uc"
+        ) {
+            break;
+        }
+        pos = end;
+        if pos < raw.len() && raw[pos] == b'-' {
+            pos += 1;
+        }
+        while pos < raw.len() && raw[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos < raw.len() && raw[pos] == b' ' {
+            pos += 1;
+        }
+    }
+    pos
 }
 
 fn extract_tag<'a>(info: &'a str, name: &str) -> Option<&'a str> {
@@ -208,13 +317,9 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
     if !raw.starts_with(br"{\rtf") {
         return Err("Not a valid RTF document".into());
     }
-    let authors_joined = fields.get("authors").map(|s| {
-        s.split('&')
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
+    let authors_joined = fields
+        .get("authors")
+        .map(|s| crate::edit::split_authors(s).join(", "));
     let tags_joined = fields.get("tags").map(|s| {
         s.split(',')
             .map(str::trim)
@@ -223,9 +328,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
             .join(", ")
     });
     let updated = if let Some((start, end)) = get_document_info(&raw) {
-        let mut info = std::str::from_utf8(&raw[start..end])
-            .map_err(|_| "RTF info block is not ASCII")?
-            .to_owned();
+        let mut info = String::from_utf8_lossy(&raw[start..end]).into_owned();
         if let Some(v) = fields.get("title") {
             info = replace_or_create(&info, "title", v);
         }
@@ -265,7 +368,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         }
         if md.len() > 1 {
             md.push(String::from("}"));
-            let split = raw.len().min(6);
+            let split = find_info_insert_offset(&raw);
             let block = md.concat();
             let mut out = Vec::with_capacity(raw.len() + block.len());
             out.extend_from_slice(&raw[..split]);

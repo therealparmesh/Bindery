@@ -6,28 +6,59 @@ use rune::{Color, Cx, El, ScrollSpec, col, el, row, text, tok::TextStyle};
 
 pub(crate) use crate::theme::{
     badge, button, card, chip_button, danger_button, display, divider, elevated_card, field_label,
-    filled_button, heading, headline, multiline_field, muted, nav_button, section, sidebar_item,
-    status_banner, subtle_divider, surface_card, text_field, title_sm, tonal_button, top_bar,
-    v_divider,
+    filled_button, heading, headline, multiline_field, muted, nav_button, section, status_banner,
+    subtle_divider, surface_card, text_field, title_sm, tonal_button, top_bar, v_divider,
 };
+
+fn mount_overlays(
+    s: &State,
+    cx: &Cx<State>,
+    p: Palette,
+    allow_cover_preview: bool,
+    base: El,
+) -> El {
+    let kit = theme::kit_ref(p);
+    let mut overlays = Vec::new();
+    if s.shortcuts_open {
+        mount_shortcuts_dialog(p, kit, &mut overlays);
+    }
+    if allow_cover_preview
+        && s.cover_lightbox
+        && let (Some(cover), Some(book)) = (&s.cover, s.book())
+    {
+        mount_cover_preview(s, cover, book, cx, p, kit, &mut overlays);
+    }
+    if let Some(req) = &s.popup_menu {
+        let _ = rune_kit::Menu::from_popup_menu(
+            "in-window-popup-menu",
+            req,
+            |s: &mut State, picked, tx| {
+                s.popup_menu = None;
+                tx.resolve_popup_menu(picked);
+            },
+        )
+        .build(kit, &mut overlays);
+    }
+    rune_kit::root(base, overlays)
+}
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.theme_override.unwrap_or_else(|| cx.system_dark());
     let p = theme::palette(dark);
     if let Some(pane) = &s.full_text {
-        return crate::full_text::view(s, pane, p);
+        return mount_overlays(s, cx, p, false, crate::full_text::view(s, pane, p));
     }
     if let Some(edit) = &s.export_editor {
-        return crate::export_settings::view(edit, p);
+        return mount_overlays(s, cx, p, false, crate::export_settings::view(edit, p));
     }
     if let Some(batch) = &s.duplicate_review {
-        return crate::duplicates::view(s, batch, p);
+        return mount_overlays(s, cx, p, false, crate::duplicates::view(s, batch, p));
     }
     if !s.tools_visible
         && !s.devices.visible
         && let Some(editor) = &s.editor
     {
-        return crate::metadata::view(s, editor, p);
+        return mount_overlays(s, cx, p, false, crate::metadata::view(s, editor, p));
     }
     let ready = !s.busy;
     let in_library = !s.tools_visible && !s.devices.visible;
@@ -196,12 +227,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Some(true) => "Dark",
     };
     bar = bar
-        .child(button("toggle-theme", theme_label, p, ready, |s, tx| {
-            s.cycle_theme(tx);
-        }))
-        .child(button("toggle-shortcuts", "?", p, ready, |s, _| {
-            s.shortcuts_open = !s.shortcuts_open;
-        }));
+        .child(
+            button("toggle-theme", theme_label, p, ready, |s, tx| {
+                s.cycle_theme(tx);
+            })
+            .help("Cycle appearance (Auto / Light / Dark)"),
+        )
+        .child(
+            button("toggle-shortcuts", "?", p, ready, |s, _| {
+                s.shortcuts_open = !s.shortcuts_open;
+            })
+            .help("Keyboard shortcuts & gestures"),
+        );
 
     let workspace = if s.tools_visible {
         col()
@@ -231,7 +268,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(p.surface)
             .child(crate::protected::view(s, p))
     } else if let Some(lib) = &s.library {
-        let kit = theme::kit_for(p);
+        let kit = theme::kit_ref(p);
         let cat_el = catalogue(s, lib, p);
         let center_and_right = if s.details_visible {
             rune_kit::SplitPane::horizontal(s.details_split, cat_el, details(s, lib, p))
@@ -241,7 +278,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .tab_stop(true)
                 .on_change(|s: &mut State, r| s.details_split = r)
                 .on_double_press(|s: &mut State| s.details_split = 0.68)
-                .build(&kit)
+                .build(kit)
         } else {
             cat_el
         };
@@ -253,7 +290,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .tab_stop(true)
                 .on_change(|s: &mut State, r| s.tag_split = r)
                 .on_double_press(|s: &mut State| s.tag_split = 0.21)
-                .build(&kit)
+                .build(kit)
         } else {
             center_and_right
         };
@@ -332,18 +369,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.surface)
         .on_key_preview(|s: &mut State, k, tx| {
-            if s.popup_menu.is_some() && matches!(k.key, rune::Key::Escape) {
-                s.popup_menu = None;
-                tx.resolve_popup_menu(None);
-                return true;
-            }
-            if s.shortcuts_open && matches!(k.key, rune::Key::Escape) {
-                s.shortcuts_open = false;
-                return true;
-            }
-            if s.cover_lightbox && matches!(k.key, rune::Key::Escape) {
-                s.cover_lightbox = false;
-                return true;
+            // Let Rune's modal stack (Dialog, Menu, Preview) own keys while an overlay is open,
+            // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
+            if s.popup_menu.is_some() || s.shortcuts_open || s.cover_lightbox {
+                return false;
             }
             if s.busy
                 || s.tools_visible
@@ -476,28 +505,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(status_banner(&s.message, s.busy, p)),
         );
     }
-    let kit = theme::kit_for(p);
-    let mut overlays = Vec::new();
-    if s.shortcuts_open {
-        mount_shortcuts_dialog(p, &kit, &mut overlays);
-    }
-    if s.cover_lightbox
-        && let (Some(cover), Some(book)) = (&s.cover, s.book())
-    {
-        mount_cover_preview(s, cover, book, cx, p, &kit, &mut overlays);
-    }
-    if let Some(req) = &s.popup_menu {
-        let _ = rune_kit::Menu::from_popup_menu(
-            "in-window-popup-menu",
-            req,
-            |s: &mut State, picked, tx| {
-                s.popup_menu = None;
-                tx.resolve_popup_menu(picked);
-            },
-        )
-        .build(&kit, &mut overlays);
-    }
-    rune_kit::root(root, overlays)
+    mount_overlays(s, cx, p, in_library && !s.protected.visible, root)
 }
 
 fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El>) {
@@ -593,13 +601,17 @@ fn mount_cover_preview(
         .fill(p.surface_container_highest)
         .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit);
     overlays.push(
-        rune_kit::Preview::new(|s: &mut State| &mut s.cover_zoom, [380.0, 560.0], image_el)
-            .leading(caption)
-            .trailing(button("close-cover-lightbox", "Close", p, true, |s, _| {
-                s.cover_lightbox = false
-            }))
-            .on_close(|s: &mut State, _| s.cover_lightbox = false)
-            .build(&s.cover_zoom, kit, window, reduced_motion),
+        rune_kit::Preview::new(
+            |s: &mut State| &mut s.cover_zoom,
+            s.cover_natural_size,
+            image_el,
+        )
+        .leading(caption)
+        .trailing(button("close-cover-lightbox", "Close", p, true, |s, _| {
+            s.cover_lightbox = false
+        }))
+        .on_close(|s: &mut State, _| s.cover_lightbox = false)
+        .build(&s.cover_zoom, kit, window, reduced_motion),
     );
 }
 

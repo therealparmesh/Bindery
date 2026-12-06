@@ -104,7 +104,10 @@ impl Peer {
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(160);
-        peer.cover_width = info["coverWidth"].as_f64().map(|v| v as u32);
+        peer.cover_width = info["coverWidth"]
+            .as_f64()
+            .filter(|&v| v > 0.0)
+            .map(|v| v as u32);
         peer.path_lengths = info["extensionPathLengths"]
             .as_object()
             .into_iter()
@@ -325,7 +328,9 @@ impl Peer {
         Ok(books)
     }
     pub(super) fn metadata(&self, book: &TransferBook) -> Value {
-        let mut metadata = book.metadata.clone();
+        let mut metadata = book
+            .plugboarded("SMART_DEVICE_APP", &book.format)
+            .unwrap_or_else(|_| book.metadata.clone());
         if let Ok(Some(cover)) =
             crate::covers::thumbnail(&book.file, self.cover_width, self.cover_height, 75)
         {

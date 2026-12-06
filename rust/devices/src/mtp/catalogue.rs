@@ -215,7 +215,7 @@ impl Reader {
         bytes: Vec<u8>,
     ) -> io::Result<()> {
         if self.device.supports_rename() {
-            return kindle::put_bytes(storage, parent, name, bytes).await;
+            return kindle::put_bytes(storage, parent, name, bytes, true).await;
         }
         let existing = storage
             .list_objects(parent)
@@ -224,7 +224,7 @@ impl Reader {
             .into_iter()
             .find(|e| e.filename.eq_ignore_ascii_case(name));
         let Some(previous) = existing else {
-            return kindle::put_bytes(storage, parent, name, bytes).await;
+            return kindle::put_bytes(storage, parent, name, bytes, false).await;
         };
         if !previous.is_file() {
             return Err(io::Error::other(
@@ -246,9 +246,16 @@ impl Reader {
             .delete(previous.handle)
             .await
             .map_err(io::Error::other)?;
-        if let Err(update) = kindle::put_bytes(storage, parent, name, bytes).await {
-            if let Err(restore) =
-                kindle::put_file(storage, parent, &previous.filename, backup.path(), false).await
+        if let Err(update) = kindle::put_bytes(storage, parent, name, bytes, false).await {
+            if let Err(restore) = kindle::put_file(
+                storage,
+                parent,
+                &previous.filename,
+                backup.path(),
+                false,
+                false,
+            )
+            .await
             {
                 let (_, path) = backup.keep().map_err(io::Error::other)?;
                 return Err(io::Error::other(format!(
@@ -456,7 +463,8 @@ impl Reader {
                     obj.filename.clone()
                 };
                 *path.last_mut().unwrap() = name.clone();
-                let key = path.join("/").to_lowercase();
+                let lpath = path.join("/");
+                let key = lpath.to_lowercase();
                 let entry = Entry {
                     id: obj.handle.0,
                     name: obj.filename,
@@ -472,7 +480,7 @@ impl Reader {
                 if let Some((_, book)) = sent.as_ref().filter(|(p, _)| p == &key) {
                     row = record();
                     update(&mut row, &book.metadata);
-                    row["lpath"] = json!(key);
+                    row["lpath"] = json!(lpath);
                     dirty = true;
                 } else if row["size"].as_u64() != Some(obj.size) {
                     let metadata = embedded(storage, &entry, &name, &pattern).await?;
@@ -481,7 +489,7 @@ impl Reader {
                 }
                 row["size"] = json!(obj.size);
                 if row["lpath"].as_str().is_none_or(str::is_empty) {
-                    row["lpath"] = json!(key);
+                    row["lpath"] = json!(lpath);
                 }
                 books.push(CatalogueBook {
                     entry,

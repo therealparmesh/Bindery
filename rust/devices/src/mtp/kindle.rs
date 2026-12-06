@@ -70,6 +70,7 @@ async fn put<S>(
     len: u64,
     input: S,
     replace: bool,
+    supports_rename: bool,
 ) -> io::Result<()>
 where
     S: Stream<Item = io::Result<Bytes>> + Unpin + Send,
@@ -86,6 +87,46 @@ where
             io::ErrorKind::AlreadyExists,
             "An object with this name already exists in the selected reader folder",
         ));
+    }
+    if let Some(old) = old
+        && !supports_rename
+    {
+        let mut backup = tempfile::NamedTempFile::new()?;
+        super::catalogue::transfer(storage, old.handle, old.size, backup.as_file_mut()).await?;
+        backup.as_file().sync_all()?;
+        storage.delete(old.handle).await.map_err(io::Error::other)?;
+        match storage
+            .upload(parent, NewObjectInfo::file(name, len), input)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if let Some(handle) = e.partial {
+                    let _ = storage.delete(handle).await;
+                }
+                let mut restore_file = File::open(backup.path())?;
+                let restore_len = restore_file.metadata()?.len();
+                let restore_chunks = stream::iter(std::iter::from_fn(move || {
+                    let mut data = vec![0; 128 * 1024];
+                    match restore_file.read(&mut data) {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            data.truncate(n);
+                            Some(Ok(Bytes::from(data)))
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                }));
+                let _ = storage
+                    .upload(
+                        parent,
+                        NewObjectInfo::file(&old.filename, restore_len),
+                        restore_chunks,
+                    )
+                    .await;
+                return Err(io::Error::other(e.to_string()));
+            }
+        }
     }
     let temp = if old.is_some() {
         format!("rune-{}.part", Uuid::new_v4())
@@ -126,6 +167,7 @@ pub(super) async fn put_file(
     name: &str,
     path: &Path,
     replace: bool,
+    supports_rename: bool,
 ) -> io::Result<()> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -140,13 +182,14 @@ pub(super) async fn put_file(
             Err(e) => Some(Err(e)),
         }
     }));
-    put(storage, parent, name, len, chunks, replace).await
+    put(storage, parent, name, len, chunks, replace, supports_rename).await
 }
 pub(super) async fn put_bytes(
     storage: &Storage,
     parent: Option<ObjectHandle>,
     name: &str,
     bytes: Vec<u8>,
+    supports_rename: bool,
 ) -> io::Result<()> {
     put(
         storage,
@@ -155,6 +198,7 @@ pub(super) async fn put_bytes(
         bytes.len() as u64,
         stream::iter([Ok(Bytes::from(bytes))]),
         true,
+        supports_rename,
     )
     .await
 }
@@ -186,12 +230,13 @@ pub(super) async fn default_path(
         }
     }
     let mut prefix = prefix.unwrap_or_else(|| vec!["Books".into()]);
+    let prefix_len: usize = prefix.iter().map(|p| p.chars().count()).sum::<usize>() + prefix.len();
+    let budget = 250usize.saturating_sub(prefix_len).max(32);
     let template = settings["send_template"]
         .as_str()
         .unwrap_or("{title} - {authors}");
-    prefix.extend(components(
-        &book.relative_name(template, template.contains('/'))?,
-    )?);
+    let rel_parts = components(&book.relative_name(template, template.contains('/'))?)?;
+    prefix.extend(folder::shorten_components_to(budget, &rel_parts, true));
     Ok(prefix)
 }
 pub(super) async fn send(
@@ -199,7 +244,8 @@ pub(super) async fn send(
     book: &TransferBook,
     settings: &Value,
     kindle: bool,
-) -> io::Result<Vec<String>> {
+    supports_rename: bool,
+) -> io::Result<(Vec<String>, Value)> {
     let path = default_path(storage, book, settings).await?;
     let storage_key = super::catalogue::storage_key(storage.info());
     let ignored = (1..path.len())
@@ -214,18 +260,26 @@ pub(super) async fn send(
         .ok_or_else(|| io::Error::other("Missing Kindle book name"))?;
     let parent = directory(storage, parents, true).await?;
     let prepared = book.prepared_for("MTP_DEVICE")?;
-    put_file(storage, parent, name, &prepared.path, true).await?;
+    put_file(storage, parent, name, &prepared.path, true, supports_rename).await?;
     if !kindle {
-        return Ok(path);
+        return Ok((path, prepared.metadata));
     }
-    extras(storage, book, &path, name, parents, &prepared.path)
-        .await
-        .map_err(|e| {
-            io::Error::other(format!(
-                "Book sent. Kindle cover or page-number update was incomplete: {e}"
-            ))
-        })?;
-    Ok(path)
+    extras(
+        storage,
+        book,
+        &path,
+        name,
+        parents,
+        &prepared.path,
+        supports_rename,
+    )
+    .await
+    .map_err(|e| {
+        io::Error::other(format!(
+            "Book sent. Kindle cover or page-number update was incomplete: {e}"
+        ))
+    })?;
+    Ok((path, prepared.metadata))
 }
 
 async fn extras(
@@ -235,6 +289,7 @@ async fn extras(
     name: &str,
     parents: &[String],
     prepared: &Path,
+    supports_rename: bool,
 ) -> io::Result<()> {
     let mobi = Mobi::read(prepared)?;
     if let Some(key) = crate::kindle::cover_for(book, mobi.as_ref())?
@@ -242,16 +297,17 @@ async fn extras(
     {
         let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;
         let cache = directory(storage, &["amazon-cover-bug".into()], true).await?;
-        put_bytes(storage, sys, &key, t.jpeg.clone()).await?;
-        put_bytes(storage, cache, &key, t.jpeg).await?;
+        put_bytes(storage, sys, &key, t.jpeg.clone(), supports_rename).await?;
+        put_bytes(storage, cache, &key, t.jpeg, supports_rename).await?;
         let hash = format!(
             "{:x}",
             Sha1::digest(path.join("/").to_lowercase().as_bytes())
         );
-        put_bytes(storage, cache, &hash, key.into_bytes()).await?;
+        put_bytes(storage, cache, &hash, key.into_bytes(), supports_rename).await?;
     }
     let prefs = folder::config_file("device_drivers_KINDLE2.py.json")?;
     let opts = &prefs["extra_customization"];
+    let overwrite_apnx = opts[4].as_bool().unwrap_or(false);
     let apnx = if let Some(m) = &mobi
         && opts[0].as_bool().unwrap_or(true)
         && m.length > 0
@@ -265,7 +321,20 @@ async fn extras(
         let mut dirs = parents.to_vec();
         dirs.push(format!("{stem}.sdr"));
         let dir = directory(storage, &dirs, true).await?;
-        put_bytes(storage, dir, &format!("{stem}.apnx"), map).await?;
+        let apnx_name = format!("{stem}.apnx");
+        let exists = if overwrite_apnx {
+            false
+        } else {
+            storage
+                .list_objects(dir)
+                .await
+                .map_err(io::Error::other)?
+                .iter()
+                .any(|o| o.is_file() && o.filename.eq_ignore_ascii_case(&apnx_name))
+        };
+        if !exists {
+            put_bytes(storage, dir, &apnx_name, map, supports_rename).await?;
+        }
     }
     Ok(())
 }
@@ -362,7 +431,7 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
     storage.delete(index.handle).await.map_err(io::Error::other)
 }
 
-pub(super) async fn restore(storage: &Storage) -> io::Result<()> {
+pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Result<()> {
     let Some(sys) = directory(storage, &["system".into(), "thumbnails".into()], false).await?
     else {
         return Ok(());
@@ -406,7 +475,7 @@ pub(super) async fn restore(storage: &Storage) -> io::Result<()> {
         if bytes.len() as u64 != known.size {
             return Err(io::Error::other("Interrupted MTP cover restoration"));
         }
-        put_bytes(storage, Some(sys), &known.filename, bytes).await?;
+        put_bytes(storage, Some(sys), &known.filename, bytes, supports_rename).await?;
     }
     Ok(())
 }

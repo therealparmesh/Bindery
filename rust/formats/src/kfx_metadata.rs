@@ -239,7 +239,7 @@ fn date(s: &str) -> Option<String> {
             .earliest()?
             .with_timezone(&Utc)
     };
-    if dt.checked_add_days(chrono::Days::new(1))?.month() > dt.month() {
+    if dt.checked_add_days(chrono::Days::new(1))?.month() != dt.month() {
         dt = dt.with_day(dt.day() - 1)?;
     }
     if dt.day() == 1 {
@@ -251,8 +251,8 @@ fn date(s: &str) -> Option<String> {
 pub fn read(path: &Path) -> Result<BookMetadata, String> {
     let r = record(path, true)?;
     let mut m = BookMetadata {
-        title: r.first("title").unwrap_or("Unknown").into(),
-        author_sort: Some(r.first("author").unwrap_or("Unknown").to_owned()),
+        title: r.first("title").unwrap_or_default().into(),
+        author_sort: None,
         publisher: r
             .first("publisher")
             .filter(|p| *p != "Unknown")

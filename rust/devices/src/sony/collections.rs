@@ -252,10 +252,10 @@ pub(crate) fn plan(
         crate::device_db::books(root, "PRST1")?
     };
     let new_path = incoming.and_then(|v| v["lpath"].as_str());
-    if let Some(path) = new_path
+    if let (Some(path), Some(meta)) = (new_path, incoming)
         && !actual.iter().any(|b| b.path == path)
     {
-        actual.push(DeviceBook::from_metadata(incoming.unwrap())?);
+        actual.push(DeviceBook::from_metadata(meta)?);
     }
     let db = if rules.auto {
         library
@@ -296,8 +296,10 @@ pub(crate) fn plan(
         let known = old["uuid"].as_str().is_some();
         let mut m = old.clone();
         let mut refresh = false;
-        if new_path == Some(&b.path) {
-            m = incoming.unwrap().clone();
+        if let Some(meta) = incoming
+            && new_path == Some(&b.path)
+        {
+            m = meta.clone();
             refresh = true;
         } else if let (Some(db), Some(lib), Some(uuid)) = (&db, library, old["uuid"].as_str()) {
             use rusqlite::OptionalExtension;
@@ -318,7 +320,6 @@ pub(crate) fn plan(
                     "series",
                     "series_index",
                     "publisher",
-                    "rating",
                     "languages",
                     "identifiers",
                     "comments",
@@ -327,6 +328,10 @@ pub(crate) fn plan(
                 ] {
                     m[k] = fields[k].clone();
                 }
+                m["rating"] = fields["rating"]
+                    .as_f64()
+                    .filter(|&r| r > 0.0)
+                    .map_or(Value::Null, |r| serde_json::json!((r * 2.0).round() as i64));
                 m["user_metadata"] = Value::Object(
                     bindery_catalogue::custom::device_fields(lib, Some(id))
                         .map_err(io::Error::other)?,

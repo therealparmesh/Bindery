@@ -77,14 +77,22 @@ struct ManifestEntry {
     id: String,
     href: String,
     media_type: String,
-    properties: Option<String>,
+    extra_attrs: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct SpineEntry {
+    idref: String,
+    extra_attrs: Vec<(String, String)>,
 }
 
 fn resolve_zip_path(base_dir: &str, href: &str) -> String {
-    let combined = if base_dir.is_empty() || href.starts_with('/') {
-        href.trim_start_matches('/').to_owned()
+    let raw = href.split(['#', '?']).next().unwrap_or(href);
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let combined = if base_dir.is_empty() || decoded.starts_with('/') {
+        decoded.trim_start_matches('/').to_owned()
     } else {
-        format!("{base_dir}/{href}")
+        format!("{base_dir}/{decoded}")
     };
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
@@ -159,9 +167,9 @@ pub fn transform_epub(
     // Read metadata for optional jacket insertion.
     let meta = crate::read_metadata(source).unwrap_or_default();
 
-    // Parse manifest & spine from OPF.
+    // Parse manifest & spine from OPF preserving all extra attributes.
     let mut manifest: Vec<ManifestEntry> = Vec::new();
-    let mut spine_ids: Vec<String> = Vec::new();
+    let mut spine_entries: Vec<SpineEntry> = Vec::new();
     if let Some(m_el) = opf_dom.find_child("manifest") {
         for ch in &m_el.children {
             if let dom::Node::Element(item) = ch
@@ -169,11 +177,17 @@ pub fn transform_epub(
                 && let (Some(id), Some(href), Some(mt)) =
                     (item.attr("id"), item.attr("href"), item.attr("media-type"))
             {
+                let extra_attrs = item
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "id" | "href" | "media-type"))
+                    .cloned()
+                    .collect();
                 manifest.push(ManifestEntry {
                     id: id.to_owned(),
                     href: href.to_owned(),
                     media_type: mt.to_owned(),
-                    properties: item.attr("properties").map(str::to_owned),
+                    extra_attrs,
                 });
             }
         }
@@ -184,7 +198,16 @@ pub fn transform_epub(
                 && ir.local_name() == "itemref"
                 && let Some(idref) = ir.attr("idref")
             {
-                spine_ids.push(idref.to_owned());
+                let extra_attrs = ir
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| k != "idref")
+                    .cloned()
+                    .collect();
+                spine_entries.push(SpineEntry {
+                    idref: idref.to_owned(),
+                    extra_attrs,
+                });
             }
         }
     }
@@ -206,8 +229,8 @@ pub fn transform_epub(
     // Load spine XHTML documents (applying Search & Replace before parsing, as Calibre does).
     let mut spine_docs: Vec<(String, Element)> = Vec::new();
     let mut spine_map: BTreeMap<String, String> = BTreeMap::new(); // rel_href -> id
-    for idref in &spine_ids {
-        let Some(entry) = manifest.iter().find(|m| m.id == *idref) else {
+    for sp in &spine_entries {
+        let Some(entry) = manifest.iter().find(|m| m.id == sp.idref) else {
             continue;
         };
         let full = resolve_zip_path(&opf_dir, &entry.href);
@@ -218,7 +241,11 @@ pub fn transform_epub(
         if !opts.search_replace.is_empty() {
             text = transforms::apply_search_replace(&text, &opts.search_replace)?;
         }
-        if let Ok(doc) = dom::parse_xml(&text) {
+        let parsed = dom::parse_xml(&text).or_else(|_| {
+            let repaired = ebook_rs::dom::sanitize_and_repair_xml(&text);
+            dom::parse_xml(&repaired)
+        });
+        if let Ok(doc) = parsed {
             spine_map.insert(entry.href.clone(), entry.id.clone());
             spine_docs.push((entry.href.clone(), doc));
         }
@@ -234,7 +261,7 @@ pub fn transform_epub(
             id: format!("data_url_img_{i}"),
             href,
             media_type: mime,
-            properties: None,
+            extra_attrs: Vec::new(),
         });
     }
 
@@ -246,42 +273,104 @@ pub fn transform_epub(
         if let Some(img_href) = removed_img {
             let full = resolve_zip_path(&opf_dir, &img_href);
             entries.remove(&full);
-            manifest.retain(|m| m.href != img_href);
+            let removed_img_ids: BTreeSet<String> = manifest
+                .iter()
+                .filter(|m| m.href == img_href || resolve_zip_path(&opf_dir, &m.href) == full)
+                .map(|m| m.id.clone())
+                .collect();
+            manifest.retain(|m| !removed_img_ids.contains(&m.id));
+            if let Some(meta_el) = opf_dom.find_child_mut("metadata") {
+                meta_el.children.retain(|ch| {
+                    !matches!(
+                        ch,
+                        dom::Node::Element(el)
+                            if el.local_name() == "meta"
+                                && el.attr("name") == Some("cover")
+                                && el.attr("content").is_some_and(|c| removed_img_ids.contains(c))
+                    )
+                });
+            }
         }
         if let Some(sp_href) = removed_spine {
             let full = resolve_zip_path(&opf_dir, &sp_href);
             entries.remove(&full);
             if let Some(id) = spine_map.get(&sp_href) {
-                spine_ids.retain(|s| s != id);
+                spine_entries.retain(|s| s.idref != *id);
             }
             manifest.retain(|m| m.href != sp_href);
+            if let Some(guide) = opf_dom.find_child_mut("guide") {
+                guide.children.retain(|ch| {
+                    !matches!(
+                        ch,
+                        dom::Node::Element(el)
+                            if el.local_name() == "reference"
+                                && el.attr("href").is_some_and(|h| resolve_zip_path(&opf_dir, h) == full)
+                    )
+                });
+            }
         }
     }
 
     // 3. Jacket insertion (plumber.py:1398)
     if opts.insert_metadata {
-        let jacket_doc = transforms::build_jacket_doc(
-            &meta.title,
-            &meta.authors,
-            meta.publisher.as_deref(),
-            &meta.tags,
-            meta.comments.as_deref(),
-        );
+        let jacket_doc = transforms::build_jacket_doc_from_meta(&meta);
         let jacket_href = "jacket.xhtml".to_owned();
         let jacket_id = "calibre_jacket".to_owned();
-        manifest.retain(|m| m.id != jacket_id && m.href != jacket_href);
-        spine_ids.retain(|s| s != &jacket_id);
+        let old_jacket_ids: BTreeSet<String> = manifest
+            .iter()
+            .filter(|m| m.id == jacket_id || m.href == jacket_href)
+            .map(|m| m.id.clone())
+            .collect();
+        manifest.retain(|m| !old_jacket_ids.contains(&m.id));
+        spine_entries.retain(|s| !old_jacket_ids.contains(&s.idref));
+        spine_docs.retain(|(h, _)| h != &jacket_href);
+
+        // Insert jacket after a leading cover page if present, else at position 0.
+        let guide_cover = opf_dom.find_child("guide").and_then(|g| {
+            g.children.iter().find_map(|ch| {
+                if let dom::Node::Element(el) = ch
+                    && el.local_name() == "reference"
+                    && el.attr("type") == Some("cover")
+                {
+                    el.attr("href").map(|h| resolve_zip_path(&opf_dir, h))
+                } else {
+                    None
+                }
+            })
+        });
+        let first_is_cover = spine_entries.first().is_some_and(|first| {
+            manifest
+                .iter()
+                .find(|m| m.id == first.idref)
+                .is_some_and(|m| {
+                    let low_id = m.id.to_ascii_lowercase();
+                    let low_href = m.href.to_ascii_lowercase();
+                    low_id.contains("cover")
+                        || low_href.contains("cover")
+                        || guide_cover.as_deref()
+                            == Some(resolve_zip_path(&opf_dir, &m.href).as_str())
+                })
+        });
+        let spine_pos = usize::from(first_is_cover && !spine_entries.is_empty());
+        let doc_pos = usize::from(first_is_cover && !spine_docs.is_empty());
+
         manifest.insert(
             0,
             ManifestEntry {
                 id: jacket_id.clone(),
                 href: jacket_href.clone(),
                 media_type: "application/xhtml+xml".into(),
-                properties: None,
+                extra_attrs: Vec::new(),
             },
         );
-        spine_ids.insert(0, jacket_id);
-        spine_docs.insert(0, (jacket_href, jacket_doc));
+        spine_entries.insert(
+            spine_pos,
+            SpineEntry {
+                idref: jacket_id,
+                extra_attrs: Vec::new(),
+            },
+        );
+        spine_docs.insert(doc_pos, (jacket_href, jacket_doc));
     }
 
     // 4. LinearizeTables (plumber.py:1430)
@@ -338,40 +427,86 @@ pub fn transform_epub(
     manifest.retain(|m| m.media_type != "text/css");
     let css_full = resolve_zip_path(&opf_dir, "stylesheet.css");
     entries.insert(css_full.clone(), flat_css.into_bytes());
+    let used_ids: BTreeSet<String> = manifest.iter().map(|m| m.id.clone()).collect();
+    let css_id = if !used_ids.contains("css") {
+        "css".to_owned()
+    } else {
+        (1..)
+            .map(|i| format!("css{i}"))
+            .find(|id| !used_ids.contains(id))
+            .unwrap()
+    };
     manifest.push(ManifestEntry {
-        id: "css".into(),
+        id: css_id,
         href: rel_to_dir(&opf_dir, &css_full),
         media_type: "text/css".into(),
-        properties: None,
+        extra_attrs: Vec::new(),
     });
 
     // Write back transformed spine XHTML documents.
+    let spine_full_paths: BTreeSet<String> = spine_docs
+        .iter()
+        .map(|(h, _)| resolve_zip_path(&opf_dir, h))
+        .collect();
     for (href, doc) in &spine_docs {
         let full = resolve_zip_path(&opf_dir, href);
         entries.insert(full, doc.to_xml().into_bytes());
     }
 
-    // Rebuild <manifest> and <spine> inside OPF DOM cleanly.
+    // Update CSS <link>s in non-spine XHTML items (such as nav.xhtml) so they don't point at deleted CSS.
+    if !old_css_paths.is_empty() {
+        for item in &manifest {
+            if matches!(
+                item.media_type.as_str(),
+                "application/xhtml+xml" | "text/html"
+            ) {
+                let full = resolve_zip_path(&opf_dir, &item.href);
+                if !spine_full_paths.contains(&full)
+                    && let Some(bytes) = entries.get(&full)
+                    && let Ok(xml) = crate::decode_xml_text(bytes, &full)
+                    && let Ok(mut doc) = dom::parse_xml(&xml)
+                {
+                    let rel_css = crate::kepub::relative(&full, &css_full);
+                    if rewrite_non_spine_css_links(&mut doc, &full, &old_css_paths, &rel_css) {
+                        entries.insert(full, doc.to_xml().into_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    // Rebuild <manifest> and <spine> inside OPF DOM cleanly preserving OPF prefix & attributes.
     if let Some(m_el) = opf_dom.find_child_mut("manifest") {
+        let item_tag = m_el
+            .tag
+            .rsplit_once(':')
+            .map_or_else(|| "item".to_owned(), |(p, _)| format!("{p}:item"));
         m_el.children.clear();
         for item in &manifest {
-            let mut el = Element::new("item");
+            let mut el = Element::new(item_tag.clone());
             el.ns = None;
             el.set_attr("id", &item.id);
             el.set_attr("href", &item.href);
             el.set_attr("media-type", &item.media_type);
-            if let Some(props) = &item.properties {
-                el.set_attr("properties", props);
+            for (k, v) in &item.extra_attrs {
+                el.set_attr(k, v);
             }
             m_el.children.push(dom::Node::Element(el));
         }
     }
     if let Some(s_el) = opf_dom.find_child_mut("spine") {
+        let itemref_tag = s_el
+            .tag
+            .rsplit_once(':')
+            .map_or_else(|| "itemref".to_owned(), |(p, _)| format!("{p}:itemref"));
         s_el.children.clear();
-        for idref in &spine_ids {
-            let mut el = Element::new("itemref");
+        for sp in &spine_entries {
+            let mut el = Element::new(itemref_tag.clone());
             el.ns = None;
-            el.set_attr("idref", idref);
+            el.set_attr("idref", &sp.idref);
+            for (k, v) in &sp.extra_attrs {
+                el.set_attr(k, v);
+            }
             s_el.children.push(dom::Node::Element(el));
         }
     }
@@ -404,4 +539,33 @@ pub fn transform_epub(
     tmp.persist(destination)
         .map_err(|e| format!("Could not write {}: {}", destination.display(), e.error))?;
     Ok(())
+}
+
+fn rewrite_non_spine_css_links(
+    el: &mut Element,
+    doc_full: &str,
+    old_css: &BTreeSet<String>,
+    rel_css: &str,
+) -> bool {
+    let mut changed = false;
+    let doc_dir = doc_full.rsplit_once('/').map_or("", |(d, _)| d);
+    if el.local_name().eq_ignore_ascii_case("link")
+        && el
+            .attr("rel")
+            .unwrap_or("stylesheet")
+            .eq_ignore_ascii_case("stylesheet")
+        && let Some(href) = el.attr("href")
+        && old_css.contains(&resolve_zip_path(doc_dir, href))
+    {
+        el.set_attr("href", rel_css);
+        changed = true;
+    }
+    for ch in &mut el.children {
+        if let dom::Node::Element(c) = ch
+            && rewrite_non_spine_css_links(c, doc_full, old_css, rel_css)
+        {
+            changed = true;
+        }
+    }
+    changed
 }

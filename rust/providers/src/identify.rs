@@ -53,10 +53,17 @@ impl Providers {
 fn field<'a>(b: &'a BookMetadata, key: &str) -> &'a str {
     b.values.get(key).map(String::as_str).unwrap_or("")
 }
-fn parts<'a>(b: &'a BookMetadata, key: &str) -> impl Iterator<Item = &'a str> {
-    field(b, key)
-        .split(if key == "authors" { " & " } else { ", " })
-        .filter(|s| !s.is_empty())
+fn parts(b: &BookMetadata, key: &str) -> Vec<String> {
+    let value = field(b, key);
+    if key == "authors" {
+        crate::metadata::split_authors_escaped(value)
+    } else {
+        value
+            .split(", ")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 fn lang(s: &str) -> String {
@@ -187,7 +194,7 @@ fn grouped(items: Vec<Edition>, prefs: &Value) -> Edition {
                 continue;
             }
             let len = if matches!(key, "authors" | "tags") {
-                parts(&e.book, key).count()
+                parts(&e.book, key).len()
             } else {
                 value.chars().count()
             };
@@ -230,7 +237,11 @@ fn grouped(items: Vec<Edition>, prefs: &Value) -> Edition {
         book.insert("pubdate", date.to_owned());
     }
     for item in &items {
-        book.identifiers.extend(item.book.identifiers.clone());
+        for (k, v) in &item.book.identifiers {
+            book.identifiers
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
     }
     Edition {
         rank: items.iter().map(|s| s.rank).sum::<f64>() / (items.len() as f64),
@@ -240,13 +251,26 @@ fn grouped(items: Vec<Edition>, prefs: &Value) -> Edition {
 }
 fn date_sort(s: &str) -> (i64, String) {
     use chrono::{DateTime, NaiveDate};
-    let t = DateTime::parse_from_rfc3339(s)
+    let trimmed = s.trim();
+    let t = DateTime::parse_from_rfc3339(trimmed)
         .ok()
         .map(|d| d.timestamp())
         .or_else(|| {
             ["%Y-%m-%d", "%B %e, %Y", "%b %e, %Y", "%m/%d/%Y"]
                 .iter()
-                .find_map(|fmt| NaiveDate::parse_from_str(s, fmt).ok())
+                .find_map(|fmt| NaiveDate::parse_from_str(trimmed, fmt).ok())
+                .or_else(|| {
+                    if trimmed.len() == 7 && trimmed.as_bytes()[4] == b'-' {
+                        let y: i32 = trimmed[..4].parse().ok()?;
+                        let m: u32 = trimmed[5..7].parse().ok()?;
+                        NaiveDate::from_ymd_opt(y, m, 1)
+                    } else if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        let y: i32 = trimmed.parse().ok()?;
+                        NaiveDate::from_ymd_opt(y, 1, 1)
+                    } else {
+                        None
+                    }
+                })
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
                 .map(|d| d.and_utc().timestamp())
         });
@@ -262,7 +286,7 @@ fn key(b: &BookMetadata, lower: bool) -> (String, Vec<String>) {
     };
     (
         fold(field(b, "title")),
-        parts(b, "authors").map(fold).collect(),
+        parts(b, "authors").iter().map(|s| fold(s)).collect(),
     )
 }
 

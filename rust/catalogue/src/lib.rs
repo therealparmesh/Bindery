@@ -103,14 +103,18 @@ fn connect(root: &Path) -> Result<Connection> {
 }
 fn connect_read(root: &Path) -> Result<Connection> {
     let path = journal::path_inside(root, Path::new("metadata.db"))?;
-    let open = || Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let open = || -> Result<Connection> {
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(db)
+    };
     let db = open()?;
     if !schema::needs_upgrade(&db)? {
         return Ok(db);
     }
     drop(db);
     drop(connect(root)?);
-    Ok(open()?)
+    open()
 }
 pub fn create(root: &Path) -> Result<()> {
     fs::create_dir_all(root)?;

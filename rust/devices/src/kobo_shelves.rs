@@ -79,7 +79,7 @@ fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<St
         let val = if let Some(v) = b.get(field) {
             v
         } else if field.starts_with('#') {
-            &b["user_metadata"][field]["#value"]
+            &b["user_metadata"][field]["#value#"]
         } else {
             return Err(format!("No cached collection column named {field}").into());
         };
@@ -140,11 +140,38 @@ fn apply(
         return Err("The selected shelf is managed by the reader firmware".into());
     }
     if matches!(action, Action::Remove) {
-        return Ok(row.is_some()
-            && tx.execute(
-                "DELETE FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
+        if row.is_none() {
+            return Ok(false);
+        }
+        let synced: Option<bool> = tx
+            .query_row(
+                "SELECT _IsSynced IN ('true',1) FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
                 params![id, name],
-            )? != 0);
+                |r| r.get(0),
+            )
+            .optional()?;
+        let changed = match synced {
+            None => false,
+            Some(true) => {
+                tx.execute(
+                    "UPDATE ShelfContent SET _IsDeleted=?, DateModified=? WHERE ContentId=? AND ShelfName=?",
+                    params![t, time, id, name],
+                )? != 0
+            }
+            Some(false) => {
+                tx.execute(
+                    "DELETE FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
+                    params![id, name],
+                )? != 0
+            }
+        };
+        if changed {
+            let _ = tx.execute(
+                "UPDATE Shelf SET LastModified=? WHERE Name=?",
+                params![time, name],
+            );
+        }
+        return Ok(changed);
     }
     let allow_create = matches!(action, Action::CreateAndAdd);
     match row {
@@ -157,12 +184,17 @@ fn apply(
         }
         Some((_, _, true)) if allow_create => {
             tx.execute(
-                "UPDATE Shelf SET _IsDeleted=? WHERE Name=?",
-                params![f, name],
+                "UPDATE Shelf SET _IsDeleted=?, LastModified=? WHERE Name=?",
+                params![f, time, name],
             )?;
         }
         Some((_, _, true)) => return Ok(false),
-        Some(_) => (),
+        Some(_) => {
+            let _ = tx.execute(
+                "UPDATE Shelf SET LastModified=? WHERE Name=?",
+                params![time, name],
+            );
+        }
     }
     let state: Option<bool> = tx
         .query_row(
@@ -177,8 +209,8 @@ fn apply(
         }
         Some(true) => {
             tx.execute(
-                "UPDATE ShelfContent SET _IsDeleted=? WHERE ShelfName=? AND ContentId=?",
-                params![f, name, id],
+                "UPDATE ShelfContent SET _IsDeleted=?, DateModified=? WHERE ShelfName=? AND ContentId=?",
+                params![f, time, name, id],
             )?;
         }
         Some(false) => (),
@@ -308,7 +340,7 @@ pub fn edit(
         find.push_str(" AND IsDownloaded IN ('true',1)");
     }
     let id:String=tx.query_row(&find,params![url,raw],|r|r.get(0)).optional()?.ok_or("Kobo has no indexed, downloaded sideloaded book at this path. Eject and reconnect after transferring a new book.")?;
-    let (f, t) = if ver >= 188 && matches!(profile.usb_product, 0x5237..=0x5239) {
+    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(profile.usb_product, Some(&main)) {
         (Sql::Integer(0), Sql::Integer(1))
     } else {
         (Sql::Text("false".into()), Sql::Text("true".into()))

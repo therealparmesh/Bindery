@@ -11,6 +11,7 @@ use rune_kit::{
     ControlSize, Divider, Keybind, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar, StateColors,
     Switch,
 };
+use std::sync::OnceLock;
 
 /// Convert an sRGB channel (`0..=255`) into linear sRGB for Rune's [`Color`].
 #[inline]
@@ -127,9 +128,15 @@ pub fn palette(dark: bool) -> Palette {
     }
 }
 
-/// Derive a [`rune_kit::Kit`] aligned with Bindery's Editorial Indigo palette `p`.
-pub fn kit_for(p: Palette) -> Kit {
-    let mut k = Kit::from_palette_focus(
+struct CachedKits {
+    base: Kit,
+    tonal: Kit,
+    selected: Kit,
+}
+
+fn build_kits(dark: bool) -> CachedKits {
+    let p = palette(dark);
+    let mut base = Kit::from_palette_focus(
         PaletteSeed {
             bg: p.surface,
             fg: p.on_surface,
@@ -137,51 +144,51 @@ pub fn kit_for(p: Palette) -> Kit {
         },
         PaletteFocus::Accent,
     );
-    k.c.page = p.surface;
-    k.c.bg_base = p.surface_container_lowest;
-    k.c.bg_deep = p.surface;
-    k.c.layer_01 = p.surface_container_low;
-    k.c.layer_02 = p.surface_container;
-    k.c.layer_03 = p.surface_container_high;
-    k.c.layer_04 = p.surface_container_highest;
-    k.c.bg_contrast = p.primary;
-    k.c.text_contrast = p.on_primary;
-    k.c.icon_contrast = p.on_primary;
-    k.c.bg_accent = p.primary;
-    k.c.bg_button_neutral = p.secondary_container;
-    k.c.text_base = p.on_surface;
-    k.c.text_muted = p.on_surface_variant;
-    k.c.text_accent = p.primary;
-    k.c.icon_base = p.on_surface;
-    k.c.icon_muted = p.on_surface_variant;
-    k.c.icon_accent = p.primary;
-    k.c.border_base = p.outline_variant;
-    k.c.border_muted = p.outline_variant;
-    k.c.border_strong = p.outline;
-    k.c.border_focus = p.primary;
-    k.c.surface_base = p.surface_container_lowest;
-    k.c.surface_raised = p.surface_container_low;
-    k.c.surface_raised_base = p.surface_container_low;
-    k.c.surface_hover = p.surface_container_high;
-    k.c.border_weak = p.outline_variant;
-    k.c.border_hover = p.outline;
-    k.c.std_text = p.on_surface;
-    k.c.std_icon = p.on_surface;
-    k.c.danger = StateColors {
+    base.c.page = p.surface;
+    base.c.bg_base = p.surface_container_lowest;
+    base.c.bg_deep = p.surface;
+    base.c.layer_01 = p.surface_container_low;
+    base.c.layer_02 = p.surface_container;
+    base.c.layer_03 = p.surface_container_high;
+    base.c.layer_04 = p.surface_container_highest;
+    base.c.bg_contrast = p.primary;
+    base.c.text_contrast = p.on_primary;
+    base.c.icon_contrast = p.on_primary;
+    base.c.bg_accent = p.primary;
+    base.c.bg_button_neutral = p.secondary_container;
+    base.c.text_base = p.on_surface;
+    base.c.text_muted = p.on_surface_variant;
+    base.c.text_accent = p.primary;
+    base.c.icon_base = p.on_surface;
+    base.c.icon_muted = p.on_surface_variant;
+    base.c.icon_accent = p.primary;
+    base.c.border_base = p.outline_variant;
+    base.c.border_muted = p.outline_variant;
+    base.c.border_strong = p.outline;
+    base.c.border_focus = p.primary;
+    base.c.surface_base = p.surface_container_lowest;
+    base.c.surface_raised = p.surface_container_low;
+    base.c.surface_raised_base = p.surface_container_low;
+    base.c.surface_hover = p.surface_container_high;
+    base.c.border_weak = p.outline_variant;
+    base.c.border_hover = p.outline;
+    base.c.std_text = p.on_surface;
+    base.c.std_icon = p.on_surface;
+    base.c.danger = StateColors {
         bg: p.error_container,
         fg: p.on_error_container,
         border: p.error.alpha(0.35),
         icon: p.error,
     };
-    k.c.success = StateColors {
+    base.c.success = StateColors {
         bg: p.success_container,
         fg: p.on_success_container,
         border: p.on_success_container.alpha(0.25),
         icon: p.on_success_container,
     };
-    k.c.scrim = Color::BLACK.alpha(if p.dark { 0.62 } else { 0.48 });
+    base.c.scrim = Color::BLACK.alpha(if p.dark { 0.62 } else { 0.48 });
 
-    k.metrics.checkbox = Some(CheckboxColors {
+    base.metrics.checkbox = Some(CheckboxColors {
         fill: p.primary,
         border: p.primary,
         mark: p.on_primary,
@@ -192,14 +199,41 @@ pub fn kit_for(p: Palette) -> Kit {
         radius,
         icon,
     };
-    k.metrics.button = Some(BySize {
+    base.metrics.button = Some(BySize {
         mini: bm(24.0, 8.0, 6.0, 12.0),
         small: bm(28.0, 10.0, 8.0, 14.0),
         regular: bm(32.0, 11.0, 8.0, 16.0),
         large: bm(34.0, 12.0, 10.0, 16.0),
         extra_large: bm(36.0, 16.0, 18.0, 16.0),
     });
-    k
+
+    let mut tonal = base.clone();
+    tonal.c.text_base = p.on_secondary_container;
+
+    let mut selected = base.clone();
+    selected.c.bg_button_neutral = p.primary_container;
+    selected.c.text_base = p.on_primary_container;
+
+    CachedKits {
+        base,
+        tonal,
+        selected,
+    }
+}
+
+fn cached_kits(dark: bool) -> &'static CachedKits {
+    static LIGHT: OnceLock<CachedKits> = OnceLock::new();
+    static DARK: OnceLock<CachedKits> = OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| build_kits(true))
+    } else {
+        LIGHT.get_or_init(|| build_kits(false))
+    }
+}
+
+/// Borrow the cached [`rune_kit::Kit`] aligned with Bindery's Editorial Indigo palette `p`.
+pub fn kit_ref(p: Palette) -> &'static Kit {
+    &cached_kits(p.dark).base
 }
 
 pub fn display(value: impl Into<String>, p: Palette) -> El {
@@ -246,18 +280,15 @@ pub fn muted(value: impl Into<String>, p: Palette) -> El {
 }
 
 pub fn divider(p: Palette) -> El {
-    let k = kit_for(p);
-    Divider::horizontal().build(&k)
+    Divider::horizontal().build(kit_ref(p))
 }
 
 pub fn subtle_divider(p: Palette) -> El {
-    let k = kit_for(p);
-    Divider::horizontal().build(&k).opacity(0.5)
+    Divider::horizontal().build(kit_ref(p)).opacity(0.5)
 }
 
 pub fn v_divider(p: Palette) -> El {
-    let k = kit_for(p);
-    Divider::vertical().build(&k).h(20.)
+    Divider::vertical().build(kit_ref(p)).h(20.)
 }
 
 /// Edge-to-edge native desktop top bar with subtle hairline bottom divider.
@@ -332,13 +363,12 @@ pub fn filled_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let k = kit_for(p);
     Button::new(label)
         .variant(ButtonVariant::Contrast)
         .control_size(ControlSize::ExtraLarge)
         .disabled(!enabled)
         .on_press_tx(action)
-        .build(&k)
+        .build(kit_ref(p))
         .key(key.to_owned())
 }
 
@@ -350,14 +380,12 @@ pub fn tonal_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let mut k = kit_for(p);
-    k.c.text_base = p.on_secondary_container;
     Button::new(label)
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Large)
         .disabled(!enabled)
         .on_press_tx(action)
-        .build(&k)
+        .build(&cached_kits(p.dark).tonal)
         .key(key.to_owned())
 }
 
@@ -369,13 +397,12 @@ pub fn button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let k = kit_for(p);
     Button::new(label)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Large)
         .disabled(!enabled)
         .on_press_tx(action)
-        .build(&k)
+        .build(kit_ref(p))
         .key(key.to_owned())
 }
 
@@ -390,7 +417,7 @@ pub fn danger_button(
     solid: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let k = kit_for(p);
+    let k = kit_ref(p);
     let skin = if solid {
         ButtonSkin {
             fill: p.error,
@@ -436,7 +463,7 @@ pub fn danger_button(
                 .a11y_hidden(),
         );
     let painted = k.disabled_dim_alpha(
-        skin.paint(&k, base, state, true),
+        skin.paint(k, base, state, true),
         !enabled,
         skin.disabled_opacity,
     );
@@ -456,15 +483,11 @@ pub fn nav_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let mut k = kit_for(p);
-    if active {
-        k.c.bg_button_neutral = p.primary_container;
-        k.c.text_base = p.on_primary_container;
-    }
-    let variant = if active {
-        ButtonVariant::Neutral
+    let kits = cached_kits(p.dark);
+    let (k, variant) = if active {
+        (&kits.selected, ButtonVariant::Neutral)
     } else {
-        ButtonVariant::GhostMuted
+        (&kits.base, ButtonVariant::GhostMuted)
     };
     Button::new(label)
         .variant(variant)
@@ -472,61 +495,8 @@ pub fn nav_button(
         .pressed(active)
         .disabled(!enabled)
         .on_press_tx(action)
-        .build(&k)
+        .build(k)
         .key(key.to_owned())
-}
-
-/// Navigation Drawer / Settings Sidebar item (full-width, left-aligned).
-pub fn sidebar_item(
-    key: &str,
-    label: &str,
-    active: bool,
-    p: Palette,
-    enabled: bool,
-    action: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    let k = kit_for(p);
-    let (fill, fg, hover, press, weight) = if active {
-        (
-            p.primary_container,
-            p.on_primary_container,
-            p.primary_container,
-            p.primary_container,
-            620.,
-        )
-    } else {
-        (
-            Color::TRANSPARENT,
-            p.on_surface,
-            p.surface_container_high,
-            p.surface_container_highest,
-            500.,
-        )
-    };
-    let item = row()
-        .key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(enabled)
-        .focus_highlight(p.primary)
-        .w_full()
-        .h(36.)
-        .px(12.)
-        .center_y()
-        .radius(10.)
-        .fill(fill)
-        .token_motion(k.motion.control)
-        .child(
-            text(label.to_owned())
-                .font(TextStyle::new(13.5, weight))
-                .color(fg)
-                .truncate(),
-        );
-    if enabled {
-        item.hover(hover).press_fill(press).on_press_tx(action)
-    } else {
-        item.disabled(true).opacity(0.42)
-    }
 }
 
 /// Choice / Filter / Toggle Chip backed by [`rune_kit::Button`].
@@ -538,13 +508,11 @@ pub fn chip_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let mut k = kit_for(p);
-    let variant = if selected {
-        k.c.bg_button_neutral = p.primary_container;
-        k.c.text_base = p.on_primary_container;
-        ButtonVariant::Neutral
+    let kits = cached_kits(p.dark);
+    let (k, variant) = if selected {
+        (&kits.selected, ButtonVariant::Neutral)
     } else {
-        ButtonVariant::Outline
+        (&kits.base, ButtonVariant::Outline)
     };
     Button::new(label)
         .variant(variant)
@@ -552,7 +520,7 @@ pub fn chip_button(
         .pressed(selected)
         .disabled(!enabled)
         .on_press_tx(action)
-        .build(&k)
+        .build(k)
         .key(key.to_owned())
 }
 
@@ -565,13 +533,12 @@ pub fn checkbox(
     enabled: bool,
     on_toggle: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let k = kit_for(p);
     Checkbox::new(checked)
         .label(label)
         .hide_label()
         .disabled(!enabled)
         .on_toggle_tx(on_toggle)
-        .build(&k)
+        .build(kit_ref(p))
         .key(key.into())
 }
 
@@ -584,25 +551,22 @@ pub fn switch_control(
     enabled: bool,
     on_toggle: impl Fn(&mut State) + 'static,
 ) -> El {
-    let k = kit_for(p);
     Switch::new(checked)
         .label(label)
         .disabled(!enabled)
         .on_toggle(on_toggle)
-        .build(&k)
+        .build(kit_ref(p))
         .key(key.into())
 }
 
 /// Native keycap badge row backed by [`rune_kit::Keybind`].
 pub fn keybind<S: AsRef<str>>(keys: &[S], p: Palette) -> El {
-    let k = kit_for(p);
-    Keybind::new(keys).build(&k)
+    Keybind::new(keys).build(kit_ref(p))
 }
 
 /// Wrap any scrollable container with Rune Kit's live-driven native scroll bar.
 pub fn with_scroll_bar(viewport: El, p: Palette) -> El {
-    let k = kit_for(p);
-    viewport.scroll_bar(&k)
+    viewport.scroll_bar(kit_ref(p))
 }
 
 /// Single-line Outlined Text Field with Rune Kit tokens and accessible caret/focus ring.
@@ -615,7 +579,7 @@ pub fn text_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    let k = kit_for(p);
+    let k = kit_ref(p);
     let mut field = text_input(edit, type_::BODY)
         .key(key.into())
         .label(label.into())
@@ -647,7 +611,7 @@ pub fn multiline_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    let k = kit_for(p);
+    let k = kit_ref(p);
     text_input(edit, type_::BODY)
         .key(key.into())
         .label(label.into())
@@ -685,7 +649,7 @@ pub fn is_error_message(message: &str) -> bool {
 /// Semantic status/feedback banner for the bottom of any screen, with a live
 /// [`rune_kit::Loader`] spinner when a background job is running.
 pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
-    let k = kit_for(p);
+    let k = kit_ref(p);
     let lower = message.to_ascii_lowercase();
     let is_error = !busy && is_error_message(message);
     let is_success = !busy
@@ -722,7 +686,7 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
     };
     let mut content = row().w_full().center_y().gap(8.);
     if busy {
-        content = content.child(Loader::new().size(15.).color(fg).build(&k));
+        content = content.child(Loader::new().size(15.).color(fg).build(k));
     }
     content = content.child(
         text(message.to_owned())
@@ -745,7 +709,7 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
             stick_bottom: false,
         })
         .child(content)
-        .scroll_bar(&k)
+        .scroll_bar(k)
 }
 
 /// WCAG 2.1 relative contrast ratio between two Rune linear-sRGB colors.
@@ -764,7 +728,7 @@ mod tests {
     fn material_design_palettes_meet_wcag_aa_contrast_in_light_and_dark() {
         for dark in [false, true] {
             let p = palette(dark);
-            let k = kit_for(p);
+            let k = kit_ref(p);
             let mode = if dark { "dark" } else { "light" };
             assert!(contrast_ratio(k.c.text_base, k.c.page) >= 7.0);
             assert!(contrast_ratio(k.c.text_contrast, k.c.bg_contrast) >= 4.5);

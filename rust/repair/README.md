@@ -6,7 +6,7 @@
 
 ## How It Works
 
-1. Open **Library tools → Repair ebook metadata** and choose either the **Selected book** or **Current search results**.
+1. Open **Library tools → Maintenance & integrity → Repair ebook metadata** and choose **Selected book**, **Checked books**, or **Current search results**.
 2. Choose a repair mode:
    - **Merge (default):** Updates verified bibliographic fields while keeping your personal tags, comments, ratings, and unrelated identifiers.
    - **Wipe & rebuild:** Replaces verified bibliographic fields and clears personal tags/comments for verified books. When all stores respond completely, unresolved publisher, date, language, and series fields can also be cleared.

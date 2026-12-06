@@ -69,7 +69,7 @@ fn unquote(value: &str) -> &str {
     let body = &value[first.len_utf8()..];
     match body.chars().next_back() {
         Some(last) if closes.contains(last) => &body[..body.len() - last.len_utf8()],
-        _ => body,
+        _ => value,
     }
 }
 
@@ -100,8 +100,8 @@ impl TitleOrder {
             .and_then(|re| re.find(plain))
             .filter(|m| !m.is_empty())
         {
-            let reordered = format!("{}, {}", &plain[prefix.end()..], prefix.as_str());
-            return unquote(&reordered).trim().into();
+            let rest = unquote(plain[prefix.end()..].trim());
+            return format!("{rest}, {}", prefix.as_str().trim());
         }
         plain.trim().into()
     }

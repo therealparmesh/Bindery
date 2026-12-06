@@ -267,17 +267,18 @@ pub(crate) fn finish(book: &mut BookMetadata, prefs: &Value) {
         }
     }
     if let Some(authors) = book.values.get_mut("authors") {
-        let values = authors
-            .split(" & ")
+        let values = crate::metadata::split_authors_escaped(authors)
+            .into_iter()
             .map(|s| {
                 if prefs["swap_author_names"] == true {
-                    swap(s)
+                    swap(&s)
                 } else {
-                    s.into()
+                    s
                 }
             })
             .collect();
-        *authors = map(values, &prefs["author_map_rules"], Some('&'), true).join(" & ");
+        *authors =
+            crate::metadata::join_authors(map(values, &prefs["author_map_rules"], Some('&'), true));
     }
     book.values.retain(|_, v| !v.is_empty());
     if !book.values.contains_key("series") {

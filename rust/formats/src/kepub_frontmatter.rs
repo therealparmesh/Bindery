@@ -99,7 +99,14 @@ pub(super) fn prepare(
     script: &str,
     additions: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<String, String> {
-    let doc = Document::parse(source).map_err(|e| e.to_string())?;
+    let doc = Document::parse_with_options(
+        source,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let root = doc.root_element();
     let manifest = named(root, "manifest").ok_or("Missing EPUB manifest")?;
     let spine = named(root, "spine").ok_or("Missing EPUB spine")?;
@@ -142,7 +149,11 @@ pub(super) fn prepare(
             }
             if let Some(attr) = attr {
                 if attr.value().split_whitespace().collect::<Vec<_>>() != properties {
-                    edits.push((attr.range_value(), xml_escape(&properties.join(" "))));
+                    if properties.is_empty() {
+                        edits.push((attr.range(), String::new()));
+                    } else {
+                        edits.push((attr.range_value(), xml_escape(&properties.join(" "))));
+                    }
                 }
             } else if selected {
                 let pos = item.range().start
@@ -215,8 +226,8 @@ pub(super) fn prepare(
         );
         let page = format!(
             r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><title>Dummy title page created by calibre</title><style id="kobostylehacks">div#book-inner {{ margin: 0 }}</style><style id="koboSpanStyle">.koboSpan {{ -webkit-text-combine: inherit }}</style><script type="text/javascript" src="{}"></script></head><body><div id="book-columns"><div id="book-inner"><img src="{}" alt="cover" style="height: 100%"/></div></div></body></html>"#,
-            xml_escape(&relative(&path, script)),
-            xml_escape(&relative(&path, &cover))
+            xml_escape(&crate::epub_options::uri(&relative(&path, script))),
+            xml_escape(&crate::epub_options::uri(&relative(&path, &cover)))
         );
         markup.push_str(&format!(r#"<{tag} id="{id}" href="{href}" media-type="application/xhtml+xml" properties="calibre:title-page"/>"#));
         additions.insert(path, page.into_bytes());

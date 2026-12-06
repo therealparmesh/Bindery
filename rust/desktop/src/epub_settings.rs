@@ -66,13 +66,13 @@ pub fn view(s: &State, p: Palette) -> El {
             |p| &mut p.dont_split_on_page_breaks,
         ),
     ] {
-        pane = pane.child(chip_button(
+        pane = pane.child(crate::theme::switch_control(
             key,
-            &format!("{label}: {}", if enabled { "On" } else { "Off" }),
+            label,
             enabled,
             p,
             ready,
-            move |s, _| {
+            move |s| {
                 if let Some(edit) = s.epub_editor.as_mut() {
                     let v = field(&mut edit.prefs);
                     *v = !*v;
@@ -82,16 +82,13 @@ pub fn view(s: &State, p: Palette) -> El {
     }
     if edit.prefs.epub_inline_toc {
         let at_end = edit.prefs.epub_toc_at_end;
-        pane = pane.child(chip_button(
+        pane = pane.child(crate::theme::switch_control(
             "epub-toc-end",
-            &format!(
-                "Place table of contents at end: {}",
-                if at_end { "On" } else { "Off" }
-            ),
+            "Place table of contents at end",
             at_end,
             p,
             ready,
-            |s, _| {
+            |s| {
                 if let Some(edit) = s.epub_editor.as_mut() {
                     edit.prefs.epub_toc_at_end = !edit.prefs.epub_toc_at_end;
                 }

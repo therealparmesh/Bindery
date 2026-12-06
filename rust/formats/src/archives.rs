@@ -121,8 +121,13 @@ pub(crate) fn rar_book(path: &Path, title: &str) -> Result<Book, String> {
         .map_err(|e| e.to_string());
     }
     if files.keys().all(|p| {
+        let base = p.rsplit('/').next().unwrap_or(p);
         EpubArchive::get_mime_type(p).starts_with("image/")
             || p.to_ascii_lowercase().ends_with("comicinfo.xml")
+            || p.split('/')
+                .any(|seg| seg.starts_with('.') || seg == "__MACOSX")
+            || base.eq_ignore_ascii_case("thumbs.db")
+            || base.eq_ignore_ascii_case("desktop.ini")
     }) {
         return crate::comics::from_volumes(title, vec![(title.to_owned(), files)]);
     }

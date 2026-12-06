@@ -70,7 +70,7 @@ fn shorten(parts: &mut [String], limit: usize, extension: bool) -> io::Result<()
             return Ok(());
         }
         extra += 2;
-        protect_ext = true;
+        protect_ext = extension;
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,

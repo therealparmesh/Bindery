@@ -1,7 +1,7 @@
 use crate::{
     State,
     theme::Palette,
-    ui::{button, chip_button, filled_button, heading},
+    ui::{button, filled_button, heading},
 };
 use bindery_catalogue::kepub_preferences::Defaults;
 use rune::{El, col, row};
@@ -44,19 +44,12 @@ pub fn view(s: &State, p: Palette) -> El {
                   value: bool,
                   active: bool,
                   field: fn(&mut Defaults) -> &mut bool| {
-        chip_button(
-            id,
-            &format!("{label}: {}", if value { "On" } else { "Off" }),
-            value,
-            p,
-            ready && active,
-            move |s, _| {
-                if let Some(editor) = &mut s.kepub_editor {
-                    let v = field(&mut editor.prefs);
-                    *v = !*v;
-                }
-            },
-        )
+        crate::theme::switch_control(id, label, value, p, ready && active, move |s| {
+            if let Some(editor) = &mut s.kepub_editor {
+                let v = field(&mut editor.prefs);
+                *v = !*v;
+            }
+        })
     };
     let prefs = &edit.prefs;
     pane = pane

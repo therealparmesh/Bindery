@@ -308,7 +308,11 @@ pub(crate) fn open(path: &Path) -> Result<Book> {
     let main = "word/document.xml";
     let rel = relationships(&mut zip, main, &mut budget)?;
     let source = xml_file(&mut zip, main, &mut budget)?.ok_or("Missing Word document")?;
-    if rel.notes.is_empty() && !source.contains("hyperlink") {
+    if rel.notes.is_empty()
+        && !source.contains("hyperlink")
+        && !source.contains("<w:tbl")
+        && !source.contains("<tbl")
+    {
         return Ok(baseline);
     }
     let doc = ebook_rs::dom::parse_xml_document(&source)?;

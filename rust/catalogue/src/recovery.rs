@@ -59,9 +59,10 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                 if scheme.eq_ignore_ascii_case("calibre") {
                     record = Some(v.parse::<i64>()?);
                 }
-                if scheme.eq_ignore_ascii_case("uuid") {
-                    uuid =
-                        Some(uuid::Uuid::parse_str(v.trim_start_matches("urn:uuid:"))?.to_string());
+                if scheme.eq_ignore_ascii_case("uuid")
+                    && let Ok(parsed) = uuid::Uuid::parse_str(v.trim_start_matches("urn:uuid:"))
+                {
+                    uuid = Some(parsed.to_string());
                 }
             }
             "meta" => {
@@ -110,11 +111,14 @@ fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
                 continue;
             }
             let next = rel.join(&*name);
-            let id = name
-                .strip_suffix(')')
-                .and_then(|s| s.rsplit_once(" ("))
-                .and_then(|(_, id)| id.parse::<i64>().ok())
-                .filter(|i| *i > 0);
+            let id = (!rel.as_os_str().is_empty())
+                .then(|| {
+                    name.strip_suffix(')')
+                        .and_then(|s| s.rsplit_once(" ("))
+                        .and_then(|(_, id)| id.parse::<i64>().ok())
+                        .filter(|i| *i > 0)
+                })
+                .flatten();
             if let Some(id) = id {
                 match read_sidecar(root, next.clone(), id) {
                     Ok(book) => books.push(book),
@@ -144,7 +148,10 @@ fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recover
         }
     }
     if let Some(fields) = prefs.get("field_metadata").and_then(Value::as_object) {
-        for (k, v) in fields.iter().filter(|(k, _)| k.starts_with('#')) {
+        for (k, v) in fields
+            .iter()
+            .filter(|(k, v)| k.starts_with('#') && v["is_custom"] == true)
+        {
             defs.insert(k.clone(), v);
         }
     }
@@ -269,7 +276,8 @@ fn restore_book(
         .entry("authors".into())
         .or_insert_with(|| "Unknown".into());
     metadata::apply(db, book.id, &fields)?;
-    db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,book.added,book.modified,book.id])?;
+    let added = book.added.as_deref().map(|s| s.replace('T', " "));
+    db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,added,book.modified,book.id])?;
     for col in columns {
         if let Some(v) = book.custom.get(&col.key) {
             col.restore(db, book.id, &v["#value#"], &v["#extra#"])?;

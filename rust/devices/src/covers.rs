@@ -32,7 +32,7 @@ pub(crate) fn thumbnail(
         .map_err(io::Error::other)?;
     let height = height.clamp(1, 2048);
     img = match width {
-        Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
+        Some(width) => img.resize(width.clamp(1, 2048), height, FilterType::Lanczos3),
         None if img.width().max(img.height()) > height => {
             img.resize(height, height, FilterType::Lanczos3)
         }

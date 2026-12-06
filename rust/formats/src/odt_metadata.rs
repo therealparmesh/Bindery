@@ -115,11 +115,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         find(METANS, "initial-creator").or_else(|| find(DCNS, "creator"))
     };
     if let Some(a) = raw_authors {
-        let list: Vec<String> = a
-            .split('&')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let list = crate::edit::split_authors(&a);
         if !list.is_empty() {
             meta.authors = list;
         }
@@ -163,16 +159,25 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         }
         if let Some(v) = user_defined
             .get("opf.seriesindex")
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
         {
             meta.series_index = Some(v);
         }
         if let Some(v) = user_defined.get("opf.identifiers")
             && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(v)
         {
-            meta.identifiers = map;
+            meta.identifiers = map
+                .into_iter()
+                .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+                .collect();
         }
-        if let Some(v) = user_defined.get("opf.rating").and_then(|s| s.parse().ok()) {
+        if let Some(v) = user_defined
+            .get("opf.rating")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
+        {
             meta.rating = Some(v);
         }
     }
@@ -275,95 +280,138 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         ));
     };
 
-    if let Some(v) = fields.get("title").filter(|s| !s.is_empty()) {
+    if let Some(v) = fields.get("title") {
         remove_tags.push((DCNS, "title"));
-        added.push_str(&format!("<dc:title>{}</dc:title>", esc(v)));
-        if let Some(ts) = fields.get("title_sort").filter(|s| !s.is_empty()) {
-            remove_um.push("opf.titlesort");
-            add_um(&mut added, &mut remove_um, "opf.titlesort", ts, "string");
+        if !v.trim().is_empty() {
+            added.push_str(&format!("<dc:title>{}</dc:title>", esc(v.trim())));
         }
     }
-    if let Some(v) = fields.get("authors").filter(|s| !s.is_empty()) {
+    if let Some(ts) = fields.get("title_sort") {
+        remove_um.push("opf.titlesort");
+        if !ts.trim().is_empty() {
+            add_um(
+                &mut added,
+                &mut remove_um,
+                "opf.titlesort",
+                ts.trim(),
+                "string",
+            );
+        }
+    }
+    if let Some(v) = fields.get("authors") {
         remove_tags.push((METANS, "initial-creator"));
         remove_tags.push((DCNS, "creator"));
-        let val = v
-            .split('&')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" & ");
-        added.push_str(&format!(
-            "<meta:initial-creator>{}</meta:initial-creator><dc:creator>{}</dc:creator>",
-            esc(&val),
-            esc(&val)
-        ));
         remove_um.push("opf.authors");
-        add_um(&mut added, &mut remove_um, "opf.authors", &val, "string");
-        if let Some(aus) = fields.get("author_sort").filter(|s| !s.is_empty()) {
-            remove_um.push("opf.authorsort");
-            add_um(&mut added, &mut remove_um, "opf.authorsort", aus, "string");
+        let list = crate::edit::split_authors(v);
+        if !list.is_empty() {
+            let val = list.join(" & ");
+            added.push_str(&format!(
+                "<meta:initial-creator>{}</meta:initial-creator><dc:creator>{}</dc:creator>",
+                esc(&val),
+                esc(&val)
+            ));
+            add_um(&mut added, &mut remove_um, "opf.authors", &val, "string");
         }
     }
-    if let Some(v) = fields.get("comments").filter(|s| !s.is_empty()) {
-        remove_tags.push((DCNS, "description"));
-        added.push_str(&format!("<dc:description>{}</dc:description>", esc(v)));
+    if let Some(aus) = fields.get("author_sort") {
+        remove_um.push("opf.authorsort");
+        if !aus.trim().is_empty() {
+            add_um(
+                &mut added,
+                &mut remove_um,
+                "opf.authorsort",
+                aus.trim(),
+                "string",
+            );
+        }
     }
-    if let Some(v) = fields.get("tags").filter(|s| !s.is_empty()) {
+    if let Some(v) = fields.get("comments") {
+        remove_tags.push((DCNS, "description"));
+        if !v.trim().is_empty() {
+            added.push_str(&format!("<dc:description>{}</dc:description>", esc(v)));
+        }
+    }
+    if let Some(v) = fields.get("tags") {
         remove_tags.push((METANS, "keyword"));
+        remove_tags.push((DCNS, "subject"));
         let joined = v
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(", ");
-        added.push_str(&format!("<meta:keyword>{}</meta:keyword>", esc(&joined)));
+        if !joined.is_empty() {
+            added.push_str(&format!("<meta:keyword>{}</meta:keyword>", esc(&joined)));
+        }
     }
-    if let Some(v) = fields.get("languages").filter(|s| !s.is_empty())
-        && let Some(first) = v.split(',').map(str::trim).find(|s| !s.is_empty())
-        && let Some(lang) = iso639_1(first)
-    {
-        remove_tags.push((DCNS, "language"));
-        added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
+    if let Some(v) = fields.get("languages") {
+        if v.trim().is_empty() {
+            remove_tags.push((DCNS, "language"));
+        } else if let Some(first) = v.split(',').map(str::trim).find(|s| !s.is_empty())
+            && let Some(lang) = iso639_1(first)
+        {
+            remove_tags.push((DCNS, "language"));
+            added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
+        }
     }
-    if let Some(v) = fields.get("pubdate").filter(|s| !s.is_empty()) {
-        let day = v
-            .split('T')
-            .next()
-            .unwrap_or(v)
-            .split(' ')
-            .next()
-            .unwrap_or(v);
+    if let Some(v) = fields.get("pubdate") {
         remove_um.push("opf.pubdate");
-        add_um(&mut added, &mut remove_um, "opf.pubdate", day, "date");
+        if !v.trim().is_empty() {
+            let day = v
+                .split('T')
+                .next()
+                .unwrap_or(v)
+                .split(' ')
+                .next()
+                .unwrap_or(v);
+            add_um(&mut added, &mut remove_um, "opf.pubdate", day, "date");
+        }
     }
-    if let Some(v) = fields.get("publisher").filter(|s| !s.is_empty()) {
+    if let Some(v) = fields.get("publisher") {
         remove_um.push("opf.publisher");
-        add_um(&mut added, &mut remove_um, "opf.publisher", v, "string");
+        if !v.trim().is_empty() {
+            add_um(
+                &mut added,
+                &mut remove_um,
+                "opf.publisher",
+                v.trim(),
+                "string",
+            );
+        }
     }
-    if let Some(v) = fields.get("series").filter(|s| !s.is_empty()) {
+    if let Some(v) = fields.get("series") {
         remove_um.push("opf.series");
         remove_um.push("opf.seriesindex");
-        add_um(&mut added, &mut remove_um, "opf.series", v, "string");
-        let idx = fields
-            .get("series_index")
-            .filter(|s| !s.is_empty())
-            .map(String::as_str)
-            .unwrap_or("1.0");
-        add_um(&mut added, &mut remove_um, "opf.seriesindex", idx, "string");
+        if !v.trim().is_empty() {
+            add_um(&mut added, &mut remove_um, "opf.series", v.trim(), "string");
+            let idx = fields
+                .get("series_index")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1.0");
+            add_um(&mut added, &mut remove_um, "opf.seriesindex", idx, "string");
+        }
+    } else if let Some(idx) = fields.get("series_index") {
+        remove_um.push("opf.seriesindex");
+        if !idx.trim().is_empty() {
+            add_um(
+                &mut added,
+                &mut remove_um,
+                "opf.seriesindex",
+                idx.trim(),
+                "string",
+            );
+        }
     }
-    if let Some(v) = fields.get("identifiers").filter(|s| !s.is_empty()) {
+    if let Some(v) = fields.get("identifiers") {
+        remove_um.push("opf.identifiers");
         let mut map = BTreeMap::new();
-        for pair in v.split(',') {
-            if let Some((k, val)) = pair.split_once(':') {
-                let k = k.trim().to_ascii_lowercase();
-                let val = val.trim();
-                if !k.is_empty() && !val.is_empty() {
-                    map.insert(k, val.to_owned());
-                }
+        for (k, val) in crate::edit::split_identifier_pairs(v)? {
+            if !k.is_empty() && !val.is_empty() {
+                map.insert(k, val);
             }
         }
         if !map.is_empty() {
-            remove_um.push("opf.identifiers");
             let encoded = serde_json::to_string(&map).map_err(|e| e.to_string())?;
             add_um(
                 &mut added,
@@ -374,22 +422,25 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
             );
         }
     }
-    if let Some(v) = fields.get("rating").filter(|s| !s.is_empty())
-        && let Ok(r) = v.parse::<f64>()
-    {
+    if let Some(v) = fields.get("rating") {
         remove_um.push("opf.rating");
-        let formatted = if (r.fract()).abs() < 1e-9 {
-            format!("{}", r as i64)
-        } else {
-            format!("{r:.1}")
-        };
-        add_um(
-            &mut added,
-            &mut remove_um,
-            "opf.rating",
-            &formatted,
-            "string",
-        );
+        if let Ok(r) = v.trim().parse::<f64>()
+            && r.is_finite()
+            && r > 0.0
+        {
+            let formatted = if (r.fract()).abs() < 1e-9 {
+                format!("{}", r as i64)
+            } else {
+                format!("{r:.1}")
+            };
+            add_um(
+                &mut added,
+                &mut remove_um,
+                "opf.rating",
+                &formatted,
+                "string",
+            );
+        }
     }
 
     let mut inner = String::new();
@@ -424,9 +475,27 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
             serialize_node(child, &skip, &mut inner);
         }
     }
+    // Preserve all original namespace declarations (e.g. xmlns:xlink, xmlns:ooo) on root.
+    let mut ns_map: BTreeMap<String, String> = BTreeMap::new();
+    ns_map.insert("office".into(), OFFICENS.into());
+    ns_map.insert("meta".into(), METANS.into());
+    ns_map.insert("dc".into(), DCNS.into());
+    for ns in doc.root_element().namespaces() {
+        if let Some(prefix) = ns.name() {
+            ns_map
+                .entry(prefix.to_owned())
+                .or_insert_with(|| ns.uri().to_owned());
+        }
+    }
+    let ns_decls: String = ns_map
+        .iter()
+        .map(|(k, v)| format!(" xmlns:{k}=\"{}\"", esc(v)))
+        .collect();
     let out = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}" office:version="{version}"><office:meta>{inner}{added}</office:meta></office:document-meta>"#
+        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta{ns_decls} office:version="{version}"><office:meta>{inner}{added}</office:meta></office:document-meta>"#
     );
+    roxmltree::Document::parse(&out)
+        .map_err(|e| format!("Refusing to write malformed ODT meta.xml: {e}"))?;
     Ok(out.into_bytes())
 }
 

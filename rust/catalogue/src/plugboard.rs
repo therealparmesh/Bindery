@@ -55,64 +55,74 @@ pub fn apply_with_stored<'a>(
         return Ok(Cow::Borrowed(book));
     };
     let mut output = book.clone();
-    let lookup = |key: &str| -> Result<String> {
-        let key = key.to_lowercase();
-        let v = book
-            .get(&key)
-            .unwrap_or(&book["user_metadata"][&key]["#value#"]);
-        Ok(match key.as_str() {
-            "title" | "series" => v.as_str().unwrap_or_default().into(),
-            "authors" | "author" => book["authors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(|s| s.replace('&', "&&"))
-                .collect::<Vec<_>>()
-                .join(" & "),
-            "tags" | "tag" => {
-                let mut v: Vec<_> = book["tags"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                v.sort_by_cached_key(|s| deunicode::deunicode(s).to_lowercase());
-                v.join(", ")
-            }
-            "id" => book["id"]
-                .as_i64()
-                .or_else(|| book["application_id"].as_i64())
-                .map(|i| i.to_string())
-                .unwrap_or_default(),
-            "isbn" => book["identifiers"]["isbn"]
-                .as_str()
-                .unwrap_or_default()
-                .into(),
-            _ => match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
-                Value::Array(xs) => xs
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
-                _ => String::new(),
-            },
-        })
-    };
-    let ctx = Context {
-        metadata: book,
-        stored,
-        field: &lookup,
-    };
     for op in ops {
         let Some(template) = op[0].as_str() else {
             continue;
         };
         let Some(field) = op[1].as_str() else {
             continue;
+        };
+        let escape_authors = field == "authors";
+        let lookup = |key: &str| -> Result<String> {
+            let key = key.to_lowercase();
+            let v = book
+                .get(&key)
+                .unwrap_or(&book["user_metadata"][&key]["#value#"]);
+            Ok(match key.as_str() {
+                "title" | "series" => v.as_str().unwrap_or_default().into(),
+                "series_index" if book["series"].as_str().is_none_or(|s| s.trim().is_empty()) => {
+                    String::new()
+                }
+                "authors" | "author" => book["authors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|s| {
+                        if escape_authors {
+                            s.replace('&', "&&")
+                        } else {
+                            s.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" & "),
+                "tags" | "tag" => {
+                    let mut v: Vec<_> = book["tags"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    v.sort_by_cached_key(|s| deunicode::deunicode(s).to_lowercase());
+                    v.join(", ")
+                }
+                "id" => book["id"]
+                    .as_i64()
+                    .or_else(|| book["application_id"].as_i64())
+                    .map(|i| i.to_string())
+                    .unwrap_or_default(),
+                "isbn" => book["identifiers"]["isbn"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                _ => match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
+                    Value::Array(xs) => xs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
+                    _ => String::new(),
+                },
+            })
+        };
+        let ctx = Context {
+            metadata: book,
+            stored,
+            field: &lookup,
         };
         let value = ctx.render(template)?;
         if field == "language" {
@@ -125,9 +135,10 @@ pub fn apply_with_stored<'a>(
         }
         output[field] = match field {
             "series_index" => value.parse::<f64>().ok().map_or(Value::Null, |n| json!(n)),
-            "tags" | "authors" => json!(
+            "authors" => json!(bindery_formats::split_authors(&value)),
+            "tags" => json!(
                 value
-                    .split(if field == "tags" { ',' } else { '&' })
+                    .split(',')
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .collect::<Vec<_>>()

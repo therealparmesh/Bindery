@@ -86,13 +86,24 @@ fn fields(m: &Value) -> String {
             val.as_str().unwrap_or(""),
         );
     }
+    let series = string(m, "series");
+    let series_index = if !series.is_empty()
+        && let Some(idx) = m["series_index"].as_f64()
+        && idx.is_finite()
+    {
+        idx.to_string()
+    } else {
+        String::new()
+    };
+    let rating = m["rating"]
+        .as_f64()
+        .filter(|r| r.is_finite() && *r > 0.)
+        .map(|r| (r * 2.).to_string())
+        .unwrap_or_default();
     for (key, value) in [
-        ("series", string(m, "series").to_owned()),
-        ("series_index", m["series_index"].to_string()),
-        (
-            "rating",
-            (m["rating"].as_f64().unwrap_or(0.) * 2.).to_string(),
-        ),
+        ("series", series.to_owned()),
+        ("series_index", series_index),
+        ("rating", rating),
         ("timestamp", string(m, "timestamp").replace(' ', "T")),
         ("title_sort", string(m, "title_sort").to_owned()),
     ] {
@@ -199,7 +210,6 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
         .find(|n| n.tag_name().name() == "metadata")
         .ok_or("Missing OPF metadata")?;
     let mut contents = fields(&info);
-    let mut custom_names = Vec::new();
     for c in crate::custom::columns(db)? {
         let (value, index) = if c.kind == "composite" {
             (
@@ -220,14 +230,13 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
             escaped(&name),
             escaped(&serde_json::to_string(&json)?)
         );
-        custom_names.push(name);
     }
     let mut edits = vec![(
         metadata.range(),
         replace_children(&source, metadata, &contents, |n| {
             managed(n)
                 || n.attribute("name")
-                    .is_some_and(|v| custom_names.iter().any(|key| key == v))
+                    .is_some_and(|v| v.starts_with("calibre:user_metadata:"))
         })?,
     )];
     let cover = if dir.join("cover.jpg").is_file() {

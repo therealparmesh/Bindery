@@ -18,15 +18,19 @@ fn declarations(p: &mut Parser<'_>, edits: &mut Edits) -> Vec<bool> {
         let mut direction = None;
         let _ = p.parse_until_before(Delimiter::Semicolon, |value| {
             if let (true, Some(name)) = (colon, prop.as_ref()) {
-                let before = if name.eq_ignore_ascii_case("page-break-before") {
+                let before = if name.eq_ignore_ascii_case("page-break-before")
+                    || name.eq_ignore_ascii_case("break-before")
+                {
                     Some(true)
-                } else if name.eq_ignore_ascii_case("page-break-after") {
+                } else if name.eq_ignore_ascii_case("page-break-after")
+                    || name.eq_ignore_ascii_case("break-after")
+                {
                     Some(false)
                 } else {
                     None
                 };
                 if let (Some(before), Ok(v)) = (before, value.expect_ident_cloned())
-                    && !["avoid", "auto", "inherit", "never"]
+                    && !["avoid", "avoid-page", "auto", "inherit", "initial", "never"]
                         .iter()
                         .any(|s| v.eq_ignore_ascii_case(s))
                 {

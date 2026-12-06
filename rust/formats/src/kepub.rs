@@ -281,7 +281,18 @@ fn write(source: &Path, output: &mut File, opts: &KepubOptions) -> Result<(), St
     }
     let package = package_path(&mut zip)?;
     let (opf, encoding) = xml_source(&mut zip, &package)?;
-    let doc = Document::parse(&opf).map_err(|e| e.to_string())?;
+    let doc = Document::parse_with_options(
+        &opf,
+        ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let is_epub3 = doc
+        .root_element()
+        .attribute("version")
+        .is_some_and(|v| v.starts_with('3'));
     let manifest = doc
         .descendants()
         .find(|n| n.tag_name().name() == "manifest")
@@ -295,7 +306,9 @@ fn write(source: &Path, output: &mut File, opts: &KepubOptions) -> Result<(), St
             matches!(
                 n.attribute("media-type"),
                 Some("application/xhtml+xml" | "text/html")
-            )
+            ) && !n
+                .attribute("properties")
+                .is_some_and(|p| p.split_whitespace().any(|t| t == "nav"))
         })
         .filter_map(|n| n.attribute("href").and_then(|h| resolve(&package, h)))
         .collect();
@@ -320,10 +333,37 @@ fn write(source: &Path, output: &mut File, opts: &KepubOptions) -> Result<(), St
             }
         }
     }
+    let mut opf_edits = Edits::new();
+    if is_epub3 {
+        for item in manifest
+            .children()
+            .filter(|n| n.tag_name().name() == "item")
+        {
+            if let Some(path) = item.attribute("href").and_then(|h| resolve(&package, h))
+                && chapters.contains(&path)
+            {
+                let cur = item.attribute("properties").unwrap_or("");
+                if !cur.split_whitespace().any(|p| p == "scripted") {
+                    let next = if cur.is_empty() {
+                        "scripted".to_owned()
+                    } else {
+                        format!("{cur} scripted")
+                    };
+                    crate::edit::attribute(&mut opf_edits, &opf, item, "properties", &next);
+                }
+            }
+        }
+    }
     let mut new_script = None;
     let script = match existing {
         Some(p) => {
             changed.insert(p.clone(), SCRIPT.to_vec());
+            if !opf_edits.is_empty() {
+                changed.insert(
+                    package.clone(),
+                    encoding.encode(&apply(opf.clone(), opf_edits)),
+                );
+            }
             p
         }
         None => {
@@ -345,7 +385,14 @@ fn write(source: &Path, output: &mut File, opts: &KepubOptions) -> Result<(), St
                 .unwrap();
             let tag = qualified(manifest, "item");
             let at = close(&opf, manifest)?;
-            changed.insert(package.clone(),encoding.encode(&apply(opf.clone(),vec![(at..at,format!(r#"<{tag} id="{id}" href="{href}" media-type="application/javascript"/>"#))])));
+            opf_edits.push((
+                at..at,
+                format!(r#"<{tag} id="{id}" href="{href}" media-type="application/javascript"/>"#),
+            ));
+            changed.insert(
+                package.clone(),
+                encoding.encode(&apply(opf.clone(), opf_edits)),
+            );
             new_script = Some(path.clone());
             path
         }
@@ -360,8 +407,8 @@ fn write(source: &Path, output: &mut File, opts: &KepubOptions) -> Result<(), St
     changed.insert(package.clone(), encoding.encode(&rewritten));
     for chapter in chapters {
         let (html, encoding) = xml_source(&mut zip, &chapter)?;
-        let converted = document(html, &relative(&chapter, &script), opts)
-            .map_err(|e| format!("{chapter}: {e}"))?;
+        let js_href = crate::epub_options::uri(&relative(&chapter, &script));
+        let converted = document(html, &js_href, opts).map_err(|e| format!("{chapter}: {e}"))?;
         changed.insert(chapter, encoding.encode(&converted));
     }
     let mut out = ZipWriter::new(output);

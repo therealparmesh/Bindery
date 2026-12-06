@@ -67,6 +67,7 @@ impl Settings {
             serde_json::from_str(&self.per_device_css).map_err(io::Error::other)?;
         let dir = folder::config_dir()
             .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+        let _lock = folder::driver_config_lock(&dir)?;
         let mut v = folder::config_file(Self::FILE)?;
         if v.is_null() {
             v = serde_json::json!({});
@@ -157,7 +158,7 @@ pub(super) fn prepare(
         && (prefs.template_for_kepubify.is_empty()
             || condition::matches(&prefs.template_for_kepubify, book)?);
     let css = css_for(main, product, &prefs)?;
-    if !convert && (css.trim().is_empty() || can_convert) {
+    if !convert && css.trim().is_empty() {
         return Ok(None);
     }
     if bindery_formats::epub_has_encrypted_content(source).map_err(io::Error::other)? {

@@ -372,22 +372,31 @@ fn expand_longhands(prop: &str, out: &mut BTreeSet<String>) {
 }
 
 #[derive(Clone, Debug)]
+struct CssDecl {
+    value: String,
+    important: bool,
+}
+
+#[derive(Clone, Debug)]
 struct CssRule {
     selectors: Vec<SimpleSelector>,
-    decls: BTreeMap<String, String>,
+    decls: BTreeMap<String, CssDecl>,
     order: usize,
 }
 
 #[derive(Clone, Debug)]
 struct SimpleSelector {
     tag: Option<String>,
-    class: Option<String>,
+    classes: Vec<String>,
     id: Option<String>,
     ancestor: Option<Box<SimpleSelector>>,
 }
 
 impl SimpleSelector {
     fn parse(raw: &str) -> Option<Self> {
+        if raw.contains(':') {
+            return None;
+        }
         let parts: Vec<&str> = raw.split_whitespace().collect();
         if parts.is_empty() {
             return None;
@@ -397,7 +406,6 @@ impl SimpleSelector {
             if matches!(part, ">" | "+" | "~") {
                 continue;
             }
-            let part = part.split(':').next().unwrap_or("");
             if part.is_empty() {
                 return None;
             }
@@ -411,7 +419,7 @@ impl SimpleSelector {
     fn specificity(&self) -> (u32, u32, u32) {
         let mut s = (
             u32::from(self.id.is_some()),
-            u32::from(self.class.is_some()),
+            self.classes.len() as u32,
             u32::from(self.tag.as_deref().is_some_and(|t| t != "*")),
         );
         if let Some(anc) = &self.ancestor {
@@ -436,8 +444,10 @@ impl SimpleSelector {
         {
             return false;
         }
-        if let Some(c) = &self.class
-            && !classes.iter().any(|ec| ec == c)
+        if !self
+            .classes
+            .iter()
+            .all(|c| classes.iter().any(|ec| ec == c))
         {
             return false;
         }
@@ -462,35 +472,41 @@ impl SimpleSelector {
 
 fn parse_compound(s: &str) -> Option<SimpleSelector> {
     let mut tag = None;
-    let mut class = None;
+    let mut classes = Vec::new();
     let mut id = None;
     let mut rest = s;
     if let Some((before, after)) = rest.split_once('#') {
         rest = before;
-        let (id_part, cls_part) = after.split_once('.').unwrap_or((after, ""));
-        if !id_part.is_empty() {
+        let mut segs = after.split('.');
+        if let Some(id_part) = segs.next()
+            && !id_part.is_empty()
+        {
             id = Some(id_part.to_owned());
         }
-        if !cls_part.is_empty() {
-            class = Some(cls_part.split('.').next().unwrap_or("").to_owned());
+        for c in segs {
+            if !c.is_empty() {
+                classes.push(c.to_owned());
+            }
         }
     }
     if let Some((before, after)) = rest.split_once('.') {
         if !before.is_empty() {
             tag = Some(before.to_ascii_lowercase());
         }
-        if !after.is_empty() {
-            class = Some(after.split('.').next().unwrap_or("").to_owned());
+        for c in after.split('.') {
+            if !c.is_empty() {
+                classes.push(c.to_owned());
+            }
         }
     } else if !rest.is_empty() {
         tag = Some(rest.to_ascii_lowercase());
     }
-    if tag.is_none() && class.is_none() && id.is_none() {
+    if tag.is_none() && classes.is_empty() && id.is_none() {
         return None;
     }
     Some(SimpleSelector {
         tag,
-        class,
+        classes,
         id,
         ancestor: None,
     })
@@ -503,27 +519,97 @@ struct AncInfo {
     id: Option<String>,
 }
 
-pub(crate) fn parse_declarations(block: &str) -> BTreeMap<String, String> {
+fn split_declarations_safe(block: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut quote: Option<u8> = None;
+    let bytes = block.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+            } else if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b';' if paren == 0 => {
+                    parts.push(&block[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start < block.len() {
+        parts.push(&block[start..]);
+    }
+    parts
+}
+
+fn parse_declarations_rich(block: &str) -> BTreeMap<String, CssDecl> {
     let mut out = BTreeMap::new();
-    for part in block.split(';') {
+    for part in split_declarations_safe(block) {
         let Some((k, v)) = part.split_once(':') else {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let val = v
-            .replace("!important", "")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let lower_v = v.to_ascii_lowercase();
+        let important = lower_v.contains("!important");
+        let clean = if important {
+            // Strip case-insensitive !important token cleanly.
+            let mut stripped = String::with_capacity(v.len());
+            let mut rest = v;
+            while let Some(pos) = rest.to_ascii_lowercase().find("!important") {
+                stripped.push_str(&rest[..pos]);
+                rest = &rest[pos + "!important".len()..];
+            }
+            stripped.push_str(rest);
+            stripped
+        } else {
+            v.to_owned()
+        };
+        let val = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         if key.is_empty() || val.is_empty() {
             continue;
         }
-        insert_expanded(&mut out, &key, &val);
+        insert_expanded_rich(&mut out, &key, &val, important);
     }
     out
 }
 
-fn insert_expanded(out: &mut BTreeMap<String, String>, key: &str, val: &str) {
+pub(crate) fn parse_declarations(block: &str) -> BTreeMap<String, String> {
+    parse_declarations_rich(block)
+        .into_iter()
+        .map(|(k, d)| (k, d.value))
+        .collect()
+}
+
+fn insert_expanded_rich(
+    out: &mut BTreeMap<String, CssDecl>,
+    key: &str,
+    val: &str,
+    important: bool,
+) {
+    let put = |out: &mut BTreeMap<String, CssDecl>, k: String, v: String| {
+        if out.get(&k).is_some_and(|cur| cur.important && !important) {
+            return;
+        }
+        out.insert(
+            k,
+            CssDecl {
+                value: v,
+                important,
+            },
+        );
+    };
     match key {
         "margin" | "padding" => {
             let parts: Vec<&str> = val.split_whitespace().collect();
@@ -536,15 +622,13 @@ fn insert_expanded(out: &mut BTreeMap<String, String>, key: &str, val: &str) {
             };
             if let Some(e) = edges {
                 for (edge, v) in EDGES.iter().zip(e) {
-                    out.insert(format!("{key}-{edge}"), v.to_owned());
+                    put(out, format!("{key}-{edge}"), v.to_owned());
                 }
             } else {
-                out.insert(key.to_owned(), val.to_owned());
+                put(out, key.to_owned(), val.to_owned());
             }
         }
-        _ => {
-            out.insert(key.to_owned(), val.to_owned());
-        }
+        _ => put(out, key.to_owned(), val.to_owned()),
     }
 }
 
@@ -564,29 +648,112 @@ fn strip_css_comments(css: &str) -> String {
     out
 }
 
-fn parse_stylesheet_rules(css: &str, order_start: &mut usize) -> Vec<CssRule> {
-    let cleaned = strip_css_comments(css);
-    let mut rules = Vec::new();
-    let mut chars = cleaned.as_str();
-    while let Some(open) = chars.find('{') {
-        let header = chars[..open].trim();
-        let after = &chars[open + 1..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let body = &after[..close];
-        chars = &after[close + 1..];
-        if header.starts_with('@') {
+/// Scan top-level `{ ... }` blocks respecting nested braces and quoted strings.
+pub(crate) fn scan_css_blocks(css: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    let mut header_start = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
             continue;
         }
-        let decls = parse_declarations(body);
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            // Skip top-level statements like @charset / @import / @namespace.
+            let seg = css[header_start..i].trim();
+            if seg.starts_with('@') {
+                header_start = i + 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            let header = css[header_start..i].trim().to_owned();
+            let body_start = i + 1;
+            let mut depth = 1usize;
+            i += 1;
+            let mut inner_quote: Option<u8> = None;
+            while i < bytes.len() && depth > 0 {
+                let c = bytes[i];
+                if let Some(q) = inner_quote {
+                    if c == b'\\' {
+                        i += 1;
+                    } else if c == q {
+                        inner_quote = None;
+                    }
+                } else {
+                    match c {
+                        b'"' | b'\'' => inner_quote = Some(c),
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if depth == 0 {
+                let body = css[body_start..i - 1].to_owned();
+                blocks.push((header, body));
+            }
+            header_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    blocks
+}
+
+fn parse_stylesheet_rules(
+    css: &str,
+    order_start: &mut usize,
+    preserved: &mut Vec<String>,
+) -> Vec<CssRule> {
+    let cleaned = strip_css_comments(css);
+    let mut rules = Vec::new();
+    for (header, body) in scan_css_blocks(&cleaned) {
+        if header.is_empty() {
+            continue;
+        }
+        if header.starts_with('@') {
+            let low = header.to_ascii_lowercase();
+            if !low.starts_with("@page") {
+                preserved.push(format!("{header} {{\n{}\n}}", body.trim()));
+            }
+            continue;
+        }
+        let decls = parse_declarations_rich(&body);
         if decls.is_empty() {
             continue;
         }
-        let selectors: Vec<SimpleSelector> = header
-            .split(',')
-            .filter_map(|s| SimpleSelector::parse(s.trim()))
-            .collect();
+        let mut selectors = Vec::new();
+        let mut pseudo_selectors = Vec::new();
+        for raw_sel in header.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_sel.contains(':') {
+                pseudo_selectors.push(raw_sel.to_owned());
+            } else if let Some(sel) = SimpleSelector::parse(raw_sel) {
+                selectors.push(sel);
+            }
+        }
+        if !pseudo_selectors.is_empty() {
+            preserved.push(format!(
+                "{} {{\n{}\n}}",
+                pseudo_selectors.join(", "),
+                body.trim()
+            ));
+        }
         if !selectors.is_empty() {
             rules.push(CssRule {
                 selectors,
@@ -720,9 +887,10 @@ pub fn flatten_spine(
     let filter_set = normalize_filter_css(opts.filter_css.split(','));
 
     let mut order = 0usize;
-    let mut base_rules = parse_stylesheet_rules(linked_css, &mut order);
+    let mut preserved_css = Vec::new();
+    let mut base_rules = parse_stylesheet_rules(linked_css, &mut order, &mut preserved_css);
     if !opts.extra_css.trim().is_empty() {
-        let extra = parse_stylesheet_rules(&opts.extra_css, &mut order);
+        let extra = parse_stylesheet_rules(&opts.extra_css, &mut order, &mut preserved_css);
         base_rules.extend(extra);
     }
 
@@ -734,7 +902,12 @@ pub fn flatten_spine(
         collect_inline_style_elements(doc, &mut inline_css);
         if !inline_css.is_empty() {
             let mut local_order = order;
-            doc_rules.extend(parse_stylesheet_rules(&inline_css, &mut local_order));
+            let mut scratch_preserved = Vec::new();
+            doc_rules.extend(parse_stylesheet_rules(
+                &inline_css,
+                &mut local_order,
+                &mut scratch_preserved,
+            ));
         }
         if let Some(body) = doc.find_child("body") {
             let mut anc = Vec::new();
@@ -762,7 +935,11 @@ pub fn flatten_spine(
         collect_inline_style_elements(doc, &mut inline_css);
         if !inline_css.is_empty() {
             let mut local_order = order;
-            doc_rules.extend(parse_stylesheet_rules(&inline_css, &mut local_order));
+            doc_rules.extend(parse_stylesheet_rules(
+                &inline_css,
+                &mut local_order,
+                &mut preserved_css,
+            ));
         }
         let html_style = doc.remove_attr("style").unwrap_or_default();
         let is_jacket = doc.find_child("head").is_some_and(has_jacket_meta);
@@ -825,6 +1002,10 @@ pub fn flatten_spine(
         }
         sheet.push_str("}\n");
     }
+    for block in preserved_css {
+        sheet.push_str(&block);
+        sheet.push('\n');
+    }
     for (cls, css_body) in class_order {
         sheet.push_str(&format!(".{cls} {{\n"));
         for line in css_body.lines() {
@@ -850,7 +1031,7 @@ fn has_jacket_meta(head: &Element) -> bool {
     false
 }
 
-type RuleHit<'a> = ((u32, u32, u32), usize, &'a BTreeMap<String, String>);
+type RuleHit<'a> = ((u32, u32, u32), usize, &'a BTreeMap<String, CssDecl>);
 
 fn matched_decls(
     el: &Element,
@@ -870,18 +1051,30 @@ fn matched_decls(
         }
     }
     hits.sort_by_key(|(spec, ord, _)| (*spec, *ord));
-    let mut decls = BTreeMap::new();
+    let mut decls: BTreeMap<String, CssDecl> = BTreeMap::new();
     for (_, _, map) in hits {
-        for (k, v) in map {
-            decls.insert(k.clone(), v.clone());
+        for (k, d) in map {
+            if decls
+                .get(k)
+                .is_some_and(|cur| cur.important && !d.important)
+            {
+                continue;
+            }
+            decls.insert(k.clone(), d.clone());
         }
     }
     if let Some(inline) = el.attr("style") {
-        for (k, v) in parse_declarations(inline) {
-            decls.insert(k, v);
+        for (k, d) in parse_declarations_rich(inline) {
+            if decls
+                .get(&k)
+                .is_some_and(|cur| cur.important && !d.important)
+            {
+                continue;
+            }
+            decls.insert(k, d);
         }
     }
-    decls
+    decls.into_iter().map(|(k, d)| (k, d.value)).collect()
 }
 
 fn count_font_sizes(
@@ -1076,12 +1269,29 @@ fn flatten_node(
         );
     } else if opts.minimum_line_height > 0.0
         && let Some(lh_raw) = cssdict.get("line-height")
-        && let Ok(num) = lh_raw.trim().parse::<f64>()
     {
+        let ratio = parse_line_height_ratio(lh_raw, dst_size.max(1.0));
         let minlh = opts.minimum_line_height / 100.0;
-        if num < minlh - 1e-6 {
+        if let Some(num) = ratio
+            && num < minlh - 1e-6
+        {
             cssdict.insert("line-height".into(), format!("{minlh}"));
         }
+    }
+
+    // Justification override (Calibre flatcss.py): override non-centered/right text-align on blocks.
+    if matches!(opts.change_justification.as_str(), "left" | "justify")
+        && matches!(tag.as_str(), "p" | "div")
+        && !is_jacket
+        && !matches!(
+            cssdict
+                .get("text-align")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("center" | "right")
+        )
+    {
+        cssdict.insert("text-align".into(), opts.change_justification.clone());
     }
 
     // Filter CSS properties (Calibre flatcss.py:592-596).
@@ -1163,4 +1373,28 @@ fn flatten_node(
         }
     }
     ancestors.pop();
+}
+
+fn parse_line_height_ratio(raw: &str, font_pt: f64) -> Option<f64> {
+    let v = raw.trim().to_ascii_lowercase();
+    if let Ok(n) = v.parse::<f64>() {
+        return Some(n);
+    }
+    if let Some(n) = v.strip_suffix('%') {
+        return n.trim().parse::<f64>().ok().map(|p| p / 100.0);
+    }
+    if let Some(n) = v.strip_suffix("em") {
+        return n.trim().parse::<f64>().ok();
+    }
+    if let Some(n) = v.strip_suffix("pt") {
+        return n.trim().parse::<f64>().ok().map(|pt| pt / font_pt);
+    }
+    if let Some(n) = v.strip_suffix("px") {
+        return n
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|px| (px * 72.0 / 96.0) / font_pt);
+    }
+    None
 }

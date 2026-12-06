@@ -15,7 +15,7 @@ mod docx_metadata;
 mod word;
 pub use word::{DocxNotes, convert_docx};
 mod edit;
-pub use edit::{edit_epub, split_authors};
+pub use edit::{edit_epub, split_authors, split_identifier_pairs};
 mod epub_options;
 mod flow;
 pub use epub_options::{EpubOptions, EpubVersion, ImageSize, convert_epub, convert_epub_flow};
@@ -124,6 +124,7 @@ fn open_book(path: &Path, format: &str) -> Result<Book, String> {
         "pml" => return legacy::open_pml(path, name),
         "snb" => return snb::decode(&fs::read(path).map_err(|e| e.to_string())?),
         "docx" | "docm" => return word::input::open(path),
+        "fb2" | "fbz" => return fb2_metadata::open_book(path, name),
         "kepub" => return open_book(kepub_input::cleaned(path)?.path(), "epub"),
         "opf" => return open_opf(path),
         _ => Book::from_file(path),
@@ -243,7 +244,6 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         return Err(format!("Unsupported input format: {input}"));
     }
     if html_input::is_html(&input)
-        && matches!(output.as_str(), "epub" | "azw3")
         && let Some(epub) = html_input::package(source)?
     {
         return convert(epub.path(), destination);
@@ -277,6 +277,11 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     } else if output == "kepub" {
         return convert_kepub(source, destination, &KepubOptions::default());
+    } else if output == "azw3" && kindle_format(&input).is_none() {
+        let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+        let staged = dir.path().join("staged.epub");
+        convert(source, &staged)?;
+        return convert(&staged, destination);
     } else if let (Some(src), Some(dst)) = (kindle_format(&input), kindle_format(&output))
         && matches!(output.as_str(), "epub" | "azw3")
     {
@@ -289,6 +294,10 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         boko::Book::open_format(path, src)
             .and_then(|book| book.export(dst, tmp.as_file_mut()))
             .map_err(|e| e.to_string())?;
+        tmp.flush().map_err(|e| e.to_string())?;
+        if output == "azw3" {
+            postprocess_azw3(tmp.path(), source)?;
+        }
     } else {
         let mut book = open_book(source, &input)?;
         let bytes = match output.as_str() {
@@ -420,4 +429,81 @@ pub fn edit_metadata(
             "Embedded metadata editing is unavailable for {ext}"
         )),
     }
+}
+
+fn synthetic_uuid() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::SystemTime;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(now);
+    let a = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(a.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let b = h2.finish();
+    let bytes: [u8; 16] = [
+        (a >> 56) as u8,
+        (a >> 48) as u8,
+        (a >> 40) as u8,
+        (a >> 32) as u8,
+        (a >> 24) as u8,
+        (a >> 16) as u8,
+        (((a >> 8) as u8) & 0x0f) | 0x40,
+        a as u8,
+        (((b >> 56) as u8) & 0x3f) | 0x80,
+        (b >> 48) as u8,
+        (b >> 40) as u8,
+        (b >> 32) as u8,
+        (b >> 24) as u8,
+        (b >> 16) as u8,
+        (b >> 8) as u8,
+        b as u8,
+    ];
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn postprocess_azw3(azw3_path: &Path, source: &Path) -> Result<(), String> {
+    let meta = read_metadata(source).unwrap_or_default();
+    let mut fields = std::collections::BTreeMap::new();
+    if !meta.languages.is_empty() {
+        fields.insert("languages".into(), meta.languages.join(", "));
+    }
+    let mut id_pairs = Vec::new();
+    let asin = meta
+        .identifiers
+        .get("mobi-asin")
+        .or_else(|| meta.identifiers.get("asin"))
+        .or_else(|| meta.identifiers.get("amazon"))
+        .or_else(|| meta.identifiers.get("uuid"))
+        .cloned()
+        .unwrap_or_else(synthetic_uuid);
+    id_pairs.push(format!("mobi-asin:{asin}"));
+    if let Some(isbn) = meta.identifiers.get("isbn")
+        && !isbn.trim().is_empty()
+    {
+        id_pairs.push(format!("isbn:{}", isbn.trim()));
+    }
+    fields.insert("identifiers".into(), id_pairs.join(", "));
+    kindle_metadata::edit(azw3_path, &fields, None, false)
 }

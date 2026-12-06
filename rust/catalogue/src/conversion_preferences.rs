@@ -250,6 +250,23 @@ impl Defaults {
                 return Err(format!("{name} must be a finite number").into());
             }
         }
+        if let Some(raw) = self
+            .look_and_feel
+            .font_size_mapping
+            .as_deref()
+            .map(str::trim)
+            && !raw.is_empty()
+        {
+            for tok in raw.split(',') {
+                let n: f64 = tok
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid font size mapping value: {tok:?}"))?;
+                if !n.is_finite() || n <= 0.0 {
+                    return Err("Font size mapping values must be positive numbers".into());
+                }
+            }
+        }
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
             bindery_formats::oeb::transforms::apply_search_replace(

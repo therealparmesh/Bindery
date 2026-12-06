@@ -32,6 +32,7 @@ impl Visibility {
     pub fn save(self) -> io::Result<()> {
         let dir = crate::folder::config_dir()
             .ok_or_else(|| io::Error::other("Missing reader settings directory"))?;
+        let _lock = crate::folder::driver_config_lock(&dir)?;
         let mut config = crate::folder::config_file(Self::FILE)?;
         for (name, v) in serde_json::to_value(self)?.as_object().unwrap() {
             config[name] = v.clone();
@@ -63,7 +64,7 @@ impl Reader {
     fn visible(&self, r: &Row<'_>, downloaded: bool, access: i64, userid: Option<&str>) -> bool {
         let opt = &self.options;
         let expiry = field(r, "___ExpirationStatus");
-        let expired = expiry.as_deref().is_none_or(|e| e == "3");
+        let expired = expiry.as_deref() == Some("3");
         let type6 = field(r, "ContentType").as_deref() == Some("6");
         if !self.legacy && (self.version >= 71 || self.overdrive) {
             let store = matches!(access, 1 | 2) || (self.overdrive && matches!(access, 8 | 9));

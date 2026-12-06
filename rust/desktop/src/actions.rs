@@ -73,7 +73,29 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
         .into_temp_path();
     std::fs::copy(source, &temp).map_err(|e| e.to_string())?;
     if bindery_catalogue::conversion::can_embed(source) {
-        bindery_catalogue::conversion::embed(root, id, &temp).map_err(|e| e.to_string())?;
+        let m = bindery_catalogue::metadata(root, id).map_err(|e| e.to_string())?;
+        let boards = bindery_catalogue::plugboard::for_library(root).map_err(|e| e.to_string())?;
+        let stored =
+            bindery_catalogue::template::Stored::for_library(root).map_err(|e| e.to_string())?;
+        let written = bindery_catalogue::plugboard::apply_with_stored(
+            &m,
+            &boards,
+            suffix,
+            "save_to_disk",
+            Some(&stored),
+        )
+        .map_err(|e| e.to_string())?;
+        let cover = if m["has_cover"] == true {
+            source
+                .parent()
+                .map(|dir| dir.join("cover.jpg"))
+                .filter(|p| p.is_file())
+                .and_then(|p| std::fs::read(p).ok())
+        } else {
+            None
+        };
+        bindery_catalogue::conversion::embed_export(&written, &temp, cover.as_deref())
+            .map_err(|e| e.to_string())?;
     }
     temp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())

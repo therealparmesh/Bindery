@@ -290,20 +290,21 @@ impl State<'_, '_> {
                 if sep.is_empty() {
                     return Err("Empty template list separator".into());
                 }
-                let items = match self.ctx.value(&value) {
-                    Value::Array(v) => v
-                        .iter()
+                let items = if separator.is_none()
+                    && let Expr::Field(field_key, _) = source.as_ref()
+                    && let Value::Array(v) = self.ctx.value(field_key)
+                {
+                    v.iter()
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
-                        .collect::<Vec<_>>(),
-                    v => v
-                        .as_str()
-                        .unwrap_or(&value)
+                        .collect::<Vec<_>>()
+                } else {
+                    value
                         .split(&sep)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .collect(),
+                        .collect()
                 };
                 self.iterate(var, items.into_iter(), body)?
             }
@@ -337,15 +338,37 @@ impl State<'_, '_> {
                             "in" => truth(regex(&a)?.is_match(&b)?),
                             "inlist" | "inlist_field" => {
                                 let pattern = regex(&a)?;
-                                let items = if op == "inlist_field" {
-                                    self.ctx.raw(&b, Some(""))
+                                let list_items: Vec<String> = if op == "inlist_field" {
+                                    match self.ctx.value(&b) {
+                                        Value::Array(arr) => arr
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .map(|s| s.trim().to_owned())
+                                            .filter(|s| !s.is_empty())
+                                            .collect(),
+                                        _ => {
+                                            let raw = self.ctx.raw(&b, Some(""));
+                                            if b.eq_ignore_ascii_case("authors") {
+                                                raw.split('&')
+                                                    .map(|s| s.trim().to_owned())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect()
+                                            } else {
+                                                raw.split(',')
+                                                    .map(|s| s.trim().to_owned())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect()
+                                            }
+                                        }
+                                    }
                                 } else {
-                                    b
+                                    b.split(',')
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty())
+                                        .collect()
                                 };
                                 let mut found = false;
-                                for item in
-                                    items.split(',').map(str::trim).filter(|s| !s.is_empty())
-                                {
+                                for item in &list_items {
                                     if pattern.is_match(item)? {
                                         found = true;
                                         break;
@@ -515,18 +538,77 @@ impl State<'_, '_> {
     }
 }
 
+fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
+    let mut bars = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut parens = 0usize;
+    let mut chars = spec.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => parens += 1,
+                ')' => parens = parens.saturating_sub(1),
+                '|' if parens == 0 => bars.push(i),
+                _ => {}
+            }
+        }
+    }
+    if bars.len() >= 2 {
+        let second = bars[bars.len() - 1];
+        let first = bars[bars.len() - 2];
+        (
+            &spec[..first],
+            &spec[first + 1..second],
+            &spec[second + 1..],
+        )
+    } else {
+        (spec, "", "")
+    }
+}
+
+fn find_closing_brace(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut parens = 0usize;
+    let mut brace_depth = 0usize;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => parens += 1,
+                ')' => parens = parens.saturating_sub(1),
+                '{' => brace_depth += 1,
+                '}' => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    } else if parens == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 impl Context<'_> {
     fn formatted(&self, spec: &str, current: &str) -> Result<String> {
-        // The final two bars delimit the conditional prefix and suffix. Bars in regexes
-        // and General Program Mode expressions before them remain part of the format.
-        let (fmt, prefix, suffix) = spec
-            .rsplit_once('|')
-            .and_then(|(before, suffix)| {
-                before
-                    .rsplit_once('|')
-                    .map(|(fmt, prefix)| (fmt, prefix, suffix))
-            })
-            .unwrap_or((spec, "", ""));
+        // The final two top-level bars delimit the conditional prefix and suffix.
+        let (fmt, prefix, suffix) = split_prefix_suffix(spec);
         let (display, value) =
             if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
                 let (display, program) = if let Some(p) = fmt.strip_prefix('\'') {
@@ -584,9 +666,9 @@ impl Context<'_> {
             if !rest.starts_with('{') {
                 return Err("Unmatched } in template".into());
             }
-            let (spec, remaining) = rest[1..]
-                .split_once('}')
-                .ok_or("Unclosed field in template")?;
+            let close = find_closing_brace(&rest[1..]).ok_or("Unclosed field in template")?;
+            let spec = &rest[1..1 + close];
+            let remaining = &rest[1 + close + 1..];
             let (key, fmt) = spec.split_once(':').unwrap_or((spec, ""));
             let current = (self.field)(key)?;
             output.push_str(&self.formatted(fmt, &current)?);

@@ -16,10 +16,11 @@ pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
 
 fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> {
     let cover = if m["has_cover"] == true {
-        Some(fs::read(crate::journal::path_inside(
-            dir,
-            Path::new("cover.jpg"),
-        )?)?)
+        match fs::read(crate::journal::path_inside(dir, Path::new("cover.jpg"))?) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
     } else {
         None
     };
@@ -91,11 +92,21 @@ fn edit_metadata(
                 .join(if key == "authors" { " & " } else { ", " }),
         );
     }
-    fields.insert("series_index".into(), m["series_index"].to_string());
-    fields.insert(
-        "rating".into(),
-        (2. * m["rating"].as_f64().unwrap_or_default()).to_string(),
-    );
+    let has_series = m["series"].as_str().is_some_and(|s| !s.trim().is_empty());
+    if has_series
+        && let Some(idx) = m["series_index"].as_f64()
+        && idx.is_finite()
+    {
+        fields.insert("series_index".into(), idx.to_string());
+    } else {
+        fields.insert("series_index".into(), String::new());
+    }
+    let rating = m["rating"].as_f64().unwrap_or_default();
+    if rating.is_finite() && rating > 0.0 {
+        fields.insert("rating".into(), (2. * rating).to_string());
+    } else {
+        fields.insert("rating".into(), String::new());
+    }
     let ids = m["identifiers"]
         .as_object()
         .into_iter()

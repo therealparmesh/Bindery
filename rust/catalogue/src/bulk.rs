@@ -131,7 +131,7 @@ fn compile_sr(sr: &SearchReplace) -> Result<Regex> {
         .map_err(|e| format!("Invalid search pattern: {e}").into())
 }
 
-fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
+fn read_field_text_sep(meta: &serde_json::Value, field: &str, list_sep: Option<&str>) -> String {
     let val = if let Some(custom) = meta.get("user_metadata").and_then(|u| u.get(field)) {
         custom.get("#value#").unwrap_or(&serde_json::Value::Null)
     } else {
@@ -140,7 +140,15 @@ fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
     match val {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(items) => {
-            let sep = if field == "authors" { " & " } else { ", " };
+            let is_names = meta
+                .get("user_metadata")
+                .and_then(|u| u.get(field))
+                .is_some_and(|c| c["display"]["is_names"] == true);
+            let sep = list_sep.unwrap_or(if field == "authors" || is_names {
+                " & "
+            } else {
+                ", "
+            });
             items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
@@ -155,6 +163,10 @@ fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
+    read_field_text_sep(meta, field, None)
 }
 
 fn combine_sr_target(
@@ -414,15 +426,19 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                 .get("title")
                 .cloned()
                 .unwrap_or_else(|| read_field_text(&meta, "title"));
-            fields.insert("title_sort".into(), crate::title_sort(&title));
+            let lang_text = fields
+                .get("languages")
+                .cloned()
+                .unwrap_or_else(|| read_field_text(&meta, "languages"));
+            let lang = lang_text.split(',').map(str::trim).find(|s| !s.is_empty());
+            fields.insert(
+                "title_sort".into(),
+                crate::title_order::TitleOrder::for_language(lang).sort(&title),
+            );
         }
         if spec.auto_author_sort && spec.author_sort.is_none() {
             let authors_vec: Vec<String> = if let Some(raw) = fields.get("authors") {
-                raw.split('&')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
+                bindery_formats::split_authors(raw)
             } else {
                 meta["authors"]
                     .as_array()
@@ -556,6 +572,39 @@ pub fn merge_books(
         .ok_or("Target book not found in library")?
         .clone();
     let target_meta = metadata(root, target_id)?;
+    let custom_cols: Vec<crate::custom::Column> = crate::connect_read(root)
+        .and_then(|db| crate::custom::columns(&db))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.editable)
+        .collect();
+    let mut custom_scalars: BTreeMap<String, String> = BTreeMap::new();
+    let mut custom_series_idx: BTreeMap<String, String> = BTreeMap::new();
+    let mut custom_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for col in &custom_cols {
+        if col.multiple {
+            let list: Vec<String> = target_meta[&col.key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            custom_lists.insert(col.key.clone(), list);
+        } else {
+            let v = col.text(&target_meta[&col.key]);
+            if !v.trim().is_empty() {
+                custom_scalars.insert(col.key.clone(), v);
+                if col.kind == "series" {
+                    let idx_key = format!("{}_index", col.key);
+                    let iv = read_field_text(&target_meta, &idx_key);
+                    if !iv.trim().is_empty() {
+                        custom_series_idx.insert(idx_key, iv);
+                    }
+                }
+            }
+        }
+    }
 
     let mut fields = BTreeMap::<String, String>::new();
     let mut tags: Vec<String> = target_meta["tags"]
@@ -675,6 +724,47 @@ pub fn merge_books(
         {
             cover_bytes = Some(bytes);
         }
+        for col in &custom_cols {
+            if col.multiple {
+                if let Some(list) = custom_lists.get_mut(&col.key) {
+                    for item in src_meta[&col.key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                    {
+                        let trimmed = item.trim();
+                        if !trimmed.is_empty()
+                            && !list.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+                        {
+                            list.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            } else {
+                let sv = col.text(&src_meta[&col.key]);
+                if !sv.trim().is_empty() {
+                    if col.kind == "comments" {
+                        let entry = custom_scalars.entry(col.key.clone()).or_default();
+                        if !entry.contains(sv.trim()) {
+                            if !entry.trim().is_empty() {
+                                entry.push_str("\n\n");
+                            }
+                            entry.push_str(&sv);
+                        }
+                    } else if !custom_scalars.contains_key(&col.key) {
+                        custom_scalars.insert(col.key.clone(), sv);
+                        if col.kind == "series" {
+                            let idx_key = format!("{}_index", col.key);
+                            let iv = read_field_text(&src_meta, &idx_key);
+                            if !iv.trim().is_empty() {
+                                custom_series_idx.insert(idx_key, iv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for fmt in &src_book.formats {
             let upper = fmt.name.to_ascii_uppercase();
             if !existing_formats.contains(&upper)
@@ -715,6 +805,25 @@ pub fn merge_books(
     }
     if rating > 0.0 {
         fields.insert("rating".into(), rating.to_string());
+    }
+    for col in &custom_cols {
+        if col.multiple {
+            if let Some(list) = custom_lists.get(&col.key)
+                && !list.is_empty()
+            {
+                fields.insert(col.key.clone(), list.join(col.separator()));
+            }
+        } else if let Some(val) = custom_scalars.get(&col.key)
+            && !val.trim().is_empty()
+        {
+            fields.insert(col.key.clone(), val.clone());
+            if col.kind == "series" {
+                let idx_key = format!("{}_index", col.key);
+                if let Some(iv) = custom_series_idx.get(&idx_key) {
+                    fields.insert(idx_key, iv.clone());
+                }
+            }
+        }
     }
 
     let cover_opt = cover_bytes.as_deref().map(Some);
@@ -840,7 +949,10 @@ pub fn copy_to_library(
 
     let src_lib = crate::library::Library::open(&src_canon)?;
     let dst_lib = crate::library::Library::open(&dst_canon)?;
-    let shared_custom: Vec<String> = src_lib
+    let src_custom_cols = crate::connect_read(&src_canon)
+        .and_then(|db| crate::custom::columns(&db))
+        .unwrap_or_default();
+    let shared_custom: Vec<(String, String, bool)> = src_lib
         .custom_columns
         .iter()
         .filter(|sc| {
@@ -850,7 +962,14 @@ pub fn copy_to_library(
                     .iter()
                     .any(|dc| dc.key == sc.key && dc.kind == sc.kind)
         })
-        .map(|sc| sc.key.clone())
+        .map(|sc| {
+            let sep = src_custom_cols
+                .iter()
+                .find(|c| c.key == sc.key)
+                .map(|c| c.separator().to_owned())
+                .unwrap_or_else(|| ", ".to_owned());
+            (sc.key.clone(), sep, sc.kind == "series")
+        })
         .collect();
     let mut report = CopyReport::default();
 
@@ -901,10 +1020,17 @@ pub fn copy_to_library(
                 fields.insert("identifiers".into(), pairs.join(", "));
             }
         }
-        for key in &shared_custom {
-            let v = read_field_text(&meta, key);
+        for (key, sep, is_series) in &shared_custom {
+            let v = read_field_text_sep(&meta, key, Some(sep));
             if !v.trim().is_empty() {
                 fields.insert(key.clone(), v);
+                if *is_series {
+                    let idx_key = format!("{key}_index");
+                    let iv = read_field_text(&meta, &idx_key);
+                    if !iv.trim().is_empty() {
+                        fields.insert(idx_key, iv);
+                    }
+                }
             }
         }
         let cover = book.cover(&src_canon).and_then(|p| std::fs::read(p).ok());

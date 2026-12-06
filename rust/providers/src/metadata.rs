@@ -35,6 +35,46 @@ impl BookMetadata {
     }
 }
 
+pub(crate) fn join_authors<I, S>(authors: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    authors
+        .into_iter()
+        .map(|s| s.as_ref().trim().replace('&', "&&"))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" & ")
+}
+
+pub(crate) fn split_authors_escaped(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                cur.push('&');
+            } else {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+                cur.clear();
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    out
+}
+
 pub(crate) fn isbn(s: &str) -> Option<String> {
     let digits: Vec<u32> = s
         .chars()
@@ -97,7 +137,7 @@ fn google_entry(n: Node<'_, '_>) -> (BookMetadata, String, bool) {
     ] {
         m.insert(field, named(n, key).join(", "));
     }
-    m.insert("authors", named(n, "creator").join(" & "));
+    m.insert("authors", join_authors(named(n, "creator")));
     let tags = named(n, "subject")
         .iter()
         .flat_map(|s| s.split('/'))
@@ -367,7 +407,7 @@ impl Providers {
             .map(text)
             .filter(|s| !s.is_empty() && seen.insert(s.clone()))
             .collect::<Vec<_>>();
-        m.insert("authors", authors.join(" & "));
+        m.insert("authors", join_authors(authors));
         m.insert("comments",first(root,"#bookDescription_feature_div .a-expander-content, #bookDescription_feature_div, #productDescription"));
         m.insert(
             "publisher",

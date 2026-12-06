@@ -42,18 +42,30 @@ fn get<'a>(doc: &'a Document<'a>, key: &str) -> Option<Node<'a, 'a>> {
     children(doc.root(), ns, name).next()
 }
 fn values(doc: &Document<'_>, key: &str) -> Vec<String> {
-    let Some(n) = get(doc, key) else {
-        return vec![];
-    };
-    let vals: Vec<_> = children(n, RDF, "li")
-        .map(value)
-        .filter(|v| !v.is_empty())
-        .collect();
-    if vals.is_empty() {
-        [value(n)].into_iter().filter(|v| !v.is_empty()).collect()
-    } else {
-        vals
+    if let Some(n) = get(doc, key) {
+        let vals: Vec<_> = children(n, RDF, "li")
+            .map(value)
+            .filter(|v| !v.is_empty())
+            .collect();
+        return if vals.is_empty() {
+            [value(n)].into_iter().filter(|v| !v.is_empty()).collect()
+        } else {
+            vals
+        };
     }
+    let (ns, name) = prop(key);
+    for desc in children(doc.root(), RDF, "Description") {
+        if let Some(attr) = desc
+            .attributes()
+            .find(|a| a.name() == name && a.namespace() == Some(ns))
+        {
+            let v = attr.value().trim();
+            if !v.is_empty() {
+                return vec![v.to_owned()];
+            }
+        }
+    }
+    vec![]
 }
 pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
     let Ok((text, _)) = crate::metadata::decode_xml(data, "PDF XMP") else {
@@ -78,7 +90,9 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
     m.pubdate = first("pubdate");
     m.title_sort = first("title_sort");
     m.author_sort = first("author_sort");
-    m.rating = first("rating").and_then(|s| s.parse().ok());
+    m.rating = first("rating")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && (0.0..=10.0).contains(v));
     m.languages = values(&doc, "languages")
         .into_iter()
         .map(|v| crate::languages::canonical(&v).unwrap_or(&v).to_owned())
@@ -87,7 +101,8 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
         m.series = children(n, RDF, "value").next().map(value);
         m.series_index = children(n, SI, "series_index")
             .next()
-            .and_then(|v| value(v).parse().ok());
+            .and_then(|v| value(v).parse::<f64>().ok())
+            .filter(|v| v.is_finite());
     }
     if let Some(ids) = get(&doc, "identifiers") {
         for n in children(ids, RDF, "li") {
@@ -95,7 +110,26 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
                 children(n, ID, "Scheme").next(),
                 children(n, RDF, "value").next(),
             ) {
-                m.identifiers.insert(value(key), value(val));
+                let k = value(key).trim().to_ascii_lowercase();
+                let v = value(val).trim().to_owned();
+                if !k.is_empty() && !v.is_empty() {
+                    m.identifiers.insert(k, v);
+                }
+            }
+        }
+    }
+    for ns in [
+        "http://prismstandard.org/namespaces/basic/2.0/",
+        "http://ns.adobe.com/pdfx/1.3/",
+    ] {
+        for kind in ["isbn", "doi"] {
+            if !m.identifiers.contains_key(kind)
+                && let Some(n) = children(doc.root(), ns, kind).next()
+            {
+                let v = value(n);
+                if !v.is_empty() {
+                    m.identifiers.insert(kind.to_owned(), v);
+                }
             }
         }
     }
@@ -116,7 +150,11 @@ fn sequence(tag: &str, kind: &str, values: impl IntoIterator<Item = String>) -> 
             )
         })
         .collect::<String>();
-    format!("<dc:{tag}><rdf:{kind}>{body}</rdf:{kind}></dc:{tag}>")
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("<dc:{tag}><rdf:{kind}>{body}</rdf:{kind}></dc:{tag}>")
+    }
 }
 pub(super) fn update(
     before: Option<&[u8]>,
@@ -188,8 +226,23 @@ pub(super) fn update(
             "languages" => sequence(tag, "Bag", crate::languages::for_opf(std::iter::empty(), v)),
             "pubdate" => sequence(tag, "Seq", [v.into()]),
             "identifiers" => {
-                let items=list(v).into_iter().filter_map(|s|{let(k,val)=s.split_once(':')?;Some(format!("<rdf:li rdf:parseType=\"Resource\"><xmpidq:Scheme>{}</xmpidq:Scheme><rdf:value>{}</rdf:value></rdf:li>",xml_escape(k.trim()),xml_escape(val.trim())))}).collect::<String>();
-                format!("<xmp:Identifier><rdf:Bag>{items}</rdf:Bag></xmp:Identifier>")
+                let items = crate::edit::split_identifier_pairs(v)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(k, val)| !k.is_empty() && !val.is_empty())
+                    .map(|(k, val)| {
+                        format!(
+                            "<rdf:li rdf:parseType=\"Resource\"><xmpidq:Scheme>{}</xmpidq:Scheme><rdf:value>{}</rdf:value></rdf:li>",
+                            xml_escape(&k),
+                            xml_escape(&val)
+                        )
+                    })
+                    .collect::<String>();
+                if items.is_empty() {
+                    String::new()
+                } else {
+                    format!("<xmp:Identifier><rdf:Bag>{items}</rdf:Bag></xmp:Identifier>")
+                }
             }
             "series" | "series_index" => {
                 let name = fields

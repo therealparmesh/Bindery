@@ -618,6 +618,65 @@ fn kobo_shelves_retries_transient_sqlite_lock_instead_of_failing_busy() {
         kobo_shelves::Action::CreateAndAdd,
     )
     .unwrap();
+    assert_eq!(changed, 1);
     holder.join().unwrap();
-    assert!(changed >= 1);
+}
+
+#[test]
+fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
+    // 1. Plugboards propagate into `.metadata.calibre` on folder send
+    let (dir, lib, id) = setup_library();
+    bindery_catalogue::plugboard::save(
+        &lib,
+        "any format",
+        "FOLDER_DEVICE",
+        &serde_json::Value::Null,
+        vec![("PB: {title}".into(), "title".into())],
+    )
+    .unwrap();
+    let device = dir.path().join("Reader");
+    fs::create_dir_all(&device).unwrap();
+    let sent = send_to_folder(&device, &lib, id).unwrap();
+    assert!(sent.title.starts_with("PB: "), "{}", sent.title);
+
+    // 2. shorten_components_to keeps .kepub.epub intact and never emits empty segments
+    let parts = vec![
+        "A".repeat(120),
+        "B".repeat(120),
+        format!("{}.kepub.epub", "C".repeat(120)),
+    ];
+    let short = folder::shorten_components_to(120, &parts, true);
+    assert!(short.iter().all(|p| !p.is_empty()), "{short:?}");
+    assert!(short.last().unwrap().ends_with(".kepub.epub"), "{short:?}");
+    assert_eq!(folder::sanitize_windows_reserved("CON"), "CON_");
+
+    // 3. Kobo DB version 65 with NULL ___ExpirationStatus keeps sideloaded books visible
+    let kobo = dir.path().join("Kobo65");
+    fs::create_dir_all(kobo.join(".kobo")).unwrap();
+    fs::write(kobo.join("Side.epub"), b"epub").unwrap();
+    let conn = rusqlite::Connection::open(kobo.join(".kobo/KoboReader.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE dbversion (version INTEGER);
+         INSERT INTO dbversion VALUES (65);
+         CREATE TABLE content (
+             ContentID TEXT PRIMARY KEY,
+             ContentType TEXT,
+             Title TEXT,
+             Attribution TEXT,
+             BookID TEXT,
+             IsDownloaded TEXT,
+             Accessibility INTEGER,
+             ___UserID TEXT,
+             ___ExpirationStatus INTEGER
+         );
+         INSERT INTO content VALUES ('file:///mnt/onboard/Side.epub', '6', 'Side Title', 'Author', NULL, 'true', -1, '', NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let profile = driver_by_config("KOBOTOUCH").profile.as_ref().unwrap();
+    let books = folder::mounted_books(&kobo, profile, folder::Storage::Main).unwrap();
+    assert!(
+        books.iter().any(|b| b.title == "Side Title"),
+        "expected sideloaded book to be visible on DB 65: {books:?}"
+    );
 }

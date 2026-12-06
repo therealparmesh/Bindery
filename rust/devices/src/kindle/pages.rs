@@ -20,7 +20,7 @@ fn accurate(text: &[u8]) -> Option<Vec<u32>> {
             check = false;
             closing = false;
             if new {
-                Some(offset.checked_sub(2)?)
+                Some(offset.saturating_sub(2))
             } else {
                 None
             }

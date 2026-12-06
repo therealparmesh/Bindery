@@ -49,10 +49,7 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(String, crate::BookMetada
         .select(&sel(".product__contributor"))
         .next()
         .map(|node| {
-            node.select(&sel("a[href*='/authors/']"))
-                .map(text)
-                .collect::<Vec<_>>()
-                .join(" & ")
+            crate::metadata::join_authors(node.select(&sel("a[href*='/authors/']")).map(text))
         })
         .unwrap_or_default();
     for script in doc.select(&sel("script[type='application/ld+json']")) {

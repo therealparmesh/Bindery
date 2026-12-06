@@ -194,8 +194,17 @@ impl Reader {
                     "There is insufficient free space on reader storage",
                 ));
             }
-            let path = kindle::send(&storage, book, &settings, self.is_kindle()).await?;
-            self.after_transfer(&storage, Some((&path.join("/"), book)), "sent")
+            let (path, meta) = kindle::send(
+                &storage,
+                book,
+                &settings,
+                self.is_kindle(),
+                self.device.supports_rename(),
+            )
+            .await?;
+            let mut sent_book = book.clone();
+            sent_book.metadata = meta;
+            self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
                 .await
         })
     }
@@ -204,7 +213,7 @@ impl Reader {
             block_on(async {
                 for volume in self.device.storages().await.map_err(io::Error::other)? {
                     if volume.info().is_writable {
-                        kindle::restore(&volume).await?
+                        kindle::restore(&volume, self.device.supports_rename()).await?
                     }
                 }
                 Ok::<(), io::Error>(())
@@ -294,6 +303,7 @@ impl Reader {
                 ancestor = (info.parent != ObjectHandle::ROOT).then_some(info.parent);
             }
             path.reverse();
+            let settings = self.settings()?;
             let prepared = book.prepared_for("MTP_DEVICE")?;
             let payload_len = prepared.path.metadata()?.len();
             let free = storage.info().free_space;
@@ -302,7 +312,10 @@ impl Reader {
                     "There is insufficient free space on reader storage",
                 ));
             }
-            let name = folder::default_name(book)?;
+            let template = settings["send_template"]
+                .as_str()
+                .unwrap_or("{author_sort}/{title} - {authors}");
+            let name = book.relative_name(template, false)?;
             let name = Path::new(&name)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -313,10 +326,13 @@ impl Reader {
                 name,
                 &prepared.path,
                 false,
+                self.device.supports_rename(),
             )
             .await?;
             path.push(name.to_owned());
-            self.after_transfer(&storage, Some((&path.join("/"), book)), "sent")
+            let mut sent_book = book.clone();
+            sent_book.metadata = prepared.metadata;
+            self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
                 .await
         })
     }
@@ -364,6 +380,18 @@ impl Reader {
                 .await
                 .map_err(io::Error::other)?;
             if self.is_kindle() {
+                let stem = entry
+                    .name
+                    .rsplit_once('.')
+                    .map(|(s, _)| s)
+                    .unwrap_or(&entry.name);
+                let sdr_name = format!("{stem}.sdr");
+                if let Some(sdr) = rows
+                    .iter()
+                    .find(|r| r.is_folder() && r.filename.eq_ignore_ascii_case(&sdr_name))
+                {
+                    let _ = storage.delete(sdr.handle).await;
+                }
                 let path = folders
                     .iter()
                     .map(|(_, name)| name.as_str())

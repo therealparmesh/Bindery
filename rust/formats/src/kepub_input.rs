@@ -35,6 +35,10 @@ fn xhtml(n: Node<'_, '_>, tag: &str) -> bool {
 fn filename(href: Option<&str>) -> &str {
     href.unwrap_or("").rsplit('/').next().unwrap_or("")
 }
+fn is_kobo_script_name(name: &str) -> bool {
+    name == "kobo.js" || (name.starts_with("rune-kobo-") && name.ends_with(".js"))
+}
+
 fn presentation(n: Node<'_, '_>) -> bool {
     (xhtml(n, "style")
         && matches!(
@@ -43,7 +47,7 @@ fn presentation(n: Node<'_, '_>) -> bool {
         ))
         || (xhtml(n, "script")
             && n.attribute("type") == Some("text/javascript")
-            && filename(n.attribute("src")) == "kobo.js")
+            && is_kobo_script_name(filename(n.attribute("src"))))
         || (xhtml(n, "link")
             && n.attribute("rel") == Some("stylesheet")
             && n.attribute("type") == Some("text/css")
@@ -245,7 +249,7 @@ pub(crate) fn write(source: &Path, out: &mut File) -> Result<()> {
         let base = filename(Some(&name));
         let mime = types.get(name.as_ref()).copied();
         if name.contains(DUMMY_COVER)
-            || (base == "kobo.js"
+            || (is_kobo_script_name(base)
                 && matches!(
                     mime,
                     None | Some("application/javascript" | "text/javascript")

@@ -1,5 +1,5 @@
-//! Desktop panel for Bindery's shared conversion pipeline preferences
-//! (Look & Feel, Page Setup, Structure Detection, and Search & Replace).
+//! Desktop panel for Bindery's essential conversion pipeline preferences
+//! (Look & Feel and metadata jacket; all other options stay at calibre defaults).
 
 use crate::{
     State,
@@ -154,13 +154,13 @@ pub fn view(s: &State, p: Palette) -> El {
             |p| &mut p.structure.insert_metadata,
         ),
     ] {
-        pane = pane.child(chip_button(
+        pane = pane.child(crate::theme::switch_control(
             key,
-            &format!("{label}: {}", if enabled { "On" } else { "Off" }),
+            label,
             enabled,
             p,
             ready,
-            move |s, _| {
+            move |s| {
                 if let Some(edit) = s.conversion_editor.as_mut() {
                     let v = field(&mut edit.prefs);
                     *v = !*v;

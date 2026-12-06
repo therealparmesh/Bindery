@@ -617,3 +617,80 @@ fn oeb_pipeline_applies_flatcss_unsmarten_linearize_jacket_and_search_replace() 
     assert!(css.contains("text-indent: 1.5em"), "{css}");
     assert!(css.contains("text-align: left"), "{css}");
 }
+
+#[test]
+fn parity_metadata_and_conversion_fixes_roundtrip() {
+    // 1. split_identifier_pairs preserves commas inside identifier values
+    let pairs =
+        bindery_formats::split_identifier_pairs("isbn:9780143127741, url:https://a.example/x,y")
+            .unwrap();
+    assert_eq!(
+        pairs,
+        vec![
+            ("isbn".into(), "9780143127741".into()),
+            ("url".into(), "https://a.example/x,y".into()),
+        ]
+    );
+
+    // 2. OEB preserves @font-face, @media, and :first-letter rules, supports Python \1/\g<1>,
+    //    and smartens quotes across inline tags (<p>"<em>Hi</em>"</p>)
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("rich.epub");
+    sample_epub(&src);
+    let dst = dir.path().join("rich_out.epub");
+    let opts = bindery_formats::oeb::PipelineOptions {
+        smarten_punctuation: true,
+        extra_css: "@font-face { font-family: 'Custom'; src: url(f.otf); } @media screen { .k { color: red; } } p::first-letter { font-size: 2em; }".into(),
+        search_replace: vec![(r"(brass) (lantern)".into(), r"\g<2> \1".into())],
+        ..Default::default()
+    };
+    bindery_formats::convert_with_pipeline(&src, &dst, &opts).unwrap();
+    let text = searchable_text(&dst).unwrap();
+    assert!(text.contains("lantern brass"), "{text}");
+    let mut z = zip::ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
+    let mut css = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("stylesheet.css").unwrap(), &mut css).unwrap();
+    assert!(css.contains("@font-face"), "{css}");
+    assert!(css.contains("@media screen"), "{css}");
+    assert!(css.contains("p::first-letter"), "{css}");
+
+    let mut dom = bindery_formats::oeb::dom::parse_xml(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>"<em>Hello</em>"</p></body></html>"#,
+    )
+    .unwrap();
+    bindery_formats::oeb::transforms::smarten_xhtml(&mut dom);
+    let xml = dom.to_xml();
+    assert!(xml.contains("“<em>Hello</em>”"), "{xml}");
+
+    // 3. Direct non-EPUB -> AZW3 stages through KF8 and writes a real unique ASIN (not EBOK000000)
+    let txt = dir.path().join("story.txt");
+    fs::write(&txt, "Chapter 1\n\nA crisp paragraph for Kindle KF8.\n").unwrap();
+    let azw3 = dir.path().join("story.azw3");
+    convert(&txt, &azw3).unwrap();
+    let azw_meta = read_metadata(&azw3).unwrap();
+    assert_ne!(
+        azw_meta.identifiers.get("mobi-asin").map(String::as_str),
+        Some("EBOK000000")
+    );
+    assert!(azw_meta.identifiers.contains_key("mobi-asin"));
+
+    // 4. FBZ + non-UTF-8 (Windows-1251) FB2 conversion preserves Russian prose
+    let fb2_utf8 = r#"<?xml version="1.0" encoding="windows-1251"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description><title-info><book-title>Война и мир</book-title><lang>ru</lang></title-info></description>
+  <body><section><title><p>Глава 1</p></title><p>Привет мир.</p></section></body>
+</FictionBook>"#;
+    let (cp1251, _, _) = encoding_rs::WINDOWS_1251.encode(fb2_utf8);
+    let fbz = dir.path().join("ru.fbz");
+    {
+        let mut zw = zip::ZipWriter::new(fs::File::create(&fbz).unwrap());
+        zw.start_file("book.fb2", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zw, &cp1251).unwrap();
+        zw.finish().unwrap();
+    }
+    let fbz_epub = dir.path().join("ru.epub");
+    convert(&fbz, &fbz_epub).unwrap();
+    let ru_text = searchable_text(&fbz_epub).unwrap();
+    assert!(ru_text.contains("Привет мир"), "{ru_text}");
+}

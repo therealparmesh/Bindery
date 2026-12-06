@@ -4,17 +4,37 @@ use crate::{
     kepub_preferences::{load_output, save_output},
 };
 use bindery_formats::{EpubOptions, EpubVersion, FlowOptions};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn null_as_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+fn null_as_epub_version<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "2".into()))
+}
+fn null_as_none_str<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "none".into()))
+}
+fn null_as_epub_flow<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
+    Ok(Option::<usize>::deserialize(d)?.unwrap_or(FlowOptions::EPUB.size_kb))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
+    #[serde(deserialize_with = "null_as_false")]
     pub epub_flatten: bool,
+    #[serde(deserialize_with = "null_as_false")]
     pub epub_inline_toc: bool,
+    #[serde(deserialize_with = "null_as_false")]
     pub epub_toc_at_end: bool,
+    #[serde(deserialize_with = "null_as_epub_version")]
     pub epub_version: String,
+    #[serde(deserialize_with = "null_as_none_str")]
     pub epub_max_image_size: String,
+    #[serde(deserialize_with = "null_as_epub_flow")]
     pub flow_size: usize,
+    #[serde(deserialize_with = "null_as_false")]
     pub dont_split_on_page_breaks: bool,
 }
 impl Default for Defaults {

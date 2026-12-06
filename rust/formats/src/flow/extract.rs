@@ -103,12 +103,14 @@ pub fn extract_book(archive: &Path, directory: &Path, input: &Path) -> Result<()
         if !names.insert(relative.to_owned()) {
             return Err(format!("Duplicate ebook archive entry: {raw}"));
         }
-        fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
         let mut out = File::create_new(&file).map_err(|e| e.to_string())?;
         io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
     }
     let backup = tempfile::Builder::new()
-        .prefix(".calibre-extract-previous-")
+        .prefix(".bindery-extract-previous-")
         .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
     let previous = backup.path().join("previous");

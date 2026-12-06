@@ -49,8 +49,11 @@ fn section(
         .collect();
     for n in &ends {
         let r = n.range();
-        if r.start < range.start && range.start < r.end {
-            let head = r.start..n.first_child().unwrap().range().start;
+        if r.start < range.start
+            && range.start < r.end
+            && let Some(first) = n.first_child()
+        {
+            let head = r.start..first.range().start;
             let edits = n
                 .attributes()
                 .filter(|a| matches!(a.name(), "id" | "name"))
@@ -128,10 +131,9 @@ fn size_segments(
             return Ok(());
         }
     }
-    Err(format!(
-        "Could not find a reasonable split point in a {} KiB section",
-        size / 1024
-    ))
+    // Calibre keeps unsplit oversized sections intact rather than failing conversion.
+    out.push(r);
+    Ok(())
 }
 
 pub(super) fn pieces(
@@ -141,9 +143,13 @@ pub(super) fn pieces(
     opts: super::FlowOptions,
     used_sheets: &mut BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
+    let lower = source.to_ascii_lowercase();
     if (opts.size_kb == 0 || source.len() <= opts.size_kb.saturating_mul(1024))
         && (opts.dont_split_on_page_breaks
-            || (sheets.is_empty() && !source.to_ascii_lowercase().contains("page-break-")))
+            || (sheets.is_empty()
+                && !lower.contains("page-break-")
+                && !lower.contains("break-before")
+                && !lower.contains("break-after")))
     {
         return Ok(vec![source.into()]);
     }
