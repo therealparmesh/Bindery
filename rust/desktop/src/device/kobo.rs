@@ -172,7 +172,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                         "kobo-cover-png",
                         "Save as PNG",
                         options.png_covers,
-                        options.upload_covers && options.upload_grayscale,
+                        options.upload_covers,
                         |o| &mut o.png_covers,
                     )),
             );
@@ -521,5 +521,70 @@ mod tests {
                 assert_eq!(saved["letterbox_fs_covers_color"], "#123abc");
             }
         }
+    }
+
+    #[test]
+    fn kobo_png_covers_toggle_decoupled_from_grayscale() {
+        const CHILD: &str = "RUNE_KOBO_PNG_DECOUPLED_TEST";
+        if env::var_os(CHILD).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "device::kobo::tests::kobo_png_covers_toggle_decoupled_from_grayscale",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            for _ in 0..30 {
+                rt.frame(1. / 60.);
+            }
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("missing Kobo control {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1. / 60.);
+        }
+        let cfg = std::path::PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        let path = cfg.join("device_drivers_KOBOTOUCH.py.json");
+        fs::write(
+            &path,
+            br#"{"upload_covers":true,"upload_grayscale":false,"png_covers":false}"#,
+        )
+        .unwrap();
+        let mut state = State::default();
+        let profile = bindery_devices::drivers()
+            .into_iter()
+            .filter_map(|d| d.profile)
+            .find(|p| p.config == "KOBOTOUCH")
+            .unwrap();
+        state.devices.model = Some(Mounted {
+            name: "KOBOTOUCH".into(),
+            profile: Box::new(profile),
+            storage: Storage::Main,
+        });
+        let mut rt = Runtime::new(
+            state,
+            |s, cx| view(s, crate::theme::palette(cx.system_dark())).unwrap(),
+            (1000., 660.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "kobo-cover-settings");
+        click(&mut rt, "kobo-cover-png");
+        click(&mut rt, "kobo-save-covers");
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["upload_covers"], true);
+        assert_eq!(v["upload_grayscale"], false);
+        assert_eq!(v["png_covers"], true);
     }
 }

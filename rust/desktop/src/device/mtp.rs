@@ -15,6 +15,24 @@ pub(super) struct Panel {
     live: Option<Browser>,
     rename: Option<TextEdit>,
 }
+impl Panel {
+    pub(super) fn is_connected(&self) -> bool {
+        self.live.is_some()
+    }
+    pub(super) fn connected_label(&self) -> Option<String> {
+        let browser = self.live.as_ref()?;
+        Some(
+            browser
+                .volume
+                .as_ref()
+                .map(|v| v.label.clone())
+                .unwrap_or_else(|| "MTP reader".into()),
+        )
+    }
+    pub(super) fn books(&self) -> &[CatalogueBook] {
+        self.live.as_ref().map_or(&[], |b| b.books.as_slice())
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Browser {
     device: Reader,

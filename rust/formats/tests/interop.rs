@@ -149,10 +149,16 @@ fn embedded_edits_retain_unrelated_members_and_the_unique_identifier() {
     let after = members(&path);
     assert_eq!(before.len(), after.len());
     for (member, bytes) in &before {
-        if !matches!(member.as_str(), "content.opf" | "cover1.png") {
+        if !matches!(
+            member.as_str(),
+            "content.opf" | "cover1.png" | "titlepage.xhtml"
+        ) {
             assert_eq!(&after[member], bytes, "changed {member}");
         }
     }
+    let titlepage = std::str::from_utf8(&after["titlepage.xhtml"]).unwrap();
+    assert!(titlepage.contains("viewBox=\"0 0 4 3\""));
+    assert!(titlepage.contains("width=\"4\" height=\"3\""));
     let mi = read_metadata(&path).unwrap();
     assert_eq!(mi.cover.as_deref(), Some(image.as_slice()));
     assert_eq!(mi.title, title);

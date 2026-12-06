@@ -51,6 +51,7 @@ pub struct Defaults {
     pub kepub_hyphenation_limit_lines: i32,
     #[serde(deserialize_with = "null_as_none_str")]
     pub kepub_max_image_size: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_css: Option<String>,
 }
 impl Default for Defaults {
@@ -90,7 +91,12 @@ impl Defaults {
     }
     pub fn save(&self) -> Result<()> {
         self.options()?;
-        save_output("kepub_output", self)
+        let remove: &[&str] = if self.extra_css.is_none() {
+            &["extra_css"]
+        } else {
+            &[]
+        };
+        save_output_removing("kepub_output", self, remove)
     }
 }
 
@@ -107,6 +113,14 @@ where
 }
 
 pub(crate) fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
+    save_output_removing(name, prefs, &[])
+}
+
+pub(crate) fn save_output_removing<T: Serialize>(
+    name: &str,
+    prefs: &T,
+    remove_keys: &[&str],
+) -> Result<()> {
     let dir = config_dir()
         .ok_or("No Bindery settings directory")?
         .join("conversion");
@@ -123,6 +137,9 @@ pub(crate) fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
     lock.lock()?;
     let dest = dir.join(format!("{name}.py"));
     let mut existing = decode_recommendations(&contents(&dest)?)?;
+    for key in remove_keys {
+        existing.remove(*key);
+    }
     if let Value::Object(v) = serde_json::to_value(prefs)? {
         existing.extend(v);
     }
@@ -164,7 +181,7 @@ pub fn decode_recommendations(data: &[u8]) -> Result<Map<String, Value>> {
     }
 }
 
-fn json_value(literal: py_literal::Value) -> Result<Value> {
+pub(crate) fn json_value(literal: py_literal::Value) -> Result<Value> {
     use py_literal::Value as Py;
     Ok(match literal {
         Py::String(v) => Value::String(v),
@@ -182,7 +199,7 @@ fn json_value(literal: py_literal::Value) -> Result<Value> {
         Py::Float(v) => Value::Number(
             serde_json::Number::from_f64(v).ok_or("Invalid number in conversion settings")?,
         ),
-        Py::List(v) | Py::Tuple(v) => {
+        Py::List(v) | Py::Tuple(v) | Py::Set(v) => {
             Value::Array(v.into_iter().map(json_value).collect::<Result<_>>()?)
         }
         Py::Dict(v) => {
@@ -201,4 +218,51 @@ fn json_value(literal: py_literal::Value) -> Result<Value> {
             );
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn save_omits_null_extra_css_and_clears_stale_extra_css() {
+        let child = "BINDERY_KEPUB_PREFS_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "kepub_preferences::tests::save_omits_null_extra_css_and_clears_stale_extra_css",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("kepub_output.py"), b"json:{\"unknown_key\": 7}").unwrap();
+
+        let mut prefs = Defaults::default();
+        prefs.save().unwrap();
+        let raw = fs::read(dir.join("kepub_output.py")).unwrap();
+        let map = decode_recommendations(&raw).unwrap();
+        assert!(!map.contains_key("extra_css"));
+        assert_eq!(map["unknown_key"], 7);
+
+        prefs.extra_css = Some("p { margin: 0; }".into());
+        prefs.save().unwrap();
+        let map = decode_recommendations(&fs::read(dir.join("kepub_output.py")).unwrap()).unwrap();
+        assert_eq!(map["extra_css"], "p { margin: 0; }");
+
+        prefs.extra_css = None;
+        prefs.save().unwrap();
+        let map = decode_recommendations(&fs::read(dir.join("kepub_output.py")).unwrap()).unwrap();
+        assert!(!map.contains_key("extra_css"));
+        assert_eq!(map["unknown_key"], 7);
+    }
 }

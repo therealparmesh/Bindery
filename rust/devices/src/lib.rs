@@ -8,10 +8,10 @@ pub mod folder;
 mod kindle;
 pub mod kobo_catalogue;
 pub mod kobo_covers;
+pub mod kobo_metadata;
 pub mod kobo_send;
 pub mod kobo_shelves;
 mod model_removal;
-#[cfg(any(target_os = "linux", all(test, unix)))]
 mod mounts;
 pub mod mtp;
 mod reader_covers;
@@ -20,6 +20,9 @@ mod sony;
 pub mod wireless;
 pub mod xteink;
 pub use folder::{TransferBook, folder_books, send_to_folder};
+pub use mounts::eject_mounted;
+
+pub(crate) const CALIBRE_COMPAT_VERSION: &str = "9.20.0";
 
 use nusb::MaybeFuture;
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,10 @@ pub struct DeviceBook {
     pub authors: Vec<String>,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kobo: Option<Box<kobo_catalogue::KoboBook>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
@@ -55,6 +62,11 @@ pub struct DeviceBook {
 impl DeviceBook {
     pub(crate) fn from_metadata(v: &Value) -> io::Result<Self> {
         Ok(Self {
+            uuid: v["uuid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            application_id: v["application_id"].as_i64(),
             kobo: None,
             collections: serde_json::from_value(v["device_collections"].clone())
                 .unwrap_or_default(),
@@ -102,6 +114,33 @@ fn contains(value: &Value, number: u16) -> bool {
 }
 
 impl Driver {
+    /// Apply `device_drivers_USER_DEFINED.py.json` USB IDs to a `USER_DEFINED` driver.
+    /// A blank or `0xffff` BCD acts as a wildcard (`Value::Null`).
+    pub fn apply_user_defined(&mut self, settings: &Value) {
+        let extras = &settings["extra_customization"];
+        let parse = |index: usize| {
+            extras[index].as_str().and_then(|s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                u16::from_str_radix(
+                    trimmed.trim_start_matches("0x").trim_start_matches("0X"),
+                    16,
+                )
+                .ok()
+            })
+        };
+        if let (Some(vendor), Some(product)) = (parse(0), parse(1)) {
+            self.vendor = vendor.into();
+            self.product = product.into();
+            self.bcd = match parse(2) {
+                None | Some(0xffff) => Value::Null,
+                Some(bcd) => bcd.into(),
+            };
+        }
+    }
+
     /// A descriptor match is a candidate. Model probes and device-specific hooks
     /// still determine the actual physical driver in calibre.
     pub fn candidate(&self, vendor: u16, product: u16, revision: u16) -> bool {
@@ -131,6 +170,31 @@ pub struct UsbReader {
     pub mounts: Vec<std::path::PathBuf>,
 }
 
+/// Determine whether a USB device's interface descriptors identify an MTP
+/// reader rather than a generic Still Image PTP camera.
+pub fn is_mtp_usb_device(vendor: u16, interfaces: &[(u8, u8, u8, Option<&str>)]) -> bool {
+    const KNOWN_MTP_VENDORS: &[u16] = &[
+        0x04e8, // Samsung
+        0x054c, // Sony
+        0x18d1, // Google / Android
+        0x1949, // Amazon Kindle
+        0x1f85, // PocketBook
+        0x2080, // Barnes & Noble NOOK
+        0x2207, // Rockchip / Onyx / Boyue
+        0x2237, // Kobo
+        0x291a, // reMarkable
+        0x2d95, // Supernote / Onyx
+    ];
+    interfaces.iter().any(|&(class, subclass, protocol, name)| {
+        let has_mtp_name = name.is_some_and(|v| v.to_ascii_lowercase().contains("mtp"));
+        if has_mtp_name {
+            return true;
+        }
+        let is_mtp_class = matches!((class, subclass, protocol), (6, 1, 1) | (0xFF, 1, 1));
+        is_mtp_class && KNOWN_MTP_VENDORS.contains(&vendor)
+    })
+}
+
 pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
     let mut registry = drivers();
     if let Some(driver) = registry
@@ -138,21 +202,7 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
         .find(|d| d.class.ends_with(".USER_DEFINED"))
     {
         let settings = folder::config_file("device_drivers_USER_DEFINED.py.json")?;
-        let extras = &settings["extra_customization"];
-        let parse = |index: usize| {
-            extras[index].as_str().and_then(|s| {
-                u16::from_str_radix(
-                    s.trim().trim_start_matches("0x").trim_start_matches("0X"),
-                    16,
-                )
-                .ok()
-            })
-        };
-        if let (Some(vendor), Some(product), Some(bcd)) = (parse(0), parse(1), parse(2)) {
-            driver.vendor = vendor.into();
-            driver.product = product.into();
-            driver.bcd = bcd.into();
-        }
+        driver.apply_user_defined(&settings);
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let mounted = std::cell::OnceCell::new();
@@ -172,11 +222,11 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                     profile.apply_usb_revision(d.product_id(), d.device_version());
                 }
             }
-            let mtp = d.interfaces().any(|i| {
-                (i.class(), i.subclass(), i.protocol()) == (6, 1, 1)
-                    || i.interface_string()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("MTP"))
-            });
+            let ifaces: Vec<_> = d
+                .interfaces()
+                .map(|i| (i.class(), i.subclass(), i.protocol(), i.interface_string()))
+                .collect();
+            let mtp = is_mtp_usb_device(d.vendor_id(), &ifaces);
             if candidates.is_empty() && !mtp {
                 return None;
             }

@@ -58,10 +58,20 @@ fn shorten(parts: &mut [String], limit: usize, extension: bool) -> io::Result<()
                 if i == last && protect_ext && name.starts_with('.') {
                     name.insert(0, part.as_bytes()[0] as char);
                 }
-                if name.trim().is_empty() {
-                    part.trim().chars().next().unwrap_or('x').to_string()
+                let trimmed = if i == last && protect_ext {
+                    name.trim()
                 } else {
-                    name.trim().to_owned()
+                    name.trim().trim_end_matches([' ', '.'])
+                };
+                if trimmed.is_empty() {
+                    let fallback = if i == last && protect_ext {
+                        part.trim()
+                    } else {
+                        part.trim().trim_end_matches([' ', '.'])
+                    };
+                    fallback.chars().next().unwrap_or('x').to_string()
+                } else {
+                    trimmed.to_owned()
                 }
             })
             .collect();
@@ -108,7 +118,43 @@ pub(super) fn upload(
         name.replace_range(0..1, "x");
     }
     let file = name.clone();
-    if let Some(category) = book.metadata["tags"]
+    let is_news = book.metadata["tags"]
+        .as_array()
+        .is_some_and(|tags| tags.iter().any(|t| t == "News"));
+    if is_news {
+        let title_raw = book.metadata["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown");
+        let title = crate::folder::wireless_component(title_raw);
+        let title = if title.is_empty() {
+            "Unknown".to_owned()
+        } else {
+            title
+        };
+        let date = ["pubdate", "timestamp"]
+            .into_iter()
+            .find_map(|key| {
+                let s = book.metadata[key].as_str()?;
+                if s == "None" || s.starts_with("0101-01-01") || s.len() < 10 {
+                    return None;
+                }
+                let prefix = &s[..10];
+                let b = prefix.as_bytes();
+                if b[4] == b'-'
+                    && b[7] == b'-'
+                    && b[0..4].iter().all(u8::is_ascii_digit)
+                    && b[5..7].iter().all(u8::is_ascii_digit)
+                    && b[8..10].iter().all(u8::is_ascii_digit)
+                {
+                    Some(prefix.to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        parts = vec!["News".into(), format!("{title}_{date}.{}", book.format)];
+    } else if let Some(category) = book.metadata["tags"]
         .as_array()
         .into_iter()
         .flatten()
@@ -132,4 +178,48 @@ pub(super) fn upload(
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn sample_book(meta: serde_json::Value) -> TransferBook {
+        TransferBook {
+            file: PathBuf::from("book.epub"),
+            metadata: meta,
+            format: "epub".into(),
+            plugboards: serde_json::Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        }
+    }
+
+    #[test]
+    fn news_tagged_books_route_to_news_folder_with_date() {
+        let book = sample_book(json!({
+            "title": "Daily Chronicle",
+            "authors": ["News Bot"],
+            "author_sort": "Bot, News",
+            "tags": ["News"],
+            "pubdate": "2025-07-04T00:00:00+00:00",
+            "application_id": 7
+        }));
+        let out = upload(&book, "{title} - {authors} ({id})", true, 40).unwrap();
+        assert_eq!(out, "News/Daily Chronicle_2025-07-04.epub");
+    }
+
+    #[test]
+    fn shorten_strips_trailing_periods_and_spaces_from_directory_components() {
+        let mut parts = vec![
+            "Author Name ....   ".repeat(6),
+            "Title Of Book.epub".to_owned(),
+        ];
+        shorten(&mut parts, 40, true).unwrap();
+        assert!(!parts[0].ends_with('.'));
+        assert!(!parts[0].ends_with(' '));
+        assert!(!parts[0].is_empty());
+    }
 }

@@ -228,8 +228,36 @@ impl TransferBook {
         let db = db.transaction().map_err(db_error)?;
         let (directory, mut m) = db.query_row("SELECT path,title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",[id],|r| {
             let get = |i| r.get::<_, Option<String>>(i);
-            Ok((r.get::<_,String>(0)?,json!({"title":get(1)?, "uuid":get(2)?, "author_sort":get(3)?, "title_sort":get(4)?,
-                "timestamp":get(5)?.map(|s|s.replace(' ',"T")), "pubdate":get(6)?.map(|s|s.replace(' ',"T")), "last_modified":get(7)?.map(|s|s.replace(' ',"T")), "series_index":r.get::<_,Option<f64>>(8)?, "application_id":id, "db_id":null, "thumbnail":null, "cover":null, "user_metadata":{}, "user_categories":{}, "link_maps":{}})))
+            let fmt_date = |v: Option<String>| {
+                v.filter(|s| !s.is_empty() && !s.starts_with("0101-01-01"))
+                    .map(|s| s.replace(' ', "T"))
+                    .unwrap_or_else(|| "None".into())
+            };
+            let author_sort = get(3)?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown".into());
+            Ok((r.get::<_,String>(0)?,json!({
+                "title": get(1)?,
+                "uuid": get(2)?,
+                "author_sort": author_sort,
+                "author_sort_map": {},
+                "title_sort": get(4)?,
+                "timestamp": fmt_date(get(5)?),
+                "pubdate": fmt_date(get(6)?),
+                "last_modified": fmt_date(get(7)?),
+                "series_index": r.get::<_,Option<f64>>(8)?,
+                "application_id": id,
+                "db_id": null,
+                "book_producer": null,
+                "publication_type": null,
+                "rights": null,
+                "pages": null,
+                "thumbnail": null,
+                "cover": null,
+                "user_metadata": {},
+                "user_categories": {},
+                "link_maps": {},
+            })))
         }).map_err(db_error)?;
         let query = |sql: &str| -> io::Result<Vec<String>> {
             let mut stmt = db.prepare(sql).map_err(db_error)?;
@@ -247,7 +275,14 @@ impl TransferBook {
                 .map(|s| s.replace('|', ","))
                 .collect::<Vec<_>>()
         );
-        m["rating"]=db.query_row("SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",[id],|row|row.get::<_,Option<i64>>(0)).map_err(db_error)?.map_or(Value::Null,|v|json!(v));
+        m["rating"] = db
+            .query_row(
+                "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
+                [id],
+                |row| row.get::<_, Option<f64>>(0),
+            )
+            .map_err(db_error)?
+            .map_or(Value::Null, |v| json!(v));
         m["tags"] = json!(query(
             "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
         )?);
@@ -337,8 +372,18 @@ impl TransferBook {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .map(|a| a.replace('&', "&&"))
             .collect::<Vec<_>>()
             .join(" & ");
+        let send_timefmt = config_file("save_to_disk.py.json")
+            .ok()
+            .and_then(|v| {
+                v["send_timefmt"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "%b, %Y".to_owned());
         let clean = |v: &str| {
             if maximum.is_none() {
                 return wireless_component(v);
@@ -354,9 +399,6 @@ impl TransferBook {
             let key = key.to_lowercase();
             let value = match key.as_str() {
                 "authors" | "author" => authors.clone(),
-                "title" | "series" if maximum.is_some() => {
-                    m[&key].as_str().unwrap_or_default().to_owned()
-                }
                 "rating" => m["rating"]
                     .as_f64()
                     .filter(|n| *n > 0.0)
@@ -373,7 +415,7 @@ impl TransferBook {
                     m,
                     &key,
                     m["application_id"].as_i64().unwrap_or_default(),
-                    "%b %Y",
+                    &send_timefmt,
                 )?,
             };
             Ok(value.replace(['/', '\\'], "_"))
@@ -665,11 +707,18 @@ impl Profile {
 
     pub fn driver_preferences(&self) -> io::Result<DriverPreferences> {
         let settings = config_file(&format!("device_drivers_{}.py.json", self.config))?;
+        let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
         Ok(DriverPreferences {
             config: self.config.clone(),
             format_map: self.formats_from(&settings),
             save_template: settings["save_template"]
                 .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    save_to_disk["send_template"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or(&self.template)
                 .to_owned(),
             use_subdirs: self.supports_subdirs
@@ -745,8 +794,18 @@ impl Profile {
         }
     }
     pub fn book_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
+        let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
+        let template = settings["save_template"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                save_to_disk["send_template"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(&self.template);
         let name = book.relative_name(
-            settings["save_template"].as_str().unwrap_or(&self.template),
+            template,
             self.supports_subdirs && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
         )?;
         if self.config == "PRS505"
@@ -876,6 +935,16 @@ pub fn mounted_books(
     } else {
         Vec::new()
     };
+    for b in &mut books {
+        if let Some(c) = cached.get(&b.path) {
+            if b.uuid.is_none() {
+                b.uuid.clone_from(&c.uuid);
+            }
+            if b.application_id.is_none() {
+                b.application_id = c.application_id;
+            }
+        }
+    }
     let indexed = books
         .iter()
         .map(|b| b.path.clone())
@@ -944,6 +1013,8 @@ pub fn mounted_books(
                     && !metadata.title.is_empty()
                 {
                     return DeviceBook {
+                        uuid: None,
+                        application_id: None,
                         kobo: None,
                         collections: vec![],
                         title: metadata.title,
@@ -952,6 +1023,8 @@ pub fn mounted_books(
                     };
                 }
                 DeviceBook {
+                    uuid: None,
+                    application_id: None,
                     kobo: None,
                     collections: vec![],
                     title: path
@@ -972,6 +1045,60 @@ pub fn mounted_books(
     Ok(books)
 }
 
+fn driveinfo_filename(profile: &Profile) -> &'static str {
+    if profile.config == "FOLDER_DEVICE" || profile.cache.starts_with('.') {
+        ".driveinfo.calibre"
+    } else {
+        "driveinfo.calibre"
+    }
+}
+
+fn update_driveinfo(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+    library: Option<&Path>,
+) -> io::Result<()> {
+    let path = root.join(driveinfo_filename(profile));
+    let mut info: Value = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    if !info.is_object() {
+        info = json!({});
+    }
+    if info["device_store_uuid"].as_str().is_none_or(str::is_empty) {
+        info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
+    }
+    if info["device_name"].as_str().is_none_or(str::is_empty) {
+        let default_name = if profile.config == "FOLDER_DEVICE" {
+            "Folder Device"
+        } else {
+            profile.config.as_str()
+        };
+        info["device_name"] = json!(default_name);
+    }
+    info["location_code"] = json!(match storage {
+        Storage::Main => "main",
+        Storage::CardA => "A",
+        Storage::CardB => "B",
+    });
+    if let Some(lib) = library
+        && let Ok(uuid) = library_uuid(lib)
+    {
+        info["last_library_uuid"] = json!(uuid);
+    } else if info.get("last_library_uuid").is_none() {
+        info["last_library_uuid"] = Value::Null;
+    }
+    info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
+    info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
+    if !info["prefix"].is_string() {
+        info["prefix"] = json!("");
+    }
+    save_json(&path, &info)
+}
+
 pub fn open_mounted(
     root: &Path,
     profile: &Profile,
@@ -986,13 +1113,117 @@ pub fn open_mounted_for_library(
     storage: Storage,
     library: Option<&Path>,
 ) -> io::Result<Vec<DeviceBook>> {
+    let checked = check_root(root)?;
     if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
-        crate::sony::reconnect(&check_root(root)?, profile, storage, library)?;
+        crate::sony::reconnect(&checked, profile, storage, library)?;
     }
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
-        crate::kindle::restore(&check_root(root)?)?;
+        crate::kindle::restore(&checked)?;
     }
-    mounted_books(root, profile, storage)
+    let _ = update_driveinfo(&checked, profile, storage, library);
+    let books = mounted_books(root, profile, storage)?;
+    if profile.kobo()
+        && storage == Storage::Main
+        && let Some(lib) = library
+    {
+        let meta_changed = crate::kobo_metadata::sync(&checked, lib, &books)
+            .map(|r| r.updated > 0)
+            .unwrap_or(false);
+        let shelves_changed = crate::kobo_shelves::sync_all(&checked, lib, &books)
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if meta_changed || shelves_changed {
+            return mounted_books(root, profile, storage);
+        }
+    }
+    Ok(books)
+}
+
+pub fn update_mounted_metadata(
+    root: &Path,
+    library: &Path,
+    profile: &Profile,
+    _storage: Storage,
+    book_ids: &[i64],
+) -> io::Result<usize> {
+    if !profile.standalone() {
+        return Err(io::Error::other(
+            "This device requires a model-specific reader database or transfer routine",
+        ));
+    }
+    if book_ids.is_empty() {
+        return Ok(0);
+    }
+    let root = check_root(root)?;
+    let library = library.canonicalize()?;
+    let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
+    let formats = profile.formats_from(&settings);
+    let profile = profile.configured(&settings);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".bindery-device.lock"))?;
+    lock.lock()?;
+    let mut records = metadata_cache(&root, &profile.cache)?;
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let norm = |s: &str| s.trim().to_lowercase();
+    let norm_authors = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(norm)
+            .collect()
+    };
+    let mut updated = 0usize;
+    for &id in book_ids {
+        let Ok(book) = TransferBook::from_library(&library, id, &formats)
+            .or_else(|_| TransferBook::from_library(&library, id, &EXTENSIONS))
+        else {
+            continue;
+        };
+        let mut fresh = book.plugboarded(&profile.config, &book.format)?;
+        if !book.template_fields.is_empty() {
+            fresh["user_metadata"] = Value::Object(book.template_fields.clone());
+        }
+        let target_uuid = book.metadata["uuid"].as_str().filter(|s| !s.is_empty());
+        let target_title = norm(book.metadata["title"].as_str().unwrap_or_default());
+        let target_authors = norm_authors(&book.metadata["authors"]);
+        for rec in &mut records {
+            let uuid_match =
+                target_uuid.is_some_and(|u| rec["uuid"].as_str().is_some_and(|ru| ru == u));
+            let id_match = rec["application_id"].as_i64() == Some(id);
+            let title_author_match = !target_title.is_empty()
+                && norm(rec["title"].as_str().unwrap_or_default()) == target_title
+                && norm_authors(&rec["authors"]) == target_authors;
+            if !(uuid_match || id_match || title_author_match) {
+                continue;
+            }
+            if let (Some(dst), Some(src)) = (rec.as_object_mut(), fresh.as_object()) {
+                for (k, v) in src {
+                    if !matches!(
+                        k.as_str(),
+                        "lpath" | "size" | "device_collections" | "path" | "mime"
+                    ) {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        let mut cache = NamedTempFile::new_in(&root)?;
+        serde_json::to_writer_pretty(&mut cache, &records)?;
+        cache.flush()?;
+        cache.as_file().sync_all()?;
+        cache.persist(root.join(&profile.cache))?;
+    }
+    Ok(updated)
 }
 
 /// Stage the book and its model-specific companion files on the same volume.
@@ -1160,9 +1391,23 @@ pub fn remove_mounted(
         fs::remove_dir_all(s)?;
     }
     if profile.supports_subdirs {
+        let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))
+            .unwrap_or(Value::Null);
+        let configured = profile.configured(&settings);
+        let mut protected = std::collections::HashSet::new();
+        for dir in configured.dirs(storage).iter().filter(|d| !d.is_empty()) {
+            let mut cur = root.join(dir);
+            while cur != root && cur.starts_with(&root) {
+                protected.insert(cur.clone());
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                cur = parent.to_path_buf();
+            }
+        }
         let mut next = path.parent();
         while let Some(d) = next {
-            if d == root || fs::remove_dir(d).is_err() {
+            if d == root || protected.contains(d) || fs::remove_dir(d).is_err() {
                 break;
             }
             next = d.parent();
@@ -1383,6 +1628,7 @@ pub fn send_mounted(
         rollback(previous, &target);
         return Err(e.error);
     }
+    let _ = update_driveinfo(&root, &profile, storage, Some(&library));
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
         crate::kindle::upload(
             &root,
@@ -1494,19 +1740,20 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("BINDERY_CONFIG_DIRECTORY")
-        .or_else(|| std::env::var_os("CALIBRE_CONFIG_DIRECTORY"))
+    let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(path) =
+        non_empty("BINDERY_CONFIG_DIRECTORY").or_else(|| non_empty("CALIBRE_CONFIG_DIRECTORY"))
     {
         return Some(PathBuf::from(path));
     }
     let base = if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|v| PathBuf::from(v).join("Library/Preferences"))
+        non_empty("HOME").map(|v| PathBuf::from(v).join("Library/Preferences"))
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+        non_empty("APPDATA").map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_CONFIG_HOME")
+        non_empty("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
+            .or_else(|| non_empty("HOME").map(|v| PathBuf::from(v).join(".config")))
     }?;
     let bindery = base.join("bindery");
     if bindery.is_dir() {
@@ -1571,5 +1818,31 @@ mod driver_prefs_tests {
 
         let raw: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(raw["extra_customization"], json!(["preserve-me", true]));
+    }
+
+    #[test]
+    fn config_dir_ignores_empty_env_vars() {
+        let child = "BINDERY_EMPTY_CONFIG_DIR_CHILD";
+        if std::env::var_os(child).is_none() {
+            let fake_home = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "folder::driver_prefs_tests::config_dir_ignores_empty_env_vars",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", "")
+                .env("CALIBRE_CONFIG_DIRECTORY", "")
+                .env("HOME", fake_home.path())
+                .env("XDG_CONFIG_HOME", fake_home.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = config_dir().unwrap();
+        assert_ne!(dir, PathBuf::from(""));
+        assert!(dir.is_absolute());
     }
 }

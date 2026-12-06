@@ -1,5 +1,5 @@
 //! Library-order sort values used by calibre's book and series database triggers.
-use crate::preferences::read_json;
+use crate::preferences::{read_json, read_tweaks};
 use regex::Regex;
 use serde_json::Value;
 
@@ -82,7 +82,7 @@ impl TitleOrder {
         Self::for_language(None)
     }
     pub(crate) fn for_language(language: Option<&str>) -> Self {
-        let tweaks = read_json("tweaks.json");
+        let tweaks = Value::Object(read_tweaks());
         Self {
             strict: tweaks["title_series_sorting"] == "strictly_alphabetic",
             articles: articles(&tweaks, &read_json("global.py.json"), language),

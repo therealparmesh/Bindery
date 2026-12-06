@@ -1,5 +1,6 @@
 //! Reuse the last complete wireless inventory of each reader and library.
 //! A missing, stale or unreadable cache always falls back to the reader.
+use crate::DeviceBook;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::{collections::HashMap, fs, io, path::PathBuf, time::Duration};
@@ -13,7 +14,11 @@ pub(super) struct BookCache {
 }
 
 fn directory() -> Option<PathBuf> {
-    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
     let base = env("CALIBRE_CACHE_DIRECTORY").or_else(|| {
         if cfg!(windows) {
             env("LOCALAPPDATA").map(|p| p.join("bindery/cache"))
@@ -54,6 +59,15 @@ impl BookCache {
         {
             self.books = books;
         }
+    }
+    pub(super) fn device_books(&self) -> Vec<DeviceBook> {
+        let mut books: Vec<DeviceBook> = self
+            .books
+            .values()
+            .filter_map(|v| DeviceBook::from_metadata(v).ok())
+            .collect();
+        books.sort_by(|a, b| a.path.cmp(&b.path));
+        books
     }
     pub(super) fn persist(&self) -> io::Result<()> {
         let Some(file) = self.file.as_ref() else {

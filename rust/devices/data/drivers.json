@@ -7543,9 +7543,7 @@
   ]
  },
  {
-  "bcd": [
-   65535
-  ],
+  "bcd": null,
   "class": "calibre.devices.user_defined.driver.USER_DEFINED",
   "enabled": true,
   "models": [

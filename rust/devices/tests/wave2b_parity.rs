@@ -1,0 +1,666 @@
+use bindery_devices::{
+    DRIVERS, TransferBook, folder, folder_books, send_to_folder,
+    wireless::{self, Event, LibraryIdentity, Options, Wireless},
+    xteink,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+fn add_txt_book(
+    lib: &Path,
+    dir: &Path,
+    filename: &str,
+    content: &str,
+    fields: BTreeMap<String, String>,
+) -> i64 {
+    let src = dir.join(filename);
+    fs::write(&src, content).unwrap();
+    let id = bindery_catalogue::add(lib, &src, &bindery_catalogue::Import::default()).unwrap();
+    if !fields.is_empty() {
+        bindery_catalogue::edit(lib, id, &fields, None).unwrap();
+    }
+    id
+}
+
+#[test]
+fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    let dev = dir.path().join("Device");
+    bindery_catalogue::create(&lib).unwrap();
+    fs::create_dir_all(&dev).unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("title".into(), "The Great Novel".into());
+    fields.insert("authors".into(), "Ada & Grace".into());
+    fields.insert("rating".into(), "4".into());
+    fields.insert("pubdate".into(), String::new());
+    let id = add_txt_book(&lib, dir.path(), "novel.txt", "Hello world", fields);
+
+    let sent = send_to_folder(&dev, &lib, id).unwrap();
+    assert!(sent.uuid.as_deref().is_some_and(|u| !u.is_empty()));
+    assert_eq!(sent.application_id, Some(id));
+
+    // Check .driveinfo.calibre for FOLDER_DEVICE
+    let driveinfo: Value =
+        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
+    let store_uuid = driveinfo["device_store_uuid"].as_str().unwrap().to_owned();
+    assert!(!store_uuid.is_empty());
+    assert_eq!(driveinfo["device_name"], "Folder Device");
+    assert_eq!(driveinfo["location_code"], "main");
+    assert_eq!(
+        driveinfo["last_library_uuid"],
+        folder::library_uuid(&lib).unwrap()
+    );
+    assert_eq!(driveinfo["calibre_version"], "9.20.0");
+    assert!(driveinfo["date_last_connected"].as_str().is_some());
+    assert_eq!(driveinfo["prefix"], "");
+
+    // Reopening preserves device_store_uuid
+    let listed = folder::open_mounted_for_library(
+        &dev,
+        &folder::Profile::folder(),
+        folder::Storage::Main,
+        Some(&lib),
+    )
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].uuid, sent.uuid);
+    assert_eq!(listed[0].application_id, Some(id));
+    let driveinfo2: Value =
+        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
+    assert_eq!(driveinfo2["device_store_uuid"], store_uuid);
+
+    // Check .metadata.calibre schema
+    let cache: Vec<Value> =
+        serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();
+    assert_eq!(cache.len(), 1);
+    let rec = &cache[0];
+    assert_eq!(rec["pubdate"], "None");
+    assert_eq!(rec["rating"], json!(8.0));
+    assert!(rec["rating"].as_f64().is_some());
+    assert!(rec["author_sort_map"].is_object());
+    assert!(rec.get("book_producer").is_some_and(Value::is_null));
+    assert!(rec.get("publication_type").is_some_and(Value::is_null));
+    assert!(rec.get("rights").is_some_and(Value::is_null));
+    assert!(rec.get("pages").is_some_and(Value::is_null));
+}
+
+#[test]
+fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
+    let child = "BINDERY_WAVE2B_TEMPLATE_PREFS_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    let dev = dir.path().join("Device");
+    bindery_catalogue::create(&lib).unwrap();
+    fs::create_dir_all(&dev).unwrap();
+
+    // Configure save_to_disk.py.json send_template & send_timefmt
+    fs::write(
+        cfg.join("save_to_disk.py.json"),
+        serde_json::to_vec(&json!({
+            "send_template": "{authors}/{title} - {pubdate}",
+            "send_timefmt": "%Y-%m"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("title".into(), "The Odyssey".into());
+    fields.insert("authors".into(), "Smith && Co".into());
+    fields.insert("pubdate".into(), "2024-05-15T12:00:00+00:00".into());
+    let id = add_txt_book(&lib, dir.path(), "odyssey.txt", "Sing, O Muse", fields);
+
+    let profile = folder::Profile::folder();
+    let book = TransferBook::from_library(&lib, id, &["txt".into()]).unwrap();
+
+    // Default tweak is library_order => title_sort ("Odyssey, The") and escaped "Smith && Co"
+    let rendered = profile.book_name(&book, &Value::Null).unwrap();
+    assert_eq!(rendered, "Smith && Co/Odyssey, The - 2024-05.txt");
+
+    // Switching tweak to strictly_alphabetic uses raw title ("The Odyssey")
+    fs::write(
+        cfg.join("tweaks.py"),
+        "save_template_title_series_sorting = 'strictly_alphabetic'\n",
+    )
+    .unwrap();
+    let rendered_alpha = profile.book_name(&book, &Value::Null).unwrap();
+    assert_eq!(rendered_alpha, "Smith && Co/The Odyssey - 2024-05.txt");
+
+    // Send book, then edit metadata in library, then run update_mounted_metadata
+    let sent = send_to_folder(&dev, &lib, id).unwrap();
+    let mut updated_fields = BTreeMap::new();
+    updated_fields.insert("title".into(), "The Odyssey Revised".into());
+    updated_fields.insert("publisher".into(), "Bindery Press".into());
+    bindery_catalogue::edit(&lib, id, &updated_fields, None).unwrap();
+
+    let count = folder::update_mounted_metadata(&dev, &lib, &profile, folder::Storage::Main, &[id])
+        .unwrap();
+    assert_eq!(count, 1);
+
+    let books = folder_books(&dev).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].title, "The Odyssey Revised");
+    assert_eq!(books[0].path, sent.path);
+    let cache: Vec<Value> =
+        serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();
+    assert_eq!(cache[0]["publisher"], "Bindery Press");
+    assert_eq!(cache[0]["lpath"], sent.path);
+}
+
+#[test]
+fn remove_mounted_prunes_author_subdir_but_preserves_storage_root_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    let dev = dir.path().join("Kindle");
+    bindery_catalogue::create(&lib).unwrap();
+    fs::create_dir_all(dev.join("documents")).unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("title".into(), "Pruning Test".into());
+    fields.insert("authors".into(), "Author One".into());
+    let id = add_txt_book(&lib, dir.path(), "prune.txt", "Body", fields);
+
+    let kindle = DRIVERS
+        .iter()
+        .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "KINDLE2"))
+        .unwrap()
+        .profile
+        .clone()
+        .unwrap();
+
+    let sent = folder::send_mounted(&dev, &lib, id, &kindle, folder::Storage::Main).unwrap();
+    assert!(sent.path.starts_with("documents/"));
+    assert!(dev.join("driveinfo.calibre").is_file());
+
+    let remaining =
+        folder::remove_mounted(&dev, Some(&kindle), folder::Storage::Main, &sent).unwrap();
+    assert!(remaining.is_empty());
+    // Author subdir inside documents/ is pruned, but documents/ itself MUST remain!
+    assert!(dev.join("documents").is_dir());
+    assert_eq!(fs::read_dir(dev.join("documents")).unwrap().count(), 0);
+}
+
+fn read_wireless_frame(reader: &mut BufReader<TcpStream>) -> (u8, Value) {
+    let mut prefix = Vec::new();
+    loop {
+        let buf = reader.fill_buf().unwrap();
+        assert!(!buf.is_empty(), "unexpected EOF reading wireless frame");
+        let b = buf[0];
+        if b == b'[' {
+            break;
+        }
+        prefix.push(b);
+        reader.consume(1);
+    }
+    let len: usize = std::str::from_utf8(&prefix).unwrap().parse().unwrap();
+    let mut frame = vec![0u8; len];
+    reader.read_exact(&mut frame).unwrap();
+    serde_json::from_slice(&frame).unwrap()
+}
+
+fn write_wireless_frame(stream: &mut TcpStream, code: u8, body: Value) {
+    let bytes = serde_json::to_vec(&(code, body)).unwrap();
+    write!(stream, "{}", bytes.len()).unwrap();
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+}
+
+#[test]
+fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
+    let child = "BINDERY_WAVE2B_WIRELESS_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_protocol_parity_prefs_new_book_batch_collections_and_eject",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    // Configure SMART_DEVICE_APP preferences:
+    // [8] OPT_COLLECTIONS = "tags"
+    // [13] OPT_COMPRESSION_QUALITY = "82"
+    // [14] OPT_USE_METADATA_CACHE = false
+    // [16] OPT_EXTRA_EXTENSIONS = "cbx, .foo"
+    // [17] OPT_IGNORE_FREE_SPACE = true
+    fs::write(
+        cfg.join(wireless::preferences::FILE),
+        serde_json::to_vec(&json!({
+            "extra_customization": [
+                false, "", "", "", false, "9090", false, "",
+                "tags",
+                "", false, "", true, "82", false, "",
+                "cbx, .foo",
+                true
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+
+    let mut f1 = BTreeMap::new();
+    f1.insert("title".into(), "Batch Book One".into());
+    f1.insert("authors".into(), "Alice".into());
+    f1.insert("tags".into(), "SciFi".into());
+    let id1 = add_txt_book(&lib, dir.path(), "b1.txt", "content one", f1);
+
+    let mut f2 = BTreeMap::new();
+    f2.insert("title".into(), "Batch Book Two".into());
+    f2.insert("authors".into(), "Bob".into());
+    f2.insert("tags".into(), "SciFi, Classics".into());
+    let id2 = add_txt_book(&lib, dir.path(), "b2.txt", "content two", f2);
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "TestLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+
+    let observed_opcodes: Arc<Mutex<Vec<(u8, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_client = observed_opcodes.clone();
+
+    let client_thread = thread::spawn(move || {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let (code, body) = read_wireless_frame(&mut reader);
+            observed_client.lock().unwrap().push((code, body.clone()));
+            match code {
+                9 => {
+                    // GET_INITIALIZATION_INFO
+                    let valid = body["validExtensions"].as_array().unwrap();
+                    assert!(valid.iter().any(|v| v == "cbx"));
+                    assert!(valid.iter().any(|v| v == "foo"));
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "versionOK": true,
+                            "canStreamBooks": true,
+                            "canStreamMetadata": true,
+                            "canReceiveBookBinary": true,
+                            "canDeleteMultipleBooks": true,
+                            "maxBookContentPacketLen": 65536,
+                            "deviceName": "Mock X4 Pro",
+                            "acceptedExtensions": ["txt", "epub"],
+                            "canUseCachedMetadata": true,
+                            "canSendOkToSendbook": true,
+                            "canAcceptLibraryInfo": false
+                        }),
+                    );
+                }
+                3 => {
+                    // GET_DEVICE_INFORMATION
+                    write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}}));
+                }
+                1 => {
+                    // SET_CALIBRE_DEVICE_INFO
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                6 => {
+                    // GET_BOOK_COUNT: OPT_USE_METADATA_CACHE=false => willUseCachedMetadata=false
+                    assert_eq!(body["willUseCachedMetadata"], false);
+                    write_wireless_frame(reader.get_mut(), 0, json!({"count": 2}));
+                    // Book 1: sideloaded _new_book_ whose fetch succeeds
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "lpath": "sideloaded.txt",
+                            "title": "Raw Filename",
+                            "authors": ["Unknown"],
+                            "_new_book_": true
+                        }),
+                    );
+                    // Book 2: sideloaded _new_book_ whose fetch fails gracefully
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "lpath": "missing_on_reader.txt",
+                            "title": "Kept Despite Fetch Error",
+                            "authors": ["Unknown"],
+                            "_new_book_": true
+                        }),
+                    );
+                }
+                14 => {
+                    // GET_BOOK_FILE_SEGMENT
+                    if body["lpath"] == "sideloaded.txt" {
+                        let data = b"Hello sideloaded text";
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            0,
+                            json!({"fileLength": data.len()}),
+                        );
+                        reader.get_mut().write_all(data).unwrap();
+                        reader.get_mut().flush().unwrap();
+                    } else {
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            1,
+                            json!({"message": "File missing"}),
+                        );
+                    }
+                }
+                8 => {
+                    // SEND_BOOK
+                    let len = body["length"].as_u64().unwrap() as usize;
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    let mut payload = vec![0u8; len];
+                    reader.read_exact(&mut payload).unwrap();
+                }
+                7 | 16 => {
+                    // SEND_BOOKLISTS / SEND_BOOK_METADATA: no immediate reply (client waits for NOOP 12)
+                }
+                13 => {
+                    // DELETE_BOOK: replies OK twice (ack + completion)
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                12 => {
+                    // NOOP
+                    if body["ejecting"] == true {
+                        break;
+                    }
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                other => panic!("unexpected opcode {other}: {body}"),
+            }
+        }
+    });
+
+    // Wait for Connected event
+    let connected = server
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("connected event");
+    match connected {
+        Event::Connected { name, books, .. } => {
+            assert_eq!(name, "Mock X4 Pro");
+            assert_eq!(books.len(), 2);
+            assert!(books.iter().any(|b| b.path == "sideloaded.txt"));
+            assert!(books.iter().any(|b| b.path == "missing_on_reader.txt"));
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Batch upload 2 books
+    let b1 = TransferBook::from_wireless_library(&lib, id1, &["txt".into()]).unwrap();
+    let b2 = TransferBook::from_wireless_library(&lib, id2, &["txt".into()]).unwrap();
+    server.connection.send_batch(vec![b1, b2]).unwrap();
+    let after_batch = server
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("books event after batch");
+    let uploaded_path = match after_batch {
+        Event::Books(books) => {
+            assert_eq!(books.len(), 4);
+            let first = books
+                .iter()
+                .find(|b| b.title == "Batch Book One")
+                .expect("uploaded book 1");
+            assert_eq!(first.application_id, Some(id1));
+            assert!(first.uuid.is_some());
+            // Default SMART_DEVICE_APP SAVE_TEMPLATE is "{title} - {authors} ({id})"
+            assert!(
+                first.path.contains(&format!("({id1})")),
+                "expected default SAVE_TEMPLATE with id, got {}",
+                first.path
+            );
+            first.path.clone()
+        }
+        other => panic!("expected Books, got {other:?}"),
+    };
+
+    // Delete 1 book (updates cache in-memory without GET_BOOK_COUNT)
+    server.connection.delete(uploaded_path).unwrap();
+    let after_delete = server
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("books event after delete");
+    match after_delete {
+        Event::Books(books) => assert_eq!(books.len(), 3),
+        other => panic!("expected Books, got {other:?}"),
+    }
+
+    // Eject sends NOOP {"ejecting": true}
+    server.connection.eject().unwrap();
+    client_thread.join().unwrap();
+
+    let ops = observed_opcodes.lock().unwrap();
+    // GET_BOOK_COUNT (6) was called ONLY ONCE (at initial connect), never re-fetched on upload/delete!
+    let book_count_calls = ops.iter().filter(|(c, _)| *c == 6).count();
+    assert_eq!(book_count_calls, 1);
+
+    // Verify batch SEND_BOOKLISTS (7) included computed collections from OPT_COLLECTIONS="tags"
+    let batch_booklist = ops
+        .iter()
+        .find(|(c, b)| *c == 7 && b["count"] == 2)
+        .expect("single batch SEND_BOOKLISTS for 2 books");
+    let scifi = batch_booklist.1["collections"]["SciFi"]
+        .as_array()
+        .expect("SciFi collection");
+    assert_eq!(scifi.len(), 2);
+    let classics = batch_booklist.1["collections"]["Classics"]
+        .as_array()
+        .expect("Classics collection");
+    assert_eq!(classics.len(), 1);
+
+    // Verify ejecting NOOP was sent
+    assert!(ops.iter().any(|(c, b)| *c == 12 && b["ejecting"] == true));
+}
+
+#[test]
+fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
+    let child = "BINDERY_WAVE2B_XTEINK_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "xteink_supports_txt_and_replaces_modified_file_cleanly",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    assert_eq!(xteink::filename("Notes.txt"), "Notes.txt");
+    assert_eq!(xteink::filename("Book.epub"), "Book.epub");
+    assert_eq!(
+        xteink::filename("Title: With/Slash"),
+        "Title_ With_Slash.epub"
+    );
+    assert_eq!(xteink::filename_with_ext("My.Notes", "txt"), "My.Notes.txt");
+
+    // Mock XTEINK X4 HTTP server
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let server_files = files.clone();
+    let server_stop = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let target = parts[1];
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+
+            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+
+            if method == "GET" && target == "/status" {
+                let body = br#"{"type":"x4","isOk":true,"id":"MOCK-X4-01"}"#;
+                respond(&mut stream, "200 OK", body);
+            } else if method == "GET" && target.starts_with("/list") {
+                let list: Vec<Value> = server_files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, data)| {
+                        json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
+                    })
+                    .collect();
+                let payload = serde_json::to_vec(&list).unwrap();
+                respond(&mut stream, "200 OK", &payload);
+            } else if method == "POST" && target == "/edit" {
+                // Parse filename="..." and payload between \r\n\r\n and \r\n--
+                let text = String::from_utf8_lossy(&body);
+                let fname_start = text.find("filename=\"").unwrap() + 10;
+                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+                let remote_path = text[fname_start..fname_end].to_owned();
+                let data_start = text.find("\r\n\r\n").unwrap() + 4;
+                let data_end = text.rfind("\r\n--").unwrap();
+                server_files
+                    .lock()
+                    .unwrap()
+                    .insert(remote_path, body[data_start..data_end].to_vec());
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "DELETE" && target.starts_with("/edit?path=") {
+                let raw = target.strip_prefix("/edit?path=").unwrap();
+                let decoded = percent_encoding::percent_decode_str(raw)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                server_files.lock().unwrap().remove(&decoded);
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" {
+                let decoded = percent_encoding::percent_decode_str(target)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
+                    respond(&mut stream, "200 OK", &data);
+                } else {
+                    respond(&mut stream, "404 Not Found", b"");
+                }
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+
+    let mut f = BTreeMap::new();
+    f.insert("title".into(), "Field Notes".into());
+    f.insert("authors".into(), "Jane".into());
+    let id = add_txt_book(&lib, dir.path(), "notes.txt", "Version 1", f);
+
+    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let book1 = TransferBook::from_library(&lib, id, &["txt".into()]).unwrap();
+    let remote = session.send("/", &book1).unwrap();
+    assert_eq!(remote, "/Field Notes - Jane.txt");
+    assert_eq!(files.lock().unwrap().get(&remote).unwrap(), b"Version 1");
+
+    // Modify the file content on disk and re-send: should cleanly replace instead of AlreadyExists
+    fs::write(&book1.file, "Version 2 updated content").unwrap();
+    let remote2 = session.send("/", &book1).unwrap();
+    assert_eq!(remote2, "/Field Notes - Jane.txt");
+    assert_eq!(
+        files.lock().unwrap().get(&remote2).unwrap(),
+        b"Version 2 updated content"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    handle.join().unwrap();
+}

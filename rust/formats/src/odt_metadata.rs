@@ -384,10 +384,22 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         remove_um.push("opf.seriesindex");
         if !v.trim().is_empty() {
             add_um(&mut added, &mut remove_um, "opf.series", v.trim(), "string");
+            let existing_idx = doc
+                .descendants()
+                .find(|n| {
+                    n.tag_name().namespace() == Some(METANS)
+                        && n.tag_name().name() == "user-defined"
+                        && n.attribute((METANS, "name"))
+                            .is_some_and(|name| name.eq_ignore_ascii_case("opf.seriesindex"))
+                })
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let idx = fields
                 .get("series_index")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
+                .or(existing_idx)
                 .unwrap_or("1.0");
             add_um(&mut added, &mut remove_um, "opf.seriesindex", idx, "string");
         }

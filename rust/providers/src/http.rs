@@ -1,6 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    env, fmt, fs,
+    env,
+    ffi::OsString,
+    fmt, fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -112,26 +114,7 @@ impl Providers {
             .map(PathBuf::from)
             .or_else(|| dirs::cache_dir().map(|p| p.join("bindery")))
             .ok_or("No local cache directory")?;
-        let config = env::var_os("BINDERY_CONFIG_DIRECTORY")
-            .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
-            .map(PathBuf::from)
-            .or_else(|| {
-                let base = if cfg!(target_os = "macos") {
-                    dirs::home_dir().map(|p| p.join("Library/Preferences"))
-                } else {
-                    dirs::config_dir()
-                }?;
-                let bindery = base.join("bindery");
-                if bindery.is_dir() {
-                    return Some(bindery);
-                }
-                let calibre = base.join("calibre");
-                if calibre.is_dir() {
-                    return Some(calibre);
-                }
-                Some(bindery)
-            })
-            .ok_or("No configuration directory")?;
+        let config = config_dir().ok_or("No configuration directory")?;
         let config_http = ureq::Agent::config_builder()
             .user_agent("Bindery/0.2")
             .timeout_global(Some(timeout))
@@ -315,4 +298,78 @@ pub(crate) fn public_web_url(url: &Url) -> bool {
         && url.domain().is_some_and(|host| {
             host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost")
         })
+}
+
+fn resolve_config_dir(
+    bindery_env: Option<OsString>,
+    calibre_env: Option<OsString>,
+    default_base: Option<PathBuf>,
+) -> Option<PathBuf> {
+    bindery_env
+        .filter(|v| !v.is_empty())
+        .or_else(|| calibre_env.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let base = default_base?;
+            let bindery = base.join("bindery");
+            if bindery.is_dir() {
+                return Some(bindery);
+            }
+            let calibre = base.join("calibre");
+            if calibre.is_dir() {
+                return Some(calibre);
+            }
+            Some(bindery)
+        })
+}
+
+fn config_dir() -> Option<PathBuf> {
+    let default_base = if cfg!(target_os = "macos") {
+        dirs::home_dir().map(|p| p.join("Library/Preferences"))
+    } else {
+        dirs::config_dir()
+    };
+    resolve_config_dir(
+        env::var_os("BINDERY_CONFIG_DIRECTORY"),
+        env::var_os("CALIBRE_CONFIG_DIRECTORY"),
+        default_base,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dir_ignores_empty_env_vars() {
+        let base = tempfile::tempdir().unwrap();
+        let expected_default = base.path().join("bindery");
+
+        // Empty BINDERY_CONFIG_DIRECTORY falls back to CALIBRE_CONFIG_DIRECTORY.
+        let calibre_override = base.path().join("custom-calibre");
+        assert_eq!(
+            resolve_config_dir(
+                Some(OsString::new()),
+                Some(calibre_override.as_os_str().to_os_string()),
+                Some(base.path().to_path_buf()),
+            ),
+            Some(calibre_override),
+        );
+
+        // Both empty fall back to the default base directory rather than CWD.
+        assert_eq!(
+            resolve_config_dir(
+                Some(OsString::new()),
+                Some(OsString::new()),
+                Some(base.path().to_path_buf()),
+            ),
+            Some(expected_default.clone()),
+        );
+
+        // Unset BINDERY_CONFIG_DIRECTORY with empty CALIBRE_CONFIG_DIRECTORY falls back to default.
+        assert_eq!(
+            resolve_config_dir(None, Some(OsString::new()), Some(base.path().to_path_buf()),),
+            Some(expected_default),
+        );
+    }
 }

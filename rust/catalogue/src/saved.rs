@@ -47,6 +47,7 @@ fn update_map(root: &Path, key: &str, label: &str, name: &str, value: Option<&st
         rusqlite::params![key, serde_json::to_string(&queries)?],
     )?;
     tx.commit()?;
+    crate::recovery::backup_settings(&db, root)?;
     Ok(())
 }
 

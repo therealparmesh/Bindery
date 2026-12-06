@@ -47,8 +47,9 @@ impl Stored {
                 .and_then(|p| Path::new(p).parent())
                 .map(Path::to_owned),
             snapshot: Default::default(),
-            allow_database_in_composite: crate::preferences::read_json("tweaks.json")["allow_template_database_functions_in_composites"]
-                == true,
+            allow_database_in_composite: crate::preferences::read_tweaks()
+                .get("allow_template_database_functions_in_composites")
+                == Some(&Value::Bool(true)),
             in_composite: false,
         })
     }

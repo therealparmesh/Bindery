@@ -117,6 +117,19 @@ pub(super) struct Panel {
     selection: Option<usize>,
     confirm: Option<(String, Entry)>,
 }
+impl Panel {
+    pub(super) fn is_connected(&self) -> bool {
+        self.state.is_some()
+    }
+    pub(super) fn connected_label(&self) -> Option<String> {
+        self.state
+            .as_ref()
+            .map(|st| st.session.reader.identity.clone())
+    }
+    pub(super) fn books(&self) -> &[Book] {
+        self.state.as_ref().map_or(&[], |st| st.books.as_slice())
+    }
+}
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -253,16 +266,38 @@ impl State {
         }
     }
     fn xteink_send(&mut self) {
-        let (Some(root), Some(id)) = (self.root(), self.selected) else {
+        let (Some(root), Some(id), Some(st)) = (
+            self.root(),
+            self.selected,
+            self.devices.xteink.state.as_ref(),
+        ) else {
             return;
         };
+        let session = st.session.clone();
+        let browse_dir = st.dir.clone();
         let dir = self.devices.xteink.saved.directory.clone();
-        self.xteink_work("Sending selected EPUB to X4…", None, move |s| {
-            let b = TransferBook::from_library(&root, id, &["epub".into()])
-                .map_err(|e| e.to_string())?;
-            let path = s.send(&dir, &b).map_err(|e| e.to_string())?;
-            Ok(format!("Sent and verified {path}"))
-        });
+        let accepted = vec!["epub".into(), "txt".into()];
+        self.device_send(
+            Ok(accepted.clone()),
+            false,
+            "Sending book to X4…",
+            move || {
+                let b =
+                    TransferBook::from_library(&root, id, &accepted).map_err(|e| e.to_string())?;
+                let result = session
+                    .send(&dir, &b)
+                    .map(|path| format!("Sent and verified {path}"))
+                    .map_err(|e| e.to_string());
+                let message = match result {
+                    Ok(msg) | Err(msg) => msg,
+                };
+                Ok(Update::Xteink(Response {
+                    identity: session.reader.identity.clone(),
+                    snapshot: Snapshot::load(session, browse_dir),
+                    message,
+                }))
+            },
+        );
     }
     fn xteink_library_match(&mut self) {
         let x = &self.devices.xteink;
@@ -430,7 +465,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .flex_wrap()
                     .child(filled_button(
                         "xteink-send",
-                        "Send selected EPUB",
+                        "Send selected book",
                         p,
                         !s.busy && s.selected.is_some(),
                         |s, _| s.xteink_send(),

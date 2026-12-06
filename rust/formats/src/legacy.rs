@@ -159,6 +159,192 @@ pub(crate) fn rocket_book(book: &mut Book) -> Result<Vec<u8>, String> {
     book.export_rb_bytes().map_err(|e| e.to_string())
 }
 
+const RB_MAGIC: &[u8; 14] = b"\xb0\x0c\xb0\x0c\x02\x00NUVO\x00\x00\x00\x00";
+const MAX_RB_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+fn decompress_rb_chunks(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() < 8 {
+        return Err("Truncated RB compressed block".into());
+    }
+    let n_chunks = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let table_end = 8usize
+        .checked_add(n_chunks.checked_mul(4).ok_or("RB chunk count overflow")?)
+        .ok_or("RB chunk table overflow")?;
+    if table_end > payload.len() {
+        return Err("Truncated RB chunk size table".into());
+    }
+    let mut chunk_sizes = Vec::with_capacity(n_chunks);
+    for i in 0..n_chunks {
+        let off = 8 + i * 4;
+        chunk_sizes.push(u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize);
+    }
+    let mut pos = table_end;
+    let mut out = Vec::new();
+    for sz in chunk_sizes {
+        if pos.checked_add(sz).is_none_or(|end| end > payload.len()) {
+            return Err("Truncated RB zlib chunk".into());
+        }
+        let mut decoder = flate2::read::ZlibDecoder::new(&payload[pos..pos + sz]);
+        let mut chunk = Vec::new();
+        decoder
+            .read_to_end(&mut chunk)
+            .map_err(|e| format!("RB zlib error: {e}"))?;
+        if out.len() + chunk.len() > MAX_RB_DECOMPRESSED_BYTES {
+            return Err("RB decompressed payload exceeds 64 MiB safety budget".into());
+        }
+        out.extend_from_slice(&chunk);
+        pos += sz;
+    }
+    Ok(out)
+}
+
+/// Read a Rocket eBook (`.rb`) container, decoding `info.info` and uncompressed or
+/// chunked-zlib HTML pages as Windows-1252 (matching Calibre's RB input plugin).
+pub(crate) fn read_rb(bytes: &[u8], title_fallback: &str) -> Result<Book, String> {
+    if bytes.len() < 32 || !bytes.starts_with(RB_MAGIC) {
+        return Err("Invalid Rocket eBook (.rb) header".into());
+    }
+    let toc_off = u32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1A], bytes[0x1B]]) as usize;
+    if toc_off + 4 > bytes.len() {
+        return Err("Truncated RB TOC offset".into());
+    }
+    let count = u32::from_le_bytes([
+        bytes[toc_off],
+        bytes[toc_off + 1],
+        bytes[toc_off + 2],
+        bytes[toc_off + 3],
+    ]) as usize;
+    let toc_end = toc_off
+        .checked_add(4)
+        .and_then(|v| v.checked_add(count.checked_mul(44)?))
+        .ok_or("RB TOC overflow")?;
+    if toc_end > bytes.len() {
+        return Err("Truncated RB TOC table".into());
+    }
+
+    let mut title = String::new();
+    let mut creators: Vec<String> = Vec::new();
+    let mut html_docs: Vec<(String, String)> = Vec::new();
+    let mut archive = ebook_rs::EpubArchive::empty();
+    let mut manifest = String::new();
+
+    for i in 0..count {
+        let base = toc_off + 4 + i * 44;
+        let raw_name = &bytes[base..base + 32];
+        let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(32);
+        let (name_cow, _) =
+            encoding_rs::WINDOWS_1252.decode_without_bom_handling(&raw_name[..name_end]);
+        let name = name_cow.into_owned();
+        let length = u32::from_le_bytes([
+            bytes[base + 32],
+            bytes[base + 33],
+            bytes[base + 34],
+            bytes[base + 35],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            bytes[base + 36],
+            bytes[base + 37],
+            bytes[base + 38],
+            bytes[base + 39],
+        ]) as usize;
+        let flags = u32::from_le_bytes([
+            bytes[base + 40],
+            bytes[base + 41],
+            bytes[base + 42],
+            bytes[base + 43],
+        ]);
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > bytes.len())
+        {
+            continue;
+        }
+        let payload = &bytes[offset..offset + length];
+        let lower = name.to_ascii_lowercase();
+
+        if flags == 2 || lower == "info.info" {
+            let (info_str, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(payload);
+            for line in info_str.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let val = v.trim();
+                    if k.trim().eq_ignore_ascii_case("TITLE") && !val.is_empty() {
+                        title = val.to_string();
+                    } else if k.trim().eq_ignore_ascii_case("AUTHOR") && !val.is_empty() {
+                        creators.push(val.to_string());
+                    }
+                }
+            }
+        } else if flags == 8 {
+            let decompressed = decompress_rb_chunks(payload)?;
+            let (html, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&decompressed);
+            html_docs.push((name, html.into_owned()));
+        } else if flags == 0
+            && (lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml"))
+        {
+            let (html, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(payload);
+            html_docs.push((name, html.into_owned()));
+        } else if flags == 0 && !name.is_empty() {
+            let mime = ebook_rs::EpubArchive::get_mime_type(&lower);
+            if mime != "application/octet-stream" {
+                archive.insert(&name, payload.to_vec());
+                let _ = write!(
+                    manifest,
+                    r#"<item id="rb_asset_{i}" href="{}" media-type="{mime}"/>"#,
+                    ebook_rs::dom::xml_escape(&name)
+                );
+            }
+        }
+    }
+
+    if html_docs.is_empty() {
+        return Err("RB container contains no HTML pages".into());
+    }
+    if title.trim().is_empty() {
+        title = title_fallback.to_string();
+    }
+
+    let mut spine = String::new();
+    for (idx, (raw_name, html)) in html_docs.into_iter().enumerate() {
+        let href = if raw_name.trim().is_empty() {
+            format!("page{idx}.xhtml")
+        } else {
+            raw_name
+        };
+        archive.insert(&href, html.into_bytes());
+        let _ = write!(
+            manifest,
+            r#"<item id="sec_{idx}" href="{}" media-type="application/xhtml+xml"/>"#,
+            ebook_rs::dom::xml_escape(&href)
+        );
+        let _ = write!(spine, r#"<itemref idref="sec_{idx}"/>"#);
+    }
+
+    let mut creators_xml = String::new();
+    for c in &creators {
+        let _ = write!(
+            creators_xml,
+            "<dc:creator>{}</dc:creator>",
+            ebook_rs::dom::xml_escape(c)
+        );
+    }
+    let opf = format!(
+        r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{}</dc:title>{creators_xml}</metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"#,
+        ebook_rs::dom::xml_escape(&title)
+    );
+    archive.insert("content.opf", opf.into_bytes());
+    archive.insert(
+        "META-INF/container.xml",
+        br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#
+            .to_vec(),
+    );
+    Book::from_archive_with_passphrase(archive, None).map_err(|e| e.to_string())
+}
+
 pub(crate) fn pmlz(book: &Book) -> Result<Vec<u8>, String> {
     // Palm markup's Unicode command is case sensitive; lowercase u enables
     // underlining. Preserve quoted backslashes and the encoder's image records.

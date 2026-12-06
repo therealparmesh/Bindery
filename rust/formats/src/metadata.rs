@@ -350,13 +350,29 @@ fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
     }
 }
 
+pub(crate) fn parse_bare_identifier(val: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = val.split_once(':')?;
+    if scheme.is_empty()
+        || rest.is_empty()
+        || rest.starts_with("//")
+        || matches!(scheme, "http" | "https" | "ftp" | "mailto" | "file")
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
 fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
     let urn = val
         .get(..4)
         .filter(|s| s.eq_ignore_ascii_case("urn:"))
         .and_then(|_| val[4..].split_once(':'));
     let (key, v) = urn
-        .or_else(|| scheme.map(|s| (s, val)))
+        .or_else(|| scheme.filter(|s| !s.is_empty()).map(|s| (s, val)))
+        .or_else(|| parse_bare_identifier(val))
         .unwrap_or(("uri", val));
     if !key.is_empty()
         && !v.is_empty()
@@ -389,6 +405,8 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
         .and_then(|v| v.split('.').next()?.trim().parse::<i32>().ok())
         .is_some_and(|major| major >= 3);
     let mut m = BookMetadata::default();
+    let mut has_main_title = false;
+    let mut has_pub_date = false;
     for n in node.descendants().filter(|n| {
         n.is_element()
             && (n.parent() == Some(node)
@@ -398,12 +416,22 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
         let val = value(n);
         if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
             match n.tag_name().name().to_ascii_lowercase().as_str() {
-                "title" if m.title.is_empty() => {
-                    m.title = val;
-                    if m.title_sort.is_none() {
-                        m.title_sort = attr(n, "file-as")
-                            .map(str::to_owned)
-                            .or_else(|| refined(node, n, "file-as"));
+                "title" => {
+                    let is_main = epub3
+                        && refined(node, n, "title-type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("main"));
+                    if (is_main && !has_main_title) || m.title.is_empty() {
+                        m.title = val;
+                        if is_main {
+                            has_main_title = true;
+                        }
+                        if (is_main || m.title_sort.is_none())
+                            && let Some(sort) = attr(n, "file-as")
+                                .map(str::to_owned)
+                                .or_else(|| refined(node, n, "file-as"))
+                        {
+                            m.title_sort = Some(sort);
+                        }
                     }
                 }
                 "creator"
@@ -427,7 +455,16 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 }
                 "publisher" if m.publisher.is_none() => m.publisher = Some(val),
                 "description" if m.comments.is_none() => m.comments = Some(val),
-                "date" if m.pubdate.is_none() => m.pubdate = Some(val),
+                "date" => {
+                    let is_pub =
+                        attr(n, "event").is_none_or(|e| e.eq_ignore_ascii_case("publication"));
+                    if (is_pub && !has_pub_date) || m.pubdate.is_none() {
+                        m.pubdate = Some(val);
+                        if is_pub {
+                            has_pub_date = true;
+                        }
+                    }
+                }
                 "identifier" => identifier(&mut m.identifiers, attr(n, "scheme"), &val),
                 _ => {}
             }
@@ -451,6 +488,12 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         .attribute("content")
                         .and_then(|i| i.parse::<f64>().ok())
                         .filter(|v| v.is_finite())
+                }
+                _ if n.attribute("property") == Some("calibre:rating") => {
+                    m.rating = val
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 }
                 _ if n.attribute("property") == Some("belongs-to-collection")
                     && m.series.is_none()

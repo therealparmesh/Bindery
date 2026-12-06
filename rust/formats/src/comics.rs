@@ -5,10 +5,10 @@ use ebook_rs::{Book, EpubArchive, NavPoint, dom::xml_escape};
 use std::{
     cmp::Ordering,
     fs::File,
-    io::{Cursor, Read, Seek},
+    io::{Cursor, Read, Seek, Write},
     path::Path,
 };
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 fn read<R: Read + Seek>(
     z: &mut ZipArchive<R>,
@@ -58,6 +58,11 @@ fn number_key(a: &str, b: &str) -> Ordering {
 }
 
 pub(crate) fn open(path: &Path, title: &str) -> Result<Book, String> {
+    let volumes = collect_collection_volumes(path)?;
+    from_volumes(title, volumes)
+}
+
+fn collect_collection_volumes(path: &Path) -> Result<Vec<(String, Files)>, String> {
     let mut collection =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let index = read(&mut collection, "comics.txt", &mut (4 * 1024 * 1024))?;
@@ -85,7 +90,7 @@ pub(crate) fn open(path: &Path, title: &str) -> Result<Book, String> {
         let files = volume(name, data, &mut budget)?;
         volumes.push((label.to_owned(), files));
     }
-    from_volumes(title, volumes)
+    Ok(volumes)
 }
 fn volume(name: &str, data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
     let ext = Path::new(name)
@@ -117,6 +122,11 @@ fn volume(name: &str, data: Vec<u8>, budget: &mut u64) -> Result<Files, String> 
     }
 }
 pub(crate) fn single(path: &Path, title: &str) -> Result<Book, String> {
+    let volumes = collect_single_volumes(path, title)?;
+    from_volumes(title, volumes)
+}
+
+fn collect_single_volumes(path: &Path, title: &str) -> Result<Vec<(String, Files)>, String> {
     let mut budget = BUDGET;
     let name = path
         .file_name()
@@ -127,11 +137,60 @@ pub(crate) fn single(path: &Path, title: &str) -> Result<Book, String> {
         std::fs::read(path).map_err(|e| e.to_string())?,
         &mut budget,
     )?;
-    from_volumes(title, vec![(title.to_owned(), files)])
+    Ok(vec![(title.to_owned(), files)])
 }
-pub(crate) fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result<Book, String> {
-    let mut archive = EpubArchive::empty();
-    let (mut manifest, mut spine) = (String::new(), String::new());
+
+pub(crate) fn to_epub_bytes(path: &Path, ext: &str, title: &str) -> Result<Vec<u8>, String> {
+    let volumes = if ext == "cbc" {
+        collect_collection_volumes(path)?
+    } else {
+        collect_single_volumes(path, title)?
+    };
+    let (entries, toc) = build_epub_entries(title, volumes)?;
+    let mut ncx_nav = String::new();
+    for (idx, item) in toc.iter().enumerate() {
+        ncx_nav.push_str(&format!(
+            r#"<navPoint id="{}" playOrder="{}"><navLabel><text>{}</text></navLabel><content src="{}"/></navPoint>"#,
+            xml_escape(&item.id),
+            idx + 1,
+            xml_escape(&item.label),
+            xml_escape(&item.href),
+        ));
+    }
+    let ncx = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="urn:uuid:comic-book"/><meta name="dtb:depth" content="1"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>{}</text></docTitle><navMap>{ncx_nav}</navMap></ncx>"#,
+        xml_escape(title)
+    );
+    let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+    z.start_file(
+        "mimetype",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .map_err(|e| e.to_string())?;
+    z.write_all(b"application/epub+zip")
+        .map_err(|e| e.to_string())?;
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, bytes) in entries {
+        z.start_file(&name, deflated).map_err(|e| e.to_string())?;
+        z.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    z.start_file("toc.ncx", deflated)
+        .map_err(|e| e.to_string())?;
+    z.write_all(ncx.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(z.finish().map_err(|e| e.to_string())?.into_inner())
+}
+
+type EpubEntries = Vec<(String, Vec<u8>)>;
+
+fn build_epub_entries(
+    title: &str,
+    volumes: Vec<(String, Files)>,
+) -> Result<(EpubEntries, Vec<NavPoint>), String> {
+    let mut entries = Vec::new();
+    let (mut manifest, mut spine) = (
+        String::from(r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#),
+        String::new(),
+    );
     let mut toc = Vec::new();
     let mut page = 0;
     for (label, mut files) in volumes {
@@ -159,14 +218,14 @@ pub(crate) fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result
                 .ok_or("Missing comic image extension")?
                 .to_ascii_lowercase();
             let img = format!("image{page}.{extension}");
-            archive.insert(&img, data);
+            entries.push((img.clone(), data));
             let html = format!(
                 "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body><img src=\"{img}\" alt=\"Page {}\"/></body></html>",
                 xml_escape(&label),
                 page - first + 1
             );
             let href = format!("page{page}.xhtml");
-            archive.insert(&href, html.into_bytes());
+            entries.push((href.clone(), html.into_bytes()));
             manifest.push_str(&format!(r#"<item id="page{page}" href="{href}" media-type="application/xhtml+xml"/><item id="image{page}" href="{img}" media-type="{media}"/>"#));
             spine.push_str(&format!(r#"<itemref idref="page{page}"/>"#));
             page += 1;
@@ -184,15 +243,24 @@ pub(crate) fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result
         return Err("Comic collection has no readable comics".into());
     }
     let opf = format!(
-        r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{}</dc:title><meta name="cover" content="image0"/></metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"#,
+        r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uuid_id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf"><dc:title>{}</dc:title><dc:identifier id="uuid_id" opf:scheme="uuid">urn:uuid:comic-book</dc:identifier><dc:language>en</dc:language><meta name="cover" content="image0"/></metadata><manifest>{manifest}</manifest><spine toc="ncx">{spine}</spine></package>"#,
         xml_escape(title)
     );
-    archive.insert("book.opf", opf.into_bytes());
-    archive.insert(
-        "META-INF/container.xml",
-        br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#
+    entries.push(("book.opf".into(), opf.into_bytes()));
+    entries.push((
+        "META-INF/container.xml".into(),
+        br#"<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#
             .to_vec(),
-    );
+    ));
+    Ok((entries, toc))
+}
+
+pub(crate) fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result<Book, String> {
+    let (entries, toc) = build_epub_entries(title, volumes)?;
+    let mut archive = EpubArchive::empty();
+    for (name, bytes) in entries {
+        archive.insert(&name, bytes);
+    }
     let mut book = Book::from_archive_with_passphrase(archive, None).map_err(|e| e.to_string())?;
     *book.toc_mut() = toc;
     Ok(book)

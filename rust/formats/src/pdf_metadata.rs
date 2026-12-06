@@ -21,6 +21,7 @@ pub(crate) const FIELDS: &[&str] = &[
     "rating",
     "author_sort",
     "title_sort",
+    "user_metadata",
 ];
 fn packet(doc: &Document) -> Result<Option<Vec<u8>>> {
     let catalog = doc.catalog().map_err(err)?;

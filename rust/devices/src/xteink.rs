@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-pub use transport::{Entry, Reader, address, filename, folder_path};
+pub use transport::{Entry, Reader, address, filename, filename_with_ext, folder_path};
 
 const SETTINGS: &str = "plugins/xteink_wifi.json";
 
@@ -193,8 +193,8 @@ impl Session {
         Ok(result)
     }
     pub fn send(&self, dir: &str, book: &TransferBook) -> io::Result<String> {
-        if !book.format.eq_ignore_ascii_case("epub") {
-            return Err(io::Error::other("Send an EPUB to this reader."));
+        if !(book.format.eq_ignore_ascii_case("epub") || book.format.eq_ignore_ascii_case("txt")) {
+            return Err(io::Error::other("Send an EPUB or TXT to this reader."));
         }
         self.reader.check(3)?;
         let prepared = book.prepared_for("XteinkCalibrePlugin")?;
@@ -206,7 +206,8 @@ impl Session {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" - ");
-        let leaf = filename(&label);
+        let ext = book.format.to_ascii_lowercase();
+        let leaf = filename_with_ext(&label, &ext);
         let path = transport::join(&folder_path(dir)?, &leaf);
         let size = self.reader.upload(dir, &leaf, &prepared.path)?;
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;

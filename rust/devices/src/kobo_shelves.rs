@@ -1,6 +1,12 @@
 //! Scoped Kobo shelf edits. A content row must already correspond to the selected sideloaded file.
-use crate::folder::{self, Profile, Storage};
-use rusqlite::{OpenFlags, OptionalExtension, Transaction, params, types::Value as Sql};
+use crate::{
+    DeviceBook,
+    folder::{self, Profile, Storage},
+    kobo_metadata,
+};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, params, types::Value as Sql,
+};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -40,23 +46,81 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_ignore_names(prefs: &Value) -> BTreeSet<String> {
+    prefs["ignore_collections_names"]
+        .as_str()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn shelves_for_book(
+    prefs: &Value,
+    book_meta: &Value,
+    stored: Option<&bindery_catalogue::template::Stored>,
+    exclude: &BTreeSet<String>,
+    strict_columns: bool,
+) -> Result<BTreeSet<String>> {
+    let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
+    let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
+    let mut selected = BTreeSet::new();
+    if use_columns {
+        let columns = prefs["collections_columns"].as_str().unwrap_or_default();
+        for field in columns.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let val = if let Some(v) = book_meta.get(field) {
+                v
+            } else if field.starts_with('#') {
+                &book_meta["user_metadata"][field]["#value#"]
+            } else if strict_columns {
+                return Err(format!("No cached collection column named {field}").into());
+            } else {
+                continue;
+            };
+            let values = if let Some(list) = val.as_array() {
+                list.iter().filter_map(Value::as_str).collect()
+            } else {
+                val.as_str().into_iter().collect::<Vec<_>>()
+            };
+            for value in values {
+                let v = value.trim();
+                if !v.is_empty() && !exclude.contains(v) && !protected(v) {
+                    selected.insert(v.to_owned());
+                }
+            }
+        }
+    }
+    if use_template {
+        let template = prefs["collections_template"].as_str().unwrap_or_default();
+        if !template.trim().is_empty() {
+            let rendered = kobo_metadata::render_template(template, book_meta, stored)?;
+            for value in rendered.split(',') {
+                let v = value.trim();
+                if !v.is_empty() && !exclude.contains(v) && !protected(v) {
+                    selected.insert(v.to_owned());
+                }
+            }
+        }
+    }
+    Ok(selected)
+}
+
 fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<String>, bool)> {
     let prefs = folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
-    if prefs["manage_collections"] == false || prefs["use_collections_columns"] == false {
-        return Err(
-            "Collection management with columns is disabled in this device’s settings".into(),
-        );
-    }
-    if prefs["use_collections_template"] == true {
-        return Err(
-            "This device uses a collection template. Use the named shelf controls for this book."
-                .into(),
-        );
+    let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
+    let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
+    if prefs["manage_collections"] == false || (!use_columns && !use_template) {
+        return Err("Collection management is disabled in this device’s settings".into());
     }
     let columns = prefs["collections_columns"].as_str().unwrap_or_default();
-    if columns.trim().is_empty() {
+    let template = prefs["collections_template"].as_str().unwrap_or_default();
+    if (!use_columns || columns.trim().is_empty()) && (!use_template || template.trim().is_empty())
+    {
         return Err(
-            "No collection columns are configured. Enter a shelf name to add this book.".into(),
+            "No collection columns or template are configured. Enter a shelf name to add this book."
+                .into(),
         );
     }
     let cache = root.join(&profile.cache);
@@ -68,42 +132,118 @@ fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<St
         .iter()
         .find(|v| v["lpath"] == path)
         .ok_or("This book has no calibre metadata cache entry. Choose a shelf by name.")?;
-    let exclude: BTreeSet<_> = prefs["ignore_collections_names"]
-        .as_str()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .collect();
-    let mut selected = BTreeSet::new();
-    for field in columns.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let val = if let Some(v) = b.get(field) {
-            v
-        } else if field.starts_with('#') {
-            &b["user_metadata"][field]["#value#"]
-        } else {
-            return Err(format!("No cached collection column named {field}").into());
-        };
-        let values = if let Some(list) = val.as_array() {
-            list.iter().filter_map(Value::as_str).collect()
-        } else {
-            val.as_str().into_iter().collect::<Vec<_>>()
-        };
-        for value in values {
-            let v = value.trim();
-            if !v.is_empty() && !exclude.contains(v) && !protected(v) {
-                selected.insert(v.to_owned());
-            }
-        }
-    }
+    let exclude = parse_ignore_names(&prefs);
+    let selected = shelves_for_book(&prefs, b, None, &exclude, true)?;
     Ok((selected, prefs["create_collections"] == true))
 }
 
-fn contains_column(db: &Transaction<'_>, table: &str, name: &str) -> Result<bool> {
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
+fn contains_column(db: &Connection, table: &str, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=? COLLATE NOCASE)",
         [table, name],
         |r| r.get(0),
     )?)
+}
+
+/// Remove or soft-delete empty Kobo bookshelves, preserving protected/system
+/// shelves (`Shortlist`, `Wishlist`, `Type = 'SystemTag'`) and `ignore_names`.
+pub fn delete_empty_bookshelves(
+    conn: &Connection,
+    ignore_names: &BTreeSet<String>,
+) -> Result<usize> {
+    if !table_exists(conn, "Shelf")? || !table_exists(conn, "ShelfContent")? {
+        return Ok(0);
+    }
+    let has_type = contains_column(conn, "Shelf", "Type")?;
+    let has_id = contains_column(conn, "Shelf", "Id")?;
+    let has_internal = contains_column(conn, "Shelf", "InternalName")?;
+    let has_activity = table_exists(conn, "Activity")?
+        && contains_column(conn, "Activity", "Type")?
+        && contains_column(conn, "Activity", "Id")?;
+
+    let sql = format!(
+        "SELECT s.Name, {}, {}, {}, lower(CAST(s._IsSynced AS TEXT)), typeof(s._IsDeleted) \
+         FROM Shelf s \
+         WHERE lower(CAST(s._IsDeleted AS TEXT)) IN ('false', '0') \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM ShelfContent sc \
+               WHERE sc.ShelfName = s.Name \
+                 AND lower(CAST(sc._IsDeleted AS TEXT)) IN ('false', '0') \
+           )",
+        if has_internal {
+            "coalesce(s.InternalName, '')"
+        } else {
+            "''"
+        },
+        if has_type { "s.Type" } else { "NULL" },
+        if has_id {
+            "coalesce(s.Id, s.Name)"
+        } else {
+            "s.Name"
+        },
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let candidates: Vec<(String, String, Option<String>, String, String, String)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+
+    let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut removed = 0usize;
+    for (name, internal, typ, shelf_id, synced, deleted_type) in candidates {
+        if protected(&name)
+            || protected(&internal)
+            || typ
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
+            || ignore_names.contains(&name)
+            || ignore_names
+                .iter()
+                .any(|ignored| ignored.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let is_synced = matches!(synced.as_str(), "true" | "1");
+        if is_synced {
+            let deleted_val = if deleted_type.eq_ignore_ascii_case("integer") {
+                Sql::Integer(1)
+            } else {
+                Sql::Text("true".into())
+            };
+            conn.execute(
+                "UPDATE Shelf SET _IsDeleted = ?, LastModified = ? WHERE Name = ?",
+                params![deleted_val, time, name],
+            )?;
+        } else {
+            conn.execute("DELETE FROM Shelf WHERE Name = ?", [&name])?;
+        }
+        if has_activity {
+            let _ = conn.execute(
+                "DELETE FROM Activity WHERE Type = 'Shelf' AND Id = ?",
+                [&shelf_id],
+            );
+        }
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 struct ShelfValues {
@@ -371,4 +511,137 @@ pub fn edit(
     }
     tx.commit()?;
     Ok(count)
+}
+
+/// Reconcile Kobo bookshelves for all matched books on a connected Kobo reader.
+pub fn sync_all(root: &Path, library: &Path, books: &[DeviceBook]) -> Result<usize> {
+    let dbpath = root.join(".kobo/KoboReader.sqlite");
+    if !dbpath.is_file() {
+        return Ok(0);
+    }
+    let mut prefs = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
+    if prefs.is_null() {
+        prefs = folder::config_file("device_drivers_KOBO.py.json")?;
+    }
+    if prefs.is_null() || prefs["manage_collections"] != true {
+        return Ok(0);
+    }
+    let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
+    let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
+    let columns_empty = prefs["collections_columns"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    let template_empty = prefs["collections_template"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    if (!use_columns || columns_empty) && (!use_template || template_empty) {
+        return Ok(0);
+    }
+    let global = folder::config_file("global.py.json").unwrap_or(Value::Null);
+    let remove_stale = global["manage_device_metadata"].as_str() == Some("on_connect");
+    let create = prefs["create_collections"].as_bool().unwrap_or(false);
+    let delete_empty = prefs["delete_empty_bookshelves"].as_bool().unwrap_or(false);
+    let exclude = parse_ignore_names(&prefs);
+
+    let mut db = crate::folder::open_sqlite(&dbpath, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let lib_db = crate::folder::open_sqlite(
+        &library.join("metadata.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let stored = bindery_catalogue::template::Stored::read(&lib_db)?;
+
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let ver: i64 = tx
+        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
+        .unwrap_or(0);
+    if !(53..=222).contains(&ver)
+        || !table_exists(&tx, "content")?
+        || !table_exists(&tx, "Shelf")?
+        || !table_exists(&tx, "ShelfContent")?
+    {
+        return Ok(0);
+    }
+    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(0, Some(root)) {
+        (Sql::Integer(0), Sql::Integer(1))
+    } else {
+        (Sql::Text("false".into()), Sql::Text("true".into()))
+    };
+    let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let options = ShelfValues {
+        version: ver,
+        f,
+        t,
+        time,
+    };
+    let add_op = if create {
+        Action::CreateAndAdd
+    } else {
+        Action::Add
+    };
+    let mut changes = 0usize;
+
+    for book in books {
+        let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? else {
+            continue;
+        };
+        let Some(content_id) = kobo_metadata::find_content_id(&tx, book)? else {
+            continue;
+        };
+        let desired = shelves_for_book(&prefs, &meta, Some(&stored), &exclude, false)?;
+        let mut current: BTreeSet<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT ShelfName FROM ShelfContent \
+                 WHERE ContentId = ? AND lower(CAST(_IsDeleted AS TEXT)) IN ('false', '0') \
+                   AND ShelfName IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([&content_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+
+        for shelf in &desired {
+            if !current.contains(shelf) && apply(&tx, &content_id, shelf, add_op, &options)? {
+                changes += 1;
+            }
+            current.remove(shelf);
+        }
+
+        if remove_stale {
+            let has_type = contains_column(&tx, "Shelf", "Type")?;
+            for stale in current {
+                if protected(&stale)
+                    || exclude.contains(&stale)
+                    || exclude.iter().any(|e| e.eq_ignore_ascii_case(&stale))
+                {
+                    continue;
+                }
+                if has_type {
+                    let is_system: bool = tx
+                        .query_row(
+                            "SELECT lower(coalesce(Type, '')) = 'systemtag' FROM Shelf WHERE Name = ?",
+                            [&stale],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if is_system {
+                        continue;
+                    }
+                }
+                if apply(&tx, &content_id, &stale, Action::Remove, &options)? {
+                    changes += 1;
+                }
+            }
+        }
+    }
+
+    if delete_empty {
+        changes += delete_empty_bookshelves(&tx, &exclude)?;
+    }
+
+    tx.commit()?;
+    Ok(changes)
 }

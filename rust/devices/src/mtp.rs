@@ -314,22 +314,29 @@ impl Reader {
             }
             let template = settings["send_template"]
                 .as_str()
-                .unwrap_or("{author_sort}/{title} - {authors}");
-            let name = book.relative_name(template, false)?;
-            let name = Path::new(&name)
-                .file_name()
-                .and_then(|s| s.to_str())
+                .unwrap_or("{title} - {authors}");
+            let rel = book.relative_name(template, template.contains('/'))?;
+            let parts: Vec<String> = rel
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let (name, subdirs) = parts
+                .split_last()
                 .ok_or_else(|| io::Error::other("Invalid MTP book name"))?;
+            let target_parent =
+                kindle::directory_from(&storage, parent.map(ObjectHandle), subdirs, true).await?;
             kindle::put_file(
                 &storage,
-                parent.map(ObjectHandle),
+                target_parent,
                 name,
                 &prepared.path,
                 false,
                 self.device.supports_rename(),
             )
             .await?;
-            path.push(name.to_owned());
+            path.extend(subdirs.iter().cloned());
+            path.push(name.clone());
             let mut sent_book = book.clone();
             sent_book.metadata = prepared.metadata;
             self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
@@ -562,5 +569,86 @@ mod tests {
         assert!(dev.remove(volume, &folders, &stale).is_err());
         dev.remove(volume, &folders, &entry).unwrap();
         assert!(dev.list(volume, parent).unwrap().is_empty());
+    }
+
+    #[test]
+    fn virtual_reader_send_creates_template_subdirs_and_scans_kfx() {
+        let child = "BINDERY_MTP_SUBDIRS_KFX_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mtp::tests::virtual_reader_send_creates_template_subdirs_and_scans_kfx",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        std::fs::write(
+            cfg.join("mtp_devices.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "send_template": "{author_sort}/{title} - {authors}"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Books")).unwrap();
+        // Place a KFX file in Books to verify MTP catalogue KFX metadata path runs cleanly
+        std::fs::write(dir.path().join("Books/Dune - Frank Herbert.kfx"), b"stub").unwrap();
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Reader".into(),
+                capacity: 100_000_000,
+                backing_dir: dir.path().to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let dev = Reader {
+            device,
+            vendor: 0,
+            product: 0,
+            catalogue: Default::default(),
+            cover_warning: None,
+        };
+        let volume = dev.volumes().unwrap().remove(0).id;
+        let folder_id = dev.list(volume, None).unwrap()[0].id;
+        let source = library.path().join("book.txt");
+        std::fs::write(&source, b"hello").unwrap();
+        let book = TransferBook {
+            stored: Default::default(),
+            plugboards: serde_json::Value::Null,
+            template_fields: Default::default(),
+            file: source,
+            format: "txt".into(),
+            metadata: serde_json::json!({
+                "title": "Subdir Book",
+                "author_sort": "Herbert, Frank",
+                "authors": ["Frank Herbert"]
+            }),
+        };
+        dev.send(volume, Some(folder_id), &book).unwrap();
+        assert!(
+            dir.path()
+                .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
+                .is_file()
+        );
+        let books = dev.refresh_catalogue(volume).unwrap();
+        assert!(
+            books
+                .iter()
+                .any(|b| b.title == "Dune" && b.authors == ["Frank Herbert"])
+        );
     }
 }

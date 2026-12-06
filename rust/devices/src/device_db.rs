@@ -70,6 +70,8 @@ fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
             continue;
         }
         books.push(DeviceBook {
+            uuid: None,
+            application_id: None,
             kobo: None,
             collections: collections.remove(&path).unwrap_or_default(),
             path,

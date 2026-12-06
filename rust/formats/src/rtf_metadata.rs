@@ -69,8 +69,7 @@ fn encode(value: &str) -> String {
             _ => {
                 let mut units = [0u16; 2];
                 for u in c.encode_utf16(&mut units) {
-                    let signed = *u as i16;
-                    out.push_str(&format!("\\u{signed}?"));
+                    out.push_str(&format!("\\u{u}?"));
                 }
             }
         }
@@ -229,46 +228,91 @@ fn find_info_insert_offset(raw: &[u8]) -> usize {
     pos
 }
 
-fn extract_tag<'a>(info: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{{\\{name}");
-    let start = info.find(&needle)? + needle.len();
-    let bytes = info.as_bytes();
-    let mut pos = start;
-    while pos < bytes.len() {
-        if bytes[pos] == b'}' && (pos == start || bytes[pos - 1] != b'\\') {
-            return Some(info[start..pos].trim());
+fn find_tag_bytes(info: &[u8], name: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut needle = Vec::with_capacity(name.len() + 2);
+    needle.extend_from_slice(br"{\");
+    needle.extend_from_slice(name);
+    if info.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + needle.len() <= info.len() {
+        if &info[i..i + needle.len()] == needle.as_slice() {
+            let body_start = i + needle.len();
+            if body_start < info.len() && info[body_start].is_ascii_alphabetic() {
+                i += 1;
+                continue;
+            }
+            let mut pos = body_start;
+            let mut escaped = false;
+            let mut depth = 0usize;
+            while pos < info.len() {
+                let b = info[pos];
+                if b == b'\\' {
+                    escaped = !escaped;
+                } else {
+                    if !escaped {
+                        if b == b'{' {
+                            depth += 1;
+                        } else if b == b'}' {
+                            if depth == 0 {
+                                return Some((i, body_start, pos));
+                            }
+                            depth -= 1;
+                        }
+                    }
+                    escaped = false;
+                }
+                pos += 1;
+            }
+            return None;
         }
-        pos += 1;
+        i += 1;
     }
     None
 }
 
-fn replace_or_create(src: &str, name: &str, value: &str) -> String {
+fn extract_tag_bytes<'a>(info: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let (_, body_start, close_pos) = find_tag_bytes(info, name)?;
+    Some(&info[body_start..close_pos])
+}
+
+fn decode_tag(raw: &[u8], codec: Option<&'static Encoding>) -> String {
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => match codec {
+            Some(c) => c.decode(raw).0,
+            None => String::from_utf8_lossy(raw),
+        },
+    };
+    decode(text.trim(), codec)
+}
+
+fn replace_or_create_bytes(src: &[u8], name: &[u8], value: &str) -> Vec<u8> {
     let encoded = encode(value);
-    let needle = format!("{{\\{name}");
-    if let Some(tag_start) = src.find(&needle) {
-        let body_start = tag_start + needle.len();
-        let bytes = src.as_bytes();
-        let mut pos = body_start;
-        while pos < bytes.len() {
-            if bytes[pos] == b'}' && (pos == body_start || bytes[pos - 1] != b'\\') {
-                let mut out = String::with_capacity(src.len() + encoded.len());
-                out.push_str(&src[..tag_start]);
-                out.push_str(&format!("{{\\{name} {encoded}}}"));
-                out.push_str(&src[pos + 1..]);
-                return out;
-            }
-            pos += 1;
-        }
+    if let Some((tag_start, _, close_pos)) = find_tag_bytes(src, name) {
+        let mut out = Vec::with_capacity(src.len() + encoded.len() + 4);
+        out.extend_from_slice(&src[..tag_start]);
+        out.extend_from_slice(br"{\");
+        out.extend_from_slice(name);
+        out.push(b' ');
+        out.extend_from_slice(encoded.as_bytes());
+        out.push(b'}');
+        out.extend_from_slice(&src[close_pos + 1..]);
+        return out;
     }
-    if let Some(end) = src.rfind('}') {
-        let mut out = String::with_capacity(src.len() + name.len() + encoded.len() + 6);
-        out.push_str(&src[..end]);
-        out.push_str(&format!("{{\\{name} {encoded}}}}}"));
-        out.push_str(&src[end + 1..]);
+    if let Some(end) = src.iter().rposition(|&b| b == b'}') {
+        let mut out = Vec::with_capacity(src.len() + name.len() + encoded.len() + 6);
+        out.extend_from_slice(&src[..end]);
+        out.extend_from_slice(br"{\");
+        out.extend_from_slice(name);
+        out.push(b' ');
+        out.extend_from_slice(encoded.as_bytes());
+        out.extend_from_slice(b"}}");
+        out.extend_from_slice(&src[end + 1..]);
         out
     } else {
-        src.to_owned()
+        src.to_vec()
     }
 }
 
@@ -280,14 +324,14 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let Some((start, end)) = get_document_info(&raw) else {
         return Ok(BookMetadata::default());
     };
-    let info = String::from_utf8_lossy(&raw[start..end]);
+    let info = &raw[start..end];
     let codec = detect_codepage(&raw);
     let mut meta = BookMetadata::default();
-    if let Some(t) = extract_tag(&info, "title") {
-        meta.title = decode(t, codec);
+    if let Some(t) = extract_tag_bytes(info, b"title") {
+        meta.title = decode_tag(t, codec);
     }
-    if let Some(a) = extract_tag(&info, "author") {
-        let authors: Vec<String> = decode(a, codec)
+    if let Some(a) = extract_tag_bytes(info, b"author") {
+        let authors: Vec<String> = decode_tag(a, codec)
             .split(',')
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -296,23 +340,29 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             meta.authors = authors;
         }
     }
-    if let Some(c) = extract_tag(&info, "subject") {
-        meta.comments = Some(decode(c, codec));
+    if let Some(c) = extract_tag_bytes(info, b"subject") {
+        meta.comments = Some(decode_tag(c, codec));
     }
-    if let Some(tags) = extract_tag(&info, "category") {
-        meta.tags = decode(tags, codec)
+    if let Some(tags) = extract_tag_bytes(info, b"category") {
+        meta.tags = decode_tag(tags, codec)
             .split(',')
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect();
     }
-    if let Some(p) = extract_tag(&info, "manager") {
-        meta.publisher = Some(decode(p, codec));
+    if let Some(p) = extract_tag_bytes(info, b"manager") {
+        meta.publisher = Some(decode_tag(p, codec));
     }
     Ok(meta)
 }
 
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(format!("RTF cannot write {k}"));
+    }
+    if fields.is_empty() {
+        return Ok(());
+    }
     let raw = fs::read(path).map_err(|e| e.to_string())?;
     if !raw.starts_with(br"{\rtf") {
         return Err("Not a valid RTF document".into());
@@ -328,25 +378,25 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
             .join(", ")
     });
     let updated = if let Some((start, end)) = get_document_info(&raw) {
-        let mut info = String::from_utf8_lossy(&raw[start..end]).into_owned();
+        let mut info = raw[start..end].to_vec();
         if let Some(v) = fields.get("title") {
-            info = replace_or_create(&info, "title", v);
+            info = replace_or_create_bytes(&info, b"title", v);
         }
         if let Some(v) = fields.get("comments") {
-            info = replace_or_create(&info, "subject", v);
+            info = replace_or_create_bytes(&info, b"subject", v);
         }
         if let Some(v) = &authors_joined {
-            info = replace_or_create(&info, "author", v);
+            info = replace_or_create_bytes(&info, b"author", v);
         }
         if let Some(v) = &tags_joined {
-            info = replace_or_create(&info, "category", v);
+            info = replace_or_create_bytes(&info, b"category", v);
         }
         if let Some(v) = fields.get("publisher") {
-            info = replace_or_create(&info, "manager", v);
+            info = replace_or_create_bytes(&info, b"manager", v);
         }
         let mut out = Vec::with_capacity(raw.len() + info.len());
         out.extend_from_slice(&raw[..start]);
-        out.extend_from_slice(info.as_bytes());
+        out.extend_from_slice(&info);
         out.extend_from_slice(&raw[end..]);
         out
     } else {

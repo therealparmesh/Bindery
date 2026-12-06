@@ -8,10 +8,14 @@ pub(super) struct Rule {
     before: bool,
 }
 
-fn declarations(p: &mut Parser<'_>, edits: &mut Edits) -> Vec<bool> {
+fn declarations(p: &mut Parser<'_>, edits: &mut Edits) -> (Vec<bool>, bool) {
     let mut breaks = Vec::new();
+    let mut kept_other = false;
     while !p.is_exhausted() {
         p.skip_whitespace();
+        if p.is_exhausted() {
+            break;
+        }
         let start = p.position();
         let prop = p.expect_ident_cloned().ok();
         let colon = p.try_parse(|p| p.expect_colon()).is_ok();
@@ -44,14 +48,16 @@ fn declarations(p: &mut Parser<'_>, edits: &mut Edits) -> Vec<bool> {
         if let Some(before) = direction {
             breaks.push(before);
             edits.push((start.byte_index()..p.position().byte_index(), String::new()));
+        } else if prop.is_some() || colon {
+            kept_other = true;
         }
     }
-    breaks
+    (breaks, kept_other)
 }
 
 pub(super) fn inline(css: &str) -> (String, Option<bool>) {
     let mut edits = Vec::new();
-    let directions = declarations(&mut Parser::new(css), &mut edits);
+    let (directions, _) = declarations(&mut Parser::new(css), &mut edits);
     (apply(css.to_owned(), edits), directions.last().copied())
 }
 
@@ -72,8 +78,14 @@ pub(super) fn stylesheet(css: &str) -> (String, Vec<Rule>) {
                         .then(|| Selector::parse(&css[start.byte_index()..end.byte_index()]).ok())
                         .flatten();
                     if let Some(selector) = selector {
+                        let mut body_edits = Vec::new();
+                        let mut kept_other = true;
+                        let mut had_breaks = false;
                         let _ = p.parse_nested_block(|body| {
-                            for before in declarations(body, &mut edits) {
+                            let (breaks, kept) = declarations(body, &mut body_edits);
+                            kept_other = kept;
+                            had_breaks = !breaks.is_empty();
+                            for before in breaks {
                                 rules.push(Rule {
                                     selector: selector.clone(),
                                     before,
@@ -81,6 +93,16 @@ pub(super) fn stylesheet(css: &str) -> (String, Vec<Rule>) {
                             }
                             Ok::<_, ParseError<()>>(())
                         });
+                        if had_breaks {
+                            if !kept_other {
+                                edits.push((
+                                    start.byte_index()..p.position().byte_index(),
+                                    String::new(),
+                                ));
+                            } else {
+                                edits.extend(body_edits);
+                            }
+                        }
                     }
                     break;
                 }

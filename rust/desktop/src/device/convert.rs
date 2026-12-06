@@ -7,11 +7,16 @@ pub(crate) struct AfterConversion {
     generation: Option<u64>,
     send: SendJob,
 }
+pub(super) struct OfferItem {
+    pub(super) id: i64,
+    pub(super) title: String,
+    pub(super) offer: Offer,
+}
+
 pub(super) struct Prompt {
     root: PathBuf,
-    id: i64,
-    title: String,
-    offer: Offer,
+    single_selected: Option<i64>,
+    offers: Vec<OfferItem>,
     after: AfterConversion,
 }
 
@@ -33,9 +38,12 @@ impl State {
             Ok(Some(offer)) => {
                 let prompt = Prompt {
                     root,
-                    id: book.id,
-                    title: book.title.clone(),
-                    offer,
+                    single_selected: Some(book.id),
+                    offers: vec![OfferItem {
+                        id: book.id,
+                        title: book.title.clone(),
+                        offer,
+                    }],
                     after: AfterConversion {
                         generation: wireless.then_some(self.devices.generation),
                         send: Box::new(send),
@@ -49,19 +57,82 @@ impl State {
             }
         }
     }
-    fn convert_then_send(&mut self, prompt: Prompt) {
+    pub(super) fn device_send_batch(
+        &mut self,
+        ids: &[i64],
+        formats: std::io::Result<Vec<String>>,
+        wireless: bool,
+        label: &'static str,
+        send: impl FnOnce() -> Result<Update> + Send + 'static,
+    ) {
+        let (Some(root), Some(library)) = (self.root(), self.library.as_ref()) else {
+            return;
+        };
+        let fs = match formats {
+            Ok(fs) => fs,
+            Err(e) => {
+                self.message = e.to_string();
+                return;
+            }
+        };
+        let mut offers = Vec::new();
+        for &id in ids {
+            let Some(book) = library.books.iter().find(|b| b.id == id) else {
+                continue;
+            };
+            if let Ok(Some(offer)) = Offer::for_book(&root, book, &fs) {
+                offers.push(OfferItem {
+                    id: book.id,
+                    title: book.title.clone(),
+                    offer,
+                });
+            }
+        }
+        if offers.is_empty() {
+            self.run(label, send);
+            return;
+        }
+        let prompt = Prompt {
+            root,
+            single_selected: None,
+            offers,
+            after: AfterConversion {
+                generation: wireless.then_some(self.devices.generation),
+                send: Box::new(send),
+            },
+        };
+        if self.devices.auto_convert {
+            self.convert_then_send(prompt)
+        } else {
+            self.devices.conversion = Some(prompt)
+        }
+    }
+    pub(super) fn convert_then_send(&mut self, prompt: Prompt) {
         if self.root().as_ref() != Some(&prompt.root)
-            || self.selected != Some(prompt.id)
+            || prompt
+                .single_selected
+                .is_some_and(|id| self.selected != Some(id))
             || !self.current_reader(&prompt.after)
         {
             self.message = "The selected book or reader changed. Select Send again.".into();
             return;
         }
-        self.run("Converting book for the reader…", move || {
-            prompt
-                .offer
-                .attach(&prompt.root, prompt.id)
-                .map_err(|e| e.to_string())?;
+        let label = if prompt.offers.len() == 1 {
+            "Converting book for the reader…"
+        } else {
+            "Converting selected books for the reader…"
+        };
+        self.run(label, move || {
+            if prompt.offers.len() == 1 {
+                let item = prompt.offers.into_iter().next().unwrap();
+                item.offer
+                    .attach(&prompt.root, item.id)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                for item in prompt.offers {
+                    let _ = item.offer.attach(&prompt.root, item.id);
+                }
+            }
             Ok(Update::DeviceConverted(
                 Library::open(&prompt.root)?,
                 prompt.after,
@@ -87,12 +158,19 @@ impl State {
 }
 
 pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
-    let source = prompt.offer.input.to_uppercase();
-    let output = prompt.offer.output.to_uppercase();
-    let title = &prompt.title;
-    let question = format!(
-        "Convert “{title}” from {source} to {output}, save the new format in your library, and send it to the reader?"
-    );
+    let question = if let [item] = prompt.offers.as_slice() {
+        let source = item.offer.input.to_uppercase();
+        let output = item.offer.output.to_uppercase();
+        let title = &item.title;
+        format!(
+            "Convert “{title}” from {source} to {output}, save the new format in your library, and send it to the reader?"
+        )
+    } else {
+        format!(
+            "Convert {} selected books to formats accepted by this reader, save the new formats in your library, and send them?",
+            prompt.offers.len()
+        )
+    };
     col().w_full().grow(1.).center().child(
         elevated_card(p)
             .w(520.)
@@ -194,8 +272,12 @@ mod tests {
             .conversion
             .take()
             .expect("Send should offer conversion");
+        assert_eq!(offer.offers.len(), 1);
         assert_eq!(
-            (offer.offer.input.as_str(), offer.offer.output.as_str()),
+            (
+                offer.offers[0].offer.input.as_str(),
+                offer.offers[0].offer.output.as_str()
+            ),
             ("txt", "epub")
         );
         drop(offer); // The same action as the Cancel button.

@@ -367,6 +367,17 @@ fn expand_longhands(prop: &str, out: &mut BTreeSet<String>) {
                 out.insert(l.into());
             }
         }
+        "background" => {
+            for l in [
+                "background-color",
+                "background-image",
+                "background-repeat",
+                "background-attachment",
+                "background-position",
+            ] {
+                out.insert(l.into());
+            }
+        }
         _ => {}
     }
 }
@@ -384,12 +395,20 @@ struct CssRule {
     order: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Combinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
 #[derive(Clone, Debug)]
 struct SimpleSelector {
     tag: Option<String>,
     classes: Vec<String>,
     id: Option<String>,
-    ancestor: Option<Box<SimpleSelector>>,
+    prev: Option<(Combinator, Box<SimpleSelector>)>,
 }
 
 impl SimpleSelector {
@@ -397,21 +416,65 @@ impl SimpleSelector {
         if raw.contains(':') {
             return None;
         }
-        let parts: Vec<&str> = raw.split_whitespace().collect();
-        if parts.is_empty() {
-            return None;
-        }
         let mut current: Option<SimpleSelector> = None;
-        for part in parts {
-            if matches!(part, ">" | "+" | "~") {
-                continue;
+        let mut pending_comb: Option<Combinator> = None;
+        let mut tok = String::new();
+        let mut saw_space = false;
+
+        let flush_tok = |tok: &mut String,
+                         current: &mut Option<SimpleSelector>,
+                         pending_comb: &mut Option<Combinator>|
+         -> Option<()> {
+            if tok.is_empty() {
+                return Some(());
             }
-            if part.is_empty() {
+            let mut sel = parse_compound(tok)?;
+            tok.clear();
+            if let Some(prev) = current.take() {
+                let comb = pending_comb.take().unwrap_or(Combinator::Descendant);
+                sel.prev = Some((comb, Box::new(prev)));
+            } else if pending_comb.is_some() {
                 return None;
             }
-            let mut sel = parse_compound(part)?;
-            sel.ancestor = current.map(Box::new);
-            current = Some(sel);
+            *current = Some(sel);
+            Some(())
+        };
+
+        for ch in raw.chars() {
+            match ch {
+                '>' | '+' | '~' => {
+                    flush_tok(&mut tok, &mut current, &mut pending_comb)?;
+                    if current.is_none() || pending_comb.is_some() {
+                        return None;
+                    }
+                    pending_comb = Some(match ch {
+                        '>' => Combinator::Child,
+                        '+' => Combinator::AdjacentSibling,
+                        '~' => Combinator::GeneralSibling,
+                        _ => unreachable!(),
+                    });
+                    saw_space = false;
+                }
+                c if c.is_whitespace() => {
+                    if !tok.is_empty() {
+                        flush_tok(&mut tok, &mut current, &mut pending_comb)?;
+                        saw_space = true;
+                    } else if current.is_some() {
+                        saw_space = true;
+                    }
+                }
+                _ => {
+                    if saw_space && pending_comb.is_none() && current.is_some() {
+                        pending_comb = Some(Combinator::Descendant);
+                    }
+                    saw_space = false;
+                    tok.push(ch);
+                }
+            }
+        }
+        flush_tok(&mut tok, &mut current, &mut pending_comb)?;
+        if pending_comb.is_some() {
+            return None;
         }
         current
     }
@@ -422,7 +485,7 @@ impl SimpleSelector {
             self.classes.len() as u32,
             u32::from(self.tag.as_deref().is_some_and(|t| t != "*")),
         );
-        if let Some(anc) = &self.ancestor {
+        if let Some((_, anc)) = &self.prev {
             let a = anc.specificity();
             s.0 += a.0;
             s.1 += a.1;
@@ -436,7 +499,8 @@ impl SimpleSelector {
         tag: &str,
         classes: &[&str],
         id: Option<&str>,
-        ancestors: &[AncInfo],
+        ancestors: &[AncFrame],
+        prev_siblings: &[NodeInfo],
     ) -> bool {
         if let Some(t) = &self.tag
             && t != "*"
@@ -456,17 +520,63 @@ impl SimpleSelector {
         {
             return false;
         }
-        if let Some(anc) = &self.ancestor {
-            for i in (0..ancestors.len()).rev() {
-                let info = &ancestors[i];
-                let acls: Vec<&str> = info.classes.iter().map(String::as_str).collect();
-                if anc.matches(&info.tag, &acls, info.id.as_deref(), &ancestors[..i]) {
-                    return true;
+        let Some((comb, prev_sel)) = &self.prev else {
+            return true;
+        };
+        match comb {
+            Combinator::Descendant => {
+                for i in (0..ancestors.len()).rev() {
+                    let frame = &ancestors[i];
+                    let acls: Vec<&str> = frame.node.classes.iter().map(String::as_str).collect();
+                    if prev_sel.matches(
+                        &frame.node.tag,
+                        &acls,
+                        frame.node.id.as_deref(),
+                        &ancestors[..i],
+                        &frame.prev_siblings,
+                    ) {
+                        return true;
+                    }
                 }
+                false
             }
-            return false;
+            Combinator::Child => {
+                let Some((parent, rest)) = ancestors.split_last() else {
+                    return false;
+                };
+                let acls: Vec<&str> = parent.node.classes.iter().map(String::as_str).collect();
+                prev_sel.matches(
+                    &parent.node.tag,
+                    &acls,
+                    parent.node.id.as_deref(),
+                    rest,
+                    &parent.prev_siblings,
+                )
+            }
+            Combinator::AdjacentSibling => {
+                let Some((sib, rest)) = prev_siblings.split_last() else {
+                    return false;
+                };
+                let scls: Vec<&str> = sib.classes.iter().map(String::as_str).collect();
+                prev_sel.matches(&sib.tag, &scls, sib.id.as_deref(), ancestors, rest)
+            }
+            Combinator::GeneralSibling => {
+                for i in (0..prev_siblings.len()).rev() {
+                    let sib = &prev_siblings[i];
+                    let scls: Vec<&str> = sib.classes.iter().map(String::as_str).collect();
+                    if prev_sel.matches(
+                        &sib.tag,
+                        &scls,
+                        sib.id.as_deref(),
+                        ancestors,
+                        &prev_siblings[..i],
+                    ) {
+                        return true;
+                    }
+                }
+                false
+            }
         }
-        true
     }
 }
 
@@ -508,15 +618,21 @@ fn parse_compound(s: &str) -> Option<SimpleSelector> {
         tag,
         classes,
         id,
-        ancestor: None,
+        prev: None,
     })
 }
 
 #[derive(Clone, Debug)]
-struct AncInfo {
+struct NodeInfo {
     tag: String,
     classes: Vec<String>,
     id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AncFrame {
+    node: NodeInfo,
+    prev_siblings: Vec<NodeInfo>,
 }
 
 fn split_declarations_safe(block: &str) -> Vec<&str> {
@@ -592,6 +708,77 @@ pub(crate) fn parse_declarations(block: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn split_css_value_tokens(val: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut paren = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    c if c.is_ascii_whitespace() && paren == 0 => break,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        tokens.push(&val[start..i]);
+    }
+    tokens
+}
+
+fn is_border_style(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "none"
+            | "hidden"
+            | "dotted"
+            | "dashed"
+            | "solid"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}
+
+fn is_border_width(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if matches!(lower.as_str(), "thin" | "medium" | "thick") {
+        return true;
+    }
+    if lower == "0" {
+        return true;
+    }
+    let num = lower.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    !num.is_empty() && num.parse::<f64>().is_ok()
+}
+
+fn is_font_size_token(tok: &str) -> bool {
+    let size_part = tok.split('/').next().unwrap_or(tok);
+    parse_length_pt(size_part, DEFAULT_FBASE).is_some()
+}
+
 fn insert_expanded_rich(
     out: &mut BTreeMap<String, CssDecl>,
     key: &str,
@@ -626,6 +813,168 @@ fn insert_expanded_rich(
                 }
             } else {
                 put(out, key.to_owned(), val.to_owned());
+            }
+        }
+        "font" => {
+            let tokens = split_css_value_tokens(val);
+            if let Some(size_idx) = tokens.iter().position(|t| is_font_size_token(t)) {
+                let mut style = None;
+                let mut variant = None;
+                let mut weight = None;
+                for &tok in &tokens[..size_idx] {
+                    let low = tok.to_ascii_lowercase();
+                    match low.as_str() {
+                        "italic" | "oblique" => style = Some(low),
+                        "small-caps" => variant = Some(low),
+                        "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500"
+                        | "600" | "700" | "800" | "900" => weight = Some(low),
+                        "normal" => {}
+                        _ => {}
+                    }
+                }
+                if let Some(s) = style {
+                    put(out, "font-style".into(), s);
+                }
+                if let Some(v) = variant {
+                    put(out, "font-variant".into(), v);
+                }
+                if let Some(w) = weight {
+                    put(out, "font-weight".into(), w);
+                }
+                let size_tok = tokens[size_idx];
+                if let Some((sz, lh)) = size_tok.split_once('/') {
+                    put(out, "font-size".into(), sz.to_owned());
+                    if !lh.is_empty() {
+                        put(out, "line-height".into(), lh.to_owned());
+                    }
+                } else {
+                    put(out, "font-size".into(), size_tok.to_owned());
+                }
+                if size_idx + 1 < tokens.len() {
+                    let family = tokens[size_idx + 1..].join(" ");
+                    if !family.is_empty() {
+                        put(out, "font-family".into(), family);
+                    }
+                }
+            } else {
+                put(out, key.to_owned(), val.to_owned());
+            }
+        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let tokens = split_css_value_tokens(val);
+            let mut width = None;
+            let mut style = None;
+            let mut color = None;
+            for tok in tokens {
+                if style.is_none() && is_border_style(tok) {
+                    style = Some(tok.to_ascii_lowercase());
+                } else if width.is_none() && is_border_width(tok) {
+                    width = Some(tok.to_owned());
+                } else if color.is_none() && is_css_color(tok) {
+                    color = Some(tok.to_owned());
+                }
+            }
+            if width.is_none() && style.is_none() && color.is_none() {
+                put(out, key.to_owned(), val.to_owned());
+            } else {
+                let edges: &[&str] = if key == "border" {
+                    EDGES
+                } else {
+                    &[&key["border-".len()..]]
+                };
+                for edge in edges {
+                    if let Some(ref w) = width {
+                        put(out, format!("border-{edge}-width"), w.clone());
+                    }
+                    if let Some(ref s) = style {
+                        put(out, format!("border-{edge}-style"), s.clone());
+                    }
+                    if let Some(ref c) = color {
+                        put(out, format!("border-{edge}-color"), c.clone());
+                    }
+                }
+            }
+        }
+        "background" => {
+            let tokens = split_css_value_tokens(val);
+            let mut color = None;
+            let mut image = None;
+            let mut repeat = None;
+            let mut attachment = None;
+            let mut pos = Vec::new();
+            for tok in tokens {
+                let low = tok.to_ascii_lowercase();
+                if image.is_none() && (low.starts_with("url(") || low == "none") {
+                    image = Some(tok.to_owned());
+                } else if repeat.is_none()
+                    && matches!(
+                        low.as_str(),
+                        "repeat" | "repeat-x" | "repeat-y" | "no-repeat"
+                    )
+                {
+                    repeat = Some(low);
+                } else if attachment.is_none()
+                    && matches!(low.as_str(), "scroll" | "fixed" | "local")
+                {
+                    attachment = Some(low);
+                } else if color.is_none() && is_css_color(tok) {
+                    color = Some(tok.to_owned());
+                } else {
+                    pos.push(tok);
+                }
+            }
+            if color.is_none()
+                && image.is_none()
+                && repeat.is_none()
+                && attachment.is_none()
+                && pos.is_empty()
+            {
+                put(out, key.to_owned(), val.to_owned());
+            } else {
+                if let Some(c) = color {
+                    put(out, "background-color".into(), c);
+                }
+                if let Some(img) = image {
+                    put(out, "background-image".into(), img);
+                }
+                if let Some(r) = repeat {
+                    put(out, "background-repeat".into(), r);
+                }
+                if let Some(a) = attachment {
+                    put(out, "background-attachment".into(), a);
+                }
+                if !pos.is_empty() {
+                    put(out, "background-position".into(), pos.join(" "));
+                }
+            }
+        }
+        "list-style" => {
+            let tokens = split_css_value_tokens(val);
+            let mut ltype = None;
+            let mut lpos = None;
+            let mut limg = None;
+            for tok in tokens {
+                let low = tok.to_ascii_lowercase();
+                if limg.is_none() && low.starts_with("url(") {
+                    limg = Some(tok.to_owned());
+                } else if lpos.is_none() && matches!(low.as_str(), "inside" | "outside") {
+                    lpos = Some(low);
+                } else if ltype.is_none() {
+                    ltype = Some(low);
+                }
+            }
+            if ltype.is_none() && lpos.is_none() && limg.is_none() {
+                put(out, key.to_owned(), val.to_owned());
+            } else {
+                if let Some(t) = ltype {
+                    put(out, "list-style-type".into(), t);
+                }
+                if let Some(p) = lpos {
+                    put(out, "list-style-position".into(), p);
+                }
+                if let Some(img) = limg {
+                    put(out, "list-style-image".into(), img);
+                }
             }
         }
         _ => put(out, key.to_owned(), val.to_owned()),
@@ -867,6 +1216,49 @@ fn clean_class_base(raw: &str) -> String {
     }
 }
 
+const UA_DEFAULT_CSS: &str = r#"
+h1 { font-size: 2em; font-weight: bold; margin-top: 0.67em; margin-bottom: 0.67em; }
+h2 { font-size: 1.5em; font-weight: bold; margin-top: 0.83em; margin-bottom: 0.83em; }
+h3 { font-size: 1.17em; font-weight: bold; margin-top: 1em; margin-bottom: 1em; }
+h4 { font-weight: bold; margin-top: 1.33em; margin-bottom: 1.33em; }
+h5 { font-size: 0.83em; font-weight: bold; margin-top: 1.67em; margin-bottom: 1.67em; }
+h6 { font-size: 0.67em; font-weight: bold; margin-top: 2.33em; margin-bottom: 2.33em; }
+p { margin-top: 1em; margin-bottom: 1em; }
+blockquote { margin-top: 1em; margin-bottom: 1em; margin-left: 40px; margin-right: 40px; }
+"#;
+
+fn collect_pseudo_classes(preserved: &[String]) -> BTreeSet<String> {
+    let mut classes = BTreeSet::new();
+    for block in preserved {
+        let Some((header, _)) = block.split_once('{') else {
+            continue;
+        };
+        let header = header.trim();
+        if header.starts_with('@') {
+            continue;
+        }
+        let bytes = header.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'.' {
+                i += 1;
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                if i > start {
+                    classes.insert(header[start..i].to_owned());
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    classes
+}
+
 /// Flatten CSS across all spine XHTML documents into a single consolidated `stylesheet.css`,
 /// applying Calibre 9.20's Look & Feel, Page Setup, and font-mapping rules.
 pub fn flatten_spine(
@@ -888,7 +1280,13 @@ pub fn flatten_spine(
 
     let mut order = 0usize;
     let mut preserved_css = Vec::new();
-    let mut base_rules = parse_stylesheet_rules(linked_css, &mut order, &mut preserved_css);
+    let mut ua_scratch = Vec::new();
+    let mut base_rules = parse_stylesheet_rules(UA_DEFAULT_CSS, &mut order, &mut ua_scratch);
+    base_rules.extend(parse_stylesheet_rules(
+        linked_css,
+        &mut order,
+        &mut preserved_css,
+    ));
     if !opts.extra_css.trim().is_empty() {
         let extra = parse_stylesheet_rules(&opts.extra_css, &mut order, &mut preserved_css);
         base_rules.extend(extra);
@@ -911,7 +1309,14 @@ pub fn flatten_spine(
         }
         if let Some(body) = doc.find_child("body") {
             let mut anc = Vec::new();
-            count_font_sizes(body, &doc_rules, &mut anc, DEFAULT_FBASE, &mut size_counts);
+            count_font_sizes(
+                body,
+                &doc_rules,
+                &mut anc,
+                &[],
+                DEFAULT_FBASE,
+                &mut size_counts,
+            );
         }
     }
     let sbase = size_counts
@@ -941,12 +1346,14 @@ pub fn flatten_spine(
                 &mut preserved_css,
             ));
         }
+        let pseudo_classes = collect_pseudo_classes(&preserved_css);
         let html_style = doc.remove_attr("style").unwrap_or_default();
         let is_jacket = doc.find_child("head").is_some_and(has_jacket_meta);
         let ctx = FlattenCtx {
             rules: &doc_rules,
             fmap: &fmap,
             filter_css: &filter_set,
+            pseudo_classes: &pseudo_classes,
             opts,
             is_jacket,
         };
@@ -980,7 +1387,7 @@ pub fn flatten_spine(
                 styles: &mut styles,
                 class_order: &mut class_order,
             };
-            flatten_node(body, &ctx, &mut anc, DEFAULT_FBASE, fbase, &mut out);
+            flatten_node(body, &ctx, &mut anc, &[], DEFAULT_FBASE, fbase, &mut out);
         }
         strip_style_and_css_links(doc);
         let depth = href.matches('/').count();
@@ -1036,7 +1443,8 @@ type RuleHit<'a> = ((u32, u32, u32), usize, &'a BTreeMap<String, CssDecl>);
 fn matched_decls(
     el: &Element,
     rules: &[CssRule],
-    ancestors: &[AncInfo],
+    ancestors: &[AncFrame],
+    prev_siblings: &[NodeInfo],
 ) -> BTreeMap<String, String> {
     let tag = el.local_name();
     let cls_raw = el.attr("class").unwrap_or("");
@@ -1045,7 +1453,7 @@ fn matched_decls(
     let mut hits: Vec<RuleHit<'_>> = Vec::new();
     for rule in rules {
         for sel in &rule.selectors {
-            if sel.matches(tag, &classes, id, ancestors) {
+            if sel.matches(tag, &classes, id, ancestors, prev_siblings) {
                 hits.push((sel.specificity(), rule.order, &rule.decls));
             }
         }
@@ -1080,17 +1488,18 @@ fn matched_decls(
 fn count_font_sizes(
     el: &Element,
     rules: &[CssRule],
-    ancestors: &mut Vec<AncInfo>,
+    ancestors: &mut Vec<AncFrame>,
+    prev_siblings: &[NodeInfo],
     parent_size: f64,
     counts: &mut BTreeMap<i64, usize>,
 ) {
-    let decls = matched_decls(el, rules, ancestors);
+    let decls = matched_decls(el, rules, ancestors, prev_siblings);
     let cur_size = decls
         .get("font-size")
         .and_then(|v| parse_length_pt(v, parent_size))
         .unwrap_or(parent_size);
     let key = (cur_size * 10.0).round() as i64;
-    ancestors.push(AncInfo {
+    let node_info = NodeInfo {
         tag: el.local_name().to_ascii_lowercase(),
         classes: el
             .attr("class")
@@ -1099,7 +1508,12 @@ fn count_font_sizes(
             .map(str::to_owned)
             .collect(),
         id: el.attr("id").map(str::to_owned),
+    };
+    ancestors.push(AncFrame {
+        node: node_info,
+        prev_siblings: prev_siblings.to_vec(),
     });
+    let mut child_sibs = Vec::new();
     for ch in &el.children {
         match ch {
             Node::Text(t) => {
@@ -1108,7 +1522,19 @@ fn count_font_sizes(
                     *counts.entry(key).or_insert(0) += n;
                 }
             }
-            Node::Element(c) => count_font_sizes(c, rules, ancestors, cur_size, counts),
+            Node::Element(c) => {
+                count_font_sizes(c, rules, ancestors, &child_sibs, cur_size, counts);
+                child_sibs.push(NodeInfo {
+                    tag: c.local_name().to_ascii_lowercase(),
+                    classes: c
+                        .attr("class")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                    id: c.attr("id").map(str::to_owned),
+                });
+            }
         }
     }
     ancestors.pop();
@@ -1118,6 +1544,7 @@ struct FlattenCtx<'a> {
     rules: &'a [CssRule],
     fmap: &'a FontMapper,
     filter_css: &'a BTreeSet<String>,
+    pseudo_classes: &'a BTreeSet<String>,
     opts: &'a PipelineOptions,
     is_jacket: bool,
 }
@@ -1131,7 +1558,8 @@ struct FlattenOut<'a> {
 fn flatten_node(
     el: &mut Element,
     ctx: &FlattenCtx<'_>,
-    ancestors: &mut Vec<AncInfo>,
+    ancestors: &mut Vec<AncFrame>,
+    prev_siblings: &[NodeInfo],
     parent_src_size: f64,
     parent_dst_size: f64,
     out: &mut FlattenOut<'_>,
@@ -1141,7 +1569,7 @@ fn flatten_node(
     let filter_css = ctx.filter_css;
     let opts = ctx.opts;
     let is_jacket = ctx.is_jacket;
-    let mut cssdict = matched_decls(el, rules, ancestors);
+    let mut cssdict = matched_decls(el, rules, ancestors, prev_siblings);
     let orig_classes: Vec<String> = el
         .attr("class")
         .unwrap_or("")
@@ -1324,7 +1752,8 @@ fn flatten_node(
             cssdict.insert("margin-bottom".into(), em);
         }
         let indent = opts.remove_paragraph_spacing_indent_size;
-        if opts.remove_paragraph_spacing
+        if !is_jacket
+            && opts.remove_paragraph_spacing
             && indent >= 0.0
             && !matches!(
                 cssdict.get("text-align").map(String::as_str),
@@ -1336,6 +1765,11 @@ fn flatten_node(
     }
 
     el.remove_attr("style");
+    let kept_pseudo: Vec<String> = orig_classes
+        .iter()
+        .filter(|c| ctx.pseudo_classes.contains(*c))
+        .cloned()
+        .collect();
     if !cssdict.is_empty() {
         let body = cssdict
             .iter()
@@ -1347,29 +1781,61 @@ fn flatten_node(
         } else {
             let base = clean_class_base(el.attr("class").unwrap_or("calibre"));
             let count = out.names.entry(base.clone()).or_insert(0);
-            let name = if *count == 0 {
-                base.clone()
-            } else {
-                format!("{base}{count}")
+            let name = loop {
+                let candidate = if *count == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}{count}")
+                };
+                *count += 1;
+                if !ctx.pseudo_classes.contains(&candidate) || orig_classes.contains(&candidate) {
+                    break candidate;
+                }
             };
-            *count += 1;
             out.styles.insert(body.clone(), name.clone());
             out.class_order.push((name.clone(), body));
             name
         };
-        el.set_attr("class", cls);
+        if kept_pseudo.is_empty() {
+            el.set_attr("class", cls);
+        } else {
+            let mut combined = vec![cls];
+            for pc in kept_pseudo {
+                if !combined.contains(&pc) {
+                    combined.push(pc);
+                }
+            }
+            el.set_attr("class", combined.join(" "));
+        }
+    } else if !kept_pseudo.is_empty() {
+        el.set_attr("class", kept_pseudo.join(" "));
     } else {
         el.remove_attr("class");
     }
 
-    ancestors.push(AncInfo {
-        tag,
-        classes: orig_classes,
-        id: orig_id,
+    ancestors.push(AncFrame {
+        node: NodeInfo {
+            tag,
+            classes: orig_classes,
+            id: orig_id,
+        },
+        prev_siblings: prev_siblings.to_vec(),
     });
+    let mut child_sibs = Vec::new();
     for ch in &mut el.children {
         if let Node::Element(c) = ch {
-            flatten_node(c, ctx, ancestors, src_size, dst_size, out);
+            let child_orig = NodeInfo {
+                tag: c.local_name().to_ascii_lowercase(),
+                classes: c
+                    .attr("class")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+                id: c.attr("id").map(str::to_owned),
+            };
+            flatten_node(c, ctx, ancestors, &child_sibs, src_size, dst_size, out);
+            child_sibs.push(child_orig);
         }
     }
     ancestors.pop();

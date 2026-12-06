@@ -31,9 +31,9 @@ pub mod search;
 pub mod wireless_sync;
 pub use metadata::{
     Import, UNDEFINED_DATE, add, add_checked, add_unless_same_title, attach_format, display_date,
-    edit, edit_checked, import_file, local_today, normalize_datetime, normalize_pubdate,
-    read_import, remove, remove_format, removed, removed_formats, restore_book, restore_format,
-    same_title_editions, sort_authors, split_authors, update_duplicate,
+    edit, edit_checked, import_file, local_today, normalize_datetime, normalize_isbn,
+    normalize_pubdate, read_import, remove, remove_format, removed, removed_formats, restore_book,
+    restore_format, same_title_editions, sort_authors, split_authors, update_duplicate,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};

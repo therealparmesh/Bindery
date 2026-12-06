@@ -161,8 +161,19 @@ impl Devices {
         self.kobo_epub = None;
         self.confirm_mounted = None;
     }
+    pub(crate) fn disconnect_folder(&mut self) {
+        self.folder = None;
+        self.model = None;
+        self.books.clear();
+        self.mounted_selected = None;
+        self.kobo_visibility = None;
+        self.clear_mounted_editors();
+    }
     pub(crate) fn is_connected(&self) -> bool {
-        self.reader.is_some() || self.folder.is_some()
+        self.reader.is_some()
+            || self.folder.is_some()
+            || self.mtp.is_connected()
+            || self.xteink.is_connected()
     }
     pub(crate) fn connected_label(&self) -> Option<String> {
         if let Some(r) = &self.reader {
@@ -171,27 +182,107 @@ impl Devices {
         if let Some(m) = &self.model {
             return Some(m.name.clone());
         }
-        self.folder.as_ref().map(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.display().to_string())
-        })
+        if let Some(p) = &self.folder {
+            return Some(
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string()),
+            );
+        }
+        if let Some(label) = self.mtp.connected_label() {
+            return Some(label);
+        }
+        self.xteink.connected_label()
     }
     pub(crate) fn book_on_device(&self, book: &crate::Book) -> bool {
-        let matches_list = |list: &[DeviceBook]| {
+        let matches_device_books = |list: &[DeviceBook]| {
             list.iter().any(|db| {
-                db.title.eq_ignore_ascii_case(&book.title)
-                    && (book.authors.is_empty()
-                        || db.authors.is_empty()
-                        || db
-                            .authors
-                            .iter()
-                            .any(|a| book.authors.iter().any(|ba| ba.eq_ignore_ascii_case(a))))
+                matches_library_book(
+                    book,
+                    db.uuid.as_deref(),
+                    db.application_id,
+                    &db.title,
+                    &db.authors,
+                )
             })
         };
-        (self.reader.is_some() && matches_list(&self.remote))
-            || (self.folder.is_some() && matches_list(&self.books))
+        (self.reader.is_some() && matches_device_books(&self.remote))
+            || (self.folder.is_some() && matches_device_books(&self.books))
+            || self.mtp.books().iter().any(|cb| {
+                matches_library_book(
+                    book,
+                    cb.uuid.as_deref(),
+                    cb.application_id,
+                    &cb.title,
+                    &cb.authors,
+                )
+            })
+            || self.xteink.books().iter().any(|xb| {
+                matches_library_book(book, xb.uuid.as_deref(), None, &xb.title, &xb.authors)
+            })
     }
+}
+
+fn normalize_match_text(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn matches_library_book(
+    book: &crate::Book,
+    uuid: Option<&str>,
+    application_id: Option<i64>,
+    title: &str,
+    authors: &[String],
+) -> bool {
+    if let Some(dev_uuid) = uuid.filter(|s| !s.is_empty())
+        && let Some(lib_uuid) = book
+            .extra
+            .get("uuid")
+            .and_then(|v| v.first())
+            .filter(|s| !s.is_empty())
+        && dev_uuid.eq_ignore_ascii_case(lib_uuid)
+    {
+        return true;
+    }
+    if application_id == Some(book.id) {
+        return true;
+    }
+    let lib_title = normalize_match_text(&book.title);
+    let dev_title = normalize_match_text(title);
+    if lib_title.is_empty() || lib_title != dev_title {
+        return false;
+    }
+    if book.authors.is_empty() || authors.is_empty() {
+        return true;
+    }
+    let mut lib_candidates: Vec<String> = Vec::new();
+    let lib_joined = normalize_match_text(&book.authors.join(" & "));
+    if !lib_joined.is_empty() {
+        lib_candidates.push(lib_joined);
+    }
+    for a in &book.authors {
+        let norm = normalize_match_text(a);
+        if !norm.is_empty() {
+            lib_candidates.push(norm);
+        }
+    }
+    if let Some(sort) = book.extra.get("author_sort").and_then(|v| v.first()) {
+        let norm = normalize_match_text(sort);
+        if !norm.is_empty() {
+            lib_candidates.push(norm);
+        }
+    }
+    let dev_joined = normalize_match_text(&authors.join(" & "));
+    if !dev_joined.is_empty() && lib_candidates.contains(&dev_joined) {
+        return true;
+    }
+    authors.iter().any(|a| {
+        let norm = normalize_match_text(a);
+        !norm.is_empty() && lib_candidates.contains(&norm)
+    })
 }
 impl State {
     pub(crate) fn send_current_to_connected(&mut self) {
@@ -481,6 +572,65 @@ impl State {
             },
         );
     }
+    fn eject_mounted_folder(&mut self) {
+        let Some(root) = self.devices.folder.clone() else {
+            return;
+        };
+        let label = self
+            .devices
+            .model
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| root.display().to_string());
+        self.run("Ejecting reader…", move || {
+            bindery_devices::eject_mounted(&root).map_err(|e| e.to_string())?;
+            Ok(Update::FolderEjected(format!("Ejected {label}")))
+        });
+    }
+    fn update_mounted_metadata(&mut self) {
+        let (Some(dir), Some(lib), Some(library)) = (
+            self.devices.folder.clone(),
+            self.root(),
+            self.library.as_ref(),
+        ) else {
+            return;
+        };
+        let book_ids: Vec<i64> = library.books.iter().map(|b| b.id).collect();
+        let model = self.devices.model.clone();
+        let current_books = self.devices.books.clone();
+        self.run("Updating cached metadata on reader…", move || {
+            let (profile, storage) = match &model {
+                Some(m) => ((*m.profile).clone(), m.storage),
+                None => (folder::Profile::folder(), folder::Storage::Main),
+            };
+            let updated_cache = if profile.standalone() {
+                folder::update_mounted_metadata(&dir, &lib, &profile, storage, &book_ids)
+                    .map_err(|e| e.to_string())?
+            } else {
+                0
+            };
+            let kobo_updated = if profile.kobo() {
+                let kobo_root = profile.main_storage.as_deref().unwrap_or(&dir);
+                let report = bindery_devices::kobo_metadata::sync(kobo_root, &lib, &current_books)
+                    .map_err(|e| e.to_string())?;
+                Some(report.updated)
+            } else {
+                None
+            };
+            let books = match &model {
+                Some(m) => folder::mounted_books(&dir, &m.profile, m.storage),
+                None => folder::folder_books(&dir),
+            }
+            .map_err(|e| e.to_string())?;
+            let msg = match kobo_updated {
+                Some(kobo) => {
+                    format!("Updated cached metadata ({updated_cache} cache, {kobo} Kobo database)")
+                }
+                None => format!("Updated cached metadata for {updated_cache} book(s)"),
+            };
+            Ok(Update::Folder(dir, books, model, msg))
+        });
+    }
     fn send_selected_folder(&mut self) {
         let (Some(dir), Some(lib)) = (self.devices.folder.clone(), self.root()) else {
             return;
@@ -490,41 +640,52 @@ impl State {
             return;
         }
         let model = self.devices.model.clone();
-        self.run("Sending selected books to reader storage…", move || {
-            let mut sent = 0usize;
-            let mut errors = Vec::new();
-            for id in ids {
-                let res = if let Some(m) = &model {
-                    folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
-                } else {
-                    folder::send_to_folder(&dir, &lib, id)
-                };
-                match res {
-                    Ok(_) => sent += 1,
-                    Err(e) => errors.push(format!("#{id}: {e}")),
+        let formats = model.as_ref().map_or_else(
+            || folder::Profile::folder().send_formats(),
+            |m| m.profile.send_formats(),
+        );
+        let send_ids = ids.clone();
+        self.device_send_batch(
+            &ids,
+            formats,
+            false,
+            "Sending selected books to reader storage…",
+            move || {
+                let mut sent = 0usize;
+                let mut errors = Vec::new();
+                for id in send_ids {
+                    let res = if let Some(m) = &model {
+                        folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
+                    } else {
+                        folder::send_to_folder(&dir, &lib, id)
+                    };
+                    match res {
+                        Ok(_) => sent += 1,
+                        Err(e) => errors.push(format!("#{id}: {e}")),
+                    }
                 }
-            }
-            let books = if let Some(m) = &model {
-                folder::mounted_books(&dir, &m.profile, m.storage)
-            } else {
-                folder::folder_books(&dir)
-            };
-            let msg = if errors.is_empty() {
-                format!("Sent {sent} books to reader storage")
-            } else {
-                format!(
-                    "Sent {sent} books ({} error(s): {})",
-                    errors.len(),
-                    errors.join("; ")
-                )
-            };
-            Ok(Update::Folder(
-                dir,
-                books.map_err(|e| e.to_string())?,
-                model,
-                msg,
-            ))
-        });
+                let books = if let Some(m) = &model {
+                    folder::mounted_books(&dir, &m.profile, m.storage)
+                } else {
+                    folder::folder_books(&dir)
+                };
+                let msg = if errors.is_empty() {
+                    format!("Sent {sent} books to reader storage")
+                } else {
+                    format!(
+                        "Sent {sent} books ({} error(s): {})",
+                        errors.len(),
+                        errors.join("; ")
+                    )
+                };
+                Ok(Update::Folder(
+                    dir,
+                    books.map_err(|e| e.to_string())?,
+                    model,
+                    msg,
+                ))
+            },
+        );
     }
     fn receive_mounted(&mut self, tx: &mut Tx, import: bool) {
         let (Some(folder), Some(book)) = (
@@ -632,28 +793,41 @@ impl State {
         }
         let formats = self.devices.accepted.clone();
         let connection = w.connection.clone();
-        self.run("Sending selected books to wireless reader…", move || {
-            let mut sent = 0usize;
-            let mut errors = Vec::new();
-            for id in ids {
-                match TransferBook::from_wireless_library(&root, id, &formats)
-                    .and_then(|book| connection.send(book))
-                {
-                    Ok(()) => sent += 1,
-                    Err(e) => errors.push(format!("#{id}: {e}")),
+        let send_ids = ids.clone();
+        self.device_send_batch(
+            &ids,
+            Ok(formats.clone()),
+            true,
+            "Sending selected books to wireless reader…",
+            move || {
+                let mut batch = Vec::new();
+                let mut errors = Vec::new();
+                for id in send_ids {
+                    match TransferBook::from_wireless_library(&root, id, &formats) {
+                        Ok(book) => batch.push(book),
+                        Err(e) => errors.push(format!("#{id}: {e}")),
+                    }
                 }
-            }
-            let msg = if errors.is_empty() {
-                format!("Sent {sent} books to wireless reader")
-            } else {
-                format!(
-                    "Sent {sent} books ({} error(s): {})",
-                    errors.len(),
-                    errors.join("; ")
-                )
-            };
-            Ok(Update::Notice(msg))
-        });
+                let mut sent = 0usize;
+                if !batch.is_empty() {
+                    let count = batch.len();
+                    match connection.send_batch(batch) {
+                        Ok(()) => sent = count,
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                }
+                let msg = if errors.is_empty() {
+                    format!("Sent {sent} books to wireless reader")
+                } else {
+                    format!(
+                        "Sent {sent} books ({} error(s): {})",
+                        errors.len(),
+                        errors.join("; ")
+                    )
+                };
+                Ok(Update::Notice(msg))
+            },
+        );
     }
     fn delete_wireless(&mut self) {
         if !self.devices.confirm_delete {
@@ -1101,6 +1275,34 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 p,
             ));
         }
+        let mut device_actions = row().gap(6.).flex_wrap().child(tonal_button(
+            "mounted-update-metadata",
+            "Update cached metadata",
+            p,
+            !s.busy && s.library.is_some(),
+            |s, _| s.update_mounted_metadata(),
+        ));
+        if d.model.is_some() {
+            device_actions = device_actions.child(button(
+                "mounted-eject",
+                "Eject reader",
+                p,
+                !s.busy,
+                |s, _| s.eject_mounted_folder(),
+            ));
+        } else {
+            device_actions = device_actions.child(button(
+                "mounted-disconnect",
+                "Disconnect folder",
+                p,
+                !s.busy,
+                |s, _| {
+                    s.devices.disconnect_folder();
+                    s.message = "Folder disconnected".into();
+                },
+            ));
+        }
+        folder_card = folder_card.child(device_actions);
         if d.model.as_ref().is_none_or(|m| m.profile.standalone()) {
             let mut send_row = row().w_full().gap(6.).flex_wrap();
             if let Some(b) = s.book() {
@@ -1439,5 +1641,196 @@ mod wireless_storage_tests {
             assert_eq!(settings[12], true);
             assert_eq!(config["save_template"], "Old/{title}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wave3b_tests {
+    use super::*;
+    use crate::library::Library;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        time::{Duration, Instant},
+    };
+
+    fn wait_job(s: &mut State) -> Update {
+        let stop = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < stop {
+            if let Some(r) = s.job.take() {
+                s.busy = false;
+                return r.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Device job timed out")
+    }
+
+    fn sample_library_book(
+        id: i64,
+        title: &str,
+        authors: &[&str],
+        uuid: Option<&str>,
+        author_sort: Option<&str>,
+    ) -> crate::Book {
+        let mut extra = BTreeMap::new();
+        if let Some(u) = uuid {
+            extra.insert("uuid".into(), vec![u.into()]);
+        }
+        if let Some(sort) = author_sort {
+            extra.insert("author_sort".into(), vec![sort.into()]);
+        }
+        crate::Book {
+            id,
+            title: title.into(),
+            authors: authors.iter().map(|s| (*s).into()).collect(),
+            tags: vec![],
+            series: None,
+            modified: String::new(),
+            formats: vec![],
+            directory: PathBuf::from("Author/Book (1)"),
+            extra,
+        }
+    }
+
+    #[test]
+    fn book_on_device_matches_uuid_app_id_and_normalized_title_author_sort() {
+        let devices = Devices {
+            folder: Some(PathBuf::from("/mnt/reader")),
+            books: vec![
+                DeviceBook {
+                    title: "Renamed On Device".into(),
+                    authors: vec!["Someone Else".into()],
+                    path: "uuid.epub".into(),
+                    uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+                    application_id: None,
+                    kobo: None,
+                    collections: vec![],
+                },
+                DeviceBook {
+                    title: "Different Title".into(),
+                    authors: vec!["Other Author".into()],
+                    path: "appid.epub".into(),
+                    uuid: None,
+                    application_id: Some(42),
+                    kobo: None,
+                    collections: vec![],
+                },
+                DeviceBook {
+                    title: "The_Star's: Edge!".into(),
+                    authors: vec!["Le Guin, Ursula K.".into()],
+                    path: "norm.epub".into(),
+                    uuid: None,
+                    application_id: None,
+                    kobo: None,
+                    collections: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1) UUID match
+        let by_uuid = sample_library_book(
+            1,
+            "Original Library Title",
+            &["Library Author"],
+            Some("11111111-2222-3333-4444-555555555555"),
+            None,
+        );
+        assert!(devices.book_on_device(&by_uuid));
+
+        // 2) application_id match
+        let by_app_id = sample_library_book(42, "Totally Unrelated", &["Writer"], None, None);
+        assert!(devices.book_on_device(&by_app_id));
+
+        // 3) Normalized title + author_sort match
+        let by_norm = sample_library_book(
+            99,
+            "The Star's Edge",
+            &["Ursula K. Le Guin"],
+            None,
+            Some("Le Guin, Ursula K."),
+        );
+        assert!(devices.book_on_device(&by_norm));
+
+        // Non-matching book
+        let unmatched = sample_library_book(100, "No Match Here", &["Nobody"], None, None);
+        assert!(!devices.book_on_device(&unmatched));
+    }
+
+    #[test]
+    fn send_selected_folder_auto_converts_and_sends_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        let volume = tmp.path().join("Reader");
+        fs::create_dir(&volume).unwrap();
+        bindery_catalogue::create(&lib).unwrap();
+
+        let src1 = tmp.path().join("First.txt");
+        let src2 = tmp.path().join("Second.txt");
+        fs::write(&src1, b"First book body.").unwrap();
+        fs::write(&src2, b"Second book body.").unwrap();
+        let (id1, _) = bindery_catalogue::import_file(&lib, &src1).unwrap();
+        let (id2, _) = bindery_catalogue::import_file(&lib, &src2).unwrap();
+
+        let mut s = State::default();
+        s.set_library(Library::open(&lib).unwrap());
+        s.selected_books.insert(id1);
+        s.selected_books.insert(id2);
+        s.devices.auto_convert = true;
+        let mut profile = folder::Profile::folder();
+        profile.config = "WAVE3B_BATCH_TEST".into();
+        profile.formats = vec!["epub".into()];
+        s.devices.model = Some(Mounted {
+            name: "Batch Reader".into(),
+            profile: Box::new(profile),
+            storage: folder::Storage::Main,
+        });
+        s.devices.folder = Some(volume.clone());
+
+        s.send_selected_folder();
+        let Update::DeviceConverted(library, after) = wait_job(&mut s) else {
+            panic!("Expected batch conversion update")
+        };
+        s.device_converted(library, after);
+        let Update::Folder(_, books, _, msg) = wait_job(&mut s) else {
+            panic!("Expected folder update after batch send")
+        };
+        assert_eq!(books.len(), 2, "{msg}");
+        assert!(books.iter().all(|b| b.path.ends_with(".epub")));
+    }
+
+    #[test]
+    fn update_mounted_metadata_and_disconnect_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        let volume = tmp.path().join("Reader");
+        fs::create_dir(&volume).unwrap();
+        bindery_catalogue::create(&lib).unwrap();
+
+        let src = tmp.path().join("Meadow.txt");
+        fs::write(&src, b"Meadow text.").unwrap();
+        let (id, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
+        folder::send_to_folder(&volume, &lib, id).unwrap();
+
+        let changes = BTreeMap::from([("title".to_owned(), "Meadow Revised".to_owned())]);
+        bindery_catalogue::edit(&lib, id, &changes, None).unwrap();
+
+        let mut s = State::default();
+        s.set_library(Library::open(&lib).unwrap());
+        s.devices.folder = Some(volume.clone());
+        s.devices.books = folder::folder_books(&volume).unwrap();
+
+        s.update_mounted_metadata();
+        let Update::Folder(_, books, _, _) = wait_job(&mut s) else {
+            panic!("Expected folder update after metadata sync")
+        };
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Meadow Revised");
+
+        s.devices.disconnect_folder();
+        assert!(s.devices.folder.is_none());
+        assert!(s.devices.model.is_none());
+        assert!(s.devices.books.is_empty());
     }
 }

@@ -16,6 +16,26 @@ pub struct Offer {
     source: PathBuf,
 }
 
+fn decode_pickle_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let body = match bytes {
+        [0x80, 2 | 3, rest @ ..] => rest,
+        [0x80, 4 | 5, 0x95, _, _, _, _, _, _, _, _, rest @ ..] => rest,
+        [0x80, 4 | 5, rest @ ..] => rest,
+        _ => return None,
+    };
+    match body {
+        [b'U' | b'C' | 0x8c, n, rest @ ..] => rest.get(..usize::from(*n)),
+        [b'T' | b'B' | b'X', a, b, c, d, rest @ ..] => {
+            rest.get(..u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+        }
+        [0x8d | 0x8e, a, b, c, d, e, f, g, h, rest @ ..] => {
+            let len = usize::try_from(u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h])).ok()?;
+            rest.get(..len)
+        }
+        _ => None,
+    }
+}
+
 fn last_input(root: &Path, id: i64) -> io::Result<Option<String>> {
     let db =
         crate::folder::open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -30,14 +50,8 @@ fn last_input(root: &Path, id: i64) -> io::Result<Option<String>> {
         .map_err(io::Error::other)?
         .flatten();
     let Some(bytes) = bytes else { return Ok(None) };
-    // The database stores one bytestring in the short or long protocol-2 encoding.
-    let payload = match bytes.strip_prefix(b"\x80\x02") {
-        Some([b'U', n, rest @ ..]) => rest.get(..usize::from(*n)),
-        Some([b'T', a, b, c, d, rest @ ..]) => {
-            rest.get(..u32::from_le_bytes([*a, *b, *c, *d]) as usize)
-        }
-        _ => None,
-    };
+    // The database stores one bytestring/string in pickle protocol 2..=5 encoding.
+    let payload = decode_pickle_payload(&bytes);
     Ok(payload
         .and_then(|b| bindery_catalogue::kepub_preferences::decode_recommendations(b).ok())
         .and_then(|v| {
@@ -122,29 +136,102 @@ pub fn auto_confirm() -> io::Result<bool> {
 pub fn set_auto_confirm(enabled: bool) -> io::Result<()> {
     let dir =
         folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
-    let mut settings = folder::config_file("gui.json")?;
-    if settings.is_null() {
-        settings = serde_json::json!({})
-    }
-    if settings["questions_to_auto_skip"].is_null() {
-        settings["questions_to_auto_skip"] = serde_json::json!([])
-    }
-    let keys = settings["questions_to_auto_skip"]
-        .as_array_mut()
-        .ok_or_else(|| io::Error::other("Invalid list of confirmation preferences"))?;
-    keys.retain(|key| key != SKIP);
-    if enabled {
-        keys.push(Value::from(SKIP));
-    }
-    let desc = "disabled_confirmation_descriptions";
-    let key = format!("question:{SKIP}");
-    if enabled {
-        if !settings[desc].is_object() {
-            settings[desc] = serde_json::json!({});
+    bindery_catalogue::preferences::edit_gui(&dir, |settings| {
+        let entry = settings
+            .entry("questions_to_auto_skip")
+            .or_insert_with(|| serde_json::json!([]));
+        if entry.is_null() {
+            *entry = serde_json::json!([]);
         }
-        settings[desc][key] = serde_json::json!({"title":"No suitable formats","message":"Auto convert the following books before uploading to the device?"});
-    } else if let Some(map) = settings[desc].as_object_mut() {
-        map.remove(&key);
+        let keys = entry
+            .as_array_mut()
+            .ok_or_else(|| io::Error::other("Invalid list of confirmation preferences"))?;
+        keys.retain(|key| key != SKIP);
+        if enabled {
+            keys.push(Value::from(SKIP));
+        }
+        let desc = "disabled_confirmation_descriptions";
+        let key = format!("question:{SKIP}");
+        if enabled {
+            if !settings.get(desc).is_some_and(Value::is_object) {
+                settings.insert(desc.to_owned(), serde_json::json!({}));
+            }
+            if let Some(map) = settings.get_mut(desc).and_then(Value::as_object_mut) {
+                map.insert(
+                    key,
+                    serde_json::json!({"title":"No suitable formats","message":"Auto convert the following books before uploading to the device?"}),
+                );
+            }
+        } else if let Some(map) = settings.get_mut(desc).and_then(Value::as_object_mut) {
+            map.remove(&key);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn decode_pickle_payload_supports_protocols_2_4_and_5() {
+        let inner = b"{\"gui_preferred_input_format\":\"epub\"}";
+        let len = inner.len() as u8;
+
+        // Protocol 2 SHORT_BINSTRING ('U')
+        let mut p2 = vec![0x80, 0x02, b'U', len];
+        p2.extend_from_slice(inner);
+        p2.push(b'.');
+        assert_eq!(decode_pickle_payload(&p2), Some(inner.as_slice()));
+
+        // Protocol 4 with FRAME (0x95 + 8-byte len) and SHORT_BINUNICODE (0x8c)
+        let mut p4 = vec![0x80, 0x04, 0x95];
+        p4.extend_from_slice(&((inner.len() + 3) as u64).to_le_bytes());
+        p4.push(0x8c);
+        p4.push(len);
+        p4.extend_from_slice(inner);
+        p4.push(b'.');
+        assert_eq!(decode_pickle_payload(&p4), Some(inner.as_slice()));
+
+        // Protocol 5 without FRAME and SHORT_BINUNICODE (0x8c)
+        let mut p5 = vec![0x80, 0x05, 0x8c, len];
+        p5.extend_from_slice(inner);
+        p5.push(b'.');
+        assert_eq!(decode_pickle_payload(&p5), Some(inner.as_slice()));
     }
-    folder::save_json(&dir.join("gui.json"), &settings)
+
+    #[test]
+    fn set_auto_confirm_uses_gui_lock_and_preserves_other_keys() {
+        let child = "BINDERY_AUTO_CONFIRM_LOCK_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "conversion::tests::set_auto_confirm_uses_gui_lock_and_preserves_other_keys",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = folder::config_dir().unwrap();
+        std::fs::write(dir.join("gui.json"), r#"{"other_key": 42}"#).unwrap();
+        set_auto_confirm(true).unwrap();
+        assert!(dir.join(".bindery-gui-prefs.lock").is_file());
+        assert!(auto_confirm().unwrap());
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("gui.json")).unwrap()).unwrap();
+        assert_eq!(raw["other_key"], 42);
+        assert!(
+            raw["disabled_confirmation_descriptions"]["question:auto_convert_before_send"]
+                .is_object()
+        );
+        set_auto_confirm(false).unwrap();
+        assert!(!auto_confirm().unwrap());
+    }
 }

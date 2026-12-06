@@ -1818,3 +1818,184 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
     let dest = export::Destination::new(&export_dir, &json!({"title": "NUL"}), 1, &opts).unwrap();
     assert!(dest.directory.ends_with("CON_"), "{:?}", dest.directory);
 }
+
+#[test]
+fn wave1b_metadata_opf_prefs_backup_and_embed_cover_parity() {
+    let (dir, lib) = new_library();
+
+    // 1. Auto-sync of metadata_db_prefs_backup.json on saved searches, virtual libraries,
+    //    and custom column create/delete.
+    saved::update(&lib, "unread", Some("not tags:read")).unwrap();
+    saved::update_virtual_library(&lib, "scifi", Some("tags:Sci-Fi")).unwrap();
+    custom::create(&lib, "read_at", "Read At", "datetime", false, json!({})).unwrap();
+    let backup: serde_json::Value =
+        serde_json::from_slice(&fs::read(lib.join("metadata_db_prefs_backup.json")).unwrap())
+            .unwrap();
+    assert_eq!(backup["saved_searches"]["unread"], "not tags:read");
+    assert_eq!(backup["virtual_libraries"]["scifi"], "tags:Sci-Fi");
+    assert!(backup["field_metadata"]["#read_at"].is_object());
+
+    custom::create(&lib, "tempcol", "Temp", "text", false, json!({})).unwrap();
+    let backup_with_temp: serde_json::Value =
+        serde_json::from_slice(&fs::read(lib.join("metadata_db_prefs_backup.json")).unwrap())
+            .unwrap();
+    assert!(backup_with_temp["field_metadata"]["#tempcol"].is_object());
+    custom::delete(&lib, "#tempcol").unwrap();
+    let backup_after_del: serde_json::Value =
+        serde_json::from_slice(&fs::read(lib.join("metadata_db_prefs_backup.json")).unwrap())
+            .unwrap();
+    assert!(backup_after_del["field_metadata"].get("#tempcol").is_none());
+
+    // 2. ISBN normalization, timestamp editing, and rating scale consistency.
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "content",
+        import(
+            "Multi Author Book",
+            &["Jane Austen", "Mary Shelley"],
+            &[
+                ("identifiers", "isbn:978-0-306-40615-7, doi:10.1000/xyz"),
+                ("timestamp", "2026-02-14T10:20:30+02:00"),
+                ("rating", "3.5"),
+                ("#read_at", "2026-03-01 09:30:00"),
+            ],
+        ),
+    );
+    let m = metadata(&lib, id).unwrap();
+    assert_eq!(m["identifiers"]["isbn"], "9780306406157");
+    assert_eq!(m["identifiers"]["doi"], "10.1000/xyz");
+    assert_eq!(m["timestamp"], "2026-02-14 08:20:30+00:00");
+    assert_eq!(m["rating"], 3.5);
+
+    // ISBN-10 with lowercase x normalizes to uppercase X without hyphens; invalid ISBN kept trimmed.
+    assert_eq!(
+        bindery_catalogue::normalize_isbn("0-8044-2957-x"),
+        "080442957X"
+    );
+    assert_eq!(
+        bindery_catalogue::normalize_isbn("0-306-40615-2"),
+        "0306406152"
+    );
+    assert_eq!(
+        bindery_catalogue::normalize_isbn("  not-an-isbn  "),
+        "not-an-isbn"
+    );
+
+    // 3. OPF parity:
+    //    - calibre:timestamp has timezone suffix (+00:00) even when SQLite stores naive timestamp
+    //    - opf:file-as appears only on first dc:creator for multi-author books
+    //    - custom datetime column wrapped in {"__class__": "datetime.datetime", "__value__": "...+00:00"}
+    //    - repeated edits do not accumulate blank lines
+    let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    db.create_scalar_function(
+        "title_sort",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| ctx.get::<String>(0),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE books SET timestamp='2026-02-14 08:20:30' WHERE id=?",
+        [id],
+    )
+    .unwrap();
+    drop(db);
+
+    let opf_str = String::from_utf8(backup_opf(&lib, id).unwrap()).unwrap();
+    assert!(
+        opf_str.contains(r#"name="calibre:timestamp" content="2026-02-14T08:20:30+00:00""#),
+        "{opf_str}"
+    );
+    assert!(
+        opf_str.contains(r#"name="calibre:rating" content="7""#),
+        "{opf_str}"
+    );
+    assert_eq!(
+        opf_str.matches("opf:file-as=").count(),
+        1,
+        "opf:file-as must only be on first dc:creator:\n{opf_str}"
+    );
+    assert!(opf_str.contains(">Jane Austen</dc:creator>"), "{opf_str}");
+    assert!(opf_str.contains(">Mary Shelley</dc:creator>"), "{opf_str}");
+
+    // Parse user_metadata:#read_at JSON from OPF and verify datetime.datetime wrapper.
+    let doc = roxmltree::Document::parse(&opf_str).unwrap();
+    let um_content = doc
+        .descendants()
+        .find(|n| {
+            n.tag_name().name() == "meta"
+                && n.attribute("name") == Some("calibre:user_metadata:#read_at")
+        })
+        .and_then(|n| n.attribute("content"))
+        .unwrap();
+    let um_json: serde_json::Value = serde_json::from_str(um_content).unwrap();
+    assert_eq!(um_json["#value#"]["__class__"], "datetime.datetime");
+    assert_eq!(um_json["#value#"]["__value__"], "2026-03-01T09:30:00+00:00");
+
+    // Verify device_fields still emits plain ISO string for SmartDevice compatibility.
+    let dev_fields = custom::device_fields(&lib, Some(id)).unwrap();
+    assert_eq!(
+        dev_fields["#read_at"]["#value#"],
+        "2026-03-01T09:30:00+00:00"
+    );
+
+    // Repeated edits must not accumulate blank lines in metadata.opf.
+    let book_dir = lib.join(m["path"].as_str().unwrap());
+    let mut prev_lines = None;
+    for i in 0..5 {
+        edit(
+            &lib,
+            id,
+            &fields(&[("comments", &format!("Edit pass {i}"))]),
+            None,
+        )
+        .unwrap();
+        let text = fs::read_to_string(book_dir.join("metadata.opf")).unwrap();
+        let line_count = text.lines().count();
+        if let Some(prev) = prev_lines {
+            assert_eq!(
+                line_count, prev,
+                "Blank lines accumulated on edit {i}:\n{text}"
+            );
+        }
+        prev_lines = Some(line_count);
+    }
+
+    // 4. conversion::embed preserves existing embedded cover on EPUB when has_cover == false.
+    let epub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/tests/fixtures/harbour.epub");
+    let epub_copy = dir.path().join("with_cover.epub");
+    fs::copy(&epub, &epub_copy).unwrap();
+    // Embed a tiny valid PNG cover into the EPUB first.
+    let mut png_bytes = Vec::new();
+    image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bindery_formats::edit_library_metadata(
+        &epub_copy,
+        std::collections::BTreeMap::new(),
+        Some(Some(png_bytes.as_slice())),
+        bindery_formats::MetadataTarget::Library,
+    )
+    .unwrap();
+    assert!(
+        bindery_formats::read_metadata(&epub_copy)
+            .unwrap()
+            .cover
+            .is_some()
+    );
+
+    // Book `id` has has_cover == false; embedding its metadata into `epub_copy` must keep the cover.
+    assert_eq!(metadata(&lib, id).unwrap()["has_cover"], false);
+    bindery_catalogue::conversion::embed(&lib, id, &epub_copy).unwrap();
+    let after = bindery_formats::read_metadata(&epub_copy).unwrap();
+    assert_eq!(after.title, "Multi Author Book");
+    assert!(
+        after.cover.is_some(),
+        "embed must preserve existing embedded cover when has_cover == false"
+    );
+}

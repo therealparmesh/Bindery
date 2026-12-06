@@ -1,5 +1,6 @@
 //! Author sort rules shared by metadata edits and historical calibre database triggers.
-use crate::preferences::read_json;
+use crate::preferences::read_tweaks;
+use serde_json::Value;
 use std::collections::HashSet;
 
 pub(crate) struct AuthorOrder {
@@ -12,9 +13,9 @@ pub(crate) struct AuthorOrder {
 
 impl AuthorOrder {
     pub(crate) fn load() -> Self {
-        let tweaks = read_json("tweaks.json");
+        let tweaks = read_tweaks();
         let choices = |key: &str, defaults: &[&str]| -> HashSet<String> {
-            match tweaks[key].as_array() {
+            match tweaks.get(key).and_then(Value::as_array) {
                 Some(values) => values
                     .iter()
                     .filter_map(|v| v.as_str())
@@ -24,8 +25,9 @@ impl AuthorOrder {
             }
         };
         Self {
-            method: tweaks["author_sort_copy_method"]
-                .as_str()
+            method: tweaks
+                .get("author_sort_copy_method")
+                .and_then(Value::as_str)
                 .unwrap_or("comma")
                 .to_owned(),
             copy_words: choices(
@@ -58,7 +60,9 @@ impl AuthorOrder {
                     "junior", "senior",
                 ],
             ),
-            surname_prefixes: if tweaks["author_use_surname_prefixes"] == true {
+            surname_prefixes: if tweaks.get("author_use_surname_prefixes")
+                == Some(&Value::Bool(true))
+            {
                 choices(
                     "author_surname_prefixes",
                     &["da", "de", "di", "la", "le", "van", "von"],

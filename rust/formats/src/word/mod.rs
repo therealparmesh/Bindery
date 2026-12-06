@@ -285,6 +285,112 @@ fn append(parts: &mut Parts, path: &str, closing: &str, extra: &str) -> Result<(
     parts.insert(path.into(), xml.into_bytes());
     Ok(())
 }
+const DEFAULT_SECT_PR_BODY: &str = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#;
+
+fn normalize_docx_document(xml: &str) -> Result<String> {
+    let doc = Document::parse(xml).map_err(err)?;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if tag(node) == "tbl" {
+            let has_tbl_pr = node.children().any(|c| c.is_element() && tag(c) == "tblPr");
+            let has_tbl_grid = node
+                .children()
+                .any(|c| c.is_element() && tag(c) == "tblGrid");
+            if !has_tbl_pr || !has_tbl_grid {
+                let mut max_cols = 0usize;
+                for tr in node
+                    .children()
+                    .filter(|c| c.is_element() && tag(*c) == "tr")
+                {
+                    let mut cols = 0usize;
+                    for tc in tr.children().filter(|c| c.is_element() && tag(*c) == "tc") {
+                        let span = tc
+                            .children()
+                            .find(|c| c.is_element() && tag(*c) == "tcPr")
+                            .and_then(|pr| {
+                                pr.children()
+                                    .find(|c| c.is_element() && tag(*c) == "gridSpan")
+                            })
+                            .and_then(|gs| {
+                                gs.attributes()
+                                    .find(|a| a.name() == "val")
+                                    .and_then(|a| a.value().trim().parse::<usize>().ok())
+                            })
+                            .filter(|&n| n > 0)
+                            .unwrap_or(1);
+                        cols += span;
+                    }
+                    max_cols = max_cols.max(cols);
+                }
+                let cols = max_cols.max(1);
+                let col_w = (9360 / cols).max(720);
+                let mut grid = String::from("<w:tblGrid>");
+                for _ in 0..cols {
+                    grid.push_str(&format!(r#"<w:gridCol w:w="{col_w}"/>"#));
+                }
+                grid.push_str("</w:tblGrid>");
+                if !has_tbl_pr {
+                    let open_end = xml[node.range().start..]
+                        .find('>')
+                        .map(|i| node.range().start + i + 1);
+                    if let Some(pos) = open_end {
+                        let mut insert =
+                            String::from(r#"<w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>"#);
+                        if !has_tbl_grid {
+                            insert.push_str(&grid);
+                        }
+                        edits.push((pos..pos, insert));
+                    }
+                } else if !has_tbl_grid
+                    && let Some(tbl_pr) = node
+                        .children()
+                        .find(|c| c.is_element() && tag(*c) == "tblPr")
+                {
+                    let pos = tbl_pr.range().end;
+                    edits.push((pos..pos, grid));
+                }
+            }
+        } else if tag(node) == "sectPr" {
+            let has_pg_sz = node.children().any(|c| c.is_element() && tag(c) == "pgSz");
+            if !has_pg_sz {
+                let raw = &xml[node.range()];
+                if raw.ends_with("/>") {
+                    let inner = raw.trim_end_matches("/>");
+                    edits.push((
+                        node.range(),
+                        format!("{inner}>{DEFAULT_SECT_PR_BODY}</w:sectPr>"),
+                    ));
+                } else if let Some(close) = raw.rfind("</") {
+                    let pos = node.range().start + close;
+                    edits.push((pos..pos, DEFAULT_SECT_PR_BODY.to_string()));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(xml.to_string());
+    }
+    edits.sort_unstable_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut out = xml.to_string();
+    for (range, replacement) in edits {
+        out.replace_range(range, &replacement);
+    }
+    Ok(out)
+}
+
+fn normalize_docx_bytes(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let mut parts = unzip(bytes)?;
+    let Some(doc_bytes) = parts.get("word/document.xml") else {
+        return pack(parts);
+    };
+    let xml = String::from_utf8(doc_bytes.clone()).map_err(err)?;
+    let normalized = normalize_docx_document(&xml)?;
+    if normalized != xml {
+        parts.insert("word/document.xml".into(), normalized.into_bytes());
+    }
+    pack(parts)
+}
+
 pub(super) fn encode(book: &Book, mode: DocxNotes) -> Result<Vec<u8>> {
     let base = book.export_docx_bytes().map_err(err)?;
     if !book
@@ -292,7 +398,7 @@ pub(super) fn encode(book: &Book, mode: DocxNotes) -> Result<Vec<u8>> {
         .iter()
         .any(|s| s.raw_html.to_ascii_lowercase().contains("<a"))
     {
-        return Ok(base);
+        return normalize_docx_bytes(base);
     }
     let sources: Vec<_> = book
         .sections()
@@ -305,7 +411,7 @@ pub(super) fn encode(book: &Book, mode: DocxNotes) -> Result<Vec<u8>> {
         .collect::<Result<_>>()?;
     let model = Model::new(&docs, book);
     if model.links.is_empty() {
-        return Ok(base);
+        return normalize_docx_bytes(base);
     }
     let notes = if mode == DocxNotes::Links {
         notes::Notes::default()
@@ -326,11 +432,15 @@ pub(super) fn encode(book: &Book, mode: DocxNotes) -> Result<Vec<u8>> {
     }
     let mut body_xml = format!("<w:body>{}", std::mem::take(&mut writer.blocks));
     let endnotes = mode == DocxNotes::Endnotes && !notes.items.is_empty();
-    body_xml.push_str(if endnotes {
-        r#"<w:sectPr><w:endnotePr><w:numFmt w:val="decimal"/></w:endnotePr></w:sectPr></w:body>"#
+    if endnotes {
+        body_xml.push_str(&format!(
+            r#"<w:sectPr><w:endnotePr><w:numFmt w:val="decimal"/></w:endnotePr>{DEFAULT_SECT_PR_BODY}</w:sectPr></w:body>"#
+        ));
     } else {
-        "<w:sectPr/></w:body>"
-    });
+        body_xml.push_str(&format!(
+            "<w:sectPr>{DEFAULT_SECT_PR_BODY}</w:sectPr></w:body>"
+        ));
+    }
     let mut xml = old.clone();
     xml.replace_range(body.range(), &body_xml);
     let mut document_rels = std::mem::take(&mut writer.relationships);

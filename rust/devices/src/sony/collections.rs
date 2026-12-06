@@ -218,7 +218,7 @@ pub(crate) fn plan(
     incoming: Option<&Value>,
 ) -> io::Result<Plan> {
     let mode = folder::config_file("global.py.json")?;
-    let tweaks = folder::config_file("tweaks.json")?;
+    let tweaks = Value::Object(bindery_catalogue::preferences::read_tweaks());
     let locale: icu_locale_core::Locale = tweaks["locale_for_sorting"]
         .as_str()
         .filter(|s| !s.is_empty())

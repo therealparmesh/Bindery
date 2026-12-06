@@ -24,33 +24,15 @@ fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> 
     } else {
         None
     };
-    edit_metadata(m, path, cover.as_deref(), true)
+    edit_metadata(m, path, cover.as_deref())
 }
 
 /// The Save to disk writer preserves embedded artwork when no new cover is supplied.
 pub fn embed_export(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Result<()> {
-    edit_metadata(m, path, cover, false)
+    edit_metadata(m, path, cover)
 }
 
-fn edit_metadata(
-    m: &serde_json::Value,
-    path: &Path,
-    cover: Option<&[u8]>,
-    clear: bool,
-) -> Result<()> {
-    let docx = path
-        .extension()
-        .is_some_and(|v| v.eq_ignore_ascii_case("docx"));
-    let kindle = !docx
-        && !path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|v| {
-                matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "epub" | "kepub" | "htmlz" | "txtz"
-                )
-            });
+fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Result<()> {
     let mut fields = BTreeMap::new();
     for key in [
         "title",
@@ -114,11 +96,14 @@ fn edit_metadata(
         .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
         .collect::<Vec<_>>();
     fields.insert("identifiers".into(), ids.join(", "));
-    let change_cover = if kindle || docx || !clear {
-        cover.map(Some)
-    } else {
-        Some(cover)
-    };
+    if let Some(user_meta) = m["user_metadata"].as_object()
+        && !user_meta.is_empty()
+        && let Ok(encoded) = serde_json::to_string(user_meta)
+    {
+        fields.insert("user_metadata".into(), encoded);
+    }
+    // Preserve existing embedded covers when no cover is supplied (matching stock calibre).
+    let change_cover = cover.map(Some);
     bindery_formats::edit_library_metadata(
         path,
         fields,

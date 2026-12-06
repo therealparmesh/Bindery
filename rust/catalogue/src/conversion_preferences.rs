@@ -1,12 +1,12 @@
-//! Read and write calibre's saved general conversion defaults
-//! (`look_and_feel`, `page_setup`, `structure_detection`, `search_and_replace`).
+//! Read and write calibre's saved conversion defaults (`look_and_feel`, `page_setup`,
+//! `structure_detection`, `search_and_replace`, `heuristics`, `toc`, and format outputs).
 
 use crate::{
     Result,
     kepub_preferences::{load_output, save_output},
 };
 use bindery_formats::oeb::PipelineOptions;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 fn null_as_zero<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
     Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.0))
@@ -38,6 +38,57 @@ fn null_as_true<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D:
 
 fn null_as_original<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "original".into()))
+}
+
+fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+fn none_as_empty_str<S: Serializer>(
+    value: &Option<String>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(value.as_deref().unwrap_or(""))
+}
+
+fn null_as_unwrap_factor<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.4))
+}
+
+fn null_as_toc_threshold<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    Ok(Option::<i32>::deserialize(d)?.unwrap_or(6))
+}
+
+fn null_as_max_toc_links<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    Ok(Option::<i32>::deserialize(d)?.unwrap_or(50))
+}
+
+fn null_as_mobi_type<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "old".into()))
+}
+
+fn null_as_pdoc<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "[PDOC]".into()))
+}
+
+fn null_as_docx_page_size<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "letter".into()))
+}
+
+fn null_as_docx_margin<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(72.0))
+}
+
+fn null_as_fb2_sectionize<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "files".into()))
+}
+
+fn null_as_fb2_genre<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "antique".into()))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +145,16 @@ impl Default for LookAndFeel {
     }
 }
 
+impl LookAndFeel {
+    pub fn load() -> Result<Self> {
+        load_output("look_and_feel")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("look_and_feel", self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PageSetup {
@@ -118,6 +179,16 @@ impl Default for PageSetup {
     }
 }
 
+impl PageSetup {
+    pub fn load() -> Result<Self> {
+        load_output("page_setup")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("page_setup", self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StructureDetection {
@@ -139,17 +210,309 @@ impl Default for StructureDetection {
     }
 }
 
+impl StructureDetection {
+    pub fn load() -> Result<Self> {
+        load_output("structure_detection")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("structure_detection", self)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchAndReplace {
     /// Calibre 9.20 GUI JSON-encoded array of `[pattern, replacement]` pairs.
     pub search_replace: Option<String>,
+    #[serde(serialize_with = "none_as_empty_str")]
     pub sr1_search: Option<String>,
+    #[serde(serialize_with = "none_as_empty_str")]
     pub sr1_replace: Option<String>,
+    #[serde(serialize_with = "none_as_empty_str")]
     pub sr2_search: Option<String>,
+    #[serde(serialize_with = "none_as_empty_str")]
     pub sr2_replace: Option<String>,
+    #[serde(serialize_with = "none_as_empty_str")]
     pub sr3_search: Option<String>,
+    #[serde(serialize_with = "none_as_empty_str")]
     pub sr3_replace: Option<String>,
+}
+
+impl SearchAndReplace {
+    pub fn load() -> Result<Self> {
+        load_output("search_and_replace")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("search_and_replace", self)
+    }
+
+    fn semantically_eq(&self, other: &Self) -> bool {
+        fn norm(v: &Option<String>) -> &str {
+            v.as_deref().unwrap_or("")
+        }
+        norm(&self.search_replace) == norm(&other.search_replace)
+            && norm(&self.sr1_search) == norm(&other.sr1_search)
+            && norm(&self.sr1_replace) == norm(&other.sr1_replace)
+            && norm(&self.sr2_search) == norm(&other.sr2_search)
+            && norm(&self.sr2_replace) == norm(&other.sr2_replace)
+            && norm(&self.sr3_search) == norm(&other.sr3_search)
+            && norm(&self.sr3_replace) == norm(&other.sr3_replace)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Heuristics {
+    #[serde(deserialize_with = "null_as_false")]
+    pub enable_heuristics: bool,
+    #[serde(deserialize_with = "null_as_true")]
+    pub markup_chapter_headings: bool,
+    #[serde(deserialize_with = "null_as_true")]
+    pub italicize_common_cases: bool,
+    #[serde(deserialize_with = "null_as_true")]
+    pub fix_indents: bool,
+    #[serde(deserialize_with = "null_as_unwrap_factor")]
+    pub html_unwrap_factor: f64,
+    #[serde(deserialize_with = "null_as_true")]
+    pub unwrap_lines: bool,
+    #[serde(deserialize_with = "null_as_true")]
+    pub delete_blank_paragraphs: bool,
+    #[serde(deserialize_with = "null_as_true")]
+    pub format_scene_breaks: bool,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub replace_scene_breaks: String,
+    #[serde(deserialize_with = "null_as_true")]
+    pub dehyphenate: bool,
+    #[serde(deserialize_with = "null_as_true")]
+    pub renumber_headings: bool,
+}
+
+impl Default for Heuristics {
+    fn default() -> Self {
+        Self {
+            enable_heuristics: false,
+            markup_chapter_headings: true,
+            italicize_common_cases: true,
+            fix_indents: true,
+            html_unwrap_factor: 0.4,
+            unwrap_lines: true,
+            delete_blank_paragraphs: true,
+            format_scene_breaks: true,
+            replace_scene_breaks: String::new(),
+            dehyphenate: true,
+            renumber_headings: true,
+        }
+    }
+}
+
+impl Heuristics {
+    pub fn load() -> Result<Self> {
+        load_output("heuristics")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("heuristics", self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Toc {
+    pub level1_toc: Option<String>,
+    pub level2_toc: Option<String>,
+    pub level3_toc: Option<String>,
+    #[serde(deserialize_with = "null_as_toc_threshold")]
+    pub toc_threshold: i32,
+    #[serde(deserialize_with = "null_as_max_toc_links")]
+    pub max_toc_links: i32,
+    #[serde(deserialize_with = "null_as_false")]
+    pub no_chapters_in_toc: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub use_auto_toc: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub duplicate_links_in_toc: bool,
+    pub toc_filter: Option<String>,
+}
+
+impl Default for Toc {
+    fn default() -> Self {
+        Self {
+            level1_toc: None,
+            level2_toc: None,
+            level3_toc: None,
+            toc_threshold: 6,
+            max_toc_links: 50,
+            no_chapters_in_toc: false,
+            use_auto_toc: false,
+            duplicate_links_in_toc: false,
+            toc_filter: None,
+        }
+    }
+}
+
+impl Toc {
+    pub fn load() -> Result<Self> {
+        load_output("toc")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("toc", self)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Azw3Output {
+    #[serde(deserialize_with = "null_as_false")]
+    pub no_inline_toc: bool,
+    pub toc_title: Option<String>,
+    #[serde(deserialize_with = "null_as_false")]
+    pub mobi_toc_at_start: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub dont_compress: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub share_not_sync: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub prefer_author_sort: bool,
+}
+
+impl Azw3Output {
+    pub fn load() -> Result<Self> {
+        load_output("azw3_output")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("azw3_output", self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MobiOutput {
+    #[serde(deserialize_with = "null_as_mobi_type")]
+    pub mobi_file_type: String,
+    #[serde(deserialize_with = "null_as_false")]
+    pub no_inline_toc: bool,
+    pub toc_title: Option<String>,
+    #[serde(deserialize_with = "null_as_false")]
+    pub mobi_toc_at_start: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub dont_compress: bool,
+    #[serde(deserialize_with = "null_as_pdoc")]
+    pub personal_doc: String,
+    #[serde(deserialize_with = "null_as_false")]
+    pub share_not_sync: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub prefer_author_sort: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub mobi_ignore_margins: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub mobi_keep_original_images: bool,
+}
+
+impl Default for MobiOutput {
+    fn default() -> Self {
+        Self {
+            mobi_file_type: "old".into(),
+            no_inline_toc: false,
+            toc_title: None,
+            mobi_toc_at_start: false,
+            dont_compress: false,
+            personal_doc: "[PDOC]".into(),
+            share_not_sync: false,
+            prefer_author_sort: false,
+            mobi_ignore_margins: false,
+            mobi_keep_original_images: false,
+        }
+    }
+}
+
+impl MobiOutput {
+    pub fn load() -> Result<Self> {
+        load_output("mobi_output")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("mobi_output", self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocxOutput {
+    #[serde(deserialize_with = "null_as_docx_page_size")]
+    pub docx_page_size: String,
+    pub docx_custom_page_size: Option<String>,
+    #[serde(deserialize_with = "null_as_false")]
+    pub docx_no_cover: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub docx_no_toc: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub docx_preserve_spaces: bool,
+    #[serde(deserialize_with = "null_as_docx_margin")]
+    pub docx_page_margin_left: f64,
+    #[serde(deserialize_with = "null_as_docx_margin")]
+    pub docx_page_margin_top: f64,
+    #[serde(deserialize_with = "null_as_docx_margin")]
+    pub docx_page_margin_right: f64,
+    #[serde(deserialize_with = "null_as_docx_margin")]
+    pub docx_page_margin_bottom: f64,
+}
+
+impl Default for DocxOutput {
+    fn default() -> Self {
+        Self {
+            docx_page_size: "letter".into(),
+            docx_custom_page_size: None,
+            docx_no_cover: false,
+            docx_no_toc: false,
+            docx_preserve_spaces: false,
+            docx_page_margin_left: 72.0,
+            docx_page_margin_top: 72.0,
+            docx_page_margin_right: 72.0,
+            docx_page_margin_bottom: 72.0,
+        }
+    }
+}
+
+impl DocxOutput {
+    pub fn load() -> Result<Self> {
+        load_output("docx_output")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("docx_output", self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fb2Output {
+    #[serde(deserialize_with = "null_as_fb2_sectionize")]
+    pub sectionize: String,
+    #[serde(deserialize_with = "null_as_fb2_genre")]
+    pub fb2_genre: String,
+}
+
+impl Default for Fb2Output {
+    fn default() -> Self {
+        Self {
+            sectionize: "files".into(),
+            fb2_genre: "antique".into(),
+        }
+    }
+}
+
+impl Fb2Output {
+    pub fn load() -> Result<Self> {
+        load_output("fb2_output")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_output("fb2_output", self)
+    }
 }
 
 fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, String)>> {
@@ -202,10 +565,23 @@ impl Defaults {
 
     pub fn save(&self) -> Result<()> {
         self.validate()?;
-        save_output("look_and_feel", &self.look_and_feel)?;
-        save_output("page_setup", &self.page_setup)?;
-        save_output("structure_detection", &self.structure)?;
-        save_output("search_and_replace", &self.search_replace)?;
+        if load_output::<LookAndFeel>("look_and_feel").unwrap_or_default() != self.look_and_feel {
+            save_output("look_and_feel", &self.look_and_feel)?;
+        }
+        if load_output::<PageSetup>("page_setup").unwrap_or_default() != self.page_setup {
+            save_output("page_setup", &self.page_setup)?;
+        }
+        if load_output::<StructureDetection>("structure_detection").unwrap_or_default()
+            != self.structure
+        {
+            save_output("structure_detection", &self.structure)?;
+        }
+        if !load_output::<SearchAndReplace>("search_and_replace")
+            .unwrap_or_default()
+            .semantically_eq(&self.search_replace)
+        {
+            save_output("search_and_replace", &self.search_replace)?;
+        }
         Ok(())
     }
 
@@ -365,5 +741,107 @@ mod tests {
         d.look_and_feel.insert_blank_line_size = 0.5;
         d.search_replace.search_replace = Some("not-json".into());
         assert!(d.validate().is_err());
+    }
+
+    #[test]
+    fn saves_only_modified_sections_and_supports_extended_conversion_files() {
+        let child = "BINDERY_CONV_PREFS_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "conversion_preferences::tests::saves_only_modified_sections_and_supports_extended_conversion_files",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let conv = crate::preferences::config_dir().unwrap().join("conversion");
+
+        // Modifying only look_and_feel must not create untouched page_setup / search_and_replace files.
+        let mut d = Defaults::load().unwrap();
+        d.look_and_feel.base_font_size = 11.0;
+        d.save().unwrap();
+        assert!(conv.join("look_and_feel.py").is_file());
+        assert!(!conv.join("page_setup.py").exists());
+        assert!(!conv.join("structure_detection.py").exists());
+        assert!(!conv.join("search_and_replace.py").exists());
+
+        // SearchAndReplace serializes None sr1_search/sr1_replace as empty strings.
+        let sr = SearchAndReplace {
+            sr1_search: Some("old".into()),
+            ..Default::default()
+        };
+        sr.save().unwrap();
+        let raw_sr = std::fs::read(conv.join("search_and_replace.py")).unwrap();
+        assert!(raw_sr.starts_with(b"json:"));
+        let sr_map = crate::kepub_preferences::decode_recommendations(&raw_sr).unwrap();
+        assert_eq!(sr_map["sr1_search"], "old");
+        assert_eq!(sr_map["sr1_replace"], "");
+        assert_eq!(sr_map["sr2_search"], "");
+
+        // Extended conversion preference files preserve unknown keys and use `json:` prefix.
+        for name in [
+            "heuristics",
+            "toc",
+            "azw3_output",
+            "mobi_output",
+            "docx_output",
+            "fb2_output",
+        ] {
+            std::fs::write(
+                conv.join(format!("{name}.py")),
+                b"json:{\"preserve_me\": \"yes\"}",
+            )
+            .unwrap();
+        }
+        let mut h = Heuristics::load().unwrap();
+        h.enable_heuristics = true;
+        h.save().unwrap();
+        assert!(Heuristics::load().unwrap().enable_heuristics);
+
+        let mut toc = Toc::load().unwrap();
+        toc.max_toc_links = 100;
+        toc.save().unwrap();
+        assert_eq!(Toc::load().unwrap().max_toc_links, 100);
+
+        let mut azw3 = Azw3Output::load().unwrap();
+        azw3.no_inline_toc = true;
+        azw3.save().unwrap();
+        assert!(Azw3Output::load().unwrap().no_inline_toc);
+
+        let mut mobi = MobiOutput::load().unwrap();
+        mobi.mobi_file_type = "both".into();
+        mobi.save().unwrap();
+        assert_eq!(MobiOutput::load().unwrap().mobi_file_type, "both");
+
+        let mut docx = DocxOutput::load().unwrap();
+        docx.docx_page_size = "a4".into();
+        docx.save().unwrap();
+        assert_eq!(DocxOutput::load().unwrap().docx_page_size, "a4");
+
+        let mut fb2 = Fb2Output::load().unwrap();
+        fb2.sectionize = "toc".into();
+        fb2.save().unwrap();
+        assert_eq!(Fb2Output::load().unwrap().sectionize, "toc");
+
+        for name in [
+            "heuristics",
+            "toc",
+            "azw3_output",
+            "mobi_output",
+            "docx_output",
+            "fb2_output",
+        ] {
+            let raw = std::fs::read(conv.join(format!("{name}.py"))).unwrap();
+            assert!(raw.starts_with(b"json:"));
+            let map = crate::kepub_preferences::decode_recommendations(&raw).unwrap();
+            assert_eq!(map["preserve_me"], "yes");
+        }
     }
 }

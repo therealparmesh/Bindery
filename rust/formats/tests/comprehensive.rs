@@ -161,6 +161,7 @@ fn epub_options_write_epub3_inline_toc_and_flattened_archive() {
         toc_at_end: true,
         flatten: true,
         max_image_size: ImageSize::Bounds(120, 160),
+        ..Default::default()
     };
     convert_epub(&src, &out, &opts).unwrap();
     let mut z = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();

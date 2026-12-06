@@ -36,6 +36,14 @@ pub struct Defaults {
     pub flow_size: usize,
     #[serde(deserialize_with = "null_as_false")]
     pub dont_split_on_page_breaks: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub no_default_epub_cover: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub no_svg_cover: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub preserve_cover_aspect_ratio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toc_title: Option<String>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -47,6 +55,10 @@ impl Default for Defaults {
             epub_max_image_size: "none".into(),
             flow_size: FlowOptions::EPUB.size_kb,
             dont_split_on_page_breaks: false,
+            no_default_epub_cover: false,
+            no_svg_cover: false,
+            preserve_cover_aspect_ratio: false,
+            toc_title: None,
         }
     }
 }
@@ -70,6 +82,10 @@ impl Defaults {
             toc_at_end: self.epub_toc_at_end,
             version,
             max_image_size: self.epub_max_image_size.parse()?,
+            no_default_epub_cover: self.no_default_epub_cover,
+            no_svg_cover: self.no_svg_cover,
+            preserve_cover_aspect_ratio: self.preserve_cover_aspect_ratio,
+            toc_title: self.toc_title.clone(),
         })
     }
     pub fn flow(&self) -> FlowOptions {

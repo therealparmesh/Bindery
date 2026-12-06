@@ -48,6 +48,7 @@ enum Update {
         Option<device::Mounted>,
         String,
     ),
+    FolderEjected(String),
     Catalogue(Library, String),
     CreatedEmptyBook(Library, i64),
     LibraryCheck(bindery_catalogue::check::Report),
@@ -1396,6 +1397,10 @@ fn main() {
                         s.devices.model = model;
                         s.devices.folder = Some(dir);
                         s.devices.books = books;
+                        s.message = msg;
+                    }
+                    Ok(Update::FolderEjected(msg)) => {
+                        s.devices.disconnect_folder();
                         s.message = msg;
                     }
                     Ok(Update::FullText(results)) => s.text_results(results),

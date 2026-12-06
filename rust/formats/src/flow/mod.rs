@@ -158,7 +158,12 @@ pub(crate) fn prepare(path: &Path, opts: FlowOptions) -> Result<Option<NamedTemp
             if mime == "text/css" && !opts.dont_split_on_page_breaks {
                 let bytes = metadata::entry(&mut zip, &href, 16 << 20)?;
                 if let Ok(css) = std::str::from_utf8(&bytes)
-                    && css.to_ascii_lowercase().contains("page-break-")
+                    && {
+                        let lower = css.to_ascii_lowercase();
+                        lower.contains("page-break-")
+                            || lower.contains("break-before")
+                            || lower.contains("break-after")
+                    }
                 {
                     let (new, rules) = css::stylesheet(css);
                     if new != css {

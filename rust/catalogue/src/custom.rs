@@ -117,7 +117,13 @@ impl Column {
     pub(crate) fn opf(&self, value: Value, index: Value) -> Value {
         let value = if self.kind == "datetime" {
             match value {
-                Value::String(s) if !s.is_empty() => Value::String(s.replace(' ', "T")),
+                Value::String(s) if !s.is_empty() && s != "None" => {
+                    let mut iso = s.replace(' ', "T");
+                    if iso.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
+                        iso.push_str("+00:00");
+                    }
+                    json!({"__class__": "datetime.datetime", "__value__": iso})
+                }
                 other => other,
             }
         } else {
@@ -375,6 +381,7 @@ pub fn create(
     tx.execute_batch(&sql)?;
     tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
     tx.commit()?;
+    crate::recovery::backup_settings(&db, root)?;
     Ok(id)
 }
 
@@ -405,6 +412,7 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     tx.execute_batch(&format!("DROP TABLE IF EXISTS custom_column_{id};"))?;
     tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
     tx.commit()?;
+    crate::recovery::backup_settings(&db, root)?;
     Ok(())
 }
 
@@ -453,7 +461,13 @@ pub fn device_fields(
                 })
                 .unwrap_or_else(|| json!("None"));
         }
-        let mut entry = c.opf(value, extra);
+        let mut entry = if book.is_some() && c.kind == "datetime" {
+            let mut e = c.opf(Value::Null, extra);
+            e["#value#"] = value;
+            e
+        } else {
+            c.opf(value, extra)
+        };
         entry["rec_index"] = json!(at);
         if c.kind == "composite"
             && let Some(obj) = entry.as_object_mut()

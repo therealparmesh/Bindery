@@ -30,7 +30,7 @@ impl Default for Options {
             formats: "all".into(),
             timefmt: "%b, %Y".into(),
             single_dir: false,
-            asciiize: true,
+            asciiize: false,
             lowercase: false,
             underscores: false,
             update: true,
@@ -50,12 +50,32 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
     let v = m.get(key).unwrap_or(&m["user_metadata"][key]["#value#"]);
     let text = v.as_str().unwrap_or_default();
     let value = match key {
-        "title" => m["title_sort"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| crate::title_sort(text)),
-        "series" => crate::title_sort(text),
+        "title" => {
+            if crate::preferences::read_tweaks()
+                .get("save_template_title_series_sorting")
+                .and_then(Value::as_str)
+                == Some("strictly_alphabetic")
+            {
+                text.to_owned()
+            } else {
+                m["title_sort"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::title_sort(text))
+            }
+        }
+        "series" => {
+            if crate::preferences::read_tweaks()
+                .get("save_template_title_series_sorting")
+                .and_then(Value::as_str)
+                == Some("strictly_alphabetic")
+            {
+                text.to_owned()
+            } else {
+                crate::title_sort(text)
+            }
+        }
         "id" => id.to_string(),
         "authors" => v
             .as_array()
@@ -507,10 +527,7 @@ impl Destination {
 impl Options {
     pub fn desktop() -> Self {
         let prefs = crate::preferences::read_json("save_to_disk.py.json");
-        let mut opts = Self {
-            asciiize: false,
-            ..Self::default()
-        };
+        let mut opts = Self::default();
         for (key, dest) in [
             ("template", &mut opts.template),
             ("timefmt", &mut opts.timefmt),
@@ -521,6 +538,7 @@ impl Options {
             }
         }
         for (key, dest) in [
+            ("single_dir", &mut opts.single_dir),
             ("update_metadata", &mut opts.update),
             ("write_opf", &mut opts.opf),
             ("save_cover", &mut opts.cover),
@@ -551,6 +569,7 @@ impl Options {
                     prefs.insert(k.into(), v.clone().into());
                 }
                 for (k, v) in [
+                    ("single_dir", self.single_dir),
                     ("update_metadata", self.update),
                     ("save_cover", self.cover),
                     ("write_opf", self.opf),
@@ -676,5 +695,71 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read_to_string(existing).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn desktop_options_single_dir_asciiize_default_and_save_template_sorting_tweak() {
+        let child = "BINDERY_EXPORT_PARITY_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "export::tests::desktop_options_single_dir_asciiize_default_and_save_template_sorting_tweak",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(!Options::default().asciiize);
+        let dir = crate::preferences::config_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("save_to_disk.py.json"),
+            r#"{"send_timefmt": "%Y"}"#,
+        )
+        .unwrap();
+
+        let opts = Options {
+            single_dir: true,
+            ..Default::default()
+        };
+        opts.save_desktop().unwrap();
+        let loaded = Options::desktop();
+        assert!(loaded.single_dir);
+        assert!(!loaded.asciiize);
+        assert_eq!(
+            crate::preferences::read_json("save_to_disk.py.json")["send_timefmt"],
+            "%Y"
+        );
+
+        let book = json!({"title": "The Lighthouse", "title_sort": "Lighthouse, The", "series": "The Coast"});
+        assert_eq!(
+            filename_field(&book, "title", 1, "%Y").unwrap(),
+            "Lighthouse, The"
+        );
+        assert_eq!(
+            filename_field(&book, "series", 1, "%Y").unwrap(),
+            "Coast, The"
+        );
+
+        // Switching save_template_title_series_sorting via legacy tweaks.py uses raw title/series.
+        fs::write(
+            dir.join("tweaks.py"),
+            "save_template_title_series_sorting = 'strictly_alphabetic'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            filename_field(&book, "title", 1, "%Y").unwrap(),
+            "The Lighthouse"
+        );
+        assert_eq!(
+            filename_field(&book, "series", 1, "%Y").unwrap(),
+            "The Coast"
+        );
     }
 }

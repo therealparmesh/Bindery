@@ -652,8 +652,19 @@ pub(crate) fn build_jacket_doc_from_meta(meta: &crate::BookMetadata) -> Element 
     let mut meta = Element::new("meta");
     meta.set_attr("name", "calibre-content");
     meta.set_attr("content", "jacket");
+    let mut style = Element::new("style");
+    style.set_attr("type", "text/css");
+    style.children.push(Node::Text(
+        "\n.cbj_banner { background: #eeeeee; color: black; border: thin solid black; margin: 1em; padding: 1em; border-radius: 8px; }\n\
+         .cbj_title { font-size: 1.5em; font-weight: bold; text-align: center; margin: 0.2em 0; }\n\
+         .cbj_header { font-weight: bold; }\n\
+         .cbj_author, .cbj_series, .cbj_rating, .cbj_pubdata, .cbj_tags { text-align: center; margin: 0.2em 0; }\n\
+         .cbj_comments { margin: 1em; }\n"
+            .into(),
+    ));
     head.children.push(Node::Element(title_el));
     head.children.push(Node::Element(meta));
+    head.children.push(Node::Element(style));
 
     let mut body = Element::new("body");
     let mut banner = Element::new("div");
@@ -745,6 +756,11 @@ fn translate_python_replacement(replacement: &str) -> String {
     let chars: Vec<char> = replacement.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        if chars[i] == '$' {
+            out.push_str("$$");
+            i += 1;
+            continue;
+        }
         if chars[i] == '\\' && i + 1 < chars.len() {
             match chars[i + 1] {
                 '\\' => {
@@ -782,8 +798,13 @@ fn translate_python_replacement(replacement: &str) -> String {
                 d if d.is_ascii_digit() && d != '0' => {
                     out.push_str("${");
                     out.push(d);
+                    if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() {
+                        out.push(chars[i + 2]);
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
                     out.push('}');
-                    i += 2;
                     continue;
                 }
                 _ => {}

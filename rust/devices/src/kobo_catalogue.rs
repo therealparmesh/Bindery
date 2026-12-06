@@ -34,8 +34,14 @@ impl Visibility {
             .ok_or_else(|| io::Error::other("Missing reader settings directory"))?;
         let _lock = crate::folder::driver_config_lock(&dir)?;
         let mut config = crate::folder::config_file(Self::FILE)?;
+        if config.is_null() {
+            config = serde_json::json!({});
+        }
+        let obj = config
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other("Invalid KoboTouch settings"))?;
         for (name, v) in serde_json::to_value(self)?.as_object().unwrap() {
-            config[name] = v.clone();
+            obj.insert(name.clone(), v.clone());
         }
         crate::folder::save_json(&dir.join(Self::FILE), &config)
     }
@@ -309,6 +315,8 @@ pub(crate) fn books(
                 .map(|s| s.trim().into())
                 .collect(),
             path,
+            uuid: None,
+            application_id: None,
             collections: groups,
             kobo: Some(Box::new(KoboBook {
                 sideloaded: id.starts_with("file:///mnt/"),

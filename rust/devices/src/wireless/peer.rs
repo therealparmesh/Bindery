@@ -32,11 +32,82 @@ pub(super) struct Peer {
     ack: bool,
     uuid_filenames: bool,
     path_lengths: std::collections::HashMap<String, usize>,
-    cover_width: Option<u32>,
-    cover_height: u32,
+    pub(super) cover_width: Option<u32>,
+    pub(super) cover_height: u32,
+    pub(super) cover_quality: u8,
+    pub(super) auto_disconnect_secs: Option<u64>,
     use_cache: bool,
     device_id: String,
     library: String,
+}
+
+fn parse_compression_quality(settings: &Value) -> u8 {
+    let raw = &settings["extra_customization"][13];
+    let parsed = raw
+        .as_u64()
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .unwrap_or(75);
+    parsed.clamp(50, 99) as u8
+}
+
+fn valid_extensions_with_extras(settings: &Value) -> Vec<String> {
+    let mut exts = EXTENSIONS.clone();
+    if let Some(extra) = settings["extra_customization"][16].as_str() {
+        for raw in extra.split(',') {
+            let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+            if !ext.is_empty() && !exts.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+                exts.push(ext);
+            }
+        }
+    }
+    exts
+}
+
+fn compute_collections(books: &[Value]) -> serde_json::Map<String, Value> {
+    let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
+    let attrs: Vec<&str> = settings["extra_customization"][8]
+        .as_str()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if attrs.is_empty() {
+        return serde_json::Map::new();
+    }
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for attr in attrs {
+        for book in books {
+            let Some(lpath) = book["lpath"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let val = if attr.starts_with('#') {
+                &book["user_metadata"][attr]["#value#"]
+            } else {
+                &book[attr]
+            };
+            let mut names = Vec::new();
+            match val {
+                Value::String(s) if !s.trim().is_empty() => names.push(s.trim().to_owned()),
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            names.push(s.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for name in names {
+                let entry = groups.entry(name).or_default();
+                if !entry.iter().any(|p| p == lpath) {
+                    entry.push(lpath.to_owned());
+                }
+            }
+        }
+    }
+    groups.into_iter().map(|(k, v)| (k, json!(v))).collect()
 }
 
 impl Peer {
@@ -48,6 +119,16 @@ impl Peer {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(45)))?;
         stream.set_write_timeout(Some(Duration::from_secs(45)))?;
+        let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
+        let cover_quality = parse_compression_quality(&settings);
+        let use_cache_pref = settings["extra_customization"][14]
+            .as_bool()
+            .unwrap_or(true);
+        let auto_disconnect_secs = settings["extra_customization"][10]
+            .as_bool()
+            .unwrap_or(false)
+            .then_some(1800);
+        let valid_extensions = valid_extensions_with_extras(&settings);
         let mut peer = Self {
             input: BufReader::new(stream),
             sync: Default::default(),
@@ -58,6 +139,8 @@ impl Peer {
             path_lengths: Default::default(),
             cover_width: None,
             cover_height: 160,
+            cover_quality,
+            auto_disconnect_secs,
             use_cache: false,
             device_id: String::new(),
             library: library.uuid.clone(),
@@ -71,7 +154,7 @@ impl Peer {
             "{:x}",
             Sha1::digest(format!("{password}{challenge}").as_bytes())
         );
-        let info=peer.call(9,json!({"serverProtocolVersion":1,"validExtensions":&*EXTENSIONS,"passwordChallenge":challenge,
+        let info=peer.call(9,json!({"serverProtocolVersion":1,"validExtensions":&valid_extensions,"passwordChallenge":challenge,
             "currentLibraryName":library.name,"currentLibraryUUID":library.uuid,"pubdateFormat":"MMM yyyy","timestampFormat":"dd MMM yyyy","lastModifiedFormat":"dd MMM yyyy","calibre_version":[9,20,0],"canSupportUpdateBooks":true,"canSupportLpathChanges":true}))?;
         if ![
             "versionOK",
@@ -119,7 +202,7 @@ impl Peer {
         peer.uuid_filenames = info["useUuidFileNames"] == true;
         peer.sync.configure(library, &info);
         peer.ack = info["canSendOkToSendbook"] == true;
-        peer.use_cache = info["canUseCachedMetadata"] == true;
+        peer.use_cache = info["canUseCachedMetadata"] == true && use_cache_pref;
         peer.formats = info["acceptedExtensions"]
             .as_array()
             .into_iter()
@@ -128,7 +211,7 @@ impl Peer {
             .map(str::to_lowercase)
             .collect();
         if peer.formats.is_empty() {
-            peer.formats = EXTENSIONS.clone();
+            peer.formats = valid_extensions;
         }
         let mut drive = peer.call(3, json!({}))?["device_info"].clone();
         if !drive.is_object() {
@@ -142,7 +225,7 @@ impl Peer {
         }
         drive["location_code"] = json!("main");
         drive["last_library_uuid"] = json!(library.uuid);
-        drive["calibre_version"] = json!("9.20.0");
+        drive["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
         drive["prefix"] = json!("");
         drive["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
         peer.device_id = drive["device_store_uuid"]
@@ -242,6 +325,89 @@ impl Peer {
         self.call(12, json!({}))?;
         Ok(())
     }
+    pub(super) fn eject(&mut self) {
+        let _ = self.write(12, json!({"ejecting": true}));
+        let _ = self.input.get_mut().flush();
+    }
+    fn resolve_new_books(&mut self, metadata: &mut [Value]) -> io::Result<()> {
+        let mut updates = Vec::new();
+        for item in metadata.iter_mut() {
+            let is_new = item
+                .get("_new_book_")
+                .is_some_and(|v| v == true || v.as_i64().is_some_and(|n| n != 0));
+            if !is_new {
+                continue;
+            }
+            let Some(lpath) = item["lpath"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let ext = Path::new(&lpath)
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("bin");
+            let Ok(tmp_dir) = tempfile::tempdir() else {
+                continue;
+            };
+            let tmp_path = tmp_dir.path().join(format!("sideloaded.{ext}"));
+            if self.download(&lpath, &tmp_path).is_err() {
+                continue;
+            }
+            if let Ok(parsed) = bindery_formats::read_metadata(&tmp_path) {
+                if !parsed.title.is_empty() {
+                    item["title"] = json!(parsed.title);
+                }
+                if !parsed.authors.is_empty() {
+                    item["authors"] = json!(parsed.authors);
+                }
+                if let Some(v) = parsed.author_sort {
+                    item["author_sort"] = json!(v);
+                }
+                if let Some(v) = parsed.title_sort {
+                    item["title_sort"] = json!(v);
+                }
+                if let Some(v) = parsed.series {
+                    item["series"] = json!(v);
+                }
+                if let Some(v) = parsed.series_index {
+                    item["series_index"] = json!(v);
+                }
+                if let Some(v) = parsed.publisher {
+                    item["publisher"] = json!(v);
+                }
+                if let Some(v) = parsed.comments {
+                    item["comments"] = json!(v);
+                }
+                if !parsed.tags.is_empty() {
+                    item["tags"] = json!(parsed.tags);
+                }
+                if !parsed.languages.is_empty() {
+                    item["languages"] = json!(parsed.languages);
+                }
+                if !parsed.identifiers.is_empty() {
+                    item["identifiers"] = json!(parsed.identifiers);
+                }
+                if let Some(v) = parsed.pubdate {
+                    item["pubdate"] = json!(v);
+                }
+                if let Some(v) = parsed.rating {
+                    item["rating"] = json!(v);
+                }
+            }
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("_new_book_");
+            }
+            updates.push(item.clone());
+        }
+        if !updates.is_empty() {
+            self.send_metadata(&updates)?;
+        }
+        Ok(())
+    }
     pub(super) fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
         cache.select(&self.device_id, &self.library);
         let count=self.call(6,json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}))?["count"].as_u64().ok_or_else(||io::Error::other("Reader omitted book count"))?;
@@ -313,6 +479,7 @@ impl Peer {
                 metadata.push(self.receive()?);
             }
         }
+        self.resolve_new_books(&mut metadata)?;
         self.synchronize(&mut metadata)?;
         let books = metadata
             .iter()
@@ -331,9 +498,12 @@ impl Peer {
         let mut metadata = book
             .plugboarded("SMART_DEVICE_APP", &book.format)
             .unwrap_or_else(|_| book.metadata.clone());
-        if let Ok(Some(cover)) =
-            crate::covers::thumbnail(&book.file, self.cover_width, self.cover_height, 75)
-        {
+        if let Ok(Some(cover)) = crate::covers::thumbnail(
+            &book.file,
+            self.cover_width,
+            self.cover_height,
+            self.cover_quality,
+        ) {
             metadata["thumbnail"] = json!([
                 cover.width,
                 cover.height,
@@ -347,16 +517,16 @@ impl Peer {
     pub(super) fn update_metadata(
         &mut self,
         book: &TransferBook,
-        cache: &BookCache,
-    ) -> io::Result<usize> {
+        cache: &mut BookCache,
+    ) -> io::Result<Option<Vec<DeviceBook>>> {
         let Some(uuid) = book.metadata["uuid"].as_str() else {
-            return Ok(0);
+            return Ok(None);
         };
         let fresh = self.metadata(book);
         let mut updates = Vec::new();
         for old in cache
             .books
-            .values()
+            .values_mut()
             .filter(|v| v["uuid"].as_str() == Some(uuid))
         {
             let mut merged = old.clone();
@@ -368,18 +538,22 @@ impl Peer {
                     merged[key] = value.clone();
                 }
             }
+            *old = merged.clone();
             updates.push(merged);
         }
-        if !updates.is_empty() {
-            self.send_metadata(&updates)?;
+        if updates.is_empty() {
+            return Ok(None);
         }
-        Ok(updates.len())
+        self.send_metadata(&updates)?;
+        let _ = cache.persist();
+        Ok(Some(cache.device_books()))
     }
     pub(super) fn send_metadata(&mut self, books: &[Value]) -> io::Result<()> {
         let count = books.len();
+        let collections = compute_collections(books);
         self.write(
             7,
-            json!({"count":count,"collections":{},"willStreamMetadata":true,"supportsSync":self.sync.read()}),
+            json!({"count":count,"collections":collections,"willStreamMetadata":true,"supportsSync":self.sync.read()}),
         )?;
         for (i, item) in books.iter().enumerate() {
             self.write(
@@ -389,8 +563,12 @@ impl Peer {
         }
         self.keepalive()
     }
-    pub(super) fn upload(&mut self, book: TransferBook, cache: &BookCache) -> io::Result<String> {
-        let settings = folder::config_file(super::preferences::FILE)?;
+    fn resolve_upload_path(
+        &self,
+        book: &TransferBook,
+        cache: &BookCache,
+        settings: &Value,
+    ) -> io::Result<String> {
         let uuid = book.metadata["uuid"].as_str();
         let mut existing = cache.books.iter().filter(|(path, m)| {
             uuid.is_some()
@@ -404,12 +582,12 @@ impl Peer {
             .next()
             .filter(|_| existing.next().is_none())
             .map(|(p, _)| p.to_owned());
-        let path = if let Some(previous) = prior
+        if let Some(previous) = prior
             && settings["extra_customization"][12]
                 .as_bool()
                 .unwrap_or(true)
         {
-            previous
+            Ok(previous)
         } else if self.uuid_filenames
             && let Some(id) = uuid.filter(|id| {
                 !id.is_empty()
@@ -419,22 +597,59 @@ impl Peer {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
         {
-            format!("{id}.{}", book.format)
+            Ok(format!("{id}.{}", book.format))
         } else {
             super::path::upload(
-                &book,
+                book,
                 settings["save_template"]
                     .as_str()
-                    .unwrap_or("{author_sort}/{title} - {authors}"),
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("{title} - {authors} ({id})"),
                 settings["use_subdirs"].as_bool().unwrap_or(true),
                 self.path_lengths.get(&book.format).copied().unwrap_or(40),
-            )?
-        };
-        let prepared = book.prepared_for("SMART_DEVICE_APP")?;
-        let size = prepared.path.metadata()?.len();
-        self.check_space(size)?;
-        self.send_payload(&book, path, &prepared.path, size, (0, 1))
-            .map(|m| m["lpath"].as_str().unwrap_or_default().to_owned())
+            )
+        }
+    }
+    pub(super) fn upload(
+        &mut self,
+        book: TransferBook,
+        cache: &mut BookCache,
+    ) -> io::Result<Vec<DeviceBook>> {
+        self.upload_batch(vec![book], cache)
+    }
+    pub(super) fn upload_batch(
+        &mut self,
+        books: Vec<TransferBook>,
+        cache: &mut BookCache,
+    ) -> io::Result<Vec<DeviceBook>> {
+        if books.is_empty() {
+            return Ok(cache.device_books());
+        }
+        let settings = folder::config_file(super::preferences::FILE)?;
+        let mut batch = Vec::with_capacity(books.len());
+        let mut total_bytes = 0u64;
+        for book in books {
+            let path = self.resolve_upload_path(&book, cache, &settings)?;
+            let prepared = book.prepared_for("SMART_DEVICE_APP")?;
+            let size = prepared.path.metadata()?.len();
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| io::Error::other("Wireless transfer batch is too large"))?;
+            batch.push((book, path, prepared, size));
+        }
+        self.check_space(total_bytes)?;
+        let total = batch.len();
+        let mut uploaded = Vec::with_capacity(total);
+        for (pos, (book, path, prepared, size)) in batch.into_iter().enumerate() {
+            let meta = self.send_payload(&book, path, &prepared.path, size, (pos, total))?;
+            if let Some(lpath) = meta["lpath"].as_str() {
+                cache.books.insert(lpath.to_owned(), meta.clone());
+            }
+            uploaded.push(meta);
+        }
+        self.send_metadata(&uploaded)?;
+        let _ = cache.persist();
+        Ok(cache.device_books())
     }
     pub(super) fn refresh_formats(
         &mut self,
@@ -456,10 +671,13 @@ impl Peer {
         }
         self.check_space(bytes)?;
         let total = batch.len();
+        let mut refreshed = Vec::with_capacity(total);
         for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
-            inventory[index] =
-                self.send_payload(&book, path, &copy.path, len, (position, total))?;
+            let meta = self.send_payload(&book, path, &copy.path, len, (position, total))?;
+            inventory[index] = meta.clone();
+            refreshed.push(meta);
         }
+        self.send_metadata(&refreshed)?;
         Ok(())
     }
     fn check_space(&mut self, len: u64) -> io::Result<()> {
@@ -509,7 +727,6 @@ impl Peer {
             ));
         }
         metadata["lpath"] = json!(path);
-        self.send_metadata(std::slice::from_ref(&metadata))?;
         Ok(metadata)
     }
     pub(super) fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {
@@ -528,9 +745,15 @@ impl Peer {
         file.persist(output)?;
         Ok(())
     }
-    pub(super) fn delete(&mut self, path: &str) -> io::Result<()> {
+    pub(super) fn delete(
+        &mut self,
+        path: &str,
+        cache: &mut BookCache,
+    ) -> io::Result<Vec<DeviceBook>> {
         self.call(13, json!({"lpaths":[path]}))?;
         self.receive()?;
-        Ok(())
+        cache.books.remove(path);
+        let _ = cache.persist();
+        Ok(cache.device_books())
     }
 }

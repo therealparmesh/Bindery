@@ -56,6 +56,7 @@ pub enum Event {
 enum Operation {
     Refresh,
     Send(TransferBook),
+    SendBatch(Vec<TransferBook>),
     UpdateMetadata(TransferBook),
     Download(String, PathBuf),
     Delete(String),
@@ -85,6 +86,9 @@ impl Connection {
     }
     pub fn send(&self, book: TransferBook) -> io::Result<()> {
         self.run(Operation::Send(book))
+    }
+    pub fn send_batch(&self, books: Vec<TransferBook>) -> io::Result<()> {
+        self.run(Operation::SendBatch(books))
     }
     pub fn update_metadata(&self, book: TransferBook) -> io::Result<()> {
         self.run(Operation::UpdateMetadata(book))
@@ -240,6 +244,7 @@ impl Wireless {
             let mut peer: Option<Peer> = None;
             let mut cache = cache::BookCache::default();
             let mut heartbeat = Instant::now();
+            let mut last_activity = Instant::now();
             while !stopped.load(Ordering::Acquire) {
                 if let Ok((mut incoming, _)) = listener.accept() {
                     if let Some(p) = &peer {
@@ -274,6 +279,7 @@ impl Wireless {
                                 }
                                 peer = Some(p);
                                 heartbeat = Instant::now();
+                                last_activity = Instant::now();
                             }
                             Err(e) => {
                                 socket.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -295,29 +301,32 @@ impl Wireless {
                                 p.books(&mut cache).map(|books| report(Event::Books(books)))
                             }
                             Operation::Send(book) => p
-                                .upload(book, &cache)
-                                .and_then(|_| p.books(&mut cache))
+                                .upload(book, &mut cache)
+                                .map(|books| report(Event::Books(books))),
+                            Operation::SendBatch(books) => p
+                                .upload_batch(books, &mut cache)
                                 .map(|books| report(Event::Books(books))),
                             Operation::UpdateMetadata(book) => {
-                                match p.update_metadata(&book, &cache) {
-                                    Ok(0) => {
+                                match p.update_metadata(&book, &mut cache) {
+                                    Ok(None) => {
                                         let _ = reply.send(Err(io::Error::other(
                                             "The selected library book is not on this reader",
                                         )));
                                         continue;
                                     }
-                                    Ok(_) => {
-                                        p.books(&mut cache).map(|books| report(Event::Books(books)))
+                                    Ok(Some(books)) => {
+                                        report(Event::Books(books));
+                                        Ok(())
                                     }
                                     Err(e) => Err(e),
                                 }
                             }
                             Operation::Download(path, to) => p.download(&path, &to),
                             Operation::Delete(path) => p
-                                .delete(&path)
-                                .and_then(|()| p.books(&mut cache))
+                                .delete(&path, &mut cache)
                                 .map(|books| report(Event::Books(books))),
                             Operation::Eject => {
+                                p.eject();
                                 eject = true;
                                 Ok(())
                             }
@@ -347,11 +356,25 @@ impl Wireless {
                         }
                         let _ = reply.send(result);
                         heartbeat = Instant::now();
+                        last_activity = Instant::now();
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                if heartbeat.elapsed() > Duration::from_secs(2) {
+                if let Some(p) = &mut peer
+                    && let Some(timeout_secs) = p.auto_disconnect_secs
+                    && last_activity.elapsed() >= Duration::from_secs(timeout_secs)
+                {
+                    p.eject();
+                    if let Some(stream) = socket.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    peer = None;
+                    report(Event::Disconnected(
+                        "Auto-disconnected after idle timeout".into(),
+                    ));
+                    heartbeat = Instant::now();
+                } else if heartbeat.elapsed() > Duration::from_secs(8) {
                     if let Some(p) = &mut peer
                         && let Err(e) = p.keepalive()
                     {

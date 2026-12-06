@@ -205,11 +205,6 @@ fn convert_element(
 ) -> Element {
     let name = node.tag_name().name();
     let ns = node.tag_name().namespace().map(str::to_owned);
-    let prefix = node.lookup_prefix(ns.as_deref().unwrap_or(""));
-    let tag = match prefix {
-        Some(p) if !p.is_empty() && !is_default_xhtml(ns.as_deref()) => format!("{p}:{name}"),
-        _ => name.to_owned(),
-    };
     let mut attrs = Vec::new();
     let mut current_ns = parent_ns.clone();
     for nsd in node.namespaces() {
@@ -222,6 +217,15 @@ fn convert_element(
             current_ns.insert(key, nsd.uri().into());
         }
     }
+    let default_ns = current_ns.get(&None).map(String::as_str);
+    let tag = if ns.is_none() || ns.as_deref() == default_ns {
+        name.to_owned()
+    } else {
+        match node.lookup_prefix(ns.as_deref().unwrap_or("")) {
+            Some(p) if !p.is_empty() => format!("{p}:{name}"),
+            _ => name.to_owned(),
+        }
+    };
     for a in node.attributes() {
         let aname = match a.namespace() {
             Some("http://www.w3.org/XML/1998/namespace") => format!("xml:{}", a.name()),
@@ -249,8 +253,4 @@ fn convert_element(
         attrs,
         children,
     }
-}
-
-fn is_default_xhtml(ns: Option<&str>) -> bool {
-    ns == Some("http://www.w3.org/1999/xhtml")
 }

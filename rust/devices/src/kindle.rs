@@ -306,7 +306,7 @@ pub(crate) fn upload(
         let stem = rel
             .file_stem()
             .ok_or_else(|| io::Error::other("Invalid Kindle filename"))?;
-        if product > 3 && has_sidecars(root)? {
+        if (product == 0 || product > 3) && has_sidecars(root)? {
             let mut name = stem.to_os_string();
             name.push(".sdr");
             dir.push(name);

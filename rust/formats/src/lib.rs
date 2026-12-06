@@ -122,6 +122,7 @@ fn open_book(path: &Path, format: &str) -> Result<Book, String> {
         "cbc" => return comics::open(path, name),
         "djv" | "djvu" => return djvu::open(path, name),
         "pml" => return legacy::open_pml(path, name),
+        "rb" => return legacy::read_rb(&fs::read(path).map_err(|e| e.to_string())?, name),
         "snb" => return snb::decode(&fs::read(path).map_err(|e| e.to_string())?),
         "docx" | "docm" => return word::input::open(path),
         "fb2" | "fbz" => return fb2_metadata::open_book(path, name),
@@ -275,6 +276,13 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             tmp.as_file_mut(),
         )
         .map_err(|e| e.to_string())?;
+    } else if matches!(input.as_str(), "cbz" | "cbr" | "cb7" | "cbc") && output == "epub" {
+        let name = source
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or("Unknown");
+        let bytes = comics::to_epub_bytes(source, &input, name)?;
+        tmp.write_all(&bytes).map_err(|e| e.to_string())?;
     } else if output == "kepub" {
         return convert_kepub(source, destination, &KepubOptions::default());
     } else if output == "azw3" && kindle_format(&input).is_none() {
@@ -300,23 +308,35 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         }
     } else {
         let mut book = open_book(source, &input)?;
-        let bytes = match output.as_str() {
-            "htmlz" | "zip" => {
-                word::flatten_links(&mut book)?;
-                book.export_format_bytes(&output)
-                    .map_err(|e| e.to_string())?
+        match output.as_str() {
+            "mobi" => {
+                let bytes = book
+                    .export_format_bytes("mobi")
+                    .map_err(|e| e.to_string())?;
+                tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+                tmp.flush().map_err(|e| e.to_string())?;
+                postprocess_mobi(tmp.path(), source, &book)?;
             }
-            "docx" => word::encode(&book, DocxNotes::default())?,
-            "txt" => legacy::plain_text(&book)?.into_bytes(),
-            "pdb" => legacy::write_pdb(&book)?,
-            "pmlz" => legacy::pmlz(&book)?,
-            "rb" => legacy::rocket_book(&mut book)?,
-            "snb" => snb::encode(&book)?,
-            _ => book
-                .export_format_bytes(&output)
-                .map_err(|e| e.to_string())?,
-        };
-        tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+            _ => {
+                let bytes = match output.as_str() {
+                    "htmlz" | "zip" => {
+                        word::flatten_links(&mut book)?;
+                        book.export_format_bytes(&output)
+                            .map_err(|e| e.to_string())?
+                    }
+                    "docx" => word::encode(&book, DocxNotes::default())?,
+                    "txt" => legacy::plain_text(&book)?.into_bytes(),
+                    "pdb" => legacy::write_pdb(&book)?,
+                    "pmlz" => legacy::pmlz(&book)?,
+                    "rb" => legacy::rocket_book(&mut book)?,
+                    "snb" => snb::encode(&book)?,
+                    _ => book
+                        .export_format_bytes(&output)
+                        .map_err(|e| e.to_string())?,
+                };
+                tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
     }
     tmp.flush().map_err(|e| e.to_string())?;
     tmp.persist(destination).map_err(|e| e.to_string())?;
@@ -483,9 +503,27 @@ fn synthetic_uuid() -> String {
     )
 }
 
-fn postprocess_azw3(azw3_path: &Path, source: &Path) -> Result<(), String> {
+fn kindle_postprocess_fields(source: &Path) -> std::collections::BTreeMap<String, String> {
     let meta = read_metadata(source).unwrap_or_default();
     let mut fields = std::collections::BTreeMap::new();
+    if !meta.title.trim().is_empty() {
+        fields.insert("title".into(), meta.title);
+    }
+    if !meta.authors.is_empty() {
+        fields.insert("authors".into(), meta.authors.join(" & "));
+    }
+    if let Some(publisher) = meta.publisher.filter(|s| !s.trim().is_empty()) {
+        fields.insert("publisher".into(), publisher);
+    }
+    if let Some(comments) = meta.comments.filter(|s| !s.trim().is_empty()) {
+        fields.insert("comments".into(), comments);
+    }
+    if !meta.tags.is_empty() {
+        fields.insert("tags".into(), meta.tags.join(", "));
+    }
+    if let Some(pubdate) = meta.pubdate.filter(|s| !s.trim().is_empty()) {
+        fields.insert("pubdate".into(), pubdate);
+    }
     if !meta.languages.is_empty() {
         fields.insert("languages".into(), meta.languages.join(", "));
     }
@@ -505,5 +543,49 @@ fn postprocess_azw3(azw3_path: &Path, source: &Path) -> Result<(), String> {
         id_pairs.push(format!("isbn:{}", isbn.trim()));
     }
     fields.insert("identifiers".into(), id_pairs.join(", "));
-    kindle_metadata::edit(azw3_path, &fields, None, false)
+    fields
+}
+
+fn collect_book_toc(book: &Book) -> Vec<(String, usize, u32)> {
+    fn walk(
+        items: &[ebook_rs::NavPoint],
+        depth: u32,
+        paths: &[&str],
+        out: &mut Vec<(String, usize, u32)>,
+    ) {
+        for item in items {
+            let label = item.label.trim();
+            if !label.is_empty() {
+                let target = item.full_path.split('#').next().unwrap_or(&item.full_path);
+                let href_target = item.href.split('#').next().unwrap_or(&item.href);
+                let spine_idx = paths
+                    .iter()
+                    .position(|p| *p == target || *p == href_target || p.ends_with(href_target))
+                    .unwrap_or(0);
+                out.push((label.to_string(), spine_idx, depth));
+            }
+            if !item.subitems.is_empty() {
+                walk(&item.subitems, depth + 1, paths, out);
+            }
+        }
+    }
+    let paths: Vec<&str> = book
+        .sections()
+        .iter()
+        .map(|s| s.full_path.as_str())
+        .collect();
+    let mut out = Vec::new();
+    walk(book.toc(), 0, &paths, &mut out);
+    out
+}
+
+fn postprocess_azw3(azw3_path: &Path, source: &Path) -> Result<(), String> {
+    let fields = kindle_postprocess_fields(source);
+    kindle_metadata::postprocess_converted(azw3_path, &fields, false, &[])
+}
+
+fn postprocess_mobi(mobi_path: &Path, source: &Path, book: &Book) -> Result<(), String> {
+    let fields = kindle_postprocess_fields(source);
+    let toc = collect_book_toc(book);
+    kindle_metadata::postprocess_converted(mobi_path, &fields, true, &toc)
 }

@@ -65,7 +65,9 @@ pub fn folder_path(s: &str) -> io::Result<String> {
     }
     Ok(s.to_owned())
 }
-pub fn filename(s: &str) -> String {
+pub fn filename_with_ext(s: &str, ext: &str) -> String {
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let ext = if ext.is_empty() { "epub" } else { ext.as_str() };
     let mut value: String = s
         .nfc()
         .map(|c| {
@@ -89,7 +91,15 @@ pub fn filename(s: &str) -> String {
             stem.strip_prefix(p)
                 .is_some_and(|s| s.chars().count() == 1 && s.chars().all(char::is_numeric))
         });
-    format!("{}{v}.epub", if reserved { "_" } else { "" })
+    format!("{}{v}.{ext}", if reserved { "_" } else { "" })
+}
+pub fn filename(s: &str) -> String {
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && (ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("epub"))
+    {
+        return filename_with_ext(stem, ext);
+    }
+    filename_with_ext(s, "epub")
 }
 pub(super) fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
@@ -363,19 +373,19 @@ impl Reader {
         }
         let digest: [u8; 32] = digest.finalize().into();
         if let Some(existing) = self.lookup(&dir, name)? {
-            if !existing.folder
-                && existing.name == name
+            if existing.folder {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{path} already exists as a folder on the reader."),
+                ));
+            }
+            if existing.name == name
                 && existing.size.is_none_or(|s| s == size)
                 && self.download(&path, None, &mut io::sink())? == digest
             {
                 return Ok(size);
             }
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{path} already exists. Remove the old copy on the reader before replacing it."
-                ),
-            ));
+            self.delete(&dir, &existing)?;
         }
         file.rewind()?;
         let boundary = uuid::Uuid::new_v4().simple().to_string();

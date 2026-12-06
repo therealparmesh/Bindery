@@ -30,12 +30,12 @@ fn components(path: &str) -> io::Result<Vec<String>> {
 fn list(v: &Value) -> Option<Vec<String>> {
     serde_json::from_value(v.clone()).ok()
 }
-pub(super) async fn directory(
+pub(super) async fn directory_from(
     storage: &Storage,
+    mut parent: Option<ObjectHandle>,
     parts: &[String],
     create: bool,
 ) -> io::Result<Option<ObjectHandle>> {
-    let mut parent = None;
     for name in parts {
         let objects = storage
             .list_objects(parent)
@@ -61,6 +61,13 @@ pub(super) async fn directory(
         }
     }
     Ok(parent)
+}
+pub(super) async fn directory(
+    storage: &Storage,
+    parts: &[String],
+    create: bool,
+) -> io::Result<Option<ObjectHandle>> {
+    directory_from(storage, None, parts, create).await
 }
 
 async fn put<S>(
@@ -307,7 +314,7 @@ async fn extras(
     }
     let prefs = folder::config_file("device_drivers_KINDLE2.py.json")?;
     let opts = &prefs["extra_customization"];
-    let overwrite_apnx = opts[4].as_bool().unwrap_or(false);
+    let overwrite_apnx = opts[4].as_bool().unwrap_or(true);
     let apnx = if let Some(m) = &mobi
         && opts[0].as_bool().unwrap_or(true)
         && m.length > 0

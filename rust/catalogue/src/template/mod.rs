@@ -114,9 +114,10 @@ fn compare(a: &str, b: &str) -> Ordering {
     let mut opts = CollatorOptions::default();
     opts.strength = Some(Strength::Secondary);
     let settings = crate::preferences::read_json("global.py.json");
-    let tweaks = crate::preferences::read_json("tweaks.json");
-    let locale = tweaks["locale_for_sorting"]
-        .as_str()
+    let tweaks = crate::preferences::read_tweaks();
+    let locale = tweaks
+        .get("locale_for_sorting")
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .or_else(|| settings["language"].as_str())
         .unwrap_or("en")

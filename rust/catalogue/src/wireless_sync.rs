@@ -55,6 +55,19 @@ fn field_value(value: &Value, kind: &str) -> Option<Value> {
     )
 }
 
+fn values_equal(a: Option<&Value>, b: &Value, kind: &str) -> bool {
+    if kind != "datetime" {
+        return a == Some(b);
+    }
+    match (a, b) {
+        (Some(Value::Null), Value::Null) => true,
+        (Some(Value::String(sa)), Value::String(sb)) => {
+            timestamp(sa).map(|d| d.date_naive()) == timestamp(sb).map(|d| d.date_naive())
+        }
+        _ => false,
+    }
+}
+
 /// A format is considered only when its registered file exists and the reader
 /// supplied an mtime field; an explicitly null mtime means never synchronized.
 fn check_format(
@@ -171,13 +184,13 @@ pub fn synchronize(
                 let previous = field_value(&book["user_metadata"][&column.key]["#value#"], kind);
                 if mode == Some(2) && reader.is_null() {
                     result.force |= current.is_some_and(|v| !v.is_null());
-                } else if (mode == Some(2) && current.as_ref() != Some(&reader))
-                    || (mode != Some(2) && previous.as_ref() != Some(&reader))
+                } else if (mode == Some(2) && !values_equal(current.as_ref(), &reader, kind))
+                    || (mode != Some(2) && !values_equal(previous.as_ref(), &reader, kind))
                 {
                     if device["setTempMarkWhenReadInfoSynced"] == true {
                         result.marked = true;
                     }
-                    if current.as_ref() != Some(&reader) {
+                    if !values_equal(current.as_ref(), &reader, kind) {
                         writes.insert(column.key.clone(), column.text(&reader));
                     }
                 }
@@ -193,4 +206,69 @@ pub fn synchronize(
     }
     tx.commit()?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_date_sync_compares_calendar_date_and_preserves_full_timestamp_on_write() {
+        let lib = tempfile::tempdir().unwrap();
+        crate::create(lib.path()).unwrap();
+        crate::custom::create(
+            lib.path(),
+            "readdate",
+            "Read Date",
+            "datetime",
+            false,
+            json!({}),
+        )
+        .unwrap();
+        let id = crate::add_checked(
+            lib.path(),
+            None,
+            &crate::Import {
+                title: "Sync Book".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("#readdate".into(), "2026-03-10 08:15:00+00:00".into())]),
+                cover: None,
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let meta = crate::metadata(lib.path(), id).unwrap();
+        let uuid = meta["uuid"].as_str().unwrap().to_owned();
+        let last_mod = meta["last_modified"].as_str().unwrap().to_owned();
+        let device = json!({
+            "isReadDateSyncCol": "#readdate",
+            "setTempMarkWhenReadInfoSynced": true,
+        });
+
+        // Same calendar date (2026-03-10) with a different time of day must not trigger a write.
+        let same_day = json!({
+            "uuid": uuid,
+            "last_modified": last_mod,
+            "_sync_type_": 2,
+            "_last_read_date_": "2026-03-10T22:45:00+00:00",
+        });
+        let decision = synchronize(lib.path(), None, &device, &same_day, Utc::now()).unwrap();
+        assert!(!decision.changed);
+        assert!(!decision.marked);
+
+        // Different calendar date must write and preserve the full timestamp.
+        let next_day = json!({
+            "uuid": uuid,
+            "last_modified": last_mod,
+            "_sync_type_": 2,
+            "_last_read_date_": "2026-03-11T19:45:30+00:00",
+        });
+        let decision = synchronize(lib.path(), None, &device, &next_day, Utc::now()).unwrap();
+        assert!(decision.changed);
+        assert!(decision.marked);
+        let updated = crate::metadata(lib.path(), id).unwrap();
+        assert_eq!(updated["#readdate"], "2026-03-11 19:45:30+00:00");
+    }
 }

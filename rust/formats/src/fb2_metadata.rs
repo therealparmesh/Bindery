@@ -238,6 +238,23 @@ fn author(name: &str, ns: &str) -> String {
     };
     tag("author", &inner, ns)
 }
+fn title_info_order(name: &str) -> usize {
+    match name {
+        "genre" => 0,
+        "author" => 1,
+        "book-title" => 2,
+        "annotation" => 3,
+        "keywords" => 4,
+        "date" => 5,
+        "coverpage" => 6,
+        "lang" => 7,
+        "src-lang" => 8,
+        "translator" => 9,
+        "sequence" => 10,
+        _ => 11,
+    }
+}
+
 pub(crate) const FIELDS: &[&str] = &[
     "authors",
     "title",
@@ -248,6 +265,7 @@ pub(crate) const FIELDS: &[&str] = &[
     "pubdate",
     "tags",
     "languages",
+    "identifiers",
 ];
 pub(crate) fn edit(
     path: &Path,
@@ -269,7 +287,8 @@ pub(crate) fn edit(
         source: &xml,
         edits: Vec::new(),
     };
-    let mut titles = String::new();
+    let mut replaced_ti_tags: Vec<&str> = Vec::new();
+    let mut new_ti_items: Vec<(&str, String)> = Vec::new();
     let mut publishing = String::new();
     let series = fields.get("series").cloned().or_else(|| {
         ti.and_then(|n| child(n, "sequence"))?
@@ -313,6 +332,14 @@ pub(crate) fn edit(
                 let y = val.split('-').next().unwrap_or_default();
                 ("year", member("year", y, ns), true)
             }
+            "identifiers" => {
+                let isbn = crate::edit::split_identifier_pairs(val)?
+                    .into_iter()
+                    .find(|(k, v)| k == "isbn" && !v.trim().is_empty())
+                    .map(|(_, v)| member("isbn", v.trim(), ns))
+                    .unwrap_or_default();
+                ("isbn", isbn, true)
+            }
             "comments" => {
                 let text = crate::text_output::annotation(val);
                 let paras = text
@@ -348,32 +375,28 @@ pub(crate) fn edit(
             }
             _ => continue,
         };
-        for s in desc
-            .into_iter()
-            .flat_map(|d| d.children())
-            .filter(|n| matches!(n.tag_name().name(), "title-info" | "publish-info"))
-        {
-            for old in named(s, element) {
+        if let Some(p) = pi {
+            for old in named(p, element) {
                 changes.edits.push((old.range(), String::new()));
             }
         }
-        if !val.trim().is_empty() {
+        if !publication {
+            replaced_ti_tags.push(element);
+        }
+        if !val.trim().is_empty() && !new.is_empty() {
             if publication {
-                publishing += &new
+                publishing += &new;
             } else {
-                titles += &new
+                new_ti_items.push((element, new));
             }
         }
     }
     let mut extra = String::new();
     if let Some(None) = cover {
-        if let Some(old_cp) = ti.and_then(|n| child(n, "coverpage")) {
-            let old_id = ti.and_then(cover_id);
-            changes.edits.push((old_cp.range(), String::new()));
-            if let Some(cid) = old_id {
-                for bin in named(r, "binary").filter(|v| v.attribute("id") == Some(cid)) {
-                    changes.edits.push((bin.range(), String::new()));
-                }
+        replaced_ti_tags.push("coverpage");
+        if let Some(cid) = ti.and_then(cover_id) {
+            for bin in named(r, "binary").filter(|v| v.attribute("id") == Some(cid)) {
+                changes.edits.push((bin.range(), String::new()));
             }
         }
     } else if let Some(Some(image)) = cover {
@@ -399,13 +422,8 @@ pub(crate) fn edit(
             xml_escape(ns),
             xml_escape(&id)
         );
-        if let Some(old) = ti.and_then(|n| child(n, "coverpage")) {
-            changes
-                .edits
-                .push((old.range(), tag("coverpage", &image, ns)));
-        } else {
-            titles += &tag("coverpage", &image, ns);
-        }
+        replaced_ti_tags.push("coverpage");
+        new_ti_items.push(("coverpage", tag("coverpage", &image, ns)));
         let bin = format!(
             "<binary xmlns=\"{}\" id=\"{}\" content-type=\"image/jpeg\">{}</binary>",
             xml_escape(ns),
@@ -418,13 +436,33 @@ pub(crate) fn edit(
             extra += &bin;
         }
     }
-    let mut sections = String::new();
-    for (node, name, markup) in [(ti, "title-info", titles), (pi, "publish-info", publishing)] {
-        if let Some(n) = node {
-            changes.add(n, &markup)?
-        } else if !markup.is_empty() {
-            sections += &tag(name, &markup, ns)
+    let mut ti_children: Vec<(usize, String)> = Vec::new();
+    if let Some(n) = ti {
+        for ch in n.children().filter(Node::is_element) {
+            let name = ch.tag_name().name();
+            if !replaced_ti_tags.contains(&name) {
+                ti_children.push((title_info_order(name), xml[ch.range()].to_owned()));
+            }
         }
+    }
+    for (name, markup) in new_ti_items {
+        ti_children.push((title_info_order(name), markup));
+    }
+    ti_children.sort_by_key(|(order, _)| *order);
+    let ordered_ti: String = ti_children.into_iter().map(|(_, s)| s).collect();
+
+    let mut sections = String::new();
+    if let Some(n) = ti {
+        changes
+            .edits
+            .push((n.range(), tag("title-info", &ordered_ti, ns)));
+    } else if !ordered_ti.is_empty() {
+        sections += &tag("title-info", &ordered_ti, ns);
+    }
+    if let Some(n) = pi {
+        changes.add(n, &publishing)?;
+    } else if !publishing.is_empty() {
+        sections += &tag("publish-info", &publishing, ns);
     }
     if let Some(d) = desc {
         changes.add(d, &sections)?

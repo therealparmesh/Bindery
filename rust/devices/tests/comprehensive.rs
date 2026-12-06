@@ -464,6 +464,8 @@ fn mounted_remove_rejects_path_traversal_outside_device_root() {
         title: "Escape".into(),
         authors: vec!["Bad".into()],
         path: "../important.txt".into(),
+        uuid: None,
+        application_id: None,
         kobo: None,
         collections: vec![],
     };

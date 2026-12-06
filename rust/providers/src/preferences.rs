@@ -18,7 +18,7 @@ pub const SOURCES: &[&str] = &[
 ];
 
 pub const AMAZON_DOMAINS: &[&str] = &[
-    "com", "uk", "de", "fr", "ca", "jp", "it", "es", "in", "au", "br", "nl", "mx", "se",
+    "com", "uk", "de", "fr", "ca", "jp", "it", "es", "in", "au", "br", "nl", "cn", "mx", "se",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +169,7 @@ fn edit_json_object(
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     let mut obj: Map<String, Value> = match fs::read(path) {
+        Ok(bytes) if std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) => Map::new(),
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
@@ -241,5 +242,51 @@ mod tests {
         fs::write(&bad, b"{corrupt").unwrap();
         assert!(prefs.save(&providers).is_err());
         assert_eq!(fs::read(&bad).unwrap(), b"{corrupt");
+    }
+
+    #[test]
+    fn amazon_cn_domain_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let providers = Providers {
+            wire: Arc::new(DummyWire),
+            cache: dir.path().join("cache"),
+            config: dir.path().join("config"),
+            now: Arc::new(std::time::SystemTime::now),
+            sleep: Arc::new(|_: Duration| {}),
+        };
+
+        let mut prefs = MetadataSourcePrefs::load(&providers);
+        prefs.amazon_domain = "cn".into();
+        prefs.save(&providers).unwrap();
+
+        let reloaded = MetadataSourcePrefs::load(&providers);
+        assert_eq!(reloaded.amazon_domain, "cn");
+    }
+
+    #[test]
+    fn edit_json_object_treats_empty_and_whitespace_files_as_empty_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.json");
+        fs::write(&empty, b"").unwrap();
+        edit_json_object(&empty, |obj| {
+            obj.insert("domain".into(), Value::from("cn"));
+        })
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&fs::read(&empty).unwrap()).unwrap();
+        assert_eq!(parsed, json!({ "domain": "cn" }));
+
+        let ws = dir.path().join("whitespace.json");
+        fs::write(&ws, b" \n\t\r\n ").unwrap();
+        edit_json_object(&ws, |obj| {
+            obj.insert("max_tags".into(), Value::from(15));
+        })
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&fs::read(&ws).unwrap()).unwrap();
+        assert_eq!(parsed, json!({ "max_tags": 15 }));
+
+        let corrupt = dir.path().join("corrupt.json");
+        fs::write(&corrupt, b"   {not valid").unwrap();
+        assert!(edit_json_object(&corrupt, |_| {}).is_err());
+        assert_eq!(fs::read(&corrupt).unwrap(), b"   {not valid");
     }
 }

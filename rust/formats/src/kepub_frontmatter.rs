@@ -229,7 +229,37 @@ pub(super) fn prepare(
             xml_escape(&crate::epub_options::uri(&relative(&path, script))),
             xml_escape(&crate::epub_options::uri(&relative(&path, &cover)))
         );
-        markup.push_str(&format!(r#"<{tag} id="{id}" href="{href}" media-type="application/xhtml+xml" properties="calibre:title-page"/>"#));
+        let is_epub3 = root.attribute("version").unwrap_or("").starts_with('3');
+        let props = if is_epub3 {
+            "calibre:title-page scripted"
+        } else {
+            "calibre:title-page"
+        };
+        if let Some(prefix_attr) = root.attributes().find(|a| a.name() == "prefix") {
+            let has_calibre = prefix_attr
+                .value()
+                .split_whitespace()
+                .any(|tok| tok == "calibre:");
+            if !has_calibre {
+                let updated = format!(
+                    "{} calibre: https://calibre-ebook.com",
+                    prefix_attr.value().trim()
+                );
+                edits.push((prefix_attr.range_value(), xml_escape(updated.trim())));
+            }
+        } else {
+            let pos = root.range().start
+                + source[root.range()]
+                    .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                    .ok_or("Invalid package element")?;
+            edits.push((
+                pos..pos,
+                r#" prefix="calibre: https://calibre-ebook.com""#.into(),
+            ));
+        }
+        markup.push_str(&format!(
+            r#"<{tag} id="{id}" href="{href}" media-type="application/xhtml+xml" properties="{props}"/>"#
+        ));
         additions.insert(path, page.into_bytes());
         let pos = spine
             .first_child()

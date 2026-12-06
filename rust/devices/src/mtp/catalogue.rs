@@ -23,6 +23,8 @@ pub struct CatalogueBook {
     pub filename: String,
     pub title: String,
     pub authors: Vec<String>,
+    pub uuid: Option<String>,
+    pub application_id: Option<i64>,
 }
 #[derive(Default)]
 pub(super) struct Session {
@@ -332,7 +334,7 @@ impl Reader {
                 info["location_code"] = json!(location);
                 info["last_library_uuid"] = json!(library_uuid);
                 info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
-                info["calibre_version"] = json!("9.20.0");
+                info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
                 self.put_catalogue_file(
                     storage,
                     parent,
@@ -497,6 +499,11 @@ impl Reader {
                     filename: name,
                     title: row["title"].as_str().unwrap_or("Unknown").into(),
                     authors: serde_json::from_value(row["authors"].clone()).unwrap_or_default(),
+                    uuid: row["uuid"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                    application_id: row["application_id"].as_i64(),
                 });
                 records.push(row);
             }

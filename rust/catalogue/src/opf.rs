@@ -26,6 +26,14 @@ fn string<'a>(m: &'a Value, key: &str) -> &'a str {
     m[key].as_str().unwrap_or_default()
 }
 
+fn iso_with_tz(raw: &str) -> String {
+    let mut s = raw.replace(' ', "T");
+    if s.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
+        s.push_str("+00:00");
+    }
+    s
+}
+
 fn fields(m: &Value) -> String {
     let mut out = String::new();
     let mut put = |tag: &str, attributes: &str, value: &str| {
@@ -53,18 +61,28 @@ fn fields(m: &Value) -> String {
         " opf:role=\"aut\" opf:file-as=\"{}\"",
         escaped(string(m, "author_sort"))
     );
-    for (key, tag, attrs) in [
-        ("authors", "creator", sort.as_str()),
-        ("tags", "subject", ""),
-        ("languages", "language", ""),
-    ] {
+    for (idx, author) in m["authors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+    {
+        let attrs = if idx == 0 {
+            sort.as_str()
+        } else {
+            " opf:role=\"aut\""
+        };
+        put("creator", attrs, author);
+    }
+    for (key, tag) in [("tags", "subject"), ("languages", "language")] {
         for item in m[key]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
         {
-            put(tag, attrs, item);
+            put(tag, "", item);
         }
     }
     for (key, tag) in [
@@ -104,7 +122,7 @@ fn fields(m: &Value) -> String {
         ("series", series.to_owned()),
         ("series_index", series_index),
         ("rating", rating),
-        ("timestamp", string(m, "timestamp").replace(' ', "T")),
+        ("timestamp", iso_with_tz(string(m, "timestamp"))),
         ("title_sort", string(m, "title_sort").to_owned()),
     ] {
         if !value.is_empty() {
@@ -153,7 +171,20 @@ fn replace_children(
         .rev()
     {
         let r = child.range();
-        body.replace_range(r.start - range.start..r.end - range.start, "");
+        let mut start = r.start - range.start;
+        let end = r.end - range.start;
+        let prefix = &body[..start];
+        let indent_start = prefix
+            .rfind(|c: char| c != ' ' && c != '\t')
+            .map_or(0, |i| {
+                i + prefix[i..].chars().next().map_or(0, char::len_utf8)
+            });
+        if body[..indent_start].ends_with("\r\n") {
+            start = indent_start - 2;
+        } else if body[..indent_start].ends_with('\n') {
+            start = indent_start - 1;
+        }
+        body.replace_range(start..end, "");
     }
     if body.ends_with("/>") {
         let name = body[1..]
@@ -165,7 +196,12 @@ fn replace_children(
         body += &format!(">{content}</{name}>");
     } else {
         let end = body.rfind("</").ok_or("Missing OPF closing tag")?;
-        body.insert_str(end, content);
+        let to_insert = if body[..end].ends_with('\n') && content.starts_with('\n') {
+            &content[1..]
+        } else {
+            content
+        };
+        body.insert_str(end, to_insert);
     }
     Ok(body)
 }

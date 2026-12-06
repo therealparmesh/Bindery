@@ -1,0 +1,814 @@
+use bindery_devices::{
+    DRIVERS, DeviceBook, eject_mounted, folder, is_mtp_usb_device, kobo_catalogue, kobo_metadata,
+    kobo_shelves,
+};
+use image::{ImageFormat, Rgb, RgbImage};
+use rusqlite::Connection;
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+fn run_in_isolated_config(test_name: &str, env_guard: &str, body: impl FnOnce(&Path)) {
+    if std::env::var_os(env_guard).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(env_guard, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test {test_name} failed");
+        return;
+    }
+    let cfg = PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    body(&cfg);
+}
+
+fn kobo_profile(product: u16) -> folder::Profile {
+    let mut profile = DRIVERS
+        .iter()
+        .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "KOBOTOUCH"))
+        .unwrap()
+        .profile
+        .clone()
+        .unwrap();
+    profile.usb_product = product;
+    profile
+}
+
+fn kindle_profile(product: u16) -> folder::Profile {
+    let mut profile = DRIVERS
+        .iter()
+        .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "KINDLE2"))
+        .unwrap()
+        .profile
+        .clone()
+        .unwrap();
+    profile.usb_product = product;
+    profile
+}
+
+fn create_kobo_db(root: &Path, full_schema: bool) -> PathBuf {
+    let kobo_dir = root.join(".kobo");
+    fs::create_dir_all(&kobo_dir).unwrap();
+    fs::write(
+        kobo_dir.join("version"),
+        "N418000000000,4.1.15,4.38.21908,4.1.15,4.1.15,00000000-0000-0000-0000-000000000389",
+    )
+    .unwrap();
+    let db_path = kobo_dir.join("KoboReader.sqlite");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE dbversion (version INTEGER); INSERT INTO dbversion VALUES (175);",
+    )
+    .unwrap();
+    if full_schema {
+        conn.execute_batch(
+            "CREATE TABLE content (
+                ContentID TEXT PRIMARY KEY,
+                BookID TEXT,
+                ContentType TEXT DEFAULT '6',
+                MimeType TEXT DEFAULT 'application/epub+zip',
+                Title TEXT,
+                Attribution TEXT,
+                Description TEXT,
+                Publisher TEXT,
+                DateCreated TEXT,
+                ISBN TEXT,
+                Language TEXT,
+                Series TEXT,
+                SeriesNumber TEXT,
+                SeriesID TEXT,
+                SeriesNumberFloat REAL,
+                Subtitle TEXT,
+                StorePages INTEGER,
+                StoreWordCount INTEGER,
+                StoreTimeToReadLowerEstimate INTEGER,
+                StoreTimeToReadUpperEstimate INTEGER,
+                Accessibility INTEGER DEFAULT -1,
+                IsDownloaded TEXT DEFAULT 'true',
+                ImageId TEXT
+            );",
+        )
+        .unwrap();
+    } else {
+        conn.execute_batch(
+            "CREATE TABLE content (
+                ContentID TEXT PRIMARY KEY,
+                BookID TEXT,
+                ContentType TEXT DEFAULT '6',
+                MimeType TEXT DEFAULT 'application/epub+zip',
+                Title TEXT,
+                Attribution TEXT,
+                Series TEXT,
+                SeriesNumber TEXT,
+                Accessibility INTEGER DEFAULT -1,
+                IsDownloaded TEXT DEFAULT 'true'
+            );",
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "CREATE TABLE Shelf (
+            CreationDate TEXT,
+            Id TEXT,
+            InternalName TEXT,
+            LastModified TEXT,
+            Name TEXT PRIMARY KEY,
+            Type TEXT,
+            _IsDeleted TEXT DEFAULT 'false',
+            _IsVisible TEXT DEFAULT 'true',
+            _IsSynced TEXT DEFAULT 'false'
+        );
+        CREATE TABLE ShelfContent (
+            ShelfName TEXT,
+            ContentId TEXT,
+            DateModified TEXT,
+            _IsDeleted TEXT DEFAULT 'false',
+            _IsSynced TEXT DEFAULT 'false',
+            PRIMARY KEY (ShelfName, ContentId)
+        );
+        CREATE TABLE Activity (
+            Id TEXT,
+            Enabled TEXT,
+            Type TEXT,
+            Action INTEGER,
+            Date TEXT,
+            Data BLOB
+        );",
+    )
+    .unwrap();
+    db_path
+}
+
+fn create_minimal_epub(path: &Path, css: &str) {
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let deflated =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Style Book</dc:title>
+    <dc:creator>Author One</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><p>Hello</p></body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/style.css", deflated).unwrap();
+    zip.write_all(css.as_bytes()).unwrap();
+    zip.finish().unwrap();
+}
+
+fn create_minimal_mobi(path: &Path, text_len: u32, asin: &str) {
+    // Build a minimal valid PalmDOC + MOBI header with EXTH 113 (ASIN) and 501 (CDE=EBOK)
+    let mut header = vec![0u8; 94];
+    header[..4].copy_from_slice(b"TEST");
+    header[60..68].copy_from_slice(b"BOOKMOBI");
+    header[76..78].copy_from_slice(&2u16.to_be_bytes());
+    let rec0_start: u32 = 94;
+    let mut exth = Vec::new();
+    exth.extend_from_slice(b"EXTH");
+    let mut records = Vec::new();
+    for (kind, val) in [(113u32, asin.as_bytes()), (501u32, b"EBOK")] {
+        records.extend_from_slice(&kind.to_be_bytes());
+        records.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+        records.extend_from_slice(val);
+    }
+    let exth_len = (12 + records.len()) as u32;
+    exth.extend_from_slice(&exth_len.to_be_bytes());
+    exth.extend_from_slice(&2u32.to_be_bytes());
+    exth.extend_from_slice(&records);
+
+    let mobi_hdr_len: u32 = 232;
+    let mut rec0 = vec![0u8; 16 + mobi_hdr_len as usize];
+    rec0[4..8].copy_from_slice(&text_len.to_be_bytes());
+    rec0[16..20].copy_from_slice(b"MOBI");
+    rec0[20..24].copy_from_slice(&mobi_hdr_len.to_be_bytes());
+    rec0[0x68..0x6c].copy_from_slice(&6u32.to_be_bytes());
+    rec0[0x80..0x84].copy_from_slice(&0x40u32.to_be_bytes()); // has EXTH
+    rec0.extend_from_slice(&exth);
+
+    let rec0_end = rec0_start + rec0.len() as u32;
+    header[78..82].copy_from_slice(&rec0_start.to_be_bytes());
+    header[86..90].copy_from_slice(&rec0_end.to_be_bytes());
+
+    let mut out = header;
+    out.extend_from_slice(&rec0);
+    out.extend_from_slice(b"BODY");
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema() {
+    run_in_isolated_config(
+        "kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema",
+        "BINDERY_PARITY_KOBO_META_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Kobo");
+            bindery_catalogue::create(&lib).unwrap();
+            fs::create_dir_all(&dev).unwrap();
+
+            // Missing DB returns Ok(default)
+            let empty_report = kobo_metadata::sync(&dev, &lib, &[]).unwrap();
+            assert_eq!(empty_report, kobo_metadata::SyncReport::default());
+
+            let src = dir.path().join("book.txt");
+            fs::write(&src, "content").unwrap();
+            let id =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), "Dune Messiah".into());
+            fields.insert("authors".into(), "Frank Herbert".into());
+            fields.insert("series".into(), "Dune Chronicles".into());
+            fields.insert("series_index".into(), "2.5".into());
+            fields.insert("publisher".into(), "Chilton".into());
+            fields.insert("comments".into(), "Second novel in the Dune saga.".into());
+            fields.insert("identifiers".into(), "isbn:9780441172696".into());
+            fields.insert("languages".into(), "eng".into());
+            fields.insert("pubdate".into(), "1969-10-15T00:00:00+00:00".into());
+            bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+            let db_path = create_kobo_db(&dev, true);
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO content (ContentID, BookID, Title, Attribution, Series, SeriesNumber) \
+                 VALUES ('file:///mnt/onboard/Herbert/Dune Messiah.epub', NULL, 'Old Title', 'Old Author', NULL, NULL)",
+                [],
+            )
+            .unwrap();
+            // Also insert a purchased store kepub row
+            conn.execute(
+                "INSERT INTO content (ContentID, BookID, Title, Attribution, MimeType) \
+                 VALUES ('store-kepub-uuid-1', NULL, 'Store Original', 'Store Author', 'application/x-kobo-epub+zip')",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            // Configure KOBOTOUCH metadata sync
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "update_device_metadata": true,
+                    "update_series": true,
+                    "force_series_id": true,
+                    "use_series_index_template": true,
+                    "series_index_template": "{series_index}",
+                    "update_subtitle": true,
+                    "subtitle_template": "{series} #{series_index}",
+                    "update_bookstats": true,
+                    "bookstats_pagecount_template": "320",
+                    "bookstats_wordcount_template": "85000",
+                    "bookstats_timetoread_lower_template": "4",
+                    "bookstats_timetoread_upper_template": "6",
+                    "update_core_metadata": true,
+                    "update_purchased_kepubs": false
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let books = vec![
+                DeviceBook {
+                    title: "Old Title".into(),
+                    authors: vec!["Old Author".into()],
+                    path: "Herbert/Dune Messiah.epub".into(),
+                    uuid: None,
+                    application_id: Some(id),
+                    kobo: None,
+                    collections: vec![],
+                },
+                DeviceBook {
+                    title: "Store Original".into(),
+                    authors: vec!["Store Author".into()],
+                    path: ".kobo/kepub/store-kepub-uuid-1".into(),
+                    uuid: None,
+                    application_id: Some(id),
+                    kobo: Some(Box::new(kobo_catalogue::KoboBook {
+                        content_id: "store-kepub-uuid-1".into(),
+                        mime: "application/x-kobo-epub+zip".into(),
+                        available_file: false,
+                        sideloaded: false,
+                        allows_shelves: true,
+                        metadata: BTreeMap::new(),
+                    })),
+                    collections: vec![],
+                },
+            ];
+
+            let report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            assert_eq!(report.matched, 2);
+            assert_eq!(report.updated, 2);
+
+            struct KoboRow {
+                title: String,
+                attribution: String,
+                series: String,
+                series_number: String,
+                series_id: String,
+                series_number_float: f64,
+                subtitle: String,
+                pages: i64,
+                words: i64,
+                ttr_lower: i64,
+                ttr_upper: i64,
+                publisher: String,
+                isbn: String,
+                language: String,
+            }
+            let conn = Connection::open(&db_path).unwrap();
+            let row = conn
+                .query_row(
+                    "SELECT Title, Attribution, Series, SeriesNumber, SeriesID, SeriesNumberFloat, Subtitle, \
+                            StorePages, StoreWordCount, StoreTimeToReadLowerEstimate, StoreTimeToReadUpperEstimate, \
+                            Publisher, ISBN, Language \
+                     FROM content WHERE ContentID = 'file:///mnt/onboard/Herbert/Dune Messiah.epub'",
+                    [],
+                    |r| {
+                        Ok(KoboRow {
+                            title: r.get(0)?,
+                            attribution: r.get(1)?,
+                            series: r.get(2)?,
+                            series_number: r.get(3)?,
+                            series_id: r.get(4)?,
+                            series_number_float: r.get(5)?,
+                            subtitle: r.get(6)?,
+                            pages: r.get(7)?,
+                            words: r.get(8)?,
+                            ttr_lower: r.get(9)?,
+                            ttr_upper: r.get(10)?,
+                            publisher: r.get(11)?,
+                            isbn: r.get(12)?,
+                            language: r.get(13)?,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(row.title, "Dune Messiah");
+            assert_eq!(row.attribution, "Frank Herbert");
+            assert_eq!(row.series, "Dune Chronicles");
+            assert_eq!(row.series_number, "2.5");
+            assert_eq!(row.series_id, "Dune Chronicles");
+            assert!((row.series_number_float - 2.5).abs() < 1e-6);
+            assert_eq!(row.subtitle, "Dune Chronicles #2.5");
+            assert_eq!(row.pages, 320);
+            assert_eq!(row.words, 85000);
+            assert_eq!(row.ttr_lower, 4);
+            assert_eq!(row.ttr_upper, 6);
+            assert_eq!(row.publisher, "Chilton");
+            assert_eq!(row.isbn, "9780441172696");
+            assert_eq!(row.language, "eng");
+
+            // Purchased store kepub must NOT have core metadata overwritten when update_purchased_kepubs is false
+            let store_title: String = conn
+                .query_row(
+                    "SELECT Title FROM content WHERE ContentID = 'store-kepub-uuid-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(store_title, "Store Original");
+            drop(conn);
+
+            // Older Kobo DB schema without SeriesNumberFloat/Subtitle/StorePages must still work
+            let old_dev = dir.path().join("OldKobo");
+            let old_db = create_kobo_db(&old_dev, false);
+            let old_conn = Connection::open(&old_db).unwrap();
+            old_conn
+                .execute(
+                    "INSERT INTO content (ContentID, BookID, Title, Attribution) \
+                     VALUES ('file:///mnt/sd/Herbert/Dune Messiah.epub', NULL, 'Old', 'Old')",
+                    [],
+                )
+                .unwrap();
+            drop(old_conn);
+
+            let old_report = kobo_metadata::sync(&old_dev, &lib, &books[..1]).unwrap();
+            assert_eq!(old_report.updated, 1);
+            let old_conn = Connection::open(&old_db).unwrap();
+            let (series, num): (String, String) = old_conn
+                .query_row(
+                    "SELECT Series, SeriesNumber FROM content WHERE ContentID = 'file:///mnt/sd/Herbert/Dune Messiah.epub'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(series, "Dune Chronicles");
+            assert_eq!(num, "2.5");
+        },
+    );
+}
+
+#[test]
+fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
+    run_in_isolated_config(
+        "kobo_shelves_template_sync_all_and_delete_empty_bookshelves",
+        "BINDERY_PARITY_KOBO_SHELVES_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Kobo");
+            bindery_catalogue::create(&lib).unwrap();
+            fs::create_dir_all(dev.join("Books")).unwrap();
+
+            let src = dir.path().join("book.txt");
+            fs::write(&src, "hello").unwrap();
+            let id =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), "Foundation".into());
+            fields.insert("authors".into(), "Isaac Asimov".into());
+            fields.insert("tags".into(), "SciFi, IgnoredShelf".into());
+            fields.insert("series".into(), "Foundation Series".into());
+            bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+            fs::write(dev.join("Books/Foundation.epub"), b"epub").unwrap();
+            let db_path = create_kobo_db(&dev, true);
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO content (ContentID, BookID, Title, Attribution) \
+                 VALUES ('file:///mnt/onboard/Books/Foundation.epub', NULL, 'Foundation', 'Isaac Asimov');
+                 INSERT INTO Shelf (CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced) VALUES
+                   ('2025-01-01T00:00:00Z', 'StaleUnsynced', 'StaleUnsynced', '2025-01-01T00:00:00Z', 'StaleUnsynced', 'UserTag', 'false', 'true', 'false'),
+                   ('2025-01-01T00:00:00Z', 'StaleSynced', 'StaleSynced', '2025-01-01T00:00:00Z', 'StaleSynced', 'UserTag', 'false', 'true', 'true'),
+                   ('2025-01-01T00:00:00Z', 'Shortlist', 'Shortlist', '2025-01-01T00:00:00Z', 'Shortlist', 'UserTag', 'false', 'true', 'false'),
+                   ('2025-01-01T00:00:00Z', 'SysShelf', 'SysShelf', '2025-01-01T00:00:00Z', 'SysShelf', 'SystemTag', 'false', 'true', 'false'),
+                   ('2025-01-01T00:00:00Z', 'KeepEmpty', 'KeepEmpty', '2025-01-01T00:00:00Z', 'KeepEmpty', 'UserTag', 'false', 'true', 'false');
+                 INSERT INTO ShelfContent (ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced) VALUES
+                   ('StaleUnsynced', 'file:///mnt/onboard/Books/Foundation.epub', '2025-01-01T00:00:00Z', 'false', 'false'),
+                   ('StaleSynced', 'file:///mnt/onboard/Books/Foundation.epub', '2025-01-01T00:00:00Z', 'false', 'true');
+                 INSERT INTO Activity (Id, Enabled, Type, Action, Date) VALUES
+                   ('StaleUnsynced', 'true', 'Shelf', 1, '2025-01-01T00:00:00Z'),
+                   ('StaleSynced', 'true', 'Shelf', 1, '2025-01-01T00:00:00Z');",
+            )
+            .unwrap();
+            drop(conn);
+
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({ "manage_device_metadata": "on_connect" })).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "manage_collections": true,
+                    "use_collections_columns": true,
+                    "collections_columns": "tags",
+                    "use_collections_template": true,
+                    "collections_template": "{series}, TemplateShelf",
+                    "create_collections": true,
+                    "delete_empty_bookshelves": true,
+                    "ignore_collections_names": "IgnoredShelf, KeepEmpty"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let books = vec![DeviceBook {
+                title: "Foundation".into(),
+                authors: vec!["Isaac Asimov".into()],
+                path: "Books/Foundation.epub".into(),
+                uuid: None,
+                application_id: Some(id),
+                kobo: None,
+                collections: vec![],
+            }];
+
+            let changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
+            assert!(changes > 0);
+
+            let conn = Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false' ORDER BY ShelfName")
+                .unwrap();
+            let active_links: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                active_links,
+                vec!["Foundation Series", "SciFi", "TemplateShelf"]
+            );
+
+            // StaleUnsynced was empty and unsynced -> deleted from Shelf and Activity
+            let unsynced_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM Shelf WHERE Name = 'StaleUnsynced'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(unsynced_count, 0);
+
+            // StaleSynced was empty and synced -> soft-deleted (_IsDeleted = 'true')
+            let synced_deleted: String = conn
+                .query_row(
+                    "SELECT _IsDeleted FROM Shelf WHERE Name = 'StaleSynced'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(synced_deleted, "true");
+
+            // Activity rows for deleted shelves were cleaned
+            let activity_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM Activity WHERE Type = 'Shelf'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(activity_count, 0);
+
+            // Protected, SystemTag, and ignored empty shelves remain untouched
+            for preserved in ["Shortlist", "SysShelf", "KeepEmpty"] {
+                let deleted: String = conn
+                    .query_row(
+                        "SELECT _IsDeleted FROM Shelf WHERE Name = ?",
+                        [preserved],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(deleted, "false", "shelf {preserved} must be preserved");
+            }
+
+            // Direct call to delete_empty_bookshelves on a fresh empty shelf works standalone
+            conn.execute(
+                "INSERT INTO Shelf (CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced) \
+                 VALUES ('2025-01-01T00:00:00Z', 'ExtraEmpty', 'ExtraEmpty', '2025-01-01T00:00:00Z', 'ExtraEmpty', 'UserTag', 'false', 'true', 'false')",
+                [],
+            )
+            .unwrap();
+            let removed = kobo_shelves::delete_empty_bookshelves(
+                &conn,
+                &BTreeSet::from(["KeepEmpty".into()]),
+            )
+            .unwrap();
+            assert_eq!(removed, 1);
+        },
+    );
+}
+
+#[test]
+fn user_defined_driver_accepts_blank_and_0xffff_bcd_as_wildcard() {
+    let base = DRIVERS
+        .iter()
+        .find(|d| d.class.ends_with(".USER_DEFINED"))
+        .expect("USER_DEFINED driver in inventory")
+        .clone();
+
+    // drivers.json has null BCD by default
+    let mut blank_bcd = base.clone();
+    blank_bcd.apply_user_defined(&json!({
+        "extra_customization": ["0x1234", "0x5678", ""]
+    }));
+    assert!(blank_bcd.candidate(0x1234, 0x5678, 0x0100));
+    assert!(blank_bcd.candidate(0x1234, 0x5678, 0x0999));
+    assert!(!blank_bcd.candidate(0x1234, 0x9999, 0x0100));
+
+    let mut ffff_bcd = base.clone();
+    ffff_bcd.apply_user_defined(&json!({
+        "extra_customization": ["0x2237", "0x4232", "0xffff"]
+    }));
+    assert!(ffff_bcd.candidate(0x2237, 0x4232, 0x0110));
+    assert!(ffff_bcd.candidate(0x2237, 0x4232, 0x0400));
+
+    let mut exact_bcd = base;
+    exact_bcd.apply_user_defined(&json!({
+        "extra_customization": ["0x2237", "0x4232", "0x0200"]
+    }));
+    assert!(exact_bcd.candidate(0x2237, 0x4232, 0x0200));
+    assert!(!exact_bcd.candidate(0x2237, 0x4232, 0x0201));
+}
+
+#[test]
+fn kindle_folder_connected_places_apnx_in_sdr_and_overwrites_by_default() {
+    run_in_isolated_config(
+        "kindle_folder_connected_places_apnx_in_sdr_and_overwrites_by_default",
+        "BINDERY_PARITY_KINDLE_SDR_CHILD",
+        |_cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Kindle");
+            bindery_catalogue::create(&lib).unwrap();
+            // Existing .sdr directory triggers sidecar placement even when usb_product == 0
+            fs::create_dir_all(dev.join("documents/existing.sdr")).unwrap();
+
+            let mobi_src = dir.path().join("sample.mobi");
+            create_minimal_mobi(&mobi_src, 50_000, "B00TEST123");
+            let id = bindery_catalogue::add(&lib, &mobi_src, &bindery_catalogue::Import::default())
+                .unwrap();
+
+            let profile = kindle_profile(0);
+            let sent =
+                folder::send_mounted(&dev, &lib, id, &profile, folder::Storage::Main).unwrap();
+            let sent_path = Path::new(&sent.path);
+            let stem = sent_path.file_stem().unwrap().to_str().unwrap();
+            let sdr_apnx = dev
+                .join(sent_path.parent().unwrap())
+                .join(format!("{stem}.sdr"))
+                .join(format!("{stem}.apnx"));
+            assert!(
+                sdr_apnx.is_file(),
+                "expected APNX inside .sdr/ at {}",
+                sdr_apnx.display()
+            );
+
+            // Corrupt existing APNX and re-send: default overwrite_apnx=true must overwrite it
+            fs::write(&sdr_apnx, b"stale").unwrap();
+            folder::send_mounted(&dev, &lib, id, &profile, folder::Storage::Main).unwrap();
+            assert_ne!(fs::read(&sdr_apnx).unwrap(), b"stale");
+        },
+    );
+}
+
+#[test]
+fn kobo_elipsa_2e_dimensions_and_color_png_covers_and_kepub_modify_css() {
+    run_in_isolated_config(
+        "kobo_elipsa_2e_dimensions_and_color_png_covers_and_kepub_modify_css",
+        "BINDERY_PARITY_KOBO_COVERS_CSS_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Kobo");
+            bindery_catalogue::create(&lib).unwrap();
+            create_kobo_db(&dev, true);
+
+            // Configure color PNG covers (upload_grayscale: false, png_covers: true) + modify_css
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "upload_covers": true,
+                    "upload_grayscale": false,
+                    "png_covers": true,
+                    "keep_cover_aspect": false,
+                    "kepubify": false,
+                    "modify_css": true,
+                    "per_device_css": "{\"pid=-1\": \"body { line-height: 1.5; }\"}"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Write non-UTF-8 kobo_extra.css on the reader root — must not abort transfer
+            fs::write(
+                dev.join("kobo_extra.css"),
+                b"/* caf\xe9 */\np { margin: 0; }\n",
+            )
+            .unwrap();
+
+            // Add an already-.kepub file with a red/blue color cover.jpg
+            let kepub_src = dir.path().join("already.kepub");
+            create_minimal_epub(&kepub_src, "p { color: black; }");
+            let id =
+                bindery_catalogue::add(&lib, &kepub_src, &bindery_catalogue::Import::default())
+                    .unwrap();
+
+            let mut cover_img = RgbImage::from_pixel(400, 600, Rgb([220, 40, 30]));
+            cover_img.put_pixel(10, 10, Rgb([20, 60, 230]));
+            let mut cover_bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(cover_img)
+                .write_to(&mut cover_bytes, ImageFormat::Jpeg)
+                .unwrap();
+            bindery_catalogue::edit(
+                &lib,
+                id,
+                &BTreeMap::new(),
+                Some(Some(cover_bytes.get_ref())),
+            )
+            .unwrap();
+
+            // Send with Kobo Elipsa 2E USB PID (0x4236)
+            let profile = kobo_profile(0x4236);
+            let sent =
+                folder::send_mounted(&dev, &lib, id, &profile, folder::Storage::Main).unwrap();
+            assert!(
+                sent.path.ends_with(".kepub.epub"),
+                "expected .kepub.epub, got {}",
+                sent.path
+            );
+
+            // Verify modify_css ran on the .kepub file (including lossy non-UTF-8 kobo_extra.css + per_device_css)
+            let mut archive = ZipArchive::new(File::open(dev.join(&sent.path)).unwrap()).unwrap();
+            let mut css = String::new();
+            archive
+                .by_name("OEBPS/style.css")
+                .unwrap()
+                .read_to_string(&mut css)
+                .unwrap();
+            assert!(css.contains("margin: 0;"), "missing kobo_extra.css: {css}");
+            assert!(
+                css.contains("line-height: 1.5;"),
+                "missing per_device_css: {css}"
+            );
+
+            // Locate the uploaded N3_FULL.parsed cover in .kobo-images
+            let mut full_cover = None;
+            let mut stack = vec![dev.join(".kobo-images")];
+            while let Some(d) = stack.pop() {
+                if !d.is_dir() {
+                    continue;
+                }
+                for entry in fs::read_dir(d).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.ends_with("N3_FULL.parsed"))
+                    {
+                        full_cover = Some(p);
+                    }
+                }
+            }
+            let full_cover = full_cover.expect("Elipsa 2E N3_FULL.parsed cover uploaded");
+            let raw = fs::read(&full_cover).unwrap();
+            // Must be PNG (not JPEG) even though upload_grayscale is false!
+            assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG cover");
+            let decoded = image::load_from_memory(&raw).unwrap();
+            // Elipsa 2E full-screen cover must be 1404x1872
+            assert_eq!((decoded.width(), decoded.height()), (1404, 1872));
+            // Must retain color (R != G)
+            let rgb = decoded.to_rgb8();
+            let px = rgb.get_pixel(500, 500);
+            assert!(px[0] > px[1] + 50, "expected color PNG, got {px:?}");
+        },
+    );
+}
+
+#[test]
+fn kobo_visibility_save_rejects_non_object_json() {
+    run_in_isolated_config(
+        "kobo_visibility_save_rejects_non_object_json",
+        "BINDERY_PARITY_KOBO_VIS_CHILD",
+        |cfg| {
+            fs::write(cfg.join("device_drivers_KOBOTOUCH.py.json"), b"[1, 2, 3]").unwrap();
+            let vis = kobo_catalogue::Visibility {
+                show_archived_books: true,
+                show_previews: false,
+                show_recommendations: false,
+            };
+            assert!(vis.save().is_err());
+        },
+    );
+}
+
+#[test]
+fn mtp_usb_detection_avoids_camera_false_positives_and_eject_validates_path() {
+    // Generic Still Image PTP camera (e.g. Canon 0x04a9) with (6, 1, 1) and no MTP string -> false
+    assert!(!is_mtp_usb_device(0x04a9, &[(6, 1, 1, None)]));
+    assert!(!is_mtp_usb_device(0x04a9, &[(6, 1, 1, Some("PTP"))]));
+    // Explicit MTP interface string -> true even for unknown vendor
+    assert!(is_mtp_usb_device(0x1234, &[(6, 1, 1, Some("MTP"))]));
+    assert!(is_mtp_usb_device(
+        0x1234,
+        &[(0xFF, 0xFF, 0x00, Some("Android MTP Interface"))]
+    ));
+    // Known MTP e-reader vendors with (6, 1, 1) -> true
+    assert!(is_mtp_usb_device(0x1949, &[(6, 1, 1, None)]));
+    assert!(is_mtp_usb_device(0x2080, &[(6, 1, 1, None)]));
+
+    // eject_mounted rejects nonexistent paths cleanly
+    let err = eject_mounted(Path::new("/nonexistent/bindery-device-volume-12345")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}

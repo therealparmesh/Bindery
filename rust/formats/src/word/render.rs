@@ -349,7 +349,18 @@ impl<'m, 'a> Renderer<'m, 'a> {
         }
         let start = self.blocks.len();
         match t {
-            "table" => self.blocks.push_str("<w:tbl>"),
+            "table" => {
+                let cols = table_column_count(n);
+                let col_w = (9360 / cols).max(720);
+                self.blocks.push_str(
+                    "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr><w:tblGrid>",
+                );
+                for _ in 0..cols {
+                    self.blocks
+                        .push_str(&format!(r#"<w:gridCol w:w="{col_w}"/>"#));
+                }
+                self.blocks.push_str("</w:tblGrid>");
+            }
             "tr" => self.blocks.push_str("<w:tr>"),
             "td" | "th" => self.blocks.push_str("<w:tc>"),
             _ => {}
@@ -416,4 +427,32 @@ impl<'m, 'a> Renderer<'m, 'a> {
             _ => {}
         }
     }
+}
+
+fn table_column_count(table: HtmlNode<'_>) -> usize {
+    fn walk_rows(node: HtmlNode<'_>, max_cols: &mut usize) {
+        for child in node.children().filter(|c| c.is_element()) {
+            match tag(child) {
+                "table" => {}
+                "tr" => {
+                    let mut cols = 0usize;
+                    for cell in child.children().filter(|c| c.is_element()) {
+                        if matches!(tag(cell), "td" | "th") {
+                            let span = cell
+                                .attribute("colspan")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .filter(|&n| n > 0)
+                                .unwrap_or(1);
+                            cols += span;
+                        }
+                    }
+                    *max_cols = (*max_cols).max(cols);
+                }
+                _ => walk_rows(child, max_cols),
+            }
+        }
+    }
+    let mut max_cols = 0usize;
+    walk_rows(table, &mut max_cols);
+    max_cols.max(1)
 }

@@ -17,6 +17,15 @@ pub(crate) fn thumbnail(
     let Some(dir) = book.parent() else {
         return Ok(None);
     };
+    thumbnail_from_dir(dir, width, height, quality)
+}
+
+pub(crate) fn thumbnail_from_dir(
+    dir: &Path,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+) -> io::Result<Option<Thumbnail>> {
     let cover = dir.join("cover.jpg");
     let attr = match fs::symlink_metadata(&cover) {
         Ok(v) => v,
@@ -32,7 +41,7 @@ pub(crate) fn thumbnail(
         .map_err(io::Error::other)?;
     let height = height.clamp(1, 2048);
     img = match width {
-        Some(width) => img.resize(width.clamp(1, 2048), height, FilterType::Lanczos3),
+        Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
         None if img.width().max(img.height()) > height => {
             img.resize(height, height, FilterType::Lanczos3)
         }
@@ -48,4 +57,22 @@ pub(crate) fn thumbnail(
         height,
         jpeg,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+
+    #[test]
+    fn thumbnail_with_explicit_width_uses_exact_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.jpg");
+        let img = ImageBuffer::<Rgb<u8>, _>::from_pixel(400, 400, Rgb([10, 20, 30]));
+        img.save(&cover).unwrap();
+        let book = dir.path().join("book.epub");
+        let thumb = thumbnail(&book, Some(120), 200, 80).unwrap().unwrap();
+        assert_eq!((thumb.width, thumb.height), (120, 200));
+        assert!(!thumb.jpeg.is_empty());
+    }
 }

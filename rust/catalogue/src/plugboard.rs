@@ -126,11 +126,28 @@ pub fn apply_with_stored<'a>(
         };
         let value = ctx.render(template)?;
         if field == "language" {
-            output["languages"] = if value.is_empty() || value.eq_ignore_ascii_case("und") {
-                json!([])
-            } else {
-                json!([value])
-            };
+            let langs: Vec<_> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("und"))
+                .collect();
+            output["languages"] = json!(langs);
+            continue;
+        }
+        if field.starts_with('#') {
+            let mut wrote_user_metadata = false;
+            if let Some(meta) = output
+                .get_mut("user_metadata")
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.get_mut(field))
+                .and_then(Value::as_object_mut)
+            {
+                meta.insert("#value#".into(), Value::String(value.clone()));
+                wrote_user_metadata = true;
+            }
+            if !wrote_user_metadata || output.get(field).is_some() {
+                output[field] = value.into();
+            }
             continue;
         }
         output[field] = match field {
@@ -208,6 +225,7 @@ pub fn save(
         [serde_json::to_string(&all)?],
     )?;
     tx.commit()?;
+    crate::recovery::backup_settings(&db, root)?;
     Ok(())
 }
 
@@ -240,5 +258,39 @@ mod tests {
         save(root.path(), "epub", "FOLDER_DEVICE", &expected, vec![]).unwrap();
         let remaining = for_library(root.path()).unwrap();
         assert_eq!(remaining, json!({"epub":{"save_to_disk":expected}}));
+        // Auto-synced metadata_db_prefs_backup.json reflects the committed plugboards.
+        let backup: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("metadata_db_prefs_backup.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup["plugboards"], remaining);
+    }
+
+    #[test]
+    fn language_splits_comma_separated_and_custom_dest_updates_user_metadata() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["eng, fra, und", "language"],
+                    ["{title} Shelf", "#shelf"]
+                ]
+            }
+        });
+        let book_with_um = json!({
+            "title": "Dune",
+            "languages": ["eng"],
+            "user_metadata": {
+                "#shelf": {"datatype": "text", "#value#": "Old"}
+            }
+        });
+        let out = apply(&book_with_um, &boards, "epub", "save_to_disk").unwrap();
+        assert_eq!(out["languages"], json!(["eng", "fra"]));
+        assert_eq!(out["user_metadata"]["#shelf"]["#value#"], "Dune Shelf");
+        assert!(out.get("#shelf").is_none());
+
+        let book_without_um = json!({"title": "Dune", "languages": []});
+        let out2 = apply(&book_without_um, &boards, "epub", "save_to_disk").unwrap();
+        assert_eq!(out2["languages"], json!(["eng", "fra"]));
+        assert_eq!(out2["#shelf"], "Dune Shelf");
     }
 }

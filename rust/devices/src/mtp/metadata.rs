@@ -59,18 +59,16 @@ pub(super) async fn embedded(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(name);
-    // The stock MTP driver uses the generic metadata registry, including for
-    // Kindle .sdr/assets/metadata.kfx. That registry has no built-in KFX reader.
+    transfer(
+        storage,
+        ObjectHandle(entry.id),
+        entry.size,
+        &mut File::create(&path)?,
+    )
+    .await?;
     let m = if extension.eq_ignore_ascii_case("kfx") {
-        bindery_formats::BookMetadata::default()
+        bindery_formats::kfx_metadata::read(&path).unwrap_or_default()
     } else {
-        transfer(
-            storage,
-            ObjectHandle(entry.id),
-            entry.size,
-            &mut File::create(&path)?,
-        )
-        .await?;
         bindery_formats::read_metadata(&path).unwrap_or_default()
     };
     let filename_title = stem.replace('_', " ");

@@ -111,13 +111,152 @@ fn rel_to_dir(base_dir: &str, full_path: &str) -> String {
     if base_dir.is_empty() {
         return full_path.to_owned();
     }
-    let prefix = format!("{base_dir}/");
-    if let Some(stripped) = full_path.strip_prefix(&prefix) {
-        stripped.to_owned()
-    } else {
-        let depth = base_dir.split('/').count();
-        format!("{}{full_path}", "../".repeat(depth))
+    let base_parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let target_parts: Vec<&str> = full_path.split('/').filter(|s| !s.is_empty()).collect();
+    let common = base_parts
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let ups = base_parts.len() - common;
+    let mut out = String::new();
+    for _ in 0..ups {
+        out.push_str("../");
     }
+    out.push_str(&target_parts[common..].join("/"));
+    out
+}
+
+fn rebase_single_css_href(raw: &str, source_dir: &str, target_dir: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('/')
+    {
+        return raw.to_owned();
+    }
+    // Skip scheme URLs (data:, http:, https:, etc.).
+    let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if before_delim.contains(':') {
+        return raw.to_owned();
+    }
+    let split_idx = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let (path_part, suffix) = trimmed.split_at(split_idx);
+    let resolved = resolve_zip_path(source_dir, path_part);
+    let rebased = rel_to_dir(target_dir, &resolved);
+    format!("{rebased}{suffix}")
+}
+
+fn rebase_css_urls(css: &str, source_dir: &str, target_dir: &str) -> String {
+    if source_dir == target_dir {
+        return css.to_owned();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Preserve CSS comments verbatim.
+        if bytes[i..].starts_with(b"/*") {
+            if let Some(end) = css[i + 2..].find("*/") {
+                out.push_str(&css[i..i + 2 + end + 2]);
+                i += 2 + end + 2;
+                continue;
+            }
+            out.push_str(&css[i..]);
+            break;
+        }
+        // Handle @import "..." or @import '...'
+        if bytes[i] == b'@'
+            && css[i..].len() >= 7
+            && css[i..i + 7].eq_ignore_ascii_case("@import")
+            && !bytes
+                .get(i + 7)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            let mut j = i + 7;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                let str_start = j + 1;
+                let mut k = str_start;
+                while k < bytes.len() {
+                    if bytes[k] == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    if bytes[k] == quote {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k < bytes.len() {
+                    let href = &css[str_start..k];
+                    let rebased = rebase_single_css_href(href, source_dir, target_dir);
+                    out.push_str(&css[i..str_start]);
+                    out.push_str(&rebased);
+                    out.push(quote as char);
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        // Handle url(...)
+        if (bytes[i] == b'u' || bytes[i] == b'U')
+            && css[i..].len() >= 4
+            && css[i..i + 4].eq_ignore_ascii_case("url(")
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+        {
+            let inner_start = i + 4;
+            let mut j = inner_start;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                let str_start = j + 1;
+                let mut k = str_start;
+                while k < bytes.len() {
+                    if bytes[k] == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    if bytes[k] == quote {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k < bytes.len()
+                    && let Some(close_rel) = css[k + 1..].find(')')
+                {
+                    let href = &css[str_start..k];
+                    let rebased = rebase_single_css_href(href, source_dir, target_dir);
+                    out.push_str(&css[i..str_start]);
+                    out.push_str(&rebased);
+                    out.push_str(&css[k..=k + 1 + close_rel]);
+                    i = k + 1 + close_rel + 1;
+                    continue;
+                }
+            } else if let Some(close_rel) = css[j..].find(')') {
+                let href = &css[j..j + close_rel];
+                let rebased = rebase_single_css_href(href, source_dir, target_dir);
+                out.push_str(&css[i..j]);
+                out.push_str(&rebased);
+                out.push(')');
+                i = j + close_rel + 1;
+                continue;
+            }
+        }
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Run Calibre 9.20's OEB transform pipeline on an EPUB archive and write the transformed EPUB
@@ -219,7 +358,9 @@ pub fn transform_epub(
         if item.media_type == "text/css" {
             let full = resolve_zip_path(&opf_dir, &item.href);
             if let Some(bytes) = entries.get(&full) {
-                linked_css.push_str(&String::from_utf8_lossy(bytes));
+                let raw_css = String::from_utf8_lossy(bytes);
+                let css_dir = full.rsplit_once('/').map_or("", |(d, _)| d);
+                linked_css.push_str(&rebase_css_urls(&raw_css, css_dir, &opf_dir));
                 linked_css.push('\n');
             }
             old_css_paths.insert(full);

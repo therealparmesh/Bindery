@@ -1,0 +1,550 @@
+//! Sync library metadata (series, subtitle, book stats, core metadata) into
+//! a Kobo reader's `.kobo/KoboReader.sqlite` `content` table.
+use crate::{DeviceBook, folder};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value as Sql};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::BTreeMap, io, path::Path};
+
+fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub update_device_metadata: bool,
+    pub update_series: bool,
+    pub force_series_id: bool,
+    pub update_core_metadata: bool,
+    pub update_purchased_kepubs: bool,
+    pub update_subtitle: bool,
+    #[serde(deserialize_with = "nullable_text")]
+    pub subtitle_template: String,
+    pub use_series_index_template: bool,
+    #[serde(deserialize_with = "nullable_text")]
+    pub series_index_template: String,
+    pub update_bookstats: bool,
+    #[serde(deserialize_with = "nullable_text")]
+    pub bookstats_pagecount_template: String,
+    #[serde(deserialize_with = "nullable_text")]
+    pub bookstats_wordcount_template: String,
+    #[serde(deserialize_with = "nullable_text")]
+    pub bookstats_timetoread_lower_template: String,
+    #[serde(deserialize_with = "nullable_text")]
+    pub bookstats_timetoread_upper_template: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            update_device_metadata: true,
+            update_series: true,
+            force_series_id: false,
+            update_core_metadata: false,
+            update_purchased_kepubs: false,
+            update_subtitle: false,
+            subtitle_template: String::new(),
+            use_series_index_template: false,
+            series_index_template: String::new(),
+            update_bookstats: false,
+            bookstats_pagecount_template: String::new(),
+            bookstats_wordcount_template: String::new(),
+            bookstats_timetoread_lower_template: String::new(),
+            bookstats_timetoread_upper_template: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> io::Result<Self> {
+        let mut raw = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
+        if raw.is_null() {
+            raw = folder::config_file("device_drivers_KOBO.py.json")?;
+        }
+        if raw.is_null() {
+            return Ok(Self::default());
+        }
+        serde_json::from_value(raw).map_err(io::Error::other)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub matched: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
+fn formatted(value: &Value, sep: &str) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .map(|v| formatted(v, sep))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(sep),
+        Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
+        other => other.to_string(),
+    }
+}
+
+fn template_field(metadata: &Value, key: &str) -> String {
+    let key = key.to_lowercase();
+    match key.as_str() {
+        "authors" | "author" => formatted(&metadata["authors"], " & "),
+        "id" => metadata["id"]
+            .as_i64()
+            .or_else(|| metadata["application_id"].as_i64())
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        "isbn" => metadata["identifiers"]["isbn"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        "series_index" => {
+            if metadata["series"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                String::new()
+            } else if let Some(n) = metadata["series_index"].as_f64() {
+                format_series_index(n)
+            } else {
+                formatted(&metadata["series_index"], ", ")
+            }
+        }
+        k if k.starts_with('#') => {
+            let meta = &metadata["user_metadata"][k];
+            let sep = if meta["display"]["is_names"] == true {
+                " & "
+            } else {
+                ", "
+            };
+            formatted(&meta["#value#"], sep)
+        }
+        k => formatted(&metadata[k], ", "),
+    }
+}
+
+pub(crate) fn render_template(
+    template: &str,
+    metadata: &Value,
+    stored: Option<&bindery_catalogue::template::Stored>,
+) -> io::Result<String> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let lookup = |name: &str| Ok(template_field(metadata, name));
+    bindery_catalogue::template::Context {
+        metadata,
+        field: &lookup,
+        stored,
+    }
+    .render(trimmed)
+    .map_err(io::Error::other)
+}
+
+fn format_series_index(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    if (value.fract()).abs() < 1e-9 {
+        format!("{}", value.round() as i64)
+    } else {
+        let s = format!("{value:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+pub(crate) fn resolve_library_book(
+    lib_db: &Connection,
+    library: &Path,
+    book: &DeviceBook,
+) -> io::Result<Option<(i64, Value)>> {
+    let mut id = None;
+    if let Some(app_id) = book.application_id {
+        let exists: bool = lib_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?)",
+                [app_id],
+                |r| r.get(0),
+            )
+            .map_err(io::Error::other)?;
+        if exists {
+            id = Some(app_id);
+        }
+    }
+    if id.is_none()
+        && let Some(uuid) = book.uuid.as_deref().filter(|s| !s.is_empty())
+    {
+        id = lib_db
+            .query_row("SELECT id FROM books WHERE uuid = ?", [uuid], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(io::Error::other)?;
+    }
+    if id.is_none() && !book.title.trim().is_empty() {
+        let mut stmt = lib_db
+            .prepare("SELECT id FROM books WHERE lower(title) = lower(?) LIMIT 2")
+            .map_err(io::Error::other)?;
+        let matches: Vec<i64> = stmt
+            .query_map([book.title.trim()], |r| r.get(0))
+            .map_err(io::Error::other)?
+            .collect::<Result<_, _>>()
+            .map_err(io::Error::other)?;
+        if matches.len() == 1 {
+            id = Some(matches[0]);
+        }
+    }
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let mut meta = bindery_catalogue::metadata(library, id).map_err(io::Error::other)?;
+    let custom =
+        bindery_catalogue::custom::device_fields(library, Some(id)).map_err(io::Error::other)?;
+    meta["user_metadata"] = Value::Object(custom);
+    meta["id"] = serde_json::json!(id);
+    meta["application_id"] = serde_json::json!(id);
+    Ok(Some((id, meta)))
+}
+
+pub(crate) fn find_content_id(
+    conn: &Connection,
+    book: &DeviceBook,
+) -> rusqlite::Result<Option<String>> {
+    let mut candidates = Vec::new();
+    if let Some(kobo) = &book.kobo
+        && !kobo.content_id.is_empty()
+    {
+        candidates.push(kobo.content_id.clone());
+    }
+    let rel = book.path.replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if !rel.is_empty() {
+        candidates.push(format!("file:///mnt/onboard/{rel}"));
+        candidates.push(format!("file:///mnt/sd/{rel}"));
+        candidates.push(format!("/mnt/onboard/{rel}"));
+        candidates.push(format!("/mnt/sd/{rel}"));
+    }
+    for candidate in candidates {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT ContentID FROM content WHERE ContentID = ? AND BookID IS NULL LIMIT 1",
+                [&candidate],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+fn content_columns(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    let mut stmt = conn.prepare("PRAGMA table_info(content)")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut map = BTreeMap::new();
+    for col in rows {
+        let col = col?;
+        map.insert(col.to_ascii_lowercase(), col);
+    }
+    Ok(map)
+}
+
+fn parse_stat_int(rendered: &str) -> Option<i64> {
+    let s = rendered.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.round() as i64)
+}
+
+fn clean_pubdate(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-01-01") {
+        return None;
+    }
+    Some(s.replace(' ', "T"))
+}
+
+/// Synchronize library metadata into `.kobo/KoboReader.sqlite` for matched `DeviceBook`s.
+pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<SyncReport> {
+    let db_path = root.join(".kobo/KoboReader.sqlite");
+    if !db_path.is_file() {
+        return Ok(SyncReport::default());
+    }
+    let settings = Settings::load()?;
+    if !settings.update_device_metadata {
+        return Ok(SyncReport::default());
+    }
+    if books.is_empty() {
+        return Ok(SyncReport::default());
+    }
+    let mut kobo_db = folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(io::Error::other)?;
+    let lib_db = folder::open_sqlite(
+        &library.join("metadata.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(io::Error::other)?;
+    let stored = bindery_catalogue::template::Stored::read(&lib_db).map_err(io::Error::other)?;
+    let cols = content_columns(&kobo_db).map_err(io::Error::other)?;
+    if !cols.contains_key("contentid") || !cols.contains_key("bookid") {
+        return Ok(SyncReport::default());
+    }
+    let col = |name: &str| cols.get(&name.to_ascii_lowercase()).cloned();
+
+    let tx = kobo_db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    let mut report = SyncReport::default();
+
+    for book in books {
+        let Some((_, meta)) = resolve_library_book(&lib_db, library, book)? else {
+            report.skipped += 1;
+            continue;
+        };
+        let Some(content_id) = find_content_id(&tx, book).map_err(io::Error::other)? else {
+            report.skipped += 1;
+            continue;
+        };
+        report.matched += 1;
+
+        let is_purchased_kepub =
+            !content_id.starts_with("file:///mnt/") && !content_id.starts_with("/mnt/");
+        let mut updates: Vec<(String, Sql)> = Vec::new();
+
+        // 1. Series metadata
+        if settings.update_series
+            && let Some(series_col) = col("Series")
+        {
+            let series = meta["series"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let series_index = meta["series_index"].as_f64();
+            let current_series: Option<String> = tx
+                .query_row(
+                    &format!(
+                        "SELECT \"{series_col}\" FROM content WHERE ContentID = ? AND BookID IS NULL"
+                    ),
+                    [&content_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(io::Error::other)?
+                .flatten();
+
+            let series_changed = current_series.as_deref() != series;
+            let series_number = if series.is_some() {
+                if settings.use_series_index_template
+                    && !settings.series_index_template.trim().is_empty()
+                {
+                    let rendered =
+                        render_template(&settings.series_index_template, &meta, Some(&stored))?;
+                    let trimmed = rendered.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                } else {
+                    series_index
+                        .map(format_series_index)
+                        .filter(|s| !s.is_empty())
+                }
+            } else {
+                None
+            };
+
+            updates.push((
+                series_col,
+                series.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
+            ));
+            if let Some(num_col) = col("SeriesNumber") {
+                updates.push((
+                    num_col,
+                    series_number
+                        .as_ref()
+                        .map_or(Sql::Null, |s| Sql::Text(s.clone())),
+                ));
+            }
+            if let Some(id_col) = col("SeriesID") {
+                let current_id: Option<String> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT \"{id_col}\" FROM content WHERE ContentID = ? AND BookID IS NULL"
+                        ),
+                        [&content_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(io::Error::other)?
+                    .flatten();
+                let need_id = settings.force_series_id
+                    || series_changed
+                    || (series.is_some() && current_id.as_deref().is_none_or(str::is_empty));
+                if need_id {
+                    updates.push((
+                        id_col,
+                        series.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
+                    ));
+                }
+            }
+            if let Some(float_col) = col("SeriesNumberFloat") {
+                let float_val = if series.is_some() {
+                    series_number
+                        .as_deref()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or(series_index)
+                        .filter(|v| v.is_finite())
+                } else {
+                    None
+                };
+                updates.push((float_col, float_val.map_or(Sql::Null, Sql::Real)));
+            }
+        }
+
+        // 2. Subtitle
+        if settings.update_subtitle
+            && let Some(sub_col) = col("Subtitle")
+        {
+            let rendered = render_template(&settings.subtitle_template, &meta, Some(&stored))?;
+            let trimmed = rendered.trim();
+            updates.push((
+                sub_col,
+                if trimmed.is_empty() {
+                    Sql::Null
+                } else {
+                    Sql::Text(trimmed.to_owned())
+                },
+            ));
+        }
+
+        // 3. Book stats
+        if settings.update_bookstats {
+            for (name, template) in [
+                ("StorePages", &settings.bookstats_pagecount_template),
+                ("StoreWordCount", &settings.bookstats_wordcount_template),
+                (
+                    "StoreTimeToReadLowerEstimate",
+                    &settings.bookstats_timetoread_lower_template,
+                ),
+                (
+                    "StoreTimeToReadUpperEstimate",
+                    &settings.bookstats_timetoread_upper_template,
+                ),
+            ] {
+                if !template.trim().is_empty()
+                    && let Some(stat_col) = col(name)
+                {
+                    let rendered = render_template(template, &meta, Some(&stored))?;
+                    if let Some(val) = parse_stat_int(&rendered) {
+                        updates.push((stat_col, Sql::Integer(val)));
+                    }
+                }
+            }
+        }
+
+        // 4. Core metadata
+        if settings.update_core_metadata
+            && (!is_purchased_kepub || settings.update_purchased_kepubs)
+        {
+            if let Some(title_col) = col("Title")
+                && let Some(title) = meta["title"].as_str().filter(|s| !s.is_empty())
+            {
+                updates.push((title_col, Sql::Text(title.to_owned())));
+            }
+            if let Some(attr_col) = col("Attribution") {
+                let authors = formatted(&meta["authors"], " & ");
+                if !authors.is_empty() {
+                    updates.push((attr_col, Sql::Text(authors)));
+                }
+            }
+            if let Some(pub_col) = col("Publisher") {
+                let publisher = meta["publisher"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                updates.push((
+                    pub_col,
+                    publisher.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
+                ));
+            }
+            if let Some(date_col) = col("DateCreated")
+                && let Some(pubdate) = clean_pubdate(meta["pubdate"].as_str())
+            {
+                updates.push((date_col, Sql::Text(pubdate)));
+            }
+            if let Some(desc_col) = col("Description") {
+                let desc = meta["comments"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                updates.push((
+                    desc_col,
+                    desc.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
+                ));
+            }
+            if let Some(isbn_col) = col("ISBN") {
+                let isbn = meta["identifiers"]["isbn"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                updates.push((
+                    isbn_col,
+                    isbn.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
+                ));
+            }
+            if let Some(lang_col) = col("Language") {
+                let lang = meta["languages"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                updates.push((
+                    lang_col,
+                    lang.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
+                ));
+            }
+        }
+
+        if updates.is_empty() {
+            continue;
+        }
+        let assignments: Vec<String> = updates
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| format!("\"{c}\" = ?{}", i + 1))
+            .collect();
+        let sql = format!(
+            "UPDATE content SET {} WHERE ContentID = ?{} AND BookID IS NULL",
+            assignments.join(", "),
+            updates.len() + 1
+        );
+        let mut values: Vec<Sql> = updates.into_iter().map(|(_, v)| v).collect();
+        values.push(Sql::Text(content_id));
+        let changed = tx
+            .execute(&sql, rusqlite::params_from_iter(values))
+            .map_err(io::Error::other)?;
+        if changed > 0 {
+            report.updated += 1;
+        }
+    }
+
+    tx.commit().map_err(io::Error::other)?;
+    Ok(report)
+}

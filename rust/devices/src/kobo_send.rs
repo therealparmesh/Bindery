@@ -112,7 +112,8 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_file())
         {
-            all.push(fs::read_to_string(extra)?);
+            let raw = fs::read(extra)?;
+            all.push(String::from_utf8_lossy(&raw).into_owned());
         }
     }
     let css: std::collections::BTreeMap<String, String> =
@@ -149,11 +150,12 @@ pub(super) fn prepare(
     book: &TransferBook,
     source: &Path,
 ) -> io::Result<Option<Copy>> {
-    if book.format != "epub" {
+    if !matches!(book.format.as_str(), "epub" | "kepub") {
         return Ok(None);
     }
     let prefs = Settings::from_config(settings)?;
-    let can_convert = prefs.kepubify && !kobo_covers::is_tolino(product, main);
+    let can_convert =
+        book.format == "epub" && prefs.kepubify && !kobo_covers::is_tolino(product, main);
     let convert = can_convert
         && (prefs.template_for_kepubify.is_empty()
             || condition::matches(&prefs.template_for_kepubify, book)?);
@@ -241,8 +243,9 @@ fn append_styles(src: &Path, dest: &Path, css: &str) -> io::Result<bool> {
         let mut entry = input.by_index(i)?;
         let name = entry.name()?.into_owned();
         if selected.contains(&name) {
-            let mut old = String::new();
-            entry.read_to_string(&mut old)?;
+            let mut old_bytes = Vec::new();
+            entry.read_to_end(&mut old_bytes)?;
+            let old = String::from_utf8_lossy(&old_bytes);
             let options = SimpleFileOptions::default().compression_method(entry.compression());
             out.start_file(name, options)?;
             out.write_all(bindery_formats::kobo_css_overrides(&old, css, false).as_bytes())?;

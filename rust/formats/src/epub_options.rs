@@ -60,6 +60,10 @@ pub struct EpubOptions {
     pub toc_at_end: bool,
     pub version: EpubVersion,
     pub max_image_size: ImageSize,
+    pub no_default_epub_cover: bool,
+    pub no_svg_cover: bool,
+    pub preserve_cover_aspect_ratio: bool,
+    pub toc_title: Option<String>,
 }
 type Paths = BTreeMap<String, String>;
 fn parse(s: &str) -> Result<Document<'_>, String> {
@@ -334,16 +338,31 @@ fn nav_to(nodes: &[NavPoint], file: &str, ncx: bool, order: &mut usize) -> Strin
     }
     body
 }
-fn nav_page(nodes: &[NavPoint], file: &str) -> String {
+fn toc_depth(nodes: &[NavPoint]) -> usize {
+    nodes
+        .iter()
+        .map(|n| {
+            if n.subitems.is_empty() {
+                1
+            } else {
+                1 + toc_depth(&n.subitems)
+            }
+        })
+        .max()
+        .unwrap_or(1)
+}
+fn nav_page(nodes: &[NavPoint], file: &str, title: &str) -> String {
     let links = nav_to(nodes, file, false, &mut 0);
+    let heading = xml_escape(title);
     format!(
-        r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Table of Contents</title></head><body><nav epub:type="toc"><h1>Table of Contents</h1><ol>{links}</ol></nav></body></html>"#
+        r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>{heading}</title></head><body><nav epub:type="toc"><h1>{heading}</h1><ol>{links}</ol></nav></body></html>"#
     )
 }
 fn ncx_page(nodes: &[NavPoint], file: &str, uid: &str, title: &str) -> String {
     let links = nav_to(nodes, file, true, &mut 0);
+    let depth = toc_depth(nodes);
     format!(
-        r#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="{}"/></head><docTitle><text>{}</text></docTitle><navMap>{links}</navMap></ncx>"#,
+        r#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="{}"/><meta name="dtb:depth" content="{depth}"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>{}</text></docTitle><navMap>{links}</navMap></ncx>"#,
         xml_escape(uid),
         xml_escape(title)
     )
@@ -558,8 +577,14 @@ fn package(
         } else {
             resource("contents", ".xhtml", "application/xhtml+xml", prop)
         };
-        let mut body =
-            nav_page(&toc, &path).replace("<body>", r#"<body id="calibre_generated_inline_toc">"#);
+        let toc_heading = opts
+            .toc_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Table of Contents");
+        let mut body = nav_page(&toc, &path, toc_heading)
+            .replace("<body>", r#"<body id="calibre_generated_inline_toc">"#);
         if !make_three {
             body = body
                 .replace("<nav epub:type=\"toc\">", "<div>")
@@ -576,8 +601,10 @@ fn package(
             add_child(&mut edits, &src, spine, item)?;
         }
         let reference = qualified(root, "reference");
-        let element =
-            format!(r#"<{reference} type="toc" title="Table of Contents" href="{href}"/>"#);
+        let element = format!(
+            r#"<{reference} type="toc" title="{}" href="{href}"/>"#,
+            xml_escape(toc_heading)
+        );
         if let Some(guide) = child(root, "guide") {
             for n in guide
                 .children()
@@ -601,7 +628,16 @@ fn package(
                 "application/xhtml+xml",
                 r#" properties="nav""#,
             );
-            additions.insert(path.clone(), nav_page(&toc, &path).into_bytes());
+            let toc_heading = opts
+                .toc_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Table of Contents");
+            additions.insert(
+                path.clone(),
+                nav_page(&toc, &path, toc_heading).into_bytes(),
+            );
         }
         let modified =
             chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).format("%Y-%m-%dT%H:%M:%SZ");
@@ -651,7 +687,10 @@ fn package(
                 if attrs.is_empty() {
                     continue;
                 }
-                let id = if let Some(id) = n.attribute("id") {
+                let needs_refines = attrs.iter().any(|a| a.name() != "event");
+                let id = if !needs_refines {
+                    String::new()
+                } else if let Some(id) = n.attribute("id") {
                     id.to_string()
                 } else {
                     let id = free_name(&mut ids, "metadata-item", "");
@@ -659,7 +698,16 @@ fn package(
                     id
                 };
                 for a in attrs {
-                    edits.push((a.range(), String::new()));
+                    let mut start = a.range().start;
+                    while start > n.range().start
+                        && src
+                            .as_bytes()
+                            .get(start - 1)
+                            .is_some_and(u8::is_ascii_whitespace)
+                    {
+                        start -= 1;
+                    }
+                    edits.push((start..a.range().end, String::new()));
                     let (property, scheme) = match a.name() {
                         "role" => ("role", r#" scheme="marc:relators""#),
                         "file-as" => ("file-as", ""),
@@ -753,6 +801,63 @@ fn package(
                 }) {
                     edits.push((a.range(), String::new()));
                 }
+            }
+        }
+    }
+    if opts.no_svg_cover || opts.preserve_cover_aspect_ratio {
+        let cover_page_path = child(root, "guide")
+            .and_then(|g| g.children().find(|n| n.attribute("type") == Some("cover")))
+            .and_then(|n| n.attribute("href"))
+            .and_then(|h| resolve(package, h))
+            .or_else(|| {
+                spine
+                    .children()
+                    .find(|n| n.tag_name().name() == "itemref")
+                    .and_then(|r| r.attribute("idref"))
+                    .and_then(|id| items.iter().find(|i| i.id == id))
+                    .filter(|i| {
+                        let lower = i.path.to_ascii_lowercase();
+                        lower.contains("cover") || lower.contains("titlepage")
+                    })
+                    .map(|i| i.path.clone())
+            });
+        if let Some(cover_path) = cover_page_path
+            && let Ok(page_xml) = xml(zip, &cover_path)
+            && let Ok(page_doc) = parse(&page_xml)
+            && let Some(svg) = page_doc
+                .descendants()
+                .find(|n| n.tag_name().name() == "svg")
+        {
+            let mut updated = None;
+            if opts.no_svg_cover {
+                let href = svg
+                    .descendants()
+                    .find(|n| n.tag_name().name() == "image")
+                    .and_then(|img| {
+                        img.attribute("href")
+                            .or_else(|| img.attribute(("http://www.w3.org/1999/xlink", "href")))
+                    });
+                if let Some(href) = href {
+                    let mut next = page_xml.clone();
+                    next.replace_range(
+                        svg.range(),
+                        &format!(
+                            r#"<div style="text-align: center;"><img src="{}" alt="cover" style="max-width: 100%; max-height: 100%;"/></div>"#,
+                            xml_escape(href)
+                        ),
+                    );
+                    updated = Some(next);
+                }
+            } else if opts.preserve_cover_aspect_ratio
+                && let Some(attr) = svg.attributes().find(|a| a.name() == "preserveAspectRatio")
+                && attr.value().trim().eq_ignore_ascii_case("none")
+            {
+                let mut next = page_xml.clone();
+                next.replace_range(attr.range_value(), "xMidYMid meet");
+                updated = Some(next);
+            }
+            if let Some(next) = updated {
+                additions.insert(cover_path, next.into_bytes());
             }
         }
     }

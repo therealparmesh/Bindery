@@ -78,7 +78,7 @@ pub(super) fn screen(product: u16, model: &str) -> (Size, bool) {
     match (product, id) {
         (0x5238 | 0x5239, _) | (_, "691" | "693") => ((1072, 1448), true),
         (0x5237, _) | (_, "690") => ((1264, 1680), true),
-        (0x4228 | 0x4235 | 0x4236 | 0x4223 | 0x4238 | 0x4239, _) | (_, "391" | "393") => {
+        (0x4228 | 0x4235 | 0x4223 | 0x4238 | 0x4239, _) | (_, "391" | "393") => {
             ((1072, 1448), false)
         }
         (0x4232 | 0x4234, _) | (_, "390") => ((1264, 1680), false),
@@ -86,7 +86,7 @@ pub(super) fn screen(product: u16, model: &str) -> (Size, bool) {
         (0x4226 | 0x4173 | 0x4230, _) => ((758, 1024), false),
         (0x4193 | 0x4227, _) => ((1080, 1440), false),
         (0x4213, _) => ((1080, 1429), false),
-        (0x4225 | 0x4233, _) => ((1404, 1872), false),
+        (0x4225 | 0x4233 | 0x4236, _) => ((1404, 1872), false),
         (0x4229 | 0x4231, _) => ((1440, 1920), false),
         _ => ((600, 800), false),
     }
@@ -275,7 +275,7 @@ impl Options {
             aspect: config.keep_cover_aspect,
             letterbox: config.letterbox_fs_covers,
             background: Rgb([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
-            png: gray && config.png_covers,
+            png: config.png_covers,
         }
     }
     fn render(&self, img: &RgbImage, bounds: Size, full: bool) -> Result<Vec<u8>> {

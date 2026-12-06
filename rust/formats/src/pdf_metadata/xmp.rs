@@ -8,7 +8,7 @@ const XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const ID: &str = "http://ns.adobe.com/xmp/Identifier/qual/1.0/";
 const CAL: &str = "http://calibre-ebook.com/xmp-namespace";
 const SI: &str = "http://calibre-ebook.com/xmp-namespace-series-index";
-const BLANK: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"></rdf:RDF></x:xmpmeta>"#;
+const BLANK: &str = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
 fn children<'a>(n: Node<'a, 'a>, ns: &'a str, name: &'a str) -> impl Iterator<Item = Node<'a, 'a>> {
     n.descendants().filter(move |v| v.has_tag_name((ns, name)))
 }
@@ -34,6 +34,7 @@ fn prop(key: &str) -> (&'static str, &'static str) {
         "rating" => (CAL, "rating"),
         "author_sort" => (CAL, "author_sort"),
         "title_sort" => (CAL, "title_sort"),
+        "user_metadata" => (CAL, "user_metadata"),
         _ => (XMP, "MetadataDate"),
     }
 }
@@ -262,6 +263,26 @@ pub(super) fn update(
                         "<calibre:series rdf:parseType=\"Resource\"><rdf:value>{}</rdf:value><calibreSI:series_index>{index:.2}</calibreSI:series_index></calibre:series>",
                         xml_escape(name)
                     )
+                }
+            }
+            "user_metadata" => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    let parsed: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(trimmed)
+                            .map_err(|e| format!("Invalid user_metadata JSON object: {e}"))?;
+                    if parsed.is_empty() {
+                        String::new()
+                    } else {
+                        let serialized =
+                            serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
+                        format!(
+                            "<calibre:user_metadata>{}</calibre:user_metadata>",
+                            xml_escape(&serialized)
+                        )
+                    }
                 }
             }
             "metadata_date" => format!(

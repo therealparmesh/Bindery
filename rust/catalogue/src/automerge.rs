@@ -2,7 +2,7 @@
 use crate::{
     Import, Result, add, connect, journal,
     metadata::{FormatChange, extension, format_change},
-    preferences::read_json,
+    preferences::{read_json, read_tweaks},
 };
 use regex::Regex;
 use serde_json::Value;
@@ -32,7 +32,7 @@ impl AutoMerge {
             Some("new record") => Mode::NewRecord,
             _ => Mode::Keep,
         };
-        let tweaks = read_json("tweaks.json");
+        let tweaks = Value::Object(read_tweaks());
         let articles = crate::title_order::articles(&tweaks, &global, None);
         Some(Self {
             mode,

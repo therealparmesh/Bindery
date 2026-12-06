@@ -169,6 +169,9 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                 }
                 db.execute("UPDATE books SET series_index=? WHERE id=?", params![n, id])?;
             }
+            // Standard book ratings use the 0.0..=5.0 star scale in API/UI inputs and
+            // `read_metadata` output, stored as 0..=10 half-star integers in SQLite's
+            // `ratings` table and OPF `calibre:rating` (matching stock calibre).
             "rating" => {
                 let n: f64 = v.parse()?;
                 if !(0.0..=5.0).contains(&n) {
@@ -208,6 +211,11 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             "identifiers" => {
                 db.execute("DELETE FROM identifiers WHERE book=?", [id])?;
                 for (kind, val) in bindery_formats::split_identifier_pairs(v)? {
+                    let val = if kind == "isbn" {
+                        normalize_isbn(&val)
+                    } else {
+                        val
+                    };
                     db.execute(
                         "INSERT OR REPLACE INTO identifiers(book,type,val) VALUES(?,?,?)",
                         params![id, kind, val],
@@ -219,6 +227,13 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                 let normalized = normalize_pubdate(v)?;
                 db.execute(
                     "UPDATE books SET pubdate=? WHERE id=?",
+                    params![normalized, id],
+                )?;
+            }
+            "timestamp" => {
+                let normalized = normalize_pubdate(v)?;
+                db.execute(
+                    "UPDATE books SET timestamp=? WHERE id=?",
                     params![normalized, id],
                 )?;
             }
@@ -1086,6 +1101,51 @@ impl From<bindery_formats::BookMetadata> for Import {
     }
 }
 pub const UNDEFINED_DATE: &str = "0101-01-01 00:00:00+00:00";
+
+/// Normalize valid ISBN-10/ISBN-13 identifiers by stripping hyphens and whitespace
+/// (and uppercasing trailing `X`), matching calibre's `check_isbn` normalization.
+/// Non-ISBN values are returned trimmed as-is.
+pub fn normalize_isbn(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = cleaned.as_bytes();
+    if bytes.len() == 10
+        && bytes[..9].iter().all(u8::is_ascii_digit)
+        && (bytes[9].is_ascii_digit() || bytes[9] == b'X')
+    {
+        let sum: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let d = if b == b'X' { 10 } else { u32::from(b - b'0') };
+                (10 - i as u32) * d
+            })
+            .sum();
+        if sum.is_multiple_of(11) {
+            return cleaned;
+        }
+    } else if bytes.len() == 13
+        && bytes.iter().all(u8::is_ascii_digit)
+        && (cleaned.starts_with("978") || cleaned.starts_with("979"))
+    {
+        let sum: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let w = if i.is_multiple_of(2) { 1 } else { 3 };
+                w * u32::from(b - b'0')
+            })
+            .sum();
+        if sum.is_multiple_of(10) {
+            return cleaned;
+        }
+    }
+    trimmed.to_owned()
+}
 
 /// Current calendar date in the user's local timezone (`YYYY-MM-DD`).
 pub fn local_today() -> String {
