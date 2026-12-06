@@ -68,8 +68,7 @@ impl State {
         }
     }
 }
-pub fn view(s: &State, p: Palette) -> El {
-    let pane = s.attachments.as_ref().unwrap();
+pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     let ready = !s.busy;
     let outer = elevated_card(p).w(320.).min_h(0.).scroll(ScrollSpec {
         stick_bottom: false,

@@ -421,15 +421,18 @@ pub fn device_fields(
         }
         let mut entry = c.opf(value, extra);
         entry["rec_index"] = json!(at);
-        if c.kind == "composite" {
-            entry.as_object_mut().unwrap().remove("#extra#");
+        if c.kind == "composite"
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.remove("#extra#");
         }
         if book.is_none() {
-            let obj = entry.as_object_mut().unwrap();
-            let multiple = obj.remove("is_multiple2").unwrap_or_default();
-            obj.insert("is_multiple".into(), multiple);
-            obj.remove("#value#");
-            obj.remove("#extra#");
+            if let Some(obj) = entry.as_object_mut() {
+                let multiple = obj.remove("is_multiple2").unwrap_or_default();
+                obj.insert("is_multiple".into(), multiple);
+                obj.remove("#value#");
+                obj.remove("#extra#");
+            }
             if c.kind == "series" {
                 let key = format!("{}_index", c.key);
                 fields.insert(key.clone(),json!({"table":null,"column":null,"datatype":"float","is_multiple":{},"kind":"field","name":"","search_terms":[key],"label":key.trim_start_matches('#'),"colnum":null,"display":{},"is_custom":false,"is_category":false,"link_column":null,"category_sort":null,"is_editable":false,"is_csp":false,"rec_index":at+1}));

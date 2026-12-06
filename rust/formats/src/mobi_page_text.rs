@@ -65,7 +65,10 @@ pub fn mobi_page_text(path: &Path) -> Result<Vec<u8>, String> {
                 &expanded
             }
             0x4448 => {
-                expanded = huff.as_mut().unwrap().expand(data, 0)?;
+                expanded = huff
+                    .as_mut()
+                    .ok_or("Missing MOBI HUFF/CDIC tables")?
+                    .expand(data, 0)?;
                 &expanded
             }
             _ => return Err("Unknown MOBI compression".into()),

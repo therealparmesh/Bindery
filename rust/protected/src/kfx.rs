@@ -920,20 +920,25 @@ pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
         if !data.starts_with(DRMION_HEAD) {
             continue;
         }
-        if voucher_key.is_none() {
-            let mut found = None;
-            for vname in &names {
-                let vdata = bounded(zip.by_name(vname)?, MEMBER_LIMIT)?;
-                if vdata.starts_with(BVM) && vdata.windows(13).any(|w| w == b"ProtectedData") {
-                    found = Some(vdata);
-                    break;
+        let key = match voucher_key.as_deref() {
+            Some(key) => key,
+            None => {
+                let mut found = None;
+                for vname in &names {
+                    let vdata = bounded(zip.by_name(vname)?, MEMBER_LIMIT)?;
+                    if vdata.starts_with(BVM) && vdata.windows(13).any(|w| w == b"ProtectedData") {
+                        found = Some(vdata);
+                        break;
+                    }
                 }
+                let vdata =
+                    found.ok_or("KFX archive contains encrypted DRMION without a DRM voucher")?;
+                voucher_key
+                    .insert(decrypt_voucher(&vdata, &pids)?)
+                    .as_slice()
             }
-            let vdata =
-                found.ok_or("KFX archive contains encrypted DRMION without a DRM voucher")?;
-            voucher_key = Some(decrypt_voucher(&vdata, &pids)?);
-        }
-        let plain = decrypt_drmion(&data, voucher_key.as_deref().unwrap())?;
+        };
+        let plain = decrypt_drmion(&data, key)?;
         decrypted.insert(name.clone(), plain);
     }
 

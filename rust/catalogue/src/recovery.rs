@@ -521,11 +521,13 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
     }
     let mut out = crate::connect(stage.path())?;
     let tx = out.transaction()?;
-    for (k, v) in preferences.as_object().unwrap() {
-        tx.execute(
-            "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
-            params![k, v.to_string()],
-        )?;
+    if let Some(prefs) = preferences.as_object() {
+        for (k, v) in prefs {
+            tx.execute(
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
+                params![k, v.to_string()],
+            )?;
+        }
     }
     tx.commit()?;
     drop(out);

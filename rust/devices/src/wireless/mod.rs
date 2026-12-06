@@ -251,7 +251,8 @@ impl Wireless {
                         let _ = write!(incoming, "{}", bytes.len())
                             .and_then(|()| incoming.write_all(&bytes));
                     } else {
-                        *socket.lock().unwrap() = incoming.try_clone().ok();
+                        *socket.lock().unwrap_or_else(|e| e.into_inner()) =
+                            incoming.try_clone().ok();
                         if stopped.load(Ordering::Acquire) {
                             break;
                         }
@@ -275,7 +276,7 @@ impl Wireless {
                                 heartbeat = Instant::now();
                             }
                             Err(e) => {
-                                socket.lock().unwrap().take();
+                                socket.lock().unwrap_or_else(|e| e.into_inner()).take();
                                 report(Event::Disconnected(e.to_string()));
                             }
                         }
@@ -330,7 +331,9 @@ impl Wireless {
                                     .is_some_and(|inner| inner.is::<peer::TransferRefused>())
                             })
                         {
-                            if let Some(stream) = socket.lock().unwrap().take() {
+                            if let Some(stream) =
+                                socket.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
                                 let _ = stream.shutdown(Shutdown::Both);
                             }
                             peer = None;
@@ -352,7 +355,7 @@ impl Wireless {
                     if let Some(p) = &mut peer
                         && let Err(e) = p.keepalive()
                     {
-                        socket.lock().unwrap().take();
+                        socket.lock().unwrap_or_else(|e| e.into_inner()).take();
                         peer = None;
                         report(Event::Disconnected(e.to_string()));
                     }
@@ -382,7 +385,12 @@ impl Wireless {
 impl Drop for Wireless {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(s) = self.active.lock().unwrap().as_ref() {
+        if let Some(s) = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some((daemon, name)) = self.daemon.take() {

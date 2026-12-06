@@ -260,6 +260,57 @@ pub(crate) fn rank_completions(
     prefix
 }
 
+pub(crate) fn completion_suggestions(
+    key: &str,
+    current: &str,
+    candidates: &[String],
+    multi_comma: bool,
+    picker_open: bool,
+    limit: usize,
+) -> Vec<String> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let multi = matches!(key, "authors" | "tags" | "languages") || multi_comma;
+    if !multi
+        && picker_open
+        && candidates
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(current.trim()))
+    {
+        return rank_completions(candidates, &[current.trim().to_owned()], "", limit);
+    }
+    let (existing, tail) = active_token(key, current, multi_comma);
+    rank_completions(candidates, &existing, &tail, limit)
+}
+
+pub(crate) fn apply_completion_value(
+    key: &str,
+    current: &str,
+    chosen: &str,
+    multi_comma: bool,
+) -> String {
+    if key == "authors" {
+        let (mut existing, _) = active_token(key, current, false);
+        if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
+            existing.push(chosen.to_owned());
+        }
+        existing
+            .into_iter()
+            .map(|a| a.replace('&', "&&"))
+            .collect::<Vec<_>>()
+            .join(" & ")
+    } else if key == "tags" || key == "languages" || multi_comma {
+        let (mut existing, _) = active_token(key, current, multi_comma);
+        if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
+            existing.push(chosen.to_owned());
+        }
+        existing.join(", ")
+    } else {
+        chosen.to_owned()
+    }
+}
+
 impl Editor {
     pub(crate) fn value(&self, key: &str) -> &str {
         FIELDS
@@ -299,45 +350,20 @@ impl Editor {
 
     pub(crate) fn suggestions_for(&self, key: &str, limit: usize) -> Vec<String> {
         let candidates = self.catalog.values_for(key);
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let current = self.field_text(key);
-        let multi = matches!(key, "authors" | "tags" | "languages") || self.is_multi_custom(key);
-        if !multi
-            && self.picker_field.as_deref() == Some(key)
-            && candidates
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(current.trim()))
-        {
-            return rank_completions(&candidates, &[current.trim().to_owned()], "", limit);
-        }
-        let (existing, tail) = active_token(key, current, self.is_multi_custom(key));
-        rank_completions(&candidates, &existing, &tail, limit)
+        completion_suggestions(
+            key,
+            self.field_text(key),
+            &candidates,
+            self.is_multi_custom(key),
+            self.picker_field.as_deref() == Some(key),
+            limit,
+        )
     }
 
     pub(crate) fn apply_suggestion(&mut self, key: &str, chosen: &str, next_series: Option<f64>) {
         let current = self.field_text(key).to_owned();
         let multi_custom = self.is_multi_custom(key);
-        let next_value = if key == "authors" {
-            let (mut existing, _) = active_token(key, &current, false);
-            if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
-                existing.push(chosen.to_owned());
-            }
-            existing
-                .into_iter()
-                .map(|a| a.replace('&', "&&"))
-                .collect::<Vec<_>>()
-                .join(" & ")
-        } else if key == "tags" || key == "languages" || multi_custom {
-            let (mut existing, _) = active_token(key, &current, multi_custom);
-            if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
-                existing.push(chosen.to_owned());
-            }
-            existing.join(", ")
-        } else {
-            chosen.to_owned()
-        };
+        let next_value = apply_completion_value(key, &current, chosen, multi_custom);
         self.set_field_text(key, next_value);
         if key == "series"
             && let Some(idx) = next_series
@@ -614,18 +640,19 @@ impl State {
     }
 
     pub(crate) fn step_edit(&mut self, delta: isize) {
-        let Some(current_id) = self.editor.as_ref().map(|e| e.book_id) else {
+        let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let Some(target_id) = self.adjacent_book_id(current_id, delta) else {
-            return;
-        };
-        let changes = match self.editor.as_ref().unwrap().changes() {
+        let current_id = editor.book_id;
+        let changes = match editor.changes() {
             Ok(v) => v,
             Err(e) => {
                 self.message = e;
                 return;
             }
+        };
+        let Some(target_id) = self.adjacent_book_id(current_id, delta) else {
+            return;
         };
         if changes.is_empty() {
             self.select(Some(target_id));
@@ -727,7 +754,9 @@ impl State {
                 self.message = format!("No embedded cover found inside {fmt_name}.");
                 return;
             };
-            let to = self.editor.as_mut().unwrap().output();
+            let Some(to) = self.editor.as_mut().map(Editor::output) else {
+                return;
+            };
             match image::load_from_memory(&bytes)
                 .map_err(|e| format!("Invalid embedded cover: {e}"))
                 .and_then(|img| img.to_rgb8().save(&to).map_err(|e| e.to_string()))

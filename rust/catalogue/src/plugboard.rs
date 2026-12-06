@@ -183,8 +183,10 @@ pub fn save(
     if rules.is_empty() {
         if let Some(devices) = all[format].as_object_mut() {
             devices.remove(device);
-            if devices.is_empty() {
-                all.as_object_mut().unwrap().remove(format);
+            if devices.is_empty()
+                && let Some(map) = all.as_object_mut()
+            {
+                map.remove(format);
             }
         }
     } else {

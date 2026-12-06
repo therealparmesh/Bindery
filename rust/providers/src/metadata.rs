@@ -420,10 +420,18 @@ impl Providers {
     fn amazon(&self, q: &Lookup) -> Result<Vec<BookMetadata>, FetchError> {
         let prefs = self.prefs(Path::new("metadata_sources/Amazon.com.json"));
         let (region, id) = self.amazon_id(q, &prefs);
-        let suffix = amazon_suffix(&region).unwrap();
-        let base = Url::parse(&format!("https://www.amazon.{suffix}/")).unwrap();
+        let Some(suffix) = amazon_suffix(&region) else {
+            return Err(FetchError::Unavailable(format!(
+                "Unsupported Amazon region: {region}"
+            )));
+        };
+        let base = Url::parse(&format!("https://www.amazon.{suffix}/"))
+            .map_err(|e| FetchError::Unavailable(e.to_string()))?;
         if let Some(id) = &id {
-            match self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region) {
+            let detail_url = base
+                .join(&format!("dp/{id}"))
+                .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+            match self.amazon_details(detail_url, id, &region) {
                 Ok(Some(m)) => return Ok(vec![m]),
                 Err(err @ FetchError::Refused(_)) => return Err(err),
                 Err(err) if !err.to_string().contains("HTTP 404") => return Err(err),
@@ -440,7 +448,9 @@ impl Providers {
             queries.push(title);
         }
         for term in queries {
-            let mut url = base.join("s/").unwrap();
+            let mut url = base
+                .join("s/")
+                .map_err(|e| FetchError::Unavailable(e.to_string()))?;
             let section = match region.as_str() {
                 "br" => "digital-text",
                 "nl" => "aps",
@@ -449,7 +459,8 @@ impl Providers {
             url.query_pairs_mut()
                 .append_pair("i", section)
                 .append_pair("k", &term);
-            let page = parse_page(&self.get(url)?, base.domain().unwrap())?;
+            let domain = base.domain().unwrap_or("www.amazon.com");
+            let page = parse_page(&self.get(url)?, domain)?;
             let mut seen = HashSet::new();
             let selector = sel("[data-component-type='s-search-result'][data-asin]");
             let ids = page
@@ -459,7 +470,10 @@ impl Providers {
                 .take(5);
             let mut editions: Vec<BookMetadata> = Vec::new();
             for id in ids {
-                match self.amazon_details(base.join(&format!("dp/{id}")).unwrap(), id, &region) {
+                let detail_url = base
+                    .join(&format!("dp/{id}"))
+                    .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+                match self.amazon_details(detail_url, id, &region) {
                     Ok(Some(m)) => editions.push(m),
                     Ok(None) => (),
                     Err(error) if !editions.is_empty() => {

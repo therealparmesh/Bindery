@@ -5,7 +5,6 @@ pub mod flatcss;
 pub mod transforms;
 
 use dom::Element;
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -70,91 +69,6 @@ impl Default for PipelineOptions {
             insert_metadata: false,
             search_replace: Vec::new(),
         }
-    }
-}
-
-impl PipelineOptions {
-    pub fn from_json(v: &Value) -> Self {
-        let mut o = Self::default();
-        if let Some(n) = v["base_font_size"].as_f64() {
-            o.base_font_size = n;
-        }
-        if let Some(s) = v["font_size_mapping"].as_str() {
-            o.font_size_mapping = s
-                .split(',')
-                .filter_map(|p| p.trim().parse::<f64>().ok())
-                .collect();
-        } else if let Some(arr) = v["font_size_mapping"].as_array() {
-            o.font_size_mapping = arr.iter().filter_map(Value::as_f64).collect();
-        }
-        if let Some(b) = v["disable_font_rescaling"].as_bool() {
-            o.disable_font_rescaling = b;
-        }
-        if let Some(n) = v["line_height"].as_f64() {
-            o.line_height = n;
-        }
-        if let Some(n) = v["minimum_line_height"].as_f64() {
-            o.minimum_line_height = n;
-        }
-        if let Some(n) = v["margin_top"].as_f64() {
-            o.margin_top = n;
-        }
-        if let Some(n) = v["margin_bottom"].as_f64() {
-            o.margin_bottom = n;
-        }
-        if let Some(n) = v["margin_left"].as_f64() {
-            o.margin_left = n;
-        }
-        if let Some(n) = v["margin_right"].as_f64() {
-            o.margin_right = n;
-        }
-        if let Some(s) = v["change_justification"].as_str() {
-            o.change_justification = s.to_owned();
-        }
-        if let Some(b) = v["remove_paragraph_spacing"].as_bool() {
-            o.remove_paragraph_spacing = b;
-        }
-        if let Some(n) = v["remove_paragraph_spacing_indent_size"].as_f64() {
-            o.remove_paragraph_spacing_indent_size = n;
-        }
-        if let Some(b) = v["insert_blank_line"].as_bool() {
-            o.insert_blank_line = b;
-        }
-        if let Some(n) = v["insert_blank_line_size"].as_f64() {
-            o.insert_blank_line_size = n;
-        }
-        if let Some(s) = v["filter_css"].as_str() {
-            o.filter_css = s.to_owned();
-        }
-        if let Some(s) = v["extra_css"].as_str() {
-            o.extra_css = s.to_owned();
-        }
-        if let Some(b) = v["linearize_tables"].as_bool() {
-            o.linearize_tables = b;
-        }
-        if let Some(b) = v["unsmarten_punctuation"].as_bool() {
-            o.unsmarten_punctuation = b;
-        }
-        if let Some(b) = v["smarten_punctuation"].as_bool() {
-            o.smarten_punctuation = b;
-        }
-        if let Some(b) = v["remove_fake_margins"].as_bool() {
-            o.remove_fake_margins = b;
-        }
-        if let Some(b) = v["remove_first_image"].as_bool() {
-            o.remove_first_image = b;
-        }
-        if let Some(b) = v["insert_metadata"].as_bool() {
-            o.insert_metadata = b;
-        }
-        if let Some(arr) = v["search_replace"].as_array() {
-            for pair in arr {
-                if let (Some(pat), Some(rep)) = (pair[0].as_str(), pair[1].as_str()) {
-                    o.search_replace.push((pat.to_owned(), rep.to_owned()));
-                }
-            }
-        }
-        o
     }
 }
 

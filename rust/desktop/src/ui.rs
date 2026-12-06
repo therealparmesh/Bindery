@@ -184,7 +184,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .padding(16.)
             .fill(p.surface)
             .child(crate::protected::view(s, p))
-    } else if s.library.is_some() {
+    } else if let Some(lib) = &s.library {
         let mut pane = row()
             .key("pane-library")
             .w_full()
@@ -194,9 +194,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .gap(14.)
             .fill(p.surface);
         if s.tag_browser_open {
-            pane = pane.child(tag_browser(s, p));
+            pane = pane.child(tag_browser(s, lib, p));
         }
-        pane.child(catalogue(s, p)).child(details(s, p))
+        pane.child(catalogue(s, lib, p)).child(details(s, lib, p))
     } else {
         col()
             .key("pane-welcome")
@@ -483,8 +483,7 @@ fn tag_browser_section(
     Some(group)
 }
 
-fn tag_browser(s: &State, p: Palette) -> El {
-    let lib = s.library.as_ref().unwrap();
+fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     let scoped = s.virtual_library_indices();
     let cats = lib.categories(&scoped);
 
@@ -634,8 +633,7 @@ fn strip_html_description(raw: &str) -> String {
         .join("\n")
 }
 
-fn catalogue(s: &State, p: Palette) -> El {
-    let lib = s.library.as_ref().unwrap();
+fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
     let mut list_inner = col().w_full().shrink_by(0.);
 
     let page_items: Vec<usize> = s
@@ -1343,9 +1341,9 @@ fn catalogue(s: &State, p: Palette) -> El {
         .child(footer)
 }
 
-fn details(s: &State, p: Palette) -> El {
-    if s.attachments.is_some() {
-        return crate::attachments::view(s, p);
+fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
+    if let Some(pane) = &s.attachments {
+        return crate::attachments::view(s, pane, p);
     }
     let outer_panel = col()
         .key("details")
@@ -1367,7 +1365,6 @@ fn details(s: &State, p: Palette) -> El {
             .align(rune::Align::Center),
         );
     };
-    let lib = s.library.as_ref().unwrap();
     let mut panel = col().w_full().gap(12.).shrink_by(0.);
 
     let cover_thumb = if let Some(cover) = &s.cover {

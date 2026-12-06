@@ -1084,3 +1084,56 @@ fn live_autocomplete_click_survives_focus_within_and_min_window_size_renders() {
     min_rt.invalidate();
     min_rt.frame(0.5);
 }
+
+#[test]
+fn bulk_edit_focus_within_autocomplete_replaces_partial_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    calibre_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("1.txt");
+    fs::write(&src, b"hello").unwrap();
+    let mi = calibre_catalogue::Import {
+        title: "Dune".into(),
+        authors: vec!["Frank Herbert".into()],
+        fields: [
+            ("tags".into(), "Sci-Fi, Classic".into()),
+            ("publisher".into(), "Chilton".into()),
+        ]
+        .into_iter()
+        .collect(),
+        cover: None,
+    };
+    calibre_catalogue::add(&lib, &src, &mi).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1240., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.open_tools();
+    rt.state.tools.open_bulk_tab();
+    rt.state.tools.bulk.add_tags = rune::TextEdit::new("Classic, Sci");
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Focusing Add tags opens live suggestions filtered by the trailing partial token "Sci",
+    // excluding already-entered "Classic", and clicking "Sci-Fi" replaces "Sci" cleanly.
+    let (fx, fy) = rt
+        .find("bulk-input-add_tags")
+        .expect("missing bulk add_tags input");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.5);
+    let (px, py) = rt
+        .find("bulk-pick-add_tags-0")
+        .expect("live bulk suggestion should appear on focus");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(0.5);
+    assert_eq!(rt.state.tools.bulk.add_tags.text, "Classic, Sci-Fi");
+}
