@@ -182,16 +182,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(p.surface)
             .child(crate::protected::view(s, p))
     } else if s.library.is_some() {
-        row()
+        let mut pane = row()
             .key("pane-library")
             .w_full()
             .grow(1.)
             .min_h(0.)
             .padding(16.)
-            .gap(16.)
-            .fill(p.surface)
-            .child(catalogue(s, p))
-            .child(details(s, p))
+            .gap(14.)
+            .fill(p.surface);
+        if s.tag_browser_open {
+            pane = pane.child(tag_browser(s, p));
+        }
+        pane.child(catalogue(s, p)).child(details(s, p))
     } else {
         col()
             .key("pane-welcome")
@@ -247,12 +249,77 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(p.surface)
+        .on_key_preview(|s: &mut State, k, _| {
+            if s.busy
+                || s.search_focused
+                || s.tools_visible
+                || s.devices.visible
+                || s.protected.visible
+                || s.library.is_none()
+            {
+                return false;
+            }
+            if k.mods.ctrl || k.mods.alt || k.mods.cmd || k.mods.logo {
+                return false;
+            }
+            match &k.key {
+                rune::Key::Escape => {
+                    if s.confirming_removal
+                        || s.confirming_bulk_removal
+                        || s.bulk_convert_visible
+                        || s.conversion_visible
+                        || s.format_change.is_some()
+                        || s.attachments.is_some()
+                    {
+                        s.confirming_removal = false;
+                        s.confirming_bulk_removal = false;
+                        s.bulk_convert_visible = false;
+                        s.conversion_visible = false;
+                        s.format_change = None;
+                        s.attachments = None;
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Up => {
+                    s.step_selection(-1);
+                    true
+                }
+                rune::Key::Down => {
+                    s.step_selection(1);
+                    true
+                }
+                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("e") => {
+                    if s.selected.is_some() {
+                        s.edit();
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("v") => {
+                    if s.selected.is_some() {
+                        s.view_book();
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => {
+                    if s.book().is_some_and(|b| !b.formats.is_empty()) {
+                        s.conversion_visible = !s.conversion_visible;
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            }
+        })
         .child(top_bar(bar, p))
         .child(workspace);
 
     if !s.message.is_empty() {
         root = root.child(
             row()
+                .key("window-status")
                 .w_full()
                 .px(16.)
                 .pb(12.)
@@ -260,6 +327,252 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     root
+}
+
+fn format_series_label(book: &crate::Book) -> Option<String> {
+    let series = book.series.as_deref()?;
+    let idx = book
+        .extra
+        .get("series_index")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    match idx {
+        Some(n) if (n.fract()).abs() < 1e-6 => Some(format!("{series} [{}]", n as i64)),
+        Some(n) => Some(format!("{series} [{n}]")),
+        None => Some(series.to_owned()),
+    }
+}
+
+fn format_rating_stars(book: &crate::Book) -> Option<String> {
+    let val = book
+        .extra
+        .get("rating")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&v| v > 0.0)?;
+    let count = (val.round() as usize).clamp(1, 5);
+    Some("★".repeat(count))
+}
+
+fn tag_browser_section(
+    s: &State,
+    field: &str,
+    title: &str,
+    items: &[(String, usize)],
+    p: Palette,
+) -> Option<El> {
+    if items.is_empty() {
+        return None;
+    }
+    let expanded = s.tag_browser_expanded.contains(field);
+    let field_toggle = field.to_owned();
+    let mut group = col().key(format!("tb-sec-{field}")).w_full().gap(3.).child(
+        row()
+            .key(format!("tb-hdr-{field}"))
+            .role("button")
+            .label(format!("{title} ({})", items.len()))
+            .focusable(true)
+            .focus_highlight(p.primary)
+            .w_full()
+            .center_y()
+            .px(8.)
+            .py(5.)
+            .radius(8.)
+            .hover(p.surface_container_high)
+            .child(
+                text(if expanded {
+                    format!("▾ {title}")
+                } else {
+                    format!("▸ {title}")
+                })
+                .font(TextStyle::new(12., 650.))
+                .color(p.on_surface)
+                .grow(1.),
+            )
+            .child(muted(format!("{}", items.len()), p))
+            .on_press(move |s: &mut State| {
+                if !s.tag_browser_expanded.remove(&field_toggle) {
+                    s.tag_browser_expanded.insert(field_toggle.clone());
+                }
+            }),
+    );
+
+    if expanded {
+        for (idx, (val, count)) in items.iter().take(40).enumerate() {
+            let state = s.tag_filters.get(&(field.to_owned(), val.clone())).copied();
+            let display = if field == "rating" {
+                val.parse::<usize>()
+                    .map(|n| "★".repeat(n))
+                    .unwrap_or_else(|_| val.clone())
+            } else {
+                val.clone()
+            };
+            let (prefix, fill, fg) = match state {
+                Some(true) => ("+ ", p.primary_container, p.on_primary_container),
+                Some(false) => ("− ", p.error_container, p.on_error_container),
+                None => ("", Color::TRANSPARENT, p.on_surface_variant),
+            };
+            let f_owned = field.to_owned();
+            let v_owned = val.clone();
+            group = group.child(
+                row()
+                    .key(format!("tb-item-{field}-{idx}"))
+                    .role("button")
+                    .label(format!("{display} ({count})"))
+                    .focusable(true)
+                    .focus_highlight(p.primary)
+                    .w_full()
+                    .center_y()
+                    .px(10.)
+                    .py(4.)
+                    .gap(6.)
+                    .radius(8.)
+                    .fill(fill)
+                    .hover(if state.is_some() {
+                        fill
+                    } else {
+                        p.surface_container_high
+                    })
+                    .child(
+                        text(format!("{prefix}{display}"))
+                            .font(TextStyle::new(
+                                12.,
+                                if state.is_some() { 600. } else { 460. },
+                            ))
+                            .color(fg)
+                            .truncate()
+                            .grow(1.),
+                    )
+                    .child(
+                        text(format!("{count}"))
+                            .font(TextStyle::new(11., 500.))
+                            .color(fg.alpha(0.75)),
+                    )
+                    .on_press(move |s: &mut State| {
+                        if !s.busy {
+                            s.toggle_tag_filter(&f_owned, &v_owned);
+                        }
+                    }),
+            );
+        }
+    }
+    Some(group)
+}
+
+fn tag_browser(s: &State, p: Palette) -> El {
+    let lib = s.library.as_ref().unwrap();
+    let scoped = s.virtual_library_indices();
+    let cats = lib.categories(&scoped);
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .child(section("Tag browser", p).grow(1.));
+    if !s.tag_filters.is_empty() {
+        header = header.child(chip_button(
+            "tb-clear-filters",
+            &format!("Clear ({})", s.tag_filters.len()),
+            true,
+            p,
+            !s.busy,
+            |s, _| {
+                s.tag_filters.clear();
+                s.filter();
+            },
+        ));
+    }
+
+    let mut inner = col().w_full().gap(6.).shrink_by(0.);
+
+    let sections = [
+        ("authors", "Authors", cats.authors.as_slice()),
+        ("series", "Series", cats.series.as_slice()),
+        ("tags", "Tags", cats.tags.as_slice()),
+        ("publisher", "Publishers", cats.publishers.as_slice()),
+        ("formats", "Formats", cats.formats.as_slice()),
+        ("languages", "Languages", cats.languages.as_slice()),
+        ("rating", "Rating", cats.ratings.as_slice()),
+    ];
+    let mut any = false;
+    for (field, title, items) in sections {
+        if let Some(sec) = tag_browser_section(s, field, title, items, p) {
+            inner = inner.child(sec);
+            any = true;
+        }
+    }
+    for col_info in &lib.custom_columns {
+        if let Some(items) = cats.custom.get(&col_info.key)
+            && let Some(sec) = tag_browser_section(s, &col_info.key, &col_info.name, items, p)
+        {
+            inner = inner.child(sec);
+            any = true;
+        }
+    }
+    if !any {
+        inner = inner.child(muted("No categories in this view yet.", p));
+    }
+    let body = col()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(inner);
+
+    col()
+        .key("tag-browser")
+        .w(236.)
+        .min_h(0.)
+        .padding(12.)
+        .gap(8.)
+        .radius(14.)
+        .fill(p.surface_container_low)
+        .border(1., p.outline_variant)
+        .child(header)
+        .child(muted("Click: + include · − exclude · clear", p))
+        .child(subtle_divider(p))
+        .child(body)
+}
+
+fn sort_header(key: &str, title: &str, col_idx: usize, s: &State, p: Palette) -> El {
+    let active = s.order == col_idx;
+    let label = if active {
+        if s.sort_desc {
+            format!("{title} ↓")
+        } else {
+            format!("{title} ↑")
+        }
+    } else {
+        title.to_owned()
+    };
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(format!("Sort by {title}"))
+        .focusable(true)
+        .focus_highlight(p.primary)
+        .center_y()
+        .px(4.)
+        .py(2.)
+        .radius(6.)
+        .hover(p.surface_container_high)
+        .child(
+            text(label)
+                .font(TextStyle::new(11.5, if active { 700. } else { 620. }))
+                .color(if active {
+                    p.primary
+                } else {
+                    p.on_surface_variant
+                }),
+        )
+        .on_press(move |s: &mut State| {
+            if !s.busy {
+                s.sort_by(col_idx);
+            }
+        })
 }
 
 fn catalogue(s: &State, p: Palette) -> El {
@@ -324,11 +637,13 @@ fn catalogue(s: &State, p: Palette) -> El {
             )));
         }
 
-        let series_text = book.series.as_deref().unwrap_or("—");
-        let series_cell = row().w(168.).min_w(0.).center_y().child(
+        let checked = s.selected_books.contains(&id);
+        let series_label = format_series_label(book);
+        let series_text = series_label.as_deref().unwrap_or("—");
+        let series_cell = row().w(148.).min_w(0.).center_y().child(
             text(series_text)
                 .font(TextStyle::new(12.5, 450.))
-                .color(if book.series.is_some() {
+                .color(if series_label.is_some() {
                     sub_color
                 } else {
                     sub_color.alpha(0.45)
@@ -336,7 +651,23 @@ fn catalogue(s: &State, p: Palette) -> El {
                 .truncate(),
         );
 
-        let mut format_cell = row().w(80.).center_y().child(el().grow(1.));
+        let rating_stars = format_rating_stars(book);
+        let rating_cell = row().w(68.).min_w(0.).center_y().child(
+            text(rating_stars.as_deref().unwrap_or("—"))
+                .font(TextStyle::new(12., 540.))
+                .color(if rating_stars.is_some() {
+                    if chosen {
+                        p.on_primary_container
+                    } else {
+                        p.primary
+                    }
+                } else {
+                    sub_color.alpha(0.4)
+                })
+                .truncate(),
+        );
+
+        let mut format_cell = row().w(78.).center_y().child(el().grow(1.));
         if let Some(first_fmt) = book.formats.first() {
             let label = if book.formats.len() > 1 {
                 format!("{} +{}", first_fmt.name, book.formats.len() - 1)
@@ -358,25 +689,77 @@ fn catalogue(s: &State, p: Palette) -> El {
             ));
         }
 
+        let checkbox = row()
+            .key(format!("select-book-{id}"))
+            .role("checkbox")
+            .label(format!("Select {}", book.title))
+            .focusable(true)
+            .focus_highlight(p.primary)
+            .w(20.)
+            .h(20.)
+            .radius(5.)
+            .center()
+            .fill(if checked {
+                p.primary
+            } else {
+                p.surface_container_lowest
+            })
+            .border(
+                1.,
+                if checked {
+                    p.primary
+                } else {
+                    p.outline_variant
+                },
+            )
+            .child(
+                text(if checked { "✓" } else { "" })
+                    .font(TextStyle::new(12., 700.))
+                    .color(p.on_primary),
+            )
+            .on_press(move |s: &mut State| {
+                if !s.busy {
+                    s.toggle_book_checked(id);
+                }
+            });
+
         let accent = el().w(3.).h(30.).radius(2.).fill(if chosen {
             p.primary
         } else {
             Color::TRANSPARENT
         });
 
-        let item = row()
+        let book_btn = row()
             .key(format!("book-{id}"))
             .role("button")
             .label(book.title.clone())
             .focusable(true)
             .focus_highlight(p.primary)
+            .grow(1.)
+            .min_w(0.)
+            .center_y()
+            .gap(10.)
+            .child(title_block)
+            .child(series_cell)
+            .child(rating_cell)
+            .child(format_cell)
+            .on_press(move |s: &mut State| {
+                if !s.busy {
+                    s.select(Some(id))
+                }
+            });
+
+        let item = row()
+            .key(format!("book-row-{id}"))
             .w_full()
             .center_y()
             .px(12.)
             .py(9.)
-            .gap(12.)
+            .gap(10.)
             .fill(if chosen {
                 p.primary_container
+            } else if checked {
+                p.secondary_container.alpha(0.45)
             } else {
                 Color::TRANSPARENT
             })
@@ -386,14 +769,8 @@ fn catalogue(s: &State, p: Palette) -> El {
                 p.surface_container_low
             })
             .child(accent)
-            .child(title_block)
-            .child(series_cell)
-            .child(format_cell)
-            .on_press(move |s: &mut State| {
-                if !s.busy {
-                    s.select(Some(id))
-                }
-            });
+            .child(checkbox)
+            .child(book_btn);
 
         list = list.child(item);
         if idx + 1 < page_items.len() {
@@ -438,13 +815,40 @@ fn catalogue(s: &State, p: Palette) -> El {
     };
     let to = ((s.page + 1) * PAGE_SIZE).min(s.matches.len());
 
+    let tb_label = if s.tag_filters.is_empty() {
+        "Tag browser".to_string()
+    } else {
+        format!("Tag browser ({})", s.tag_filters.len())
+    };
+    let sort_labels = [
+        "Sort: Title",
+        "Sort: Author",
+        "Sort: Series",
+        "Sort: Date",
+        "Sort: Rating",
+        "Sort: Format",
+    ];
+    let sort_label = format!(
+        "{} {}",
+        sort_labels[s.order.min(sort_labels.len() - 1)],
+        if s.sort_desc { "↓" } else { "↑" }
+    );
     let filter_bar = row()
+        .key("catalogue-filter-bar")
         .w_full()
         .center_y()
         .px(14.)
         .py(10.)
         .gap(8.)
         .fill(p.surface_container_low)
+        .child(chip_button(
+            "toggle-tag-browser",
+            &tb_label,
+            s.tag_browser_open || !s.tag_filters.is_empty(),
+            p,
+            !s.busy,
+            |s, _| s.tag_browser_open = !s.tag_browser_open,
+        ))
         .child(
             text_field(
                 &s.query,
@@ -457,23 +861,14 @@ fn catalogue(s: &State, p: Palette) -> El {
             )
             .grow(1.)
             .min_w(0.)
+            .on_focus_change(|s: &mut State, focused, _| s.search_focused = focused)
             .on_input_change(|s: &mut State, _| s.filter()),
         )
-        .child(button(
-            "sort-library",
-            [
-                "Sort: Title",
-                "Sort: Author",
-                "Sort: Series",
-                "Sort: Date added",
-            ][s.order],
-            p,
-            !s.busy,
-            |s, _| {
-                s.order = (s.order + 1) % 4;
-                s.filter();
-            },
-        ))
+        .child(button("sort-library", &sort_label, p, !s.busy, |s, _| {
+            s.order = (s.order + 1) % 6;
+            s.sort_desc = false;
+            s.filter();
+        }))
         .child(tonal_button(
             "find-book-text",
             "Find in book text",
@@ -486,23 +881,46 @@ fn catalogue(s: &State, p: Palette) -> El {
         ));
 
     let column_header = row()
+        .key("catalogue-column-header")
         .w_full()
         .center_y()
         .px(12.)
         .py(7.)
-        .gap(12.)
+        .gap(10.)
         .fill(p.surface_container_low)
         .child(el().w(3.))
-        .child(section("Title & Author", p).grow(1.))
-        .child(row().w(168.).child(section("Series", p)))
+        .child(el().w(20.))
         .child(
             row()
-                .w(80.)
-                .child(el().grow(1.))
-                .child(section("Format", p)),
-        );
+                .grow(1.)
+                .gap(8.)
+                .center_y()
+                .child(sort_header("sort-col-title", "TITLE", 0, s, p))
+                .child(muted("·", p))
+                .child(sort_header("sort-col-author", "AUTHOR", 1, s, p))
+                .child(muted("·", p))
+                .child(sort_header("sort-col-date", "DATE", 3, s, p)),
+        )
+        .child(
+            row()
+                .w(148.)
+                .child(sort_header("sort-col-series", "SERIES", 2, s, p)),
+        )
+        .child(
+            row()
+                .w(68.)
+                .child(sort_header("sort-col-rating", "RATING", 4, s, p)),
+        )
+        .child(row().w(78.).child(el().grow(1.)).child(sort_header(
+            "sort-col-format",
+            "FORMAT",
+            5,
+            s,
+            p,
+        )));
 
     let footer = row()
+        .key("catalogue-footer")
         .w_full()
         .center_y()
         .px(14.)
@@ -516,6 +934,23 @@ fn catalogue(s: &State, p: Palette) -> El {
             )
             .grow(1.),
         )
+        .child(button(
+            "select-all-books",
+            if !s.matches.is_empty() && s.selected_books.len() == s.matches.len() {
+                "Clear selection"
+            } else {
+                "Select all"
+            },
+            p,
+            !s.busy && !s.matches.is_empty(),
+            |s, _| {
+                if s.selected_books.len() == s.matches.len() {
+                    s.clear_selection();
+                } else {
+                    s.select_all_matching();
+                }
+            },
+        ))
         .child(button(
             "prev",
             "Previous",
@@ -531,16 +966,180 @@ fn catalogue(s: &State, p: Palette) -> El {
             |s, _| s.change_page(s.page + 1),
         ));
 
-    surface_card(p)
+    let mut card_box = surface_card(p)
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
         .child(filter_bar)
-        .child(subtle_divider(p))
+        .child(subtle_divider(p).key("div-after-filter"));
+
+    if !lib.virtual_libraries.is_empty() || s.active_virtual_library.is_some() {
+        let mut vl_row = row()
+            .key("vl-bar")
+            .w_full()
+            .center_y()
+            .px(14.)
+            .py(6.)
+            .gap(6.)
+            .flex_wrap()
+            .fill(p.surface_container_low)
+            .child(muted("Virtual library:", p))
+            .child(chip_button(
+                "vl-all",
+                "All books",
+                s.active_virtual_library.is_none(),
+                p,
+                !s.busy,
+                |s, _| {
+                    s.active_virtual_library = None;
+                    s.filter();
+                },
+            ));
+        for name in lib.virtual_libraries.keys() {
+            let active = s.active_virtual_library.as_deref() == Some(name.as_str());
+            let vl_name = name.clone();
+            vl_row = vl_row.child(chip_button(
+                &format!("vl-tab-{name}"),
+                name,
+                active,
+                p,
+                !s.busy,
+                move |s, _| {
+                    s.active_virtual_library = Some(vl_name.clone());
+                    s.filter();
+                },
+            ));
+        }
+        vl_row = vl_row.child(button("vl-manage", "Manage…", p, !s.busy, |s, _| {
+            let q = s.query.text.clone();
+            s.open_tools();
+            s.tools.open_virtual_libraries_tab(&q);
+        }));
+        card_box = card_box
+            .child(vl_row)
+            .child(subtle_divider(p).key("div-after-vl"));
+    }
+
+    if !s.selected_books.is_empty() {
+        let n = s.selected_books.len();
+        let mut bulk_bar = col()
+            .key("bulk-actions-bar")
+            .w_full()
+            .px(14.)
+            .py(8.)
+            .gap(8.)
+            .fill(p.secondary_container.alpha(0.55))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .flex_wrap()
+                    .child(badge(format!("{n} selected"), p.primary, p.on_primary))
+                    .child(tonal_button(
+                        "bulk-edit-selected",
+                        "Bulk edit…",
+                        p,
+                        !s.busy,
+                        |s, _| s.open_bulk_editor(),
+                    ))
+                    .child(button(
+                        "bulk-convert-toggle",
+                        "Convert…",
+                        p,
+                        !s.busy,
+                        |s, _| {
+                            s.bulk_convert_visible = !s.bulk_convert_visible;
+                            s.confirming_bulk_removal = false;
+                        },
+                    ))
+                    .child(button(
+                        "bulk-save-selected",
+                        "Save to disk…",
+                        p,
+                        !s.busy,
+                        |s, tx| s.bulk_save_to_disk(tx),
+                    ))
+                    .child(danger_button(
+                        "bulk-remove-selected",
+                        "Remove…",
+                        p,
+                        !s.busy,
+                        false,
+                        |s, _| {
+                            s.confirming_bulk_removal = !s.confirming_bulk_removal;
+                            s.bulk_convert_visible = false;
+                        },
+                    ))
+                    .child(el().grow(1.))
+                    .child(button(
+                        "bulk-clear-selection",
+                        "Clear",
+                        p,
+                        !s.busy,
+                        |s, _| s.clear_selection(),
+                    )),
+            );
+        if s.bulk_convert_visible {
+            let mut fmts = row().w_full().gap(5.).flex_wrap().center_y();
+            fmts = fmts.child(muted("Convert & attach format:", p));
+            for &ext in calibre_formats::OUTPUT_FORMATS {
+                if ext != "oeb" {
+                    fmts = fmts.child(chip_button(
+                        &format!("bulk-conv-{ext}"),
+                        &ext.to_uppercase(),
+                        false,
+                        p,
+                        !s.busy,
+                        move |s, _| s.bulk_convert_and_add(ext),
+                    ));
+                }
+            }
+            bulk_bar = bulk_bar.child(fmts.key("bulk-convert-bar"));
+        }
+        if s.confirming_bulk_removal {
+            bulk_bar = bulk_bar.child(
+                row()
+                    .key("bulk-confirm-remove")
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .padding(8.)
+                    .radius(8.)
+                    .fill(p.error_container)
+                    .child(
+                        text(format!("Move {n} selected books to the library trash?"))
+                            .font(TextStyle::new(12.5, 560.))
+                            .color(p.on_error_container)
+                            .grow(1.),
+                    )
+                    .child(danger_button(
+                        "bulk-confirm-remove-yes",
+                        "Remove selected",
+                        p,
+                        !s.busy,
+                        true,
+                        |s, _| s.bulk_remove_selected(),
+                    ))
+                    .child(button(
+                        "bulk-confirm-remove-no",
+                        "Cancel",
+                        p,
+                        !s.busy,
+                        |s, _| s.confirming_bulk_removal = false,
+                    )),
+            );
+        }
+        card_box = card_box
+            .child(bulk_bar)
+            .child(subtle_divider(p).key("div-after-bulk"));
+    }
+
+    card_box
         .child(column_header)
-        .child(subtle_divider(p))
+        .child(subtle_divider(p).key("div-after-header"))
         .child(list)
-        .child(subtle_divider(p))
+        .child(subtle_divider(p).key("div-before-footer"))
         .child(footer)
 }
 
@@ -621,13 +1220,19 @@ fn details(s: &State, p: Palette) -> El {
         )
         .child(muted(author_text, p));
 
-    if let Some(series) = &book.series {
+    if let Some(series) = format_series_label(book) {
         hero_meta = hero_meta.child(
             text(series)
                 .font(TextStyle::new(12.5, 580.))
                 .color(p.primary)
                 .wrap(),
         );
+    }
+    if let Some(pub_name) = book.extra.get("publisher").and_then(|v| v.first()) {
+        hero_meta = hero_meta.child(muted(pub_name, p));
+    }
+    if let Some(stars) = format_rating_stars(book) {
+        hero_meta = hero_meta.child(text(stars).font(TextStyle::new(13., 600.)).color(p.primary));
     }
     if !book.tags.is_empty() {
         let mut tags = row().w_full().gap(4.).pt(2.).flex_wrap();

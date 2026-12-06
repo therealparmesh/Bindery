@@ -234,7 +234,9 @@ pub(crate) fn write_book_with_trash<T>(
         sync_directory(&root)?;
         tx.execute("INSERT INTO rune_file_commits VALUES (?)", [&change.id])?;
         fs::create_dir_all(target.parent().ok_or("Book path has no parent")?)?;
-        if let Some(p) = &current {
+        if let Some(p) = &current
+            && p.exists()
+        {
             fs::rename(p, dir.join("previous"))?;
         }
         fs::rename(dir.join("next"), &target)?;
@@ -260,7 +262,9 @@ pub(crate) fn write_book_with_trash<T>(
             }
             parent = path.parent();
         }
-        if let Some(old) = current.as_ref().and_then(|p| p.parent()) {
+        if let Some(old) = current.as_ref().and_then(|p| p.parent())
+            && old.exists()
+        {
             sync_directory(old)?;
         }
 
@@ -282,7 +286,13 @@ pub(crate) fn write_book_with_trash<T>(
 }
 
 pub(crate) fn stage(root: &Path, old: &Path, next: &Path) -> Result<()> {
-    duplicate(&path_inside(root, old)?, next)
+    let src = path_inside(root, old)?;
+    if src.exists() {
+        duplicate(&src, next)
+    } else {
+        fs::create_dir_all(next)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

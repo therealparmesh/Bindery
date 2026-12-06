@@ -82,12 +82,34 @@ pub fn format_file(
     ))
 }
 
+#[derive(Debug, Clone)]
+pub struct CustomColumnSummary {
+    pub key: String,
+    pub name: String,
+    pub kind: String,
+    pub multiple: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Categories {
+    pub authors: Vec<(String, usize)>,
+    pub series: Vec<(String, usize)>,
+    pub tags: Vec<(String, usize)>,
+    pub publishers: Vec<(String, usize)>,
+    pub formats: Vec<(String, usize)>,
+    pub languages: Vec<(String, usize)>,
+    pub ratings: Vec<(String, usize)>,
+    pub custom: BTreeMap<String, Vec<(String, usize)>>,
+}
+
 #[derive(Debug)]
 pub struct Library {
     pub root: PathBuf,
     pub books: Vec<Book>,
     search_fields: crate::search::Fields,
     pub saved_searches: crate::saved::Searches,
+    pub virtual_libraries: crate::saved::Searches,
+    pub custom_columns: Vec<CustomColumnSummary>,
 }
 
 impl Library {
@@ -97,6 +119,143 @@ impl Library {
     }
     pub fn search_checked(&self, query: &str) -> Result<crate::search::Search, String> {
         crate::search::Search::checked(query, &self.search_fields, &self.saved_searches)
+    }
+
+    /// Match stock calibre's `get_next_series_num_for`: `floor(max_index) + 1.0`, or `1.0` if new.
+    pub fn next_series_index(&self, series: &str) -> f64 {
+        let needle = series.trim();
+        if needle.is_empty() {
+            return 1.0;
+        }
+        let mut max_idx: Option<f64> = None;
+        for book in &self.books {
+            if let Some(s) = &book.series
+                && s.eq_ignore_ascii_case(needle)
+            {
+                let val = book
+                    .extra
+                    .get("series_index")
+                    .and_then(|v| v.first())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                max_idx = Some(max_idx.map_or(val, |cur| cur.max(val)));
+            }
+        }
+        match max_idx {
+            Some(m) => m.floor() + 1.0,
+            None => 1.0,
+        }
+    }
+
+    /// Collect sorted `(value, book_count)` categories across the given book indices (Tag Browser).
+    pub fn categories(&self, indices: &[usize]) -> Categories {
+        let mut authors = BTreeMap::<String, usize>::new();
+        let mut series = BTreeMap::<String, usize>::new();
+        let mut tags = BTreeMap::<String, usize>::new();
+        let mut publishers = BTreeMap::<String, usize>::new();
+        let mut formats = BTreeMap::<String, usize>::new();
+        let mut languages = BTreeMap::<String, usize>::new();
+        let mut ratings = BTreeMap::<String, usize>::new();
+        let mut custom = BTreeMap::<String, BTreeMap<String, usize>>::new();
+
+        for &i in indices {
+            let Some(book) = self.books.get(i) else {
+                continue;
+            };
+            for a in &book.authors {
+                if !a.is_empty() {
+                    *authors.entry(a.clone()).or_default() += 1;
+                }
+            }
+            if let Some(s) = &book.series
+                && !s.is_empty()
+            {
+                *series.entry(s.clone()).or_default() += 1;
+            }
+            for t in &book.tags {
+                if !t.is_empty() {
+                    *tags.entry(t.clone()).or_default() += 1;
+                }
+            }
+            if let Some(pubs) = book.extra.get("publisher") {
+                for p in pubs {
+                    if !p.is_empty() {
+                        *publishers.entry(p.clone()).or_default() += 1;
+                    }
+                }
+            }
+            for f in &book.formats {
+                if !f.name.is_empty() {
+                    *formats.entry(f.name.clone()).or_default() += 1;
+                }
+            }
+            if let Some(langs) = book.extra.get("languages") {
+                for l in langs {
+                    if !l.is_empty() {
+                        *languages.entry(l.clone()).or_default() += 1;
+                    }
+                }
+            }
+            if let Some(r) = book
+                .extra
+                .get("rating")
+                .and_then(|v| v.first())
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+            {
+                let stars = (r.round() as usize).clamp(1, 5);
+                *ratings.entry(stars.to_string()).or_default() += 1;
+            }
+            for col in &self.custom_columns {
+                if let Some(vals) = book.extra.get(&col.key) {
+                    let entry = custom.entry(col.key.clone()).or_default();
+                    for v in vals {
+                        if !v.is_empty() {
+                            *entry.entry(v.clone()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let sort_ci = |map: BTreeMap<String, usize>| -> Vec<(String, usize)> {
+            let mut items: Vec<_> = map.into_iter().collect();
+            items.sort_by(|(a, _), (b, _)| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)));
+            items
+        };
+        let mut rating_items: Vec<_> = ratings.into_iter().collect();
+        rating_items.sort_by(|(a, _), (b, _)| b.cmp(a));
+
+        Categories {
+            authors: sort_ci(authors),
+            series: sort_ci(series),
+            tags: sort_ci(tags),
+            publishers: sort_ci(publishers),
+            formats: sort_ci(formats),
+            languages: sort_ci(languages),
+            ratings: rating_items,
+            custom: custom.into_iter().map(|(k, m)| (k, sort_ci(m))).collect(),
+        }
+    }
+
+    /// Return sorted unique existing values in this library for autocomplete pickers.
+    pub fn completion_values(&self, field: &str) -> Vec<String> {
+        let all: Vec<usize> = (0..self.books.len()).collect();
+        let cats = self.categories(&all);
+        match field {
+            "authors" => cats.authors.into_iter().map(|(k, _)| k).collect(),
+            "series" => cats.series.into_iter().map(|(k, _)| k).collect(),
+            "tags" => cats.tags.into_iter().map(|(k, _)| k).collect(),
+            "publisher" => cats.publishers.into_iter().map(|(k, _)| k).collect(),
+            "languages" => cats.languages.into_iter().map(|(k, _)| k).collect(),
+            k if k.starts_with('#') => cats
+                .custom
+                .get(k)
+                .map(|v| v.iter().map(|(name, _)| name.clone()).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
     pub fn open(root: &Path) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -215,6 +374,16 @@ impl Library {
         }
         let stored = crate::template::Stored::read(&tx)?;
         let saved_searches = crate::saved::read(&tx)?;
+        let virtual_libraries = crate::saved::read_virtual_libraries(&tx)?;
+        let custom_columns = columns
+            .iter()
+            .map(|c| CustomColumnSummary {
+                key: c.key.clone(),
+                name: c.name.clone(),
+                kind: c.kind.clone(),
+                multiple: c.multiple,
+            })
+            .collect();
         tx.commit()?;
         let mut books: Vec<_> = books.into_values().collect();
         let mut orders = BTreeMap::new();
@@ -236,6 +405,8 @@ impl Library {
             root: root.to_owned(),
             books,
             saved_searches,
+            virtual_libraries,
+            custom_columns,
             search_fields,
         })
     }

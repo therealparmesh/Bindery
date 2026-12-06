@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod author_order;
 pub mod automerge;
+pub mod bulk;
 pub mod catalog;
 pub mod check;
 mod composite;

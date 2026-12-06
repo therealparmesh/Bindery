@@ -20,14 +20,14 @@ pub struct Tools {
     name: TextEdit,
     kind: TextEdit,
     multiple: bool,
-    field: TextEdit,
-    value: TextEdit,
-    confirm: Option<(Vec<i64>, String, String)>,
+    pub(crate) bulk: crate::bulk_edit::BulkState,
     tab: Tab,
     removed: Vec<i64>,
     removed_formats: Vec<(i64, String)>,
     search_name: TextEdit,
     search_query: TextEdit,
+    vl_name: TextEdit,
+    vl_query: TextEdit,
     recover_folder: Option<std::path::PathBuf>,
     pub(crate) check_report: Option<calibre_catalogue::check::Report>,
 }
@@ -36,6 +36,7 @@ enum Tab {
     Library,
     Columns,
     Searches,
+    VirtualLibraries,
     Repair,
     Catalogue,
     Bulk,
@@ -51,16 +52,27 @@ impl Default for Tools {
             name: TextEdit::new(""),
             kind: TextEdit::new("text"),
             multiple: false,
-            field: TextEdit::new("publisher"),
-            value: TextEdit::new(""),
-            confirm: None,
+            bulk: Default::default(),
             tab: Tab::Library,
             removed: vec![],
             removed_formats: vec![],
             search_name: TextEdit::new(""),
             search_query: TextEdit::new(""),
+            vl_name: TextEdit::new(""),
+            vl_query: TextEdit::new(""),
             recover_folder: None,
             check_report: None,
+        }
+    }
+}
+impl Tools {
+    pub(crate) fn open_bulk_tab(&mut self) {
+        self.tab = Tab::Bulk;
+    }
+    pub(crate) fn open_virtual_libraries_tab(&mut self, current_query: &str) {
+        self.tab = Tab::VirtualLibraries;
+        if self.vl_query.text.is_empty() && !current_query.trim().is_empty() {
+            self.vl_query = TextEdit::new(current_query);
         }
     }
 }
@@ -68,7 +80,7 @@ impl State {
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
         self.devices.visible = false;
-        self.tools.confirm = None;
+        self.tools.bulk.confirm = None;
         self.tools.recover_folder = None;
         self.tools.check_report = None;
         self.message.clear();
@@ -129,6 +141,33 @@ impl State {
             ))
         });
     }
+    fn save_virtual_library(&mut self, delete: bool) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        let name = self.tools.vl_name.text.trim().to_owned();
+        let query = self.tools.vl_query.text.clone();
+        if delete && self.active_virtual_library.as_deref() == Some(name.as_str()) {
+            self.active_virtual_library = None;
+        }
+        self.run("Updating virtual libraries…", move || {
+            calibre_catalogue::saved::update_virtual_library(
+                &root,
+                &name,
+                (!delete).then_some(query.as_str()),
+            )
+            .map_err(|e| e.to_string())?;
+            let msg = if delete {
+                "Removed virtual library"
+            } else {
+                "Saved virtual library"
+            };
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                format!("{msg} “{name}”."),
+            ))
+        });
+    }
     fn create_column(&mut self) {
         let Some(root) = self.root() else {
             return;
@@ -153,35 +192,6 @@ impl State {
                 crate::Library::open(&root)?,
                 format!("Added {name}. Open a book’s metadata to edit it."),
             ))
-        });
-    }
-    fn preview_bulk(&mut self) {
-        let Some(lib) = &self.library else {
-            return;
-        };
-        let field = self.tools.field.text.trim();
-        if field.is_empty() {
-            self.message = "Enter a metadata field.".into();
-            return;
-        }
-        let ids = self.matches.iter().map(|&i| lib.books[i].id).collect();
-        self.tools.confirm = Some((ids, field.to_string(), self.tools.value.text.clone()));
-    }
-    fn apply_bulk(&mut self) {
-        let (Some(root), Some((ids, field, value))) = (self.root(), self.tools.confirm.take())
-        else {
-            return;
-        };
-        self.run("Updating books…", move || {
-            let values = std::collections::BTreeMap::from([(field, value)]);
-            let mut message = format!("Updated {} books", ids.len());
-            for (n, id) in ids.into_iter().enumerate() {
-                if let Err(e) = calibre_catalogue::edit(&root, id, &values, None) {
-                    message = format!("Updated {n} books. Stopped at book {id}: {e}");
-                    break;
-                }
-            }
-            Ok(Update::Catalogue(crate::Library::open(&root)?, message))
         });
     }
 }
@@ -316,8 +326,19 @@ pub fn view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s, _| {
-                s.tools.confirm = None;
+                s.tools.bulk.confirm = None;
                 s.tools.tab = Tab::Bulk;
+            },
+        ))
+        .child(sidebar_item(
+            "virtual-libraries",
+            "Virtual libraries",
+            s.tools.tab == Tab::VirtualLibraries,
+            p,
+            ready,
+            |s, _| {
+                let q = s.query.text.clone();
+                s.tools.open_virtual_libraries_tab(&q);
             },
         ))
         .child(sidebar_item(
@@ -848,90 +869,118 @@ pub fn view(s: &State, p: Palette) -> El {
                     ),
             );
         }
-        Tab::Bulk => {
-            if let Some((ids, field, value)) = &s.tools.confirm {
-                panel = panel.child(
-                    elevated_card(p)
+        Tab::VirtualLibraries => {
+            let mut form = card(p)
+                .padding(18.)
+                .gap(12.)
+                .child(heading("Virtual libraries", 17., p))
+                .child(muted(
+                    "Create named subsets of your library using any Calibre search expression. Active virtual libraries scope both the book list and Tag Browser.",
+                    p,
+                ))
+                .child(
+                    row()
                         .w_full()
-                        .padding(20.)
-                        .child(heading("Confirm bulk metadata update", 18., p))
-                        .child(muted(
-                            format!("Set {field} to “{value}” across {} books?", ids.len()),
-                            p,
-                        ))
-                        .child(
-                            row()
-                                .gap(8.)
-                                .pt(4.)
-                                .child(filled_button(
-                                    "apply-bulk",
-                                    "Apply to these books",
-                                    p,
-                                    ready,
-                                    |s, _| s.apply_bulk(),
-                                ))
-                                .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
-                                    s.tools.confirm = None
-                                })),
-                        ),
-                );
-            } else {
-                let scope = if s.query.text.is_empty() {
-                    "Entire library".to_owned()
-                } else {
-                    format!("Current search “{}”", s.query.text)
-                };
-                panel = panel.child(
-                    card(p)
-                        .padding(18.)
                         .gap(12.)
                         .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .gap(8.)
-                                .child(heading("Bulk metadata edit", 17., p).grow(1.))
-                                .child(badge(
-                                    format!("{scope} · {} books", s.matches.len()),
-                                    p.secondary_container,
-                                    p.on_secondary_container,
-                                )),
+                            input("Virtual library name", &s.tools.vl_name, |s| &mut s.tools.vl_name, p)
+                                .grow(1.),
                         )
                         .child(
-                            row()
-                                .w_full()
-                                .gap(12.)
-                                .child(
-                                    input("Field", &s.tools.field, |s| &mut s.tools.field, p)
-                                        .grow(1.),
-                                )
-                                .child(
-                                    input("New value", &s.tools.value, |s| &mut s.tools.value, p)
-                                        .grow(2.),
-                                ),
-                        )
-                        .child(muted(
-                            "Enter publisher, series, tags, rating, languages, or a custom #lookup name.",
-                            p,
-                        ))
-                        .child(row().child(filled_button(
-                            "review-bulk",
-                            "Review changes",
-                            p,
-                            ready && !s.matches.is_empty(),
-                            |s, _| s.preview_bulk(),
-                        ))),
+                            input(
+                                "Search expression",
+                                &s.tools.vl_query,
+                                |s| &mut s.tools.vl_query,
+                                p,
+                            )
+                            .grow(2.),
+                        ),
                 );
+            let mut actions = row().gap(8.).child(filled_button(
+                "save-vl",
+                "Save virtual library",
+                p,
+                ready
+                    && !s.tools.vl_name.text.trim().is_empty()
+                    && !s.tools.vl_query.text.trim().is_empty(),
+                |s, _| s.save_virtual_library(false),
+            ));
+            if let Some(lib) = &s.library
+                && lib
+                    .virtual_libraries
+                    .contains_key(s.tools.vl_name.text.trim())
+            {
+                actions = actions.child(danger_button(
+                    "delete-vl",
+                    "Remove virtual library",
+                    p,
+                    ready,
+                    false,
+                    |s, _| s.save_virtual_library(true),
+                ));
             }
+            form = form.child(actions);
+            panel = panel.child(form);
+            if let Some(lib) = &s.library
+                && !lib.virtual_libraries.is_empty()
+            {
+                let mut list = card(p)
+                    .padding(18.)
+                    .child(section("Saved virtual libraries", p));
+                for (name, query) in &lib.virtual_libraries {
+                    let (label, value) = (name.clone(), query.clone());
+                    let apply_name = name.clone();
+                    let active = s.active_virtual_library.as_deref() == Some(name.as_str());
+                    list = list.child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.)
+                            .child(chip_button(
+                                &format!("open-vl-{name}"),
+                                name,
+                                active,
+                                p,
+                                ready,
+                                move |s, _| {
+                                    s.active_virtual_library = Some(apply_name.clone());
+                                    s.tools_visible = false;
+                                    s.page = 0;
+                                    s.filter();
+                                },
+                            ))
+                            .child(muted(query, p).truncate().grow(1.))
+                            .child(button(
+                                &format!("edit-vl-{name}"),
+                                "Edit",
+                                p,
+                                ready,
+                                move |s, _| {
+                                    s.tools.vl_name = TextEdit::new(&label);
+                                    s.tools.vl_query = TextEdit::new(&value);
+                                },
+                            )),
+                    );
+                }
+                panel = panel.child(list);
+            }
+        }
+        Tab::Bulk => {
+            panel = panel.child(crate::bulk_edit::view(s, p));
         }
     }
 
     let content = if s.tools.tab == Tab::Repair {
         panel
     } else {
-        panel.scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        col()
+            .grow(1.)
+            .min_w(0.)
+            .min_h(0.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(panel.shrink_by(0.))
     };
 
     row()

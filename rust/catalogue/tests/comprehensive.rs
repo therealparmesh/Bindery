@@ -1156,3 +1156,230 @@ fn library_open_fails_cleanly_without_metadata_db() {
     let dir = tempfile::tempdir().unwrap();
     assert!(Library::open(dir.path()).is_err());
 }
+
+#[test]
+fn next_series_index_matches_stock_calibre_rules() {
+    let (dir, lib) = new_library();
+    add_txt(
+        &lib,
+        dir.path(),
+        "g1.txt",
+        "a",
+        import("Gap 1", &["A"], &[("series", "Gap"), ("series_index", "1")]),
+    );
+    add_txt(
+        &lib,
+        dir.path(),
+        "g3.txt",
+        "b",
+        import("Gap 3", &["A"], &[("series", "Gap"), ("series_index", "3")]),
+    );
+    add_txt(
+        &lib,
+        dir.path(),
+        "f1.txt",
+        "c",
+        import(
+            "Frac 1",
+            &["A"],
+            &[("series", "Frac"), ("series_index", "1")],
+        ),
+    );
+    add_txt(
+        &lib,
+        dir.path(),
+        "f2.txt",
+        "d",
+        import(
+            "Frac 2",
+            &["A"],
+            &[("series", "Frac"), ("series_index", "2.5")],
+        ),
+    );
+    add_txt(
+        &lib,
+        dir.path(),
+        "z0.txt",
+        "e",
+        import(
+            "Zero 0",
+            &["A"],
+            &[("series", "Zero"), ("series_index", "0")],
+        ),
+    );
+    add_txt(
+        &lib,
+        dir.path(),
+        "c2.txt",
+        "f",
+        import(
+            "Case 2",
+            &["A"],
+            &[("series", "Case"), ("series_index", "2")],
+        ),
+    );
+
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(opened.next_series_index("Gap"), 4.0);
+    assert_eq!(opened.next_series_index("Frac"), 3.0);
+    assert_eq!(opened.next_series_index("Zero"), 1.0);
+    assert_eq!(opened.next_series_index("case"), 3.0);
+    assert_eq!(opened.next_series_index("Missing"), 1.0);
+    assert_eq!(opened.next_series_index("   "), 1.0);
+}
+
+#[test]
+fn virtual_libraries_categories_and_completions_roundtrip() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "1.txt",
+        "a",
+        import(
+            "Dune",
+            &["Frank Herbert"],
+            &[
+                ("publisher", "Chilton"),
+                ("series", "Dune"),
+                ("tags", "Sci-Fi, Classic"),
+                ("languages", "eng"),
+                ("rating", "5"),
+            ],
+        ),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "2.txt",
+        "b",
+        import(
+            "Dune Messiah",
+            &["Frank Herbert"],
+            &[
+                ("publisher", "Putnam"),
+                ("series", "Dune"),
+                ("tags", "Sci-Fi"),
+                ("languages", "eng, fra"),
+                ("rating", "4"),
+            ],
+        ),
+    );
+    edit(&lib, id1, &fields(&[("#shelf", "Top")]), None).unwrap();
+    edit(&lib, id2, &fields(&[("#shelf", "Top")]), None).unwrap();
+
+    saved::update_virtual_library(&lib, "Sci-Fi Shelf", Some("tags:\"=Sci-Fi\"")).unwrap();
+    saved::update_virtual_library(&lib, "Temporary", Some("rating:>=4")).unwrap();
+    saved::update_virtual_library(&lib, "Temporary", None).unwrap();
+
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(
+        opened
+            .virtual_libraries
+            .get("Sci-Fi Shelf")
+            .map(String::as_str),
+        Some("tags:\"=Sci-Fi\"")
+    );
+    assert!(!opened.virtual_libraries.contains_key("Temporary"));
+
+    let all: Vec<usize> = (0..opened.books.len()).collect();
+    let cats = opened.categories(&all);
+    assert_eq!(cats.authors, vec![("Frank Herbert".into(), 2)]);
+    assert_eq!(cats.series, vec![("Dune".into(), 2)]);
+    assert_eq!(
+        cats.publishers,
+        vec![("Chilton".into(), 1), ("Putnam".into(), 1)]
+    );
+    assert_eq!(cats.tags, vec![("Classic".into(), 1), ("Sci-Fi".into(), 2)]);
+    assert_eq!(cats.formats, vec![("TXT".into(), 2)]);
+    assert_eq!(cats.ratings, vec![("5".into(), 1), ("4".into(), 1)]);
+    assert_eq!(cats.custom.get("#shelf"), Some(&vec![("Top".into(), 2)]));
+
+    assert_eq!(
+        opened.completion_values("publisher"),
+        vec!["Chilton".to_string(), "Putnam".to_string()]
+    );
+    assert_eq!(opened.completion_values("#shelf"), vec!["Top".to_string()]);
+}
+
+#[test]
+fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace() {
+    let (dir, lib) = new_library();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "b1.txt",
+        "one",
+        import(
+            "the first book",
+            &["Ada North"],
+            &[("tags", "Draft, Sci-Fi"), ("publisher", "Old Press")],
+        ),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "b2.txt",
+        "two",
+        import(
+            "the second book",
+            &["Ada North"],
+            &[("tags", "Draft"), ("publisher", "Old Press")],
+        ),
+    );
+
+    let sr = calibre_catalogue::bulk::SearchReplace {
+        field: "publisher".into(),
+        search: r"Old (\w+)".into(),
+        replace: "New $1".into(),
+        regex: true,
+        case_sensitive: false,
+    };
+    let preview =
+        calibre_catalogue::bulk::preview_search_replace(&lib, &[id1, id2], &sr, 5).unwrap();
+    assert_eq!(preview.len(), 2);
+    assert_eq!(preview[0].1, "Old Press");
+    assert_eq!(preview[0].2, "New Press");
+
+    let spec = calibre_catalogue::bulk::BulkEdit {
+        series: Some("Starlight".into()),
+        auto_number_series: true,
+        add_tags: vec!["Reviewed".into()],
+        remove_tags: vec!["draft".into()],
+        title_case: Some(calibre_catalogue::bulk::TitleCase::Title),
+        cover: Some(calibre_catalogue::bulk::CoverAction::Generate),
+        search_replace: Some(sr),
+        ..Default::default()
+    };
+    let report = calibre_catalogue::bulk::apply(&lib, &[id1, id2], &spec).unwrap();
+    assert_eq!(report.updated, 2);
+    assert!(report.errors.is_empty());
+
+    let m1 = metadata(&lib, id1).unwrap();
+    let m2 = metadata(&lib, id2).unwrap();
+    assert_eq!(m1["title"], "The First Book");
+    assert_eq!(m2["title"], "The Second Book");
+    assert_eq!(m1["series"], "Starlight");
+    assert_eq!(m1["series_index"], 1.0);
+    assert_eq!(m2["series_index"], 2.0);
+    assert_eq!(m1["publisher"], "New Press");
+    assert_eq!(m1["tags"], json!(["Sci-Fi", "Reviewed"]));
+    assert_eq!(m2["tags"], json!(["Reviewed"]));
+    assert!(
+        Library::open(&lib)
+            .unwrap()
+            .books
+            .iter()
+            .all(|b| b.cover(&lib).is_some())
+    );
+
+    let remove_cover = calibre_catalogue::bulk::BulkEdit {
+        cover: Some(calibre_catalogue::bulk::CoverAction::Remove),
+        clear_tags: true,
+        ..Default::default()
+    };
+    let r2 = calibre_catalogue::bulk::apply(&lib, &[id1], &remove_cover).unwrap();
+    assert_eq!(r2.updated, 1);
+    assert_eq!(metadata(&lib, id1).unwrap()["tags"], json!([]));
+}

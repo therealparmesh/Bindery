@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 mod actions;
 mod attachments;
+mod bulk_edit;
 mod conversion_settings;
 mod cover;
 mod device;
@@ -26,7 +27,10 @@ mod ui;
 use actions::Result;
 use library::{Book, Library};
 use rune::{AppSpec, FileDialogOptions, Latest, TextEdit, Tx};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 const PAGE_SIZE: usize = 40;
 enum Update {
@@ -63,7 +67,10 @@ struct State {
     cover: Option<rune::Image>,
     library: Option<Library>,
     selected: Option<i64>,
+    selected_books: BTreeSet<i64>,
     confirming_removal: bool,
+    confirming_bulk_removal: bool,
+    bulk_convert_visible: bool,
     format: usize,
     conversion_visible: bool,
     conversion_editor: Option<conversion_settings::Editor>,
@@ -71,7 +78,14 @@ struct State {
     kepub_editor: Option<kepub_settings::Editor>,
     export_editor: Option<export_settings::Editor>,
     query: TextEdit,
+    search_focused: bool,
     order: usize,
+    sort_desc: bool,
+    tag_browser_open: bool,
+    tag_filters: BTreeMap<(String, String), bool>,
+    tag_browser_expanded: BTreeSet<String>,
+    active_virtual_library: Option<String>,
+    pending_edit_book: Option<i64>,
     editor: Option<metadata::Editor>,
     page: usize,
     matches: Vec<usize>,
@@ -95,7 +109,10 @@ impl Default for State {
             cover: None,
             library: None,
             selected: None,
+            selected_books: BTreeSet::new(),
             confirming_removal: false,
+            confirming_bulk_removal: false,
+            bulk_convert_visible: false,
             format: 0,
             conversion_visible: false,
             conversion_editor: None,
@@ -103,7 +120,17 @@ impl Default for State {
             kepub_editor: None,
             export_editor: None,
             query: TextEdit::new(""),
+            search_focused: false,
             order: 0,
+            sort_desc: false,
+            tag_browser_open: false,
+            tag_filters: BTreeMap::new(),
+            tag_browser_expanded: ["authors", "series", "tags", "publisher", "formats"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            active_virtual_library: None,
+            pending_edit_book: None,
             editor: None,
             page: 0,
             matches: Vec::new(),
@@ -157,7 +184,21 @@ impl State {
             self.tools = Default::default();
             self.export_editor = None;
             self.selected = None;
+            self.selected_books.clear();
+            self.confirming_bulk_removal = false;
+            self.bulk_convert_visible = false;
+            self.tag_filters.clear();
+            self.active_virtual_library = None;
+            self.pending_edit_book = None;
             self.query = TextEdit::new("");
+        } else {
+            let valid: BTreeSet<i64> = lib.books.iter().map(|b| b.id).collect();
+            self.selected_books.retain(|id| valid.contains(id));
+            if let Some(vl) = &self.active_virtual_library
+                && !lib.virtual_libraries.contains_key(vl)
+            {
+                self.active_virtual_library = None;
+            }
         }
         self.library = Some(lib);
         self.library_device_connections();
@@ -167,6 +208,15 @@ impl State {
         }
         self.editor = None;
         self.filter();
+        if let Some(target_id) = self.pending_edit_book.take()
+            && self
+                .library
+                .as_ref()
+                .is_some_and(|l| l.books.iter().any(|b| b.id == target_id))
+        {
+            self.select(Some(target_id));
+            self.edit();
+        }
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -209,17 +259,126 @@ impl State {
             });
     }
 
+    pub(crate) fn virtual_library_indices(&self) -> Vec<usize> {
+        let Some(lib) = &self.library else {
+            return Vec::new();
+        };
+        if let Some(vl_name) = &self.active_virtual_library
+            && let Some(expr) = lib.virtual_libraries.get(vl_name)
+        {
+            let vl_query = lib.search(expr);
+            return lib
+                .books
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| vl_query.matches(b))
+                .map(|(i, _)| i)
+                .collect();
+        }
+        (0..lib.books.len()).collect()
+    }
+
+    pub(crate) fn toggle_tag_filter(&mut self, field: &str, value: &str) {
+        let key = (field.to_owned(), value.to_owned());
+        match self.tag_filters.get(&key).copied() {
+            None => {
+                self.tag_filters.insert(key, true);
+            }
+            Some(true) => {
+                self.tag_filters.insert(key, false);
+            }
+            Some(false) => {
+                self.tag_filters.remove(&key);
+            }
+        }
+        self.filter();
+    }
+
+    pub(crate) fn toggle_book_checked(&mut self, id: i64) {
+        if !self.selected_books.remove(&id) {
+            self.selected_books.insert(id);
+        }
+        self.confirming_bulk_removal = false;
+        self.bulk_convert_visible = false;
+    }
+
+    pub(crate) fn select_all_matching(&mut self) {
+        let Some(lib) = &self.library else { return };
+        self.selected_books = self.matches.iter().map(|&i| lib.books[i].id).collect();
+        self.confirming_bulk_removal = false;
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected_books.clear();
+        self.confirming_bulk_removal = false;
+        self.bulk_convert_visible = false;
+    }
+
+    pub(crate) fn sort_by(&mut self, column: usize) {
+        if self.order == column {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.order = column;
+            self.sort_desc = false;
+        }
+        self.filter();
+    }
+
+    pub(crate) fn step_selection(&mut self, delta: isize) {
+        let Some(lib) = &self.library else { return };
+        if self.matches.is_empty() {
+            return;
+        }
+        let current_pos = self
+            .selected
+            .and_then(|id| self.matches.iter().position(|&i| lib.books[i].id == id))
+            .unwrap_or(0);
+        let next_pos =
+            (current_pos as isize + delta).clamp(0, (self.matches.len() - 1) as isize) as usize;
+        let next_id = lib.books[self.matches[next_pos]].id;
+        self.page = next_pos / PAGE_SIZE;
+        self.select(Some(next_id));
+    }
+
     fn filter(&mut self) {
         let Some(lib) = &self.library else { return };
-        let query = lib.search(&self.query.text);
-        self.matches = lib
-            .books
+        let base = self.virtual_library_indices();
+        let user_query = lib.search(&self.query.text);
+        let tag_queries: Vec<_> = self
+            .tag_filters
             .iter()
-            .enumerate()
-            .filter(|(_, b)| query.matches(b))
-            .map(|(i, _)| i)
+            .map(|((field, value), &include)| {
+                let expr = if field == "rating" {
+                    format!("rating:={value}")
+                } else {
+                    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("{field}:\"={escaped}\"")
+                };
+                let full = if include {
+                    expr
+                } else {
+                    format!("not ({expr})")
+                };
+                lib.search(&full)
+            })
+            .collect();
+
+        self.matches = base
+            .into_iter()
+            .filter(|&i| {
+                let b = &lib.books[i];
+                user_query.matches(b) && tag_queries.iter().all(|q| q.matches(b))
+            })
             .collect();
         match self.order {
+            0 => self.matches.sort_by_cached_key(|&i| {
+                lib.books[i]
+                    .extra
+                    .get("title_sort")
+                    .and_then(|v| v.first())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_else(|| lib.books[i].title.to_lowercase())
+            }),
             1 => self
                 .matches
                 .sort_by_cached_key(|&i| lib.books[i].authors.join(" & ").to_lowercase()),
@@ -254,7 +413,36 @@ impl State {
                         .cloned(),
                 )
             }),
+            4 => self.matches.sort_by(|&a, &b| {
+                let rate = |book: &Book| {
+                    book.extra
+                        .get("rating")
+                        .and_then(|v| v.first())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                };
+                rate(&lib.books[b])
+                    .total_cmp(&rate(&lib.books[a]))
+                    .then_with(|| {
+                        lib.books[a]
+                            .title
+                            .to_lowercase()
+                            .cmp(&lib.books[b].title.to_lowercase())
+                    })
+            }),
+            5 => self.matches.sort_by_cached_key(|&i| {
+                lib.books[i]
+                    .formats
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .to_lowercase()
+            }),
             _ => (),
+        }
+        if self.sort_desc {
+            self.matches.reverse();
         }
         let pos = self
             .matches
@@ -457,6 +645,122 @@ impl State {
                 Library::open(&root)?,
                 "Book removed".into(),
             ))
+        });
+    }
+
+    pub(crate) fn bulk_remove_selected(&mut self) {
+        if !self.confirming_bulk_removal {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        let ids: Vec<i64> = self.selected_books.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.confirming_bulk_removal = false;
+        self.selected_books.clear();
+        self.run("Removing selected books…", move || {
+            let mut removed = 0usize;
+            let mut errors = Vec::new();
+            for id in ids {
+                match calibre_catalogue::remove(&root, id) {
+                    Ok(()) => removed += 1,
+                    Err(e) => errors.push(format!("#{id}: {e}")),
+                }
+            }
+            let msg = if errors.is_empty() {
+                format!("Moved {removed} books to the library trash.")
+            } else {
+                format!("Removed {removed} books ({} errors).", errors.len())
+            };
+            Ok(Update::Catalogue(Library::open(&root)?, msg))
+        });
+    }
+
+    pub(crate) fn bulk_save_to_disk(&mut self, tx: &mut Tx) {
+        let Some(lib) = &self.library else { return };
+        let root = lib.root.clone();
+        let books: Vec<Book> = lib
+            .books
+            .iter()
+            .filter(|b| self.selected_books.contains(&b.id))
+            .cloned()
+            .collect();
+        if books.is_empty() {
+            return;
+        }
+        tx.open_folder(
+            dialog("Choose a folder for the selected books"),
+            move |s: &mut State, answer, _| {
+                if let Some(out) = s.picked(answer) {
+                    s.run("Saving selected books…", move || {
+                        let options = calibre_catalogue::export::Options::desktop();
+                        let mut saved = 0usize;
+                        for book in &books {
+                            options
+                                .save_book(&root, book, &out)
+                                .map_err(|e| e.to_string())?;
+                            saved += 1;
+                        }
+                        Ok(Update::Notice(format!(
+                            "Saved {saved} books to {}",
+                            out.display()
+                        )))
+                    });
+                }
+            },
+        );
+    }
+
+    pub(crate) fn bulk_convert_and_add(&mut self, ext: &'static str) {
+        let Some(lib) = &self.library else { return };
+        let root = lib.root.clone();
+        let jobs: Vec<(i64, PathBuf)> = lib
+            .books
+            .iter()
+            .filter(|b| self.selected_books.contains(&b.id))
+            .filter(|b| !b.formats.iter().any(|f| f.name.eq_ignore_ascii_case(ext)))
+            .filter_map(|b| {
+                let fmt = b.formats.iter().find(|f| {
+                    calibre_formats::INPUT_FORMATS
+                        .iter()
+                        .any(|i| i.eq_ignore_ascii_case(&f.name))
+                })?;
+                Some((b.id, b.file(&root, fmt).ok()?))
+            })
+            .collect();
+        self.bulk_convert_visible = false;
+        if jobs.is_empty() {
+            self.message = format!(
+                "None of the selected books have a convertible source format lacking {}.",
+                ext.to_uppercase()
+            );
+            return;
+        }
+        self.run("Converting selected books…", move || {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let mut converted = 0usize;
+            let mut errors = Vec::new();
+            for (id, src) in jobs {
+                let out = temp.path().join(format!("book-{id}.{ext}"));
+                match calibre_catalogue::conversion::convert(&root, id, &src, &out)
+                    .and_then(|()| calibre_catalogue::attach_format(&root, id, &out, false))
+                {
+                    Ok(()) => converted += 1,
+                    Err(e) => errors.push(format!("#{id}: {e}")),
+                }
+            }
+            let msg = if errors.is_empty() {
+                format!("Converted {converted} books to {}.", ext.to_uppercase())
+            } else {
+                format!(
+                    "Converted {converted} books to {} ({} error(s): {}).",
+                    ext.to_uppercase(),
+                    errors.len(),
+                    errors.join("; ")
+                )
+            };
+            Ok(Update::Catalogue(Library::open(&root)?, msg))
         });
     }
 

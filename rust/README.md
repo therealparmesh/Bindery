@@ -22,13 +22,15 @@ On first launch, choose **Open library** to pick an existing folder containing `
 
 ### Library & Search
 - **Library management:** Import books with embedded metadata and cover art, handle same-title duplicates (update existing, skip, or add new—respecting calibre's automerge preferences), attach/remove/restore individual formats, and manage per-book supporting files in `data/`.
-- **Fast search & sorting:** Filter by title, author, tag, series, format, rating, custom columns, saved searches, and boolean expressions. Sort by title, author, series (with numeric series order), or date added.
+- **Fast search, Tag Browser & Virtual Libraries:** Filter by title, author, tag, series, publisher, format, rating, custom columns, saved searches, and boolean expressions. Browse library counts in the collapsible **Tag Browser** (click to include, exclude, or clear), scope views with **Virtual Libraries**, and sort ascending or descending by clickable Title, Author, Series, Rating, Date, or Format headers.
+- **Multi-select & bulk editing:** Check multiple books for batch **Bulk metadata edit** (Basic fields + Search & replace with live preview, tag add/remove/clear, series auto-numbering, title case, swap title/author, and cover generate/remove), bulk convert & attach, bulk save to disk, or bulk remove.
+- **Keyboard shortcuts:** Navigate books with `↑`/`↓`, edit metadata with `E`, view in your default app with `V`, toggle conversion with `C`, and dismiss dialogs with `Esc`.
 - **Full-text search:** Locally indexes ebook body text and supports phrase queries, boolean operators, prefix matching, diacritic folding, and optional word stemming.
 - **Custom & computed columns:** Create custom metadata columns and evaluate General Program Mode (GPM) templates, stored template functions, and database functions (`book_count`, `book_values`, `field_exists`).
 - **Maintenance & catalogues:** Verify library files on disk, back up all book OPFs, rebuild damaged `metadata.db` files from OPF backups, clone library settings to a new folder, bulk-edit metadata, and generate catalogues in CSV, XML, BibTeX, EPUB, AZW3, or MOBI.
 
 ### Metadata, Covers & Repair
-- **Metadata & cover editor:** Edit bibliographic fields and custom columns; replace, generate, rotate, or crop cover artwork. Renaming a book preserves its UUID, formats, and data files.
+- **Metadata & cover editor:** Edit bibliographic fields (including title sort, author sort with auto-compute, and swap title/author) and custom columns with **live autocomplete & existing-value pickers** (selecting a series auto-fills the next series number), a **Manage tags** picker with library counts, an interactive **star rating picker**, and **Previous / Next** book stepping. Replace, generate, rotate left/right, auto-trim borders, crop, or remove cover artwork. Renaming a book preserves its UUID, formats, and data files.
 - **Online metadata & covers:** Look up editions and covers from Amazon, Google Books, Open Library, Edelweiss, direct Barnes & Noble URLs, and **Kindle high-resolution covers** (with multi-edition selection and rate-limit caching).
 - **Ebook Metadata Repair:** Preview and apply edition-verified bibliographic updates and cover replacements in **Merge** or **Wipe & rebuild** mode without modifying your original ebook files.
 

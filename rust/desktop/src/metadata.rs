@@ -1,13 +1,13 @@
 //! Draft metadata and staged covers. A lookup or a cover transform never commits a library edit.
 use crate::{
-    Book, State, Update,
+    Book, Library, State, Update,
     actions::{self, Result},
     cover, dialog,
     theme::Palette,
     ui::{
-        badge, button, card, danger_button, divider, field_label, filled_button, heading, headline,
-        multiline_field, muted, section, status_banner, subtle_divider, text_field, tonal_button,
-        top_bar,
+        badge, button, card, chip_button, danger_button, divider, field_label, filled_button,
+        heading, headline, multiline_field, muted, section, status_banner, subtle_divider,
+        text_field, tonal_button, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -19,7 +19,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const FIELDS: [(&str, &str); 11] = [
+const FIELDS: [(&str, &str); 13] = [
     ("title", "Title"),
     ("authors", "Authors (separate with &)"),
     ("series", "Series"),
@@ -31,8 +31,68 @@ const FIELDS: [(&str, &str); 11] = [
     ("rating", "Rating (0–5)"),
     ("comments", "Description"),
     ("pubdate", "Publication date"),
+    ("title_sort", "Title sort"),
+    ("author_sort", "Author sort"),
+];
+const COMMON_LANGUAGES: [&str; 12] = [
+    "eng", "fra", "deu", "spa", "ita", "jpn", "zho", "por", "rus", "nld", "kor", "ara",
 ];
 type Values = BTreeMap<String, String>;
+
+#[derive(Clone, Default)]
+pub(crate) struct CompletionCatalog {
+    authors: Vec<String>,
+    series: Vec<String>,
+    tags: Vec<(String, usize)>,
+    publishers: Vec<String>,
+    languages: Vec<String>,
+    custom: BTreeMap<String, Vec<String>>,
+    custom_multiple: BTreeMap<String, bool>,
+}
+
+impl CompletionCatalog {
+    fn from_library(lib: &Library) -> Self {
+        let all: Vec<usize> = (0..lib.books.len()).collect();
+        let cats = lib.categories(&all);
+        let mut languages: Vec<String> = cats.languages.into_iter().map(|(v, _)| v).collect();
+        for code in COMMON_LANGUAGES {
+            if !languages.iter().any(|l| l.eq_ignore_ascii_case(code)) {
+                languages.push(code.to_owned());
+            }
+        }
+        let custom = cats
+            .custom
+            .into_iter()
+            .map(|(k, vals)| (k, vals.into_iter().map(|(v, _)| v).collect()))
+            .collect();
+        let custom_multiple = lib
+            .custom_columns
+            .iter()
+            .map(|c| (c.key.clone(), c.multiple))
+            .collect();
+        Self {
+            authors: cats.authors.into_iter().map(|(v, _)| v).collect(),
+            series: cats.series.into_iter().map(|(v, _)| v).collect(),
+            tags: cats.tags,
+            publishers: cats.publishers.into_iter().map(|(v, _)| v).collect(),
+            languages,
+            custom,
+            custom_multiple,
+        }
+    }
+
+    fn values_for(&self, key: &str) -> Vec<String> {
+        match key {
+            "authors" => self.authors.clone(),
+            "series" => self.series.clone(),
+            "tags" => self.tags.iter().map(|(t, _)| t.clone()).collect(),
+            "publisher" => self.publishers.clone(),
+            "languages" => self.languages.clone(),
+            k if k.starts_with('#') => self.custom.get(k).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+}
 
 pub(crate) struct Editor {
     book_id: i64,
@@ -40,6 +100,10 @@ pub(crate) struct Editor {
     editions: Option<(LookupQuery, Vec<calibre_providers::BookMetadata>)>,
     custom: Vec<(String, String, String, TextEdit)>,
     fields: Vec<TextEdit>,
+    catalog: CompletionCatalog,
+    focused_field: Option<String>,
+    picker_field: Option<String>,
+    tag_manager_open: bool,
     cover_path: Option<PathBuf>,
     kindle_editions: Vec<(String, PathBuf)>,
     original_cover: Option<PathBuf>,
@@ -73,12 +137,12 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
         Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql)?;
     let _ = db.busy_timeout(std::time::Duration::from_secs(5));
-    let (index,publisher,rating,comments): (f64,String,f64,String) = db.query_row(
-        "SELECT b.series_index,coalesce(p.name,''),coalesce(r.rating,0)/2.0,coalesce(c.text,'') FROM books b
+    let (index,publisher,rating,comments,title_sort,author_sort): (f64,String,f64,String,String,String) = db.query_row(
+        "SELECT b.series_index,coalesce(p.name,''),coalesce(r.rating,0)/2.0,coalesce(c.text,''),coalesce(b.sort,''),coalesce(b.author_sort,'') FROM books b
          LEFT JOIN books_publishers_link lp ON lp.book=b.id LEFT JOIN publishers p ON p.id=lp.publisher
          LEFT JOIN books_ratings_link lr ON lr.book=b.id LEFT JOIN ratings r ON r.id=lr.rating
          LEFT JOIN comments c ON c.book=b.id WHERE b.id=?1", [book.id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sql)?;
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(sql)?;
     let joined = |query| -> Result<String> {
         db.prepare(query)
             .map_err(sql)?
@@ -117,6 +181,8 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
         pubdate
             .filter(|s| !s.starts_with("0101-"))
             .unwrap_or_default(),
+        title_sort,
+        author_sort,
     ];
     Ok(FIELDS
         .iter()
@@ -125,8 +191,74 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
         .collect())
 }
 
+fn split_authors_raw(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                current.push('&');
+            } else {
+                parts.push(current.trim().to_owned());
+                current.clear();
+            }
+        } else {
+            current.push(c);
+        }
+    }
+    parts.push(current.trim().to_owned());
+    parts
+}
+
+fn active_token(key: &str, text: &str, multi_comma: bool) -> (Vec<String>, String) {
+    if key == "authors" {
+        let mut parts = split_authors_raw(text);
+        let tail = parts.pop().unwrap_or_default();
+        let existing: Vec<String> = parts.into_iter().filter(|s| !s.is_empty()).collect();
+        (existing, tail)
+    } else if key == "tags" || key == "languages" || multi_comma {
+        let mut parts: Vec<String> = text.split(',').map(|s| s.trim().to_owned()).collect();
+        let tail = parts.pop().unwrap_or_default();
+        let existing: Vec<String> = parts.into_iter().filter(|s| !s.is_empty()).collect();
+        (existing, tail)
+    } else {
+        (Vec::new(), text.trim().to_owned())
+    }
+}
+
+pub(crate) fn rank_completions(
+    candidates: &[String],
+    existing: &[String],
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for item in candidates {
+        if existing.iter().any(|e| e.eq_ignore_ascii_case(item)) {
+            continue;
+        }
+        let lower = item.to_lowercase();
+        if q.is_empty() {
+            prefix.push(item.clone());
+        } else if lower == q {
+            continue;
+        } else if lower.starts_with(&q) {
+            prefix.push(item.clone());
+        } else if lower.contains(&q) {
+            contains.push(item.clone());
+        }
+    }
+    prefix.extend(contains);
+    prefix.truncate(limit);
+    prefix
+}
+
 impl Editor {
-    fn value(&self, key: &str) -> &str {
+    pub(crate) fn value(&self, key: &str) -> &str {
         FIELDS
             .iter()
             .position(|(k, _)| *k == key)
@@ -134,7 +266,135 @@ impl Editor {
             .unwrap_or_default()
     }
 
-    fn new(root: &Path, book: &Book, preview: Option<rune::Image>) -> Result<Self> {
+    fn set_field_text(&mut self, key: &str, value: String) {
+        if let Some(i) = FIELDS.iter().position(|(k, _)| *k == key) {
+            self.fields[i] = TextEdit::new(value);
+        } else if let Some(entry) = self.custom.iter_mut().find(|(k, _, _, _)| k == key) {
+            entry.3 = TextEdit::new(value);
+        }
+    }
+
+    fn field_text(&self, key: &str) -> &str {
+        if let Some(i) = FIELDS.iter().position(|(k, _)| *k == key) {
+            self.fields[i].text.as_str()
+        } else {
+            self.custom
+                .iter()
+                .find(|(k, _, _, _)| k == key)
+                .map(|(_, _, _, draft)| draft.text.as_str())
+                .unwrap_or_default()
+        }
+    }
+
+    fn is_multi_custom(&self, key: &str) -> bool {
+        self.catalog
+            .custom_multiple
+            .get(key)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn suggestions_for(&self, key: &str, limit: usize) -> Vec<String> {
+        let candidates = self.catalog.values_for(key);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let current = self.field_text(key);
+        let multi = matches!(key, "authors" | "tags" | "languages") || self.is_multi_custom(key);
+        if !multi
+            && self.picker_field.as_deref() == Some(key)
+            && candidates
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(current.trim()))
+        {
+            return rank_completions(&candidates, &[current.trim().to_owned()], "", limit);
+        }
+        let (existing, tail) = active_token(key, current, self.is_multi_custom(key));
+        rank_completions(&candidates, &existing, &tail, limit)
+    }
+
+    pub(crate) fn apply_suggestion(&mut self, key: &str, chosen: &str, next_series: Option<f64>) {
+        let current = self.field_text(key).to_owned();
+        let multi_custom = self.is_multi_custom(key);
+        let next_value = if key == "authors" {
+            let (mut existing, _) = active_token(key, &current, false);
+            if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
+                existing.push(chosen.to_owned());
+            }
+            existing
+                .into_iter()
+                .map(|a| a.replace('&', "&&"))
+                .collect::<Vec<_>>()
+                .join(" & ")
+        } else if key == "tags" || key == "languages" || multi_custom {
+            let (mut existing, _) = active_token(key, &current, multi_custom);
+            if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
+                existing.push(chosen.to_owned());
+            }
+            existing.join(", ")
+        } else {
+            chosen.to_owned()
+        };
+        self.set_field_text(key, next_value);
+        if key == "series"
+            && let Some(idx) = next_series
+            && !self.original["series"].eq_ignore_ascii_case(chosen)
+        {
+            self.set_field_text("series_index", idx.to_string());
+        }
+        if key != "tags" && key != "authors" && key != "languages" && !multi_custom {
+            self.picker_field = None;
+        }
+    }
+
+    pub(crate) fn toggle_tag(&mut self, tag: &str) {
+        let mut tags: Vec<String> = self
+            .value("tags")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(pos) = tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+            tags.remove(pos);
+        } else {
+            tags.push(tag.to_owned());
+        }
+        self.set_field_text("tags", tags.join(", "));
+    }
+
+    pub(crate) fn has_tag(&self, tag: &str) -> bool {
+        self.value("tags")
+            .split(',')
+            .map(str::trim)
+            .any(|t| t.eq_ignore_ascii_case(tag))
+    }
+
+    pub(crate) fn swap_title_author(&mut self) {
+        let title = self.value("title").to_owned();
+        let authors = self.value("authors").to_owned();
+        if !authors.trim().is_empty() {
+            self.set_field_text("title", authors);
+            self.set_field_text("authors", title);
+        }
+    }
+
+    pub(crate) fn compute_title_sort(&mut self) {
+        let sort = calibre_catalogue::title_sort(self.value("title"));
+        self.set_field_text("title_sort", sort);
+    }
+
+    pub(crate) fn compute_author_sort(&mut self) {
+        let authors: Vec<String> = split_authors_raw(self.value("authors"))
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .collect();
+        let sort = calibre_catalogue::default_author_sort(&authors);
+        self.set_field_text("author_sort", sort);
+    }
+
+    fn new(lib: &Library, book: &Book, preview: Option<rune::Image>) -> Result<Self> {
+        let root = &lib.root;
         let original = details(root, book)?;
         let fields = FIELDS
             .iter()
@@ -158,6 +418,10 @@ impl Editor {
             book_id: book.id,
             custom,
             fields,
+            catalog: CompletionCatalog::from_library(lib),
+            focused_field: None,
+            picker_field: None,
+            tag_manager_open: false,
             original,
             editions: None,
             cover_path: original_cover.clone(),
@@ -312,14 +576,68 @@ fn stage_download(result: calibre_providers::BookMetadata, dir: &Path) -> Result
 
 impl State {
     pub(crate) fn edit(&mut self) {
-        if let (Some(root), Some(book)) = (self.root(), self.book()) {
-            match Editor::new(&root, book, self.cover.clone()) {
+        if let (Some(lib), Some(book)) = (self.library.as_ref(), self.book()) {
+            match Editor::new(lib, book, self.cover.clone()) {
                 Ok(editor) => {
                     self.editor = Some(editor);
                     self.message.clear();
                 }
                 Err(e) => self.message = e,
             }
+        }
+    }
+
+    pub(crate) fn adjacent_book_id(&self, book_id: i64, delta: isize) -> Option<i64> {
+        let lib = self.library.as_ref()?;
+        let pos = self
+            .matches
+            .iter()
+            .position(|&i| lib.books[i].id == book_id)?;
+        let next = pos.checked_add_signed(delta)?;
+        let &idx = self.matches.get(next)?;
+        Some(lib.books[idx].id)
+    }
+
+    pub(crate) fn step_edit(&mut self, delta: isize) {
+        let Some(current_id) = self.editor.as_ref().map(|e| e.book_id) else {
+            return;
+        };
+        let Some(target_id) = self.adjacent_book_id(current_id, delta) else {
+            return;
+        };
+        let changes = match self.editor.as_ref().unwrap().changes() {
+            Ok(v) => v,
+            Err(e) => {
+                self.message = e;
+                return;
+            }
+        };
+        if changes.is_empty() {
+            self.select(Some(target_id));
+            self.edit();
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        self.pending_edit_book = Some(target_id);
+        self.run("Saving metadata and opening next book…", move || {
+            actions::set_fields(&root, current_id, &changes)?;
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                "Metadata saved".into(),
+            ))
+        });
+    }
+
+    pub(crate) fn pick_metadata_suggestion(&mut self, key: &str, value: &str) {
+        let next_series = if key == "series" {
+            self.library
+                .as_ref()
+                .map(|lib| lib.next_series_index(value))
+        } else {
+            None
+        };
+        if let Some(editor) = self.editor.as_mut() {
+            editor.apply_suggestion(key, value, next_series);
         }
     }
 
@@ -339,6 +657,7 @@ impl State {
             self.editor = None;
             return;
         }
+        self.pending_edit_book = None;
         self.run("Saving metadata and cover…", move || {
             actions::set_fields(&root, id, &changes)?;
             Ok(Update::Catalogue(
@@ -374,19 +693,22 @@ impl State {
         let res = if operation == "generate" {
             cover::generate(e.value("title"), e.value("authors"), &to)
         } else if let Some(ref from) = e.cover_path {
-            if operation == "crop" {
-                let parsed = e
-                    .crop_box
-                    .text
-                    .split(',')
-                    .map(|v| v.trim().parse::<u32>())
-                    .collect::<std::result::Result<Vec<_>, _>>();
-                match parsed.as_deref() {
-                    Ok([x, y, w, h]) => cover::crop(from, &to, *x, *y, *w, *h),
-                    _ => Err("Enter x, y, width and height in pixels.".into()),
+            match operation {
+                "crop" => {
+                    let parsed = e
+                        .crop_box
+                        .text
+                        .split(',')
+                        .map(|v| v.trim().parse::<u32>())
+                        .collect::<std::result::Result<Vec<_>, _>>();
+                    match parsed.as_deref() {
+                        Ok([x, y, w, h]) => cover::crop(from, &to, *x, *y, *w, *h),
+                        _ => Err("Enter x, y, width and height in pixels.".into()),
+                    }
                 }
-            } else {
-                cover::rotate(from, &to, true)
+                "rotate-left" => cover::rotate(from, &to, false),
+                "trim" => cover::trim(from, &to),
+                _ => cover::rotate(from, &to, true),
             }
         } else {
             return;
@@ -538,8 +860,61 @@ impl State {
     }
 }
 
+fn field_supports_picker(key: &str) -> bool {
+    matches!(
+        key,
+        "authors" | "series" | "tags" | "publisher" | "languages"
+    ) || key.starts_with('#')
+}
+
+fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Option<El> {
+    let picker_open = editor.picker_field.as_deref() == Some(key);
+    let focused = editor.focused_field.as_deref() == Some(key);
+    if !picker_open && !focused {
+        return None;
+    }
+    let limit = if picker_open { 24 } else { 8 };
+    let suggestions = editor.suggestions_for(key, limit);
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mut chips = row().w_full().gap(5.).flex_wrap();
+    for (idx, val) in suggestions.into_iter().enumerate() {
+        let key_owned = key.to_owned();
+        let val_owned = val.clone();
+        chips = chips.child(chip_button(
+            &format!("pick-{key}-{idx}"),
+            &val,
+            false,
+            p,
+            ready,
+            move |s, _| s.pick_metadata_suggestion(&key_owned, &val_owned),
+        ));
+    }
+    Some(
+        col()
+            .key(format!("suggest-{key}"))
+            .w_full()
+            .padding(8.)
+            .gap(6.)
+            .radius(10.)
+            .fill(p.surface_container)
+            .border(1., p.outline_variant)
+            .child(muted(
+                if key == "series" {
+                    "Existing library values (choosing sets next number):"
+                } else {
+                    "Existing library values:"
+                },
+                p,
+            ))
+            .child(chips),
+    )
+}
+
 fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
-    let (_, label) = FIELDS[i];
+    let (key, label) = FIELDS[i];
+    let key_focus = key.to_owned();
     let input = if i == 9 {
         multiline_field(
             &editor.fields[i],
@@ -550,7 +925,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
         )
     } else {
-        text_field(
+        let mut tf = text_field(
             &editor.fields[i],
             format!("field-{i}"),
             label,
@@ -558,26 +933,242 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             p,
             ready,
             move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
-        )
+        );
+        if field_supports_picker(key) {
+            let k_enter = key_focus.clone();
+            tf = tf.on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    if focused {
+                        ed.focused_field = Some(k_enter.clone());
+                    } else if ed.focused_field.as_deref() == Some(k_enter.as_str()) {
+                        ed.focused_field = None;
+                    }
+                }
+            });
+        }
+        tf
     };
-    col()
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .child(field_label(label, p).grow(1.));
+
+    if field_supports_picker(key) && !editor.catalog.values_for(key).is_empty() {
+        let open = editor.picker_field.as_deref() == Some(key);
+        let k_toggle = key.to_owned();
+        header = header.child(chip_button(
+            &format!("toggle-pick-{key}"),
+            if open { "Hide list" } else { "Pick…" },
+            open,
+            p,
+            ready,
+            move |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    if ed.picker_field.as_deref() == Some(k_toggle.as_str()) {
+                        ed.picker_field = None;
+                    } else {
+                        ed.picker_field = Some(k_toggle.clone());
+                        ed.tag_manager_open = false;
+                    }
+                }
+            },
+        ));
+    }
+    if key == "tags" && !editor.catalog.tags.is_empty() {
+        header = header.child(chip_button(
+            "toggle-tag-manager",
+            if editor.tag_manager_open {
+                "Close tags"
+            } else {
+                "Manage tags"
+            },
+            editor.tag_manager_open,
+            p,
+            ready,
+            |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.tag_manager_open = !ed.tag_manager_open;
+                    if ed.tag_manager_open {
+                        ed.picker_field = None;
+                    }
+                }
+            },
+        ));
+    }
+    if key == "title_sort" {
+        header = header.child(chip_button(
+            "compute-title-sort",
+            "Auto-compute",
+            false,
+            p,
+            ready,
+            |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.compute_title_sort();
+                }
+            },
+        ));
+    }
+    if key == "author_sort" {
+        header = header.child(chip_button(
+            "compute-author-sort",
+            "Auto-compute",
+            false,
+            p,
+            ready,
+            |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.compute_author_sort();
+                }
+            },
+        ));
+    }
+
+    let mut box_col = col()
+        .key(format!("field-wrap-{key}"))
         .w_full()
         .min_w(0.)
         .gap(4.)
-        .child(field_label(label, p))
-        .child(input)
+        .child(header)
+        .child(input);
+
+    if let Some(tray) = suggestion_tray(editor, key, p, ready) {
+        box_col = box_col.child(tray);
+    }
+    if key == "tags" && editor.tag_manager_open && !editor.catalog.tags.is_empty() {
+        let mut tag_chips = row().w_full().gap(5.).flex_wrap();
+        for (idx, (tag, count)) in editor.catalog.tags.iter().enumerate() {
+            let active = editor.has_tag(tag);
+            let t = tag.clone();
+            tag_chips = tag_chips.child(chip_button(
+                &format!("tag-mgr-{idx}"),
+                &format!("{tag} ({count})"),
+                active,
+                p,
+                ready,
+                move |s, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        ed.toggle_tag(&t);
+                    }
+                },
+            ));
+        }
+        box_col = box_col.child(
+            col()
+                .key("tag-manager-drawer")
+                .w_full()
+                .padding(10.)
+                .gap(6.)
+                .radius(10.)
+                .fill(p.surface_container)
+                .border(1., p.outline_variant)
+                .child(muted("Click tags to add or remove from this book:", p))
+                .child(tag_chips),
+        );
+    }
+    box_col
+}
+
+fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
+    let current = editor.value("rating").trim().parse::<f64>().unwrap_or(0.0);
+    let mut stars = row().w_full().gap(4.).center_y().flex_wrap();
+    stars = stars.child(chip_button(
+        "rating-star-0",
+        "None",
+        current <= 0.0,
+        p,
+        ready,
+        |s, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.set_field_text("rating", "0".into());
+            }
+        },
+    ));
+    for star in 1..=5 {
+        let label = "★".repeat(star);
+        let active = (current - star as f64).abs() < 0.25;
+        stars = stars.child(chip_button(
+            &format!("rating-star-{star}"),
+            &label,
+            active,
+            p,
+            ready,
+            move |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.set_field_text("rating", star.to_string());
+                }
+            },
+        ));
+    }
+    col()
+        .key("field-wrap-rating")
+        .w_full()
+        .min_w(0.)
+        .gap(4.)
+        .child(field_label("Rating (0–5)", p))
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(stars.grow(1.))
+                .child(
+                    text_field(
+                        &editor.fields[8],
+                        "field-8",
+                        "Rating (0–5)",
+                        "0",
+                        p,
+                        ready,
+                        |s: &mut State| &mut s.editor.as_mut().unwrap().fields[8],
+                    )
+                    .w(74.),
+                ),
+        )
 }
 
 pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     let ready = !s.busy;
     let mut fields = card(p)
-        .grow(1.)
+        .w_full()
         .min_w(0.)
+        .shrink_by(0.)
         .padding(20.)
         .gap(12.)
-        .child(section("Bibliographic details", p))
-        .child(labeled_field(editor, 0, p, ready))
-        .child(labeled_field(editor, 1, p, ready))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(section("Bibliographic details", p).grow(1.))
+                .child(button(
+                    "swap-title-author",
+                    "Swap title ↔ author",
+                    p,
+                    ready,
+                    |s, _| {
+                        if let Some(ed) = s.editor.as_mut() {
+                            ed.swap_title_author();
+                        }
+                    },
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(labeled_field(editor, 0, p, ready).grow(3.))
+                .child(labeled_field(editor, 11, p, ready).grow(2.)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(labeled_field(editor, 1, p, ready).grow(3.))
+                .child(labeled_field(editor, 12, p, ready).grow(2.)),
+        )
         .child(
             row()
                 .w_full()
@@ -593,21 +1184,19 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .child(labeled_field(editor, 10, p, ready).w(160.))
                 .child(labeled_field(editor, 7, p, ready).w(180.)),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(12.)
-                .child(labeled_field(editor, 4, p, ready).grow(3.))
-                .child(labeled_field(editor, 8, p, ready).w(130.)),
-        )
+        .child(labeled_field(editor, 4, p, ready))
+        .child(rating_picker(editor, p, ready))
         .child(labeled_field(editor, 6, p, ready))
         .child(subtle_divider(p))
         .child(labeled_field(editor, 9, p, ready));
 
     if !editor.custom.is_empty() {
-        fields = fields.child(divider(p)).child(section("Custom columns", p));
+        fields = fields
+            .child(divider(p).key("custom-cols-divider"))
+            .child(section("Custom columns", p).key("custom-cols-heading"));
         for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
-            let input = text_field(
+            let key_focus = key.clone();
+            let mut input = text_field(
                 draft,
                 format!("custom-{key}"),
                 name.clone(),
@@ -616,24 +1205,63 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 ready,
                 move |s: &mut State| &mut s.editor.as_mut().unwrap().custom[i].3,
             );
-            fields = fields.child(
-                col()
-                    .w_full()
-                    .gap(4.)
-                    .child(field_label(name, p))
-                    .child(input),
-            );
+            input = input.on_focus_change(move |s: &mut State, focused, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    if focused {
+                        ed.focused_field = Some(key_focus.clone());
+                    } else if ed.focused_field.as_deref() == Some(key_focus.as_str()) {
+                        ed.focused_field = None;
+                    }
+                }
+            });
+            let mut header = row()
+                .w_full()
+                .center_y()
+                .gap(6.)
+                .child(field_label(name, p).grow(1.));
+            if !editor.catalog.values_for(key).is_empty() {
+                let open = editor.picker_field.as_deref() == Some(key.as_str());
+                let k_toggle = key.clone();
+                header = header.child(chip_button(
+                    &format!("toggle-pick-{key}"),
+                    if open { "Hide list" } else { "Pick…" },
+                    open,
+                    p,
+                    ready,
+                    move |s, _| {
+                        if let Some(ed) = s.editor.as_mut() {
+                            if ed.picker_field.as_deref() == Some(k_toggle.as_str()) {
+                                ed.picker_field = None;
+                            } else {
+                                ed.picker_field = Some(k_toggle.clone());
+                            }
+                        }
+                    },
+                ));
+            }
+            let mut custom_box = col()
+                .key(format!("custom-wrap-{key}"))
+                .w_full()
+                .gap(4.)
+                .child(header)
+                .child(input);
+            if let Some(tray) = suggestion_tray(editor, key, p, ready) {
+                custom_box = custom_box.child(tray);
+            }
+            fields = fields.child(custom_box);
         }
     }
 
     let mut art = card(p)
-        .w(340.)
+        .w_full()
+        .shrink_by(0.)
         .padding(18.)
         .gap(12.)
         .child(section("Cover art", p));
     if let Some(img) = &editor.preview {
         art = art.child(
             col()
+                .key("cover-preview-box")
                 .w_full()
                 .py(14.)
                 .radius(12.)
@@ -657,6 +1285,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     } else {
         art = art.child(
             col()
+                .key("cover-empty-box")
                 .w_full()
                 .h(140.)
                 .radius(12.)
@@ -740,14 +1369,31 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             col()
                 .key("metadata-cover-tools")
                 .w_full()
-                .gap(12.)
+                .gap(8.)
                 .child(
                     row()
                         .w_full()
                         .gap(6.)
                         .child(
+                            button("rotate-left", "Rotate left", p, ready, |s, _| {
+                                s.change_cover("rotate-left")
+                            })
+                            .grow(1.),
+                        )
+                        .child(
                             button("rotate", "Rotate right", p, ready, |s, _| {
                                 s.change_cover("rotate")
+                            })
+                            .grow(1.),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .child(
+                            button("trim-cover", "Trim borders", p, ready, |s, _| {
+                                s.change_cover("trim")
                             })
                             .grow(1.),
                         )
@@ -844,22 +1490,47 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     );
 
     let title_preview = editor.fields[0].text.trim();
+    let has_prev = s.adjacent_book_id(editor.book_id, -1).is_some();
+    let has_next = s.adjacent_book_id(editor.book_id, 1).is_some();
     let mut bar = row()
         .w_full()
         .center_y()
         .gap(10.)
         .child(headline("Edit metadata & cover", p));
     if !title_preview.is_empty() {
-        bar = bar.child(badge(
+        bar = bar.child(row().key("metadata-title-badge").child(badge(
             title_preview,
             p.secondary_container,
             p.on_secondary_container,
-        ));
+        )));
+    }
+    bar = bar.child(el().key("metadata-bar-spacer").grow(1.));
+    if has_prev || has_next {
+        bar = bar.child(
+            row()
+                .key("metadata-prev-next")
+                .gap(6.)
+                .center_y()
+                .child(button(
+                    "edit-prev-book",
+                    "← Previous",
+                    p,
+                    ready && has_prev,
+                    |s, _| s.step_edit(-1),
+                ))
+                .child(button(
+                    "edit-next-book",
+                    "Next →",
+                    p,
+                    ready && has_next,
+                    |s, _| s.step_edit(1),
+                )),
+        );
     }
     bar = bar
-        .child(el().grow(1.))
         .child(button("cancel", "Cancel", p, ready, |s, _| {
             s.editor = None;
+            s.pending_edit_book = None;
             s.message.clear();
         }))
         .child(filled_button("save", "Save changes", p, ready, |s, _| {
@@ -871,6 +1542,16 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
         .w_full()
         .h_full()
         .fill(p.surface)
+        .on_key_preview(|s: &mut State, k, _| {
+            if !s.busy && matches!(k.key, rune::Key::Escape) {
+                s.editor = None;
+                s.pending_edit_book = None;
+                s.message.clear();
+                true
+            } else {
+                false
+            }
+        })
         .child(top_bar(bar, p))
         .child(
             row()
@@ -879,16 +1560,30 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .min_h(0.)
                 .padding(16.)
                 .gap(16.)
-                .child(fields.scroll(ScrollSpec {
-                    stick_bottom: false,
-                }))
-                .child(art.scroll(ScrollSpec {
-                    stick_bottom: false,
-                })),
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(fields),
+                )
+                .child(
+                    col()
+                        .w(340.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(art),
+                ),
         );
     if !s.message.is_empty() {
         root = root.child(
             row()
+                .key("metadata-status")
                 .w_full()
                 .px(16.)
                 .pb(12.)

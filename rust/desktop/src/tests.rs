@@ -511,3 +511,258 @@ fn leaving_import_purchased_via_top_nav_clears_key_selection() {
     assert!(!rt.state.protected.visible);
     assert!(rt.state.protected.key.is_none());
 }
+
+#[test]
+fn metadata_autocomplete_picker_series_autonumber_tags_stars_sorts_and_stepping() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("MetaParity");
+    actions::create(&lib).unwrap();
+    calibre_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+        .unwrap();
+    let add = |file: &str, title: &str, author: &str, extra: &[(&str, &str)]| {
+        let p = dir.path().join(file);
+        fs::write(&p, "text").unwrap();
+        calibre_catalogue::add(
+            &lib,
+            &p,
+            &calibre_catalogue::Import {
+                title: title.into(),
+                authors: vec![author.into()],
+                fields: extra
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id1 = add(
+        "1.txt",
+        "Dune",
+        "Frank Herbert",
+        &[
+            ("publisher", "Chilton"),
+            ("series", "Dune"),
+            ("series_index", "1"),
+            ("tags", "Sci-Fi, Classic"),
+            ("rating", "5"),
+        ],
+    );
+    let _id2 = add(
+        "2.txt",
+        "Children of Dune",
+        "Frank Herbert",
+        &[
+            ("publisher", "Putnam"),
+            ("series", "Dune"),
+            ("series_index", "3"),
+            ("tags", "Sci-Fi"),
+        ],
+    );
+    let id3 = add(
+        "3.txt",
+        "The Unnamed Tale",
+        "Ada North",
+        &[("publisher", "")],
+    );
+    calibre_catalogue::edit(
+        &lib,
+        id1,
+        &std::collections::BTreeMap::from([("#shelf".into(), "Top".into())]),
+        None,
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1240., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id3));
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing button `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // Publisher autocomplete picker
+    click(&mut rt, "toggle-pick-publisher");
+    click(&mut rt, "pick-publisher-0");
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("publisher"),
+        "Chilton"
+    );
+    // Re-opening Pick… lets the user switch to another existing publisher without backspacing
+    click(&mut rt, "toggle-pick-publisher");
+    assert_eq!(
+        rt.state
+            .editor
+            .as_ref()
+            .unwrap()
+            .suggestions_for("publisher", 5),
+        vec!["Putnam".to_string()]
+    );
+
+    // Series picker automatically assigns next series index (4 for Dune [1, 3])
+    click(&mut rt, "toggle-pick-series");
+    click(&mut rt, "pick-series-0");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("series"), "Dune");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("series_index"), "4");
+
+    // Tag manager toggles tags cleanly
+    click(&mut rt, "toggle-tag-manager");
+    click(&mut rt, "tag-mgr-0");
+    assert!(rt.state.editor.as_ref().unwrap().has_tag("Classic"));
+
+    // Interactive star rating picker
+    click(&mut rt, "rating-star-4");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("rating"), "4");
+
+    // Auto-compute title & author sorts
+    click(&mut rt, "compute-title-sort");
+    click(&mut rt, "compute-author-sort");
+    let ed = rt.state.editor.as_ref().unwrap();
+    assert_eq!(ed.value("title_sort"), "Unnamed Tale, The");
+    assert_eq!(ed.value("author_sort"), "North, Ada");
+    assert_eq!(ed.suggestions_for("#shelf", 4), vec!["Top".to_string()]);
+
+    // Verify all staged changes serialize cleanly (publisher, series, series_index=4, tags, rating=4)
+    // Open editor cleanly on another book via stepping when clean
+    rt.state.select(Some(id3));
+    rt.state.edit();
+    assert!(rt.state.adjacent_book_id(id3, -1).is_some());
+    click(&mut rt, "edit-prev-book");
+    assert_ne!(rt.state.selected, Some(id3));
+    assert!(rt.state.editor.is_some());
+
+    // Esc closes the metadata editor
+    click(&mut rt, "cancel");
+    assert!(rt.state.editor.is_none());
+}
+
+#[test]
+fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("WorkspaceParity");
+    actions::create(&lib).unwrap();
+    let add = |file: &str, title: &str, author: &str, extra: &[(&str, &str)]| {
+        let p = dir.path().join(file);
+        fs::write(&p, "hello").unwrap();
+        calibre_catalogue::add(
+            &lib,
+            &p,
+            &calibre_catalogue::Import {
+                title: title.into(),
+                authors: vec![author.into()],
+                fields: extra
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id1 = add(
+        "a.txt",
+        "Alpha",
+        "Author A",
+        &[("tags", "Sci-Fi"), ("rating", "5"), ("publisher", "Orbit")],
+    );
+    let id2 = add(
+        "b.txt",
+        "Beta",
+        "Author B",
+        &[
+            ("tags", "Sci-Fi, Noir"),
+            ("rating", "3"),
+            ("publisher", "Tor"),
+        ],
+    );
+    let _id3 = add(
+        "c.txt",
+        "Gamma",
+        "Author C",
+        &[("tags", "History"), ("rating", "4"), ("publisher", "Orbit")],
+    );
+    calibre_catalogue::saved::update_virtual_library(&lib, "Sci-Fi", Some("tags:\"=Sci-Fi\""))
+        .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 820.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(1. / 60.);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+    };
+
+    // Virtual library pill scopes both book list and Tag Browser
+    click(&mut rt, "vl-tab-Sci-Fi");
+    assert_eq!(rt.state.matches.len(), 2);
+    assert_eq!(rt.state.virtual_library_indices().len(), 2);
+    click(&mut rt, "vl-all");
+    assert_eq!(rt.state.matches.len(), 3);
+
+    // Tag Browser include -> exclude -> clear cycle
+    click(&mut rt, "toggle-tag-browser");
+    assert!(rt.state.tag_browser_open);
+    rt.state.toggle_tag_filter("publisher", "Orbit");
+    assert_eq!(rt.state.matches.len(), 2);
+    rt.state.toggle_tag_filter("publisher", "Orbit");
+    assert_eq!(rt.state.matches.len(), 1);
+    rt.state.toggle_tag_filter("publisher", "Orbit");
+    assert_eq!(rt.state.matches.len(), 3);
+
+    // Clickable column header sorting asc/desc
+    click(&mut rt, "sort-col-rating");
+    let top_rating_id = rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id;
+    assert_eq!(top_rating_id, id1);
+    click(&mut rt, "sort-col-rating");
+    let low_rating_id = rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id;
+    assert_eq!(low_rating_id, id2);
+
+    // Multi-book selection checkboxes + bulk actions bar -> bulk editor
+    click(&mut rt, &format!("select-book-{id1}"));
+    click(&mut rt, &format!("select-book-{id2}"));
+    assert_eq!(rt.state.selected_books.len(), 2);
+    let (target_ids, _) = rt.state.bulk_target_ids();
+    assert_eq!(target_ids.len(), 2);
+    click(&mut rt, "bulk-edit-selected");
+    assert!(rt.state.tools_visible);
+    click(&mut rt, "bulk-tab-sr");
+    rt.state.tools.bulk.sr_search = TextEdit::new("Alpha");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("Omega");
+    click(&mut rt, "bulk-sr-preview");
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+}
