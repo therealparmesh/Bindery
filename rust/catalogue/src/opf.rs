@@ -72,7 +72,12 @@ fn fields(m: &Value) -> String {
         ("pubdate", "date"),
         ("publisher", "publisher"),
     ] {
-        put(tag, "", string(m, key));
+        if key == "pubdate" {
+            let pd = string(m, key).replace(' ', "T");
+            put(tag, "", &pd);
+        } else {
+            put(tag, "", string(m, key));
+        }
     }
     for (kind, val) in m["identifiers"].as_object().into_iter().flatten() {
         put(

@@ -60,7 +60,17 @@ fn edit_metadata(
         "title_sort",
         "author_sort",
     ] {
-        fields.insert(key.into(), m[key].as_str().unwrap_or_default().to_owned());
+        let val = m[key].as_str().unwrap_or_default();
+        let val = if key == "pubdate" {
+            if val.starts_with("0101-") {
+                String::new()
+            } else {
+                val.replace(' ', "T")
+            }
+        } else {
+            val.to_owned()
+        };
+        fields.insert(key.into(), val);
     }
     for key in ["authors", "tags", "languages"] {
         fields.insert(

@@ -125,12 +125,15 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
                 .or_else(|| {
                     NaiveDate::parse_from_str(&t, "%Y-%m-%d")
                         .ok()?
-                        .and_hms_opt(0, 0, 0)
+                        .and_hms_opt(12, 0, 0)
                         .map(|d| d.and_utc())
                 });
             date.filter(|d: &DateTime<Utc>| d.year() > 101)
                 .map(|d| {
-                    if key == "last_modified" {
+                    use chrono::Timelike;
+                    if key == "last_modified"
+                        || (key == "pubdate" && d.hour() == 0 && d.minute() == 0 && d.second() == 0)
+                    {
                         d.format(timefmt).to_string()
                     } else {
                         d.with_timezone(&chrono::Local).format(timefmt).to_string()

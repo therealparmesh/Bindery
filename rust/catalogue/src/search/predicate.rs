@@ -1,4 +1,6 @@
-use chrono::{DateTime, Datelike, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
+use chrono::{
+    DateTime, Datelike, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc,
+};
 use regex::{Regex, RegexBuilder};
 use std::cmp::Ordering;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -106,9 +108,20 @@ pub(super) struct Date {
 fn stored_date(s: &str) -> Option<NaiveDate> {
     let iso = s.replace(' ', "T");
     if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+        let utc = dt.with_timezone(&Utc);
+        if dt.offset().local_minus_utc() == 0
+            && utc.hour() == 0
+            && utc.minute() == 0
+            && utc.second() == 0
+        {
+            return Some(utc.date_naive());
+        }
         return Some(dt.with_timezone(&Local).date_naive());
     }
     if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        if dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 {
+            return Some(dt.date());
+        }
         return Some(dt.and_utc().with_timezone(&Local).date_naive());
     }
     NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()

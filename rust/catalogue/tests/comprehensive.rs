@@ -1622,6 +1622,52 @@ fn pubdate_and_datetime_normalize_to_calibre_utc_without_day_shift() {
     assert_eq!(m["pubdate"], "2024-05-10 12:00:00+00:00");
     assert_eq!(m["#read_on"], "2025-01-20 12:00:00+00:00");
 
+    // OPF uses W3CDTF 'T' separator for dc:date
+    let opf = String::from_utf8(backup_opf(&lib, id).unwrap()).unwrap();
+    assert!(
+        opf.contains(">2024-05-10T12:00:00+00:00</dc:date>"),
+        "{opf}"
+    );
+
+    // Export filename formatting never shifts UTC midnight or date-only pubdates by -1 day
+    let utc_mid = json!({ "pubdate": "2024-05-10 00:00:00+00:00" });
+    assert_eq!(
+        export::filename_field(&utc_mid, "pubdate", 1, "%Y-%m-%d").unwrap(),
+        "2024-05-10"
+    );
+    let date_only = json!({ "pubdate": "2024-05-10" });
+    assert_eq!(
+        export::filename_field(&date_only, "pubdate", 1, "%Y-%m-%d").unwrap(),
+        "2024-05-10"
+    );
+
+    // Search matches exact calendar date even on stock Calibre UTC-midnight pubdates
+    let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    db.create_scalar_function(
+        "title_sort",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| ctx.get::<String>(0),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE books SET pubdate='2024-05-10 00:00:00+00:00' WHERE id=?",
+        [id],
+    )
+    .unwrap();
+    drop(db);
+    let opened = Library::open(&lib).unwrap();
+    assert!(
+        opened
+            .search("pubdate:=2024-05-10")
+            .matches(&opened.books[0])
+    );
+    assert!(
+        !opened
+            .search("pubdate:=2024-05-09")
+            .matches(&opened.books[0])
+    );
+
     edit(&lib, id, &fields(&[("pubdate", "")]), None).unwrap();
     assert_eq!(metadata(&lib, id).unwrap()["pubdate"], UNDEFINED_DATE);
 }
