@@ -614,6 +614,21 @@ impl Profile {
         let settings = config_file(&format!("device_drivers_{}.py.json", self.config))?;
         Ok(self.formats_from(&settings))
     }
+
+    pub fn driver_preferences(&self) -> io::Result<DriverPreferences> {
+        let settings = config_file(&format!("device_drivers_{}.py.json", self.config))?;
+        Ok(DriverPreferences {
+            config: self.config.clone(),
+            format_map: self.formats_from(&settings),
+            save_template: settings["save_template"]
+                .as_str()
+                .unwrap_or(&self.template)
+                .to_owned(),
+            use_subdirs: self.supports_subdirs
+                && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
+            supports_subdirs: self.supports_subdirs,
+        })
+    }
     fn configured(&self, settings: &Value) -> Self {
         let mut profile = self.clone();
         let csv = |v: &str| {
@@ -1324,6 +1339,53 @@ pub fn send_mounted(
     }
     drop(converted);
     Ok(record)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverPreferences {
+    pub config: String,
+    pub format_map: Vec<String>,
+    pub save_template: String,
+    pub use_subdirs: bool,
+    pub supports_subdirs: bool,
+}
+
+impl DriverPreferences {
+    pub fn save(&self) -> io::Result<()> {
+        let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+        let formats: Vec<String> = self
+            .format_map
+            .iter()
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| !f.is_empty())
+            .collect();
+        if formats.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter at least one accepted format.",
+            ));
+        }
+        let template = self.save_template.trim();
+        if template.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Save template cannot be empty.",
+            ));
+        }
+        let name = format!("device_drivers_{}.py.json", self.config);
+        let mut settings = config_file(&name)?;
+        if !settings.is_object() {
+            settings = serde_json::json!({});
+        }
+        if let Some(obj) = settings.as_object_mut() {
+            obj.insert("format_map".into(), serde_json::json!(formats));
+            obj.insert("save_template".into(), Value::from(template));
+            if self.supports_subdirs {
+                obj.insert("use_subdirs".into(), Value::from(self.use_subdirs));
+            }
+        }
+        save_json(&dir.join(name), &settings)
+    }
 }
 
 pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {

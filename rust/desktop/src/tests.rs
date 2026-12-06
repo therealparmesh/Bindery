@@ -1144,3 +1144,63 @@ fn bulk_edit_focus_within_autocomplete_replaces_partial_tokens() {
     rt.frame(0.5);
     assert_eq!(rt.state.tools.bulk.add_tags.text, "Classic, Sci-Fi");
 }
+
+#[test]
+fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
+    let (_dir, lib) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1240., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Adding books preferences tab
+    click(&mut rt, "prefs-adding");
+    assert!(rt.find("prefs-adding-card").is_some());
+    let before = rt.state.tools.prefs.adding.add_formats_to_existing;
+    click(&mut rt, "pref-automerge-toggle");
+    assert_eq!(rt.state.tools.prefs.adding.add_formats_to_existing, !before);
+
+    // 2. Conversion preferences tab exposes Look & Feel, EPUB, KEPUB, and input order
+    click(&mut rt, "prefs-conversion");
+    assert!(rt.find("prefs-conversion-panel").is_some());
+    assert!(rt.find("pref-input-format-order").is_some());
+    assert!(rt.find("conversion-options").is_some());
+    assert!(rt.find("epub-options").is_some());
+    assert!(rt.find("kepub-options").is_some());
+
+    // 3. Metadata download preferences tab toggles sources and Amazon region
+    click(&mut rt, "prefs-metadata");
+    assert!(rt.find("prefs-metadata-card").is_some());
+    let edel_before = rt
+        .state
+        .tools
+        .prefs
+        .metadata
+        .sources
+        .get("Edelweiss")
+        .copied()
+        .unwrap_or(false);
+    click(&mut rt, "pref-source-Edelweiss");
+    assert_eq!(
+        rt.state.tools.prefs.metadata.sources.get("Edelweiss"),
+        Some(&!edel_before)
+    );
+    click(&mut rt, "pref-amazon-domain-uk");
+    assert_eq!(rt.state.tools.prefs.metadata.amazon_domain, "uk");
+}

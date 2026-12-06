@@ -25,6 +25,7 @@ pub struct Tools {
     cat_old: TextEdit,
     cat_new: TextEdit,
     pub(crate) bulk: crate::bulk_edit::BulkState,
+    pub(crate) prefs: crate::prefs_ui::PrefsState,
     tab: Tab,
     removed: Vec<i64>,
     removed_formats: Vec<(i64, String)>,
@@ -45,6 +46,9 @@ enum Tab {
     Repair,
     Catalogue,
     Bulk,
+    AddingPrefs,
+    ConversionPrefs,
+    MetadataPrefs,
 }
 impl Default for Tools {
     fn default() -> Self {
@@ -62,6 +66,7 @@ impl Default for Tools {
             cat_old: TextEdit::new(""),
             cat_new: TextEdit::new(""),
             bulk: Default::default(),
+            prefs: Default::default(),
             tab: Tab::Library,
             removed: vec![],
             removed_formats: vec![],
@@ -414,6 +419,39 @@ pub fn view(s: &State, p: Palette) -> El {
         ))
         .child(row().py(6.).child(subtle_divider(p)))
         .child(row().px(8.).pb(4.).child(section("Preferences", p)))
+        .child(sidebar_item(
+            "prefs-adding",
+            "Adding books",
+            s.tools.tab == Tab::AddingPrefs,
+            p,
+            ready,
+            |s, _| {
+                s.tools.prefs.reload();
+                s.tools.tab = Tab::AddingPrefs;
+            },
+        ))
+        .child(sidebar_item(
+            "prefs-conversion",
+            "Conversion",
+            s.tools.tab == Tab::ConversionPrefs,
+            p,
+            ready,
+            |s, _| {
+                s.tools.prefs.reload();
+                s.tools.tab = Tab::ConversionPrefs;
+            },
+        ))
+        .child(sidebar_item(
+            "prefs-metadata",
+            "Metadata download",
+            s.tools.tab == Tab::MetadataPrefs,
+            p,
+            ready,
+            |s, _| {
+                s.tools.prefs.reload();
+                s.tools.tab = Tab::MetadataPrefs;
+            },
+        ))
         .child(sidebar_item(
             "export-settings",
             "Export & plugboards…",
@@ -1204,6 +1242,15 @@ pub fn view(s: &State, p: Palette) -> El {
         }
         Tab::Bulk => {
             panel = panel.child(crate::bulk_edit::view(s, p));
+        }
+        Tab::AddingPrefs => {
+            panel = panel.child(crate::prefs_ui::adding_view(s, p));
+        }
+        Tab::ConversionPrefs => {
+            panel = panel.child(crate::prefs_ui::conversion_view(s, p));
+        }
+        Tab::MetadataPrefs => {
+            panel = panel.child(crate::prefs_ui::metadata_view(s, p));
         }
     }
 

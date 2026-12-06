@@ -27,16 +27,49 @@ pub(crate) struct Mounted {
     pub profile: Box<folder::Profile>,
     pub storage: folder::Storage,
 }
+pub(crate) struct DriverEditor {
+    prefs: folder::DriverPreferences,
+    formats: TextEdit,
+    template: TextEdit,
+}
+
+impl DriverEditor {
+    fn open(profile: &folder::Profile) -> std::io::Result<Self> {
+        let prefs = profile.driver_preferences()?;
+        let formats = TextEdit::new(prefs.format_map.join(", "));
+        let template = TextEdit::new(&prefs.save_template);
+        Ok(Self {
+            prefs,
+            formats,
+            template,
+        })
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let mut next = self.prefs.clone();
+        next.format_map = self
+            .formats
+            .text
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        next.save_template = self.template.text.trim().to_owned();
+        next.save()
+    }
+}
+
 pub(crate) struct Devices {
     pub model: Option<Mounted>,
     pub visible: bool,
     conversion: Option<convert::Prompt>,
     generation: u64,
-    auto_convert: bool,
+    pub(crate) auto_convert: bool,
     pub drivers: Vec<Driver>,
     pub folder: Option<PathBuf>,
     pub mounted_selected: Option<usize>,
     confirm_mounted: Option<std::path::PathBuf>,
+    driver_editor: Option<DriverEditor>,
     kobo_shelf: TextEdit,
     kobo_visibility: Option<bindery_devices::kobo_catalogue::Visibility>,
     kobo_cover: Option<kobo::CoverEditor>,
@@ -75,6 +108,7 @@ impl Default for Devices {
             folder: None,
             mounted_selected: None,
             confirm_mounted: None,
+            driver_editor: None,
             kobo_shelf: TextEdit::new(""),
             kobo_visibility: None,
             kobo_cover: None,
@@ -1101,6 +1135,103 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         }
         if let Some(controls) = kobo::view(s, p) {
             folder_card = folder_card.child(controls);
+        }
+        if let Some(ed) = &d.driver_editor {
+            let mut box_el = col()
+                .key("device-driver-editor")
+                .w_full()
+                .padding(12.)
+                .gap(8.)
+                .radius(10.)
+                .fill(p.surface_container)
+                .border(1., p.outline_variant)
+                .child(heading(
+                    format!("Driver settings ({})", ed.prefs.config),
+                    15.,
+                    p,
+                ))
+                .child(field_label("Accepted formats (priority order)", p))
+                .child(text_field(
+                    &ed.formats,
+                    "driver-formats",
+                    "Accepted formats",
+                    "epub, azw3, mobi, pdf",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.driver_editor.as_mut().unwrap().formats,
+                ))
+                .child(field_label("Save template", p))
+                .child(text_field(
+                    &ed.template,
+                    "driver-template",
+                    "Save template",
+                    "{author_sort}/{title} - {authors}",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.driver_editor.as_mut().unwrap().template,
+                ));
+            if ed.prefs.supports_subdirs {
+                box_el = box_el.child(row().child(chip_button(
+                    "driver-use-subdirs",
+                    if ed.prefs.use_subdirs {
+                        "Use sub-directories: On"
+                    } else {
+                        "Use sub-directories: Off"
+                    },
+                    ed.prefs.use_subdirs,
+                    p,
+                    !s.busy,
+                    |s, _| {
+                        if let Some(ed) = s.devices.driver_editor.as_mut() {
+                            ed.prefs.use_subdirs = !ed.prefs.use_subdirs;
+                        }
+                    },
+                )));
+            }
+            box_el = box_el.child(
+                row()
+                    .gap(6.)
+                    .child(button("driver-cancel", "Cancel", p, !s.busy, |s, _| {
+                        s.devices.driver_editor = None;
+                    }))
+                    .child(filled_button(
+                        "driver-save",
+                        "Save driver settings",
+                        p,
+                        !s.busy,
+                        |s, _| {
+                            if let Some(ed) = s.devices.driver_editor.as_ref() {
+                                match ed.save() {
+                                    Ok(()) => {
+                                        s.devices.driver_editor = None;
+                                        s.message = "Saved device driver settings.".into();
+                                    }
+                                    Err(e) => s.message = e.to_string(),
+                                }
+                            }
+                        },
+                    )),
+            );
+            folder_card = folder_card.child(box_el);
+        } else {
+            folder_card = folder_card.child(row().key("device-driver-open-row").child(button(
+                "driver-settings-open",
+                "Driver settings (formats & template)…",
+                p,
+                !s.busy,
+                |s, _| {
+                    let profile = s
+                        .devices
+                        .model
+                        .as_ref()
+                        .map(|m| (*m.profile).clone())
+                        .unwrap_or_else(folder::Profile::folder);
+                    match DriverEditor::open(&profile) {
+                        Ok(ed) => s.devices.driver_editor = Some(ed),
+                        Err(e) => s.message = e.to_string(),
+                    }
+                },
+            )));
         }
         for (i, b) in d.books.iter().enumerate() {
             let groups = if b.collections.is_empty() {

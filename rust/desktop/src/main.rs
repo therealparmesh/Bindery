@@ -17,6 +17,7 @@ mod kepub_settings;
 mod library;
 mod metadata;
 mod preferences;
+mod prefs_ui;
 mod protected;
 #[cfg(test)]
 mod tests;

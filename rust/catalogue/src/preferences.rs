@@ -94,6 +94,88 @@ pub fn remember(path: &Path) -> io::Result<()> {
 
 const REPLACE_FORMATS: &str = "duplicates_question_replace_formats";
 
+pub const DEFAULT_INPUT_FORMAT_ORDER: &[&str] = &[
+    "EPUB", "AZW3", "MOBI", "LIT", "PRC", "FB2", "HTML", "HTM", "XHTM", "SHTML", "XHTML", "ZIP",
+    "DOCX", "ODT", "RTF", "PDF", "TXT",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddingBooks {
+    pub add_formats_to_existing: bool,
+    pub automerge: String,
+    pub replace_duplicate_formats: bool,
+}
+
+impl AddingBooks {
+    pub fn load() -> Self {
+        let global = read_json("global.py.json");
+        let gui = read_json("gui.json");
+        let automerge = match gui["automerge"].as_str() {
+            Some("overwrite") => "overwrite",
+            Some("new record") => "new record",
+            _ => "ignore",
+        };
+        Self {
+            add_formats_to_existing: global["add_formats_to_existing"] == true,
+            automerge: automerge.to_owned(),
+            replace_duplicate_formats: gui[REPLACE_FORMATS].as_bool().unwrap_or(true),
+        }
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+        let mode = match self.automerge.as_str() {
+            "overwrite" => "overwrite",
+            "new record" => "new record",
+            _ => "ignore",
+        };
+        edit_config(&dir, "global.py.json", ".bindery-global.lock", |prefs| {
+            prefs.insert(
+                "add_formats_to_existing".into(),
+                self.add_formats_to_existing.into(),
+            );
+            Ok(())
+        })?;
+        edit_gui(&dir, |prefs| {
+            prefs.insert("automerge".into(), mode.into());
+            prefs.insert(
+                REPLACE_FORMATS.to_owned(),
+                self.replace_duplicate_formats.into(),
+            );
+            Ok(())
+        })
+    }
+}
+
+pub fn input_format_order() -> Vec<String> {
+    let global = read_json("global.py.json");
+    serde_json::from_value(global["input_format_order"].clone()).unwrap_or_else(|_| {
+        DEFAULT_INPUT_FORMAT_ORDER
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    })
+}
+
+pub fn set_input_format_order(order: &[String]) -> io::Result<()> {
+    let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+    let cleaned: Vec<String> = order
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter at least one input format.",
+        ));
+    }
+    edit_config(&dir, "global.py.json", ".bindery-global.lock", |prefs| {
+        prefs.insert("input_format_order".into(), serde_json::json!(cleaned));
+        Ok(())
+    })
+}
+
 pub fn replace_duplicate_formats() -> bool {
     config_dir()
         .and_then(|dir| fs::read(dir.join("gui.json")).ok())

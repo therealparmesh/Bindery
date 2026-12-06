@@ -9,6 +9,7 @@ mod identify_map;
 mod listings;
 mod metadata;
 mod nook;
+pub mod preferences;
 pub mod repair;
 
 pub use http::Providers;
