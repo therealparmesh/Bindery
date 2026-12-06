@@ -14,7 +14,7 @@
 | **Google Books** | Direct Atom lookup by Google ID, feed lookup by ISBN, and site-restricted fallback search; zoom-level thumbnail selection that rejects known dummy placeholders. |
 | **Google Images** | Optional cover-image search honoring configured size limits, candidate counts, best-cover selection, and early refusal handling. |
 | **Open Library** | Default cover source fetching large covers by ISBN, ranked alongside Amazon by configured priority and dimensions. |
-| **Kindle High-Resolution Covers** | Searches US/regional ASINs and Goodreads editions to rank and present selectable high-resolution edition covers directly inside Rune's metadata editor. |
+| **Kindle High-Resolution Covers** | Searches US/regional ASINs and Goodreads editions to rank and present selectable high-resolution edition covers directly inside Bindery's metadata editor. |
 | **Barnes & Noble (NOOK)** | Direct `nook:PRODUCT_URL` metadata lookup (publisher, date, description, ISBN, and optional cover) plus edition-repair lookups. |
 | **Edelweiss** | Explicit SKU lookup (when enabled in calibre's source config) for bibliographic metadata and cached covers. |
 | **Ebook Metadata Repair stores** | Dedicated Google Books, Amazon Kindle, and Barnes & Noble lookups tailored for `bindery-repair` edition verification. |
@@ -23,9 +23,9 @@
 
 ## Edition Merging & Network Policy
 
-- **Multi-edition grouping:** Matches calibre 9.20's identification merger—grouping candidates by exact ISBN and case-insensitive title/author order, applying per-source field exclusions and global merge options (tag limits, author inversion, comment appending, field mappings). When several editions match, Rune lets you pick the edition before downloading its cover.
-- **Respectful rate limiting:** Recognized HTTP `403`, `429`, `503`, CAPTCHA, or verification redirects stop the active provider immediately. `Retry-After` deadlines (date or delta) persist across processes in SQLite by origin, web search pacing reserves 2-second slots per engine, and Rune's metadata editor caches identical queries for 2 minutes.
-- **Shared configuration:** Reads your existing source enable/disable choices, Amazon region, `MOBI-ASIN` preference, and cover priorities from the calibre configuration directory.
+- **Multi-edition grouping:** Matches calibre 9.20's identification merger—grouping candidates by exact ISBN and case-insensitive title/author order, applying per-source field exclusions and global merge options (tag limits, author inversion, comment appending, field mappings). When several editions match, Bindery lets you pick the edition before downloading its cover.
+- **Respectful rate limiting:** Recognized HTTP `403`, `429`, `503`, CAPTCHA, or verification redirects stop the active provider immediately. `Retry-After` deadlines (date or delta) persist across processes in SQLite by origin, web search pacing reserves 2-second slots per engine, and Bindery's metadata editor caches identical queries for 2 minutes.
+- **Shared configuration:** Automatically reads your existing source enable/disable choices, Amazon region, `MOBI-ASIN` preference, and cover priorities from the Bindery or calibre configuration directory.
 
 ---
 

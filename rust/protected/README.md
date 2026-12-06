@@ -21,7 +21,7 @@
 
 ## Kobo Library Import
 
-When pointing to a Kobo Desktop directory or mounted Kobo reader, Rune reads the local database to list titles, authors, series, and download status. You can import individual books or all downloaded titles, and choose how to handle existing library editions:
+When pointing to a Kobo Desktop directory or mounted Kobo reader, Bindery reads the local database to list titles, authors, series, and download status. You can import individual books or all downloaded titles, and choose how to handle existing library editions:
 
 - **Skip** matching titles
 - **Attach EPUB** to a matching record that doesn't have one yet

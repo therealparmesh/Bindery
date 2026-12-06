@@ -36,21 +36,29 @@ impl Record {
 }
 
 fn config() -> Option<PathBuf> {
-    env::var_os("BINDERY_CONFIG_DIRECTORY")
-        .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
-        .map(PathBuf::from)
-        .or_else(|| {
-            if cfg!(windows) {
-                env::var_os("APPDATA").map(|p| PathBuf::from(p).join("bindery"))
-            } else if cfg!(target_os = "macos") {
-                env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Preferences/bindery"))
-            } else {
-                env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-                    .map(|p| p.join("bindery"))
-            }
-        })
+    if let Some(path) =
+        env::var_os("BINDERY_CONFIG_DIRECTORY").or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
+    {
+        return Some(PathBuf::from(path));
+    }
+    let base = if cfg!(windows) {
+        env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Preferences"))
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+    }?;
+    let bindery = base.join("bindery");
+    if bindery.is_dir() {
+        return Some(bindery);
+    }
+    let calibre = base.join("calibre");
+    if calibre.is_dir() {
+        return Some(calibre);
+    }
+    Some(bindery)
 }
 fn copy_authors() -> bool {
     config()

@@ -116,11 +116,20 @@ impl Providers {
             .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
             .map(PathBuf::from)
             .or_else(|| {
-                if cfg!(target_os = "macos") {
-                    dirs::home_dir().map(|p| p.join("Library/Preferences/bindery"))
+                let base = if cfg!(target_os = "macos") {
+                    dirs::home_dir().map(|p| p.join("Library/Preferences"))
                 } else {
-                    dirs::config_dir().map(|p| p.join("bindery"))
+                    dirs::config_dir()
+                }?;
+                let bindery = base.join("bindery");
+                if bindery.is_dir() {
+                    return Some(bindery);
                 }
+                let calibre = base.join("calibre");
+                if calibre.is_dir() {
+                    return Some(calibre);
+                }
+                Some(bindery)
             })
             .ok_or("No configuration directory")?;
         let config_http = ureq::Agent::config_builder()

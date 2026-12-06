@@ -20,7 +20,7 @@
 - **Identifier extraction:** Scans EPUB and KEPUB copyright pages for explicitly labelled ebook ISBNs, reads embedded identifiers from MOBI/AZW/AZW3 files, and checks identifiers stored in the library.
 - **Multi-store verification:** Cross-checks editions across Google Books, Amazon Kindle, and Barnes & Noble (falling back to a Kindle ASIN when ISBN evidence allows). Ambiguous or conflicting editions are skipped rather than guessed.
 - **Smart artwork comparison:** Compares covers by image content, dimensions, and edge detail. High-quality matching covers stay untouched; differing covers require strong edition evidence before proposing a replacement.
-- **Non-destructive & concurrency-safe:** Original ebook files on disk are never altered. Before saving, Rune verifies the book hasn't changed since the preview was generated—if it was edited elsewhere, it asks for a fresh preview.
+- **Non-destructive & concurrency-safe:** Original ebook files on disk are never altered. Before saving, Bindery verifies the book hasn't changed since the preview was generated—if it was edited elsewhere, it asks for a fresh preview.
 - **Optional Google Books API key:** Click **Repair settings** to save, replace, or clear a Google Books API key (masked during entry and shared with the original plugin's settings file).
 
 ---

@@ -10,16 +10,24 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(path));
     }
-    if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|path| PathBuf::from(path).join("Library/Preferences/bindery"))
+    let base = if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|path| PathBuf::from(path).join("Library/Preferences"))
     } else if cfg!(target_os = "windows") {
-        env::var_os("APPDATA").map(|path| PathBuf::from(path).join("bindery"))
+        env::var_os("APPDATA").map(PathBuf::from)
     } else {
         env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|path| PathBuf::from(path).join(".config")))
-            .map(|dir| dir.join("bindery"))
+    }?;
+    let bindery = base.join("bindery");
+    if bindery.is_dir() {
+        return Some(bindery);
     }
+    let calibre = base.join("calibre");
+    if calibre.is_dir() {
+        return Some(calibre);
+    }
+    Some(bindery)
 }
 
 pub(crate) fn read_json(name: &str) -> serde_json::Value {
@@ -31,7 +39,7 @@ pub(crate) fn read_json(name: &str) -> serde_json::Value {
 
 pub fn last_library() -> Option<PathBuf> {
     let config = config_dir()?;
-    for name in ["bindery.json", "global.py.json"] {
+    for name in ["bindery.json", "calibre-rune.json", "global.py.json"] {
         if let Some(path) = fs::read(config.join(name))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())

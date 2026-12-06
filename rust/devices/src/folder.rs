@@ -1339,22 +1339,29 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("BINDERY_CONFIG_DIRECTORY")
+    if let Some(path) = std::env::var_os("BINDERY_CONFIG_DIRECTORY")
         .or_else(|| std::env::var_os("CALIBRE_CONFIG_DIRECTORY"))
-        .map(PathBuf::from)
-        .or_else(|| {
-            if cfg!(target_os = "macos") {
-                std::env::var_os("HOME")
-                    .map(|v| PathBuf::from(v).join("Library/Preferences/bindery"))
-            } else if cfg!(windows) {
-                std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("bindery"))
-            } else {
-                std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
-                    .map(|v| v.join("bindery"))
-            }
-        })
+    {
+        return Some(PathBuf::from(path));
+    }
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|v| PathBuf::from(v).join("Library/Preferences"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
+    }?;
+    let bindery = base.join("bindery");
+    if bindery.is_dir() {
+        return Some(bindery);
+    }
+    let calibre = base.join("calibre");
+    if calibre.is_dir() {
+        return Some(calibre);
+    }
+    Some(bindery)
 }
 pub fn config_file(name: &str) -> io::Result<Value> {
     let Some(dir) = config_dir() else {
