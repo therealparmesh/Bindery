@@ -597,7 +597,8 @@ pub fn view(s: &State, p: Palette) -> El {
                             p,
                             ready,
                             |s, _| {
-                                s.tools.repair.reset();
+                                let has_checked = !s.selected_books.is_empty();
+                                s.tools.repair.reset(has_checked);
                                 s.tools.tab = Tab::Repair;
                             },
                         ))

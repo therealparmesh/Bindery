@@ -76,6 +76,9 @@ struct State {
     bulk_convert_visible: bool,
     saved_searches_open: bool,
     details_description_expanded: bool,
+    details_tags_expanded: bool,
+    cover_lightbox: bool,
+    popup_menu: Option<rune::PopupMenuRequest>,
     format: usize,
     conversion_visible: bool,
     conversion_editor: Option<conversion_settings::Editor>,
@@ -121,6 +124,9 @@ impl Default for State {
             bulk_convert_visible: false,
             saved_searches_open: false,
             details_description_expanded: false,
+            details_tags_expanded: false,
+            cover_lightbox: false,
+            popup_menu: None,
             format: 0,
             conversion_visible: false,
             conversion_editor: None,
@@ -198,6 +204,9 @@ impl State {
             self.bulk_convert_visible = false;
             self.saved_searches_open = false;
             self.details_description_expanded = false;
+            self.details_tags_expanded = false;
+            self.cover_lightbox = false;
+            self.popup_menu = None;
             self.tag_filters.clear();
             self.active_virtual_library = None;
             self.pending_edit_book = None;
@@ -243,6 +252,8 @@ impl State {
         self.selected = id;
         self.confirming_removal = false;
         self.details_description_expanded = false;
+        self.details_tags_expanded = false;
+        self.cover_lightbox = false;
         self.load_cover();
         self.attachments = None;
         self.format_change = None;
@@ -669,6 +680,22 @@ impl State {
         }
     }
 
+    pub(crate) fn open_library_path(&mut self, path: PathBuf, create: bool) {
+        self.run("Opening library…", move || {
+            let lib = if create {
+                actions::create(&path)?
+            } else {
+                Library::open(&path)?
+            };
+            let message = preferences::remember(&lib.root)
+                .err()
+                .map_or_else(String::new, |e| {
+                    format!("Opened library. Could not remember it: {e}")
+                });
+            Ok(Update::Catalogue(lib, message))
+        });
+    }
+
     fn open(&mut self, tx: &mut Tx, create: bool) {
         let title = if create {
             "Choose an empty folder for the new library"
@@ -677,19 +704,7 @@ impl State {
         };
         tx.open_folder(dialog(title), move |s: &mut State, answer, _| {
             if let Some(path) = s.picked(answer) {
-                s.run("Opening library…", move || {
-                    let lib = if create {
-                        actions::create(&path)?
-                    } else {
-                        Library::open(&path)?
-                    };
-                    let message = preferences::remember(&lib.root)
-                        .err()
-                        .map_or_else(String::new, |e| {
-                            format!("Opened library. Could not remember it: {e}")
-                        });
-                    Ok(Update::Catalogue(lib, message))
-                });
+                s.open_library_path(path, create);
             }
         });
     }
@@ -944,7 +959,7 @@ impl State {
         });
     }
 
-    fn attach_conversion(&mut self, ext: &'static str) {
+    fn attach_conversion(&mut self, ext: &'static str, replace: bool) {
         let (Some(root), Some(id), Some(source)) =
             (self.root(), self.selected, self.selected_path())
         else {
@@ -959,10 +974,12 @@ impl State {
             let out = temp.path().join(format!("book.{ext}"));
             bindery_catalogue::conversion::convert(&root, id, &source, &out)
                 .map_err(|e| e.to_string())?;
-            bindery_catalogue::attach_format(&root, id, &out, false).map_err(|e| e.to_string())?;
+            bindery_catalogue::attach_format(&root, id, &out, replace)
+                .map_err(|e| e.to_string())?;
+            let verb = if replace { "Updated" } else { "Added" };
             Ok(Update::Catalogue(
                 Library::open(&root)?,
-                format!("Added {} to this book", ext.to_uppercase()),
+                format!("{verb} {} for this book", ext.to_uppercase()),
             ))
         });
     }
@@ -1075,7 +1092,11 @@ fn main() {
         }),
         ..AppSpec::new("Bindery · Library", (1180.0, 760.0), State::init, ui::view)
     };
-    rune::App::new(spec).run();
+    rune::App::new(spec)
+        .on_popup_menu(|s: &mut State, req, _| {
+            s.popup_menu = Some(req);
+        })
+        .run();
 }
 
 pub(crate) fn preferred_convertible_format<'a>(

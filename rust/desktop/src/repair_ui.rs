@@ -20,9 +20,17 @@ struct Settings {
     configured: bool,
     key: TextEdit,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum RepairScope {
+    #[default]
+    Selected,
+    Checked,
+    Matching,
+}
+
 pub(super) struct RepairTools {
     settings: Option<Settings>,
-    matched: bool,
+    scope: RepairScope,
     mode: Mode,
     previews: Vec<Preview>,
     page: usize,
@@ -33,7 +41,7 @@ impl Default for RepairTools {
     fn default() -> Self {
         Self {
             settings: None,
-            matched: false,
+            scope: RepairScope::Selected,
             mode: Mode::Merge,
             previews: vec![],
             page: 0,
@@ -43,11 +51,14 @@ impl Default for RepairTools {
     }
 }
 impl RepairTools {
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, has_checked: bool) {
         if let Some(t) = self.cancel.take() {
             t.store(true, Ordering::Relaxed);
         }
         *self = Default::default();
+        if has_checked {
+            self.scope = RepairScope::Checked;
+        }
     }
 }
 impl State {
@@ -89,10 +100,15 @@ impl State {
         };
         let pane = &mut self.tools.repair;
         let mode = pane.mode;
-        let ids: Vec<i64> = if pane.matched {
-            self.matches.iter().map(|&i| library.books[i].id).collect()
-        } else {
-            self.selected.into_iter().collect()
+        let ids: Vec<i64> = match pane.scope {
+            RepairScope::Matching => self.matches.iter().map(|&i| library.books[i].id).collect(),
+            RepairScope::Checked => library
+                .books
+                .iter()
+                .filter(|b| self.selected_books.contains(&b.id))
+                .map(|b| b.id)
+                .collect(),
+            RepairScope::Selected => self.selected.into_iter().collect(),
         };
         if ids.is_empty() {
             self.message = "Select a book or choose matching books.".into();
@@ -226,39 +242,54 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .shrink_by(0.)
             .child(heading("Repair ebook metadata", 18., p));
     if pane.previews.is_empty() {
-        let scope = if pane.matched {
-            format!(
+        let checked_count = s.selected_books.len();
+        let effective_scope = if pane.scope == RepairScope::Checked && checked_count == 0 {
+            RepairScope::Selected
+        } else {
+            pane.scope
+        };
+        let scope = match effective_scope {
+            RepairScope::Matching => format!(
                 "Checking all {} matching books in this library.",
                 s.matches.len()
-            )
-        } else {
-            s.book()
+            ),
+            RepairScope::Checked => format!("Checking {} checked book(s).", checked_count),
+            RepairScope::Selected => s
+                .book()
                 .map(|book| format!("Selected book: {}", book.title))
-                .unwrap_or_else(|| "Select a book in the library first.".into())
+                .unwrap_or_else(|| "Select a book in the library first.".into()),
         };
         let help = if pane.mode == Mode::Merge {
             "Merge verifies bibliographic fields while preserving personal notes, ratings, tags, and unrelated identifiers."
         } else {
             "Wipe clears personal notes, ratings, tags, and unrelated identifiers on verified books, and can clear unconfirmed bibliographic fields."
         };
-        let selection = row()
-            .gap(6.)
-            .child(chip_button(
-                "repair-selected",
-                "Selected book",
-                !pane.matched,
+        let mut selection = row().gap(6.).flex_wrap().child(chip_button(
+            "repair-selected",
+            "Selected book",
+            effective_scope == RepairScope::Selected,
+            p,
+            ready,
+            |s, _| s.tools.repair.scope = RepairScope::Selected,
+        ));
+        if checked_count > 0 {
+            selection = selection.child(chip_button(
+                "repair-checked",
+                &format!("Checked books ({checked_count})"),
+                effective_scope == RepairScope::Checked,
                 p,
                 ready,
-                |s, _| s.tools.repair.matched = false,
-            ))
-            .child(chip_button(
-                "repair-matches",
-                "Matching books",
-                pane.matched,
-                p,
-                ready,
-                |s, _| s.tools.repair.matched = true,
+                |s, _| s.tools.repair.scope = RepairScope::Checked,
             ));
+        }
+        selection = selection.child(chip_button(
+            "repair-matches",
+            "Matching books",
+            effective_scope == RepairScope::Matching,
+            p,
+            ready,
+            |s, _| s.tools.repair.scope = RepairScope::Matching,
+        ));
         let mode = row()
             .gap(6.)
             .child(chip_button(
@@ -388,7 +419,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         "Discard preview",
                         p,
                         ready,
-                        |s, _| s.tools.repair.reset(),
+                        |s, _| {
+                            let has_checked = !s.selected_books.is_empty();
+                            s.tools.repair.reset(has_checked);
+                        },
                     )),
             );
         if let Some(reason) = &preview.skipped {
@@ -449,7 +483,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         p,
         ready,
         |s, _| {
-            s.tools.repair.reset();
+            let has_checked = !s.selected_books.is_empty();
+            s.tools.repair.reset(has_checked);
             s.tools.tab = Tab::Library;
         },
     )))

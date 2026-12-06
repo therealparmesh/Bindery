@@ -477,6 +477,46 @@ impl Editor {
         })
     }
 
+    pub(crate) fn is_dirty(&self) -> bool {
+        if FIELDS
+            .iter()
+            .zip(&self.fields)
+            .any(|((k, _), f)| self.original.get(*k).map(String::as_str).unwrap_or("") != f.text)
+        {
+            return true;
+        }
+        if self
+            .custom
+            .iter()
+            .any(|(_, _, orig, draft)| orig != &draft.text)
+        {
+            return true;
+        }
+        self.cover_path != self.original_cover
+    }
+
+    fn revert_draft(&mut self, images: Option<&rune::ImageCache>) {
+        self.fields = FIELDS
+            .iter()
+            .map(|(k, _)| TextEdit::new(self.original.get(*k).map(String::as_str).unwrap_or("")))
+            .collect();
+        for (_, _, orig, draft) in &mut self.custom {
+            *draft = TextEdit::new(orig.as_str());
+        }
+        self.cover_path = self.original_cover.clone();
+        self.preview = self.cover_path.as_deref().and_then(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            images.map(|cache| cache.load_scaled(bytes, 160., 2.))
+        });
+        self.cover_dims = self
+            .cover_path
+            .as_deref()
+            .and_then(|p| image::image_dimensions(p).ok());
+        self.editions = None;
+        self.kindle_editions.clear();
+        self.crop_box = TextEdit::new("");
+    }
+
     fn output(&mut self) -> PathBuf {
         self.generation += 1;
         self.scratch
@@ -1153,6 +1193,24 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             },
         ));
     }
+    if key == "comments"
+        && editor.fields[9].text.contains('<')
+        && editor.fields[9].text.contains('>')
+    {
+        header = header.child(chip_button(
+            "comments-strip-html",
+            "Clean HTML",
+            false,
+            p,
+            ready,
+            |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    let cleaned = crate::ui::strip_html_description(&ed.fields[9].text);
+                    ed.set_field_text("comments", cleaned);
+                }
+            },
+        ));
+    }
     if key == "pubdate" {
         header = header
             .child(chip_button(
@@ -1563,12 +1621,38 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                         ),
                 )
                 .child(
-                    row().w_full().child(
-                        button("trim-cover", "Trim borders", p, ready, |s, _| {
-                            s.change_cover("trim")
-                        })
-                        .grow(1.),
-                    ),
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .child(
+                            button("trim-cover", "Trim borders", p, ready, |s, _| {
+                                s.change_cover("trim")
+                            })
+                            .grow(1.),
+                        )
+                        .child(
+                            button("save-cover-file", "Save cover…", p, ready, |_, tx| {
+                                let opts = rune::FileDialogOptions {
+                                    file_name: Some("cover.jpg".to_owned()),
+                                    ..dialog("Save cover image")
+                                };
+                                tx.save_file(opts, |s: &mut State, answer, _| {
+                                    if let Some(dest) = s.picked(answer)
+                                        && let Some(src) =
+                                            s.editor.as_ref().and_then(|e| e.cover_path.clone())
+                                    {
+                                        match std::fs::copy(&src, &dest) {
+                                            Ok(_) => {
+                                                s.message =
+                                                    format!("Saved cover to {}.", dest.display())
+                                            }
+                                            Err(e) => s.message = e.to_string(),
+                                        }
+                                    }
+                                });
+                            })
+                            .grow(1.),
+                        ),
                 )
                 .child(
                     col()
@@ -1739,6 +1823,14 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 )),
         );
     }
+    if editor.is_dirty() {
+        bar = bar.child(button("revert-metadata", "Revert", p, ready, |s, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.revert_draft(s.images.as_ref());
+            }
+            s.message = "Reverted unsaved changes.".into();
+        }));
+    }
     bar = bar
         .child(button("cancel", "Cancel", p, ready, |s, _| {
             s.editor = None;
@@ -1755,7 +1847,16 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
         .h_full()
         .fill(p.surface)
         .on_key_preview(|s: &mut State, k, _| {
-            if !s.busy && matches!(k.key, rune::Key::Escape) {
+            if s.busy {
+                return false;
+            }
+            if (k.mods.cmd || k.mods.ctrl)
+                && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("s"))
+            {
+                s.save_metadata();
+                return true;
+            }
+            if matches!(k.key, rune::Key::Escape) {
                 s.editor = None;
                 s.pending_edit_book = None;
                 s.message.clear();

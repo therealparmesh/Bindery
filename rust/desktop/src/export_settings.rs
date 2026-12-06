@@ -17,6 +17,7 @@ pub struct Editor {
     fields: [TextEdit; 3],
     root: PathBuf,
     target: [TextEdit; 2],
+    existing: Vec<(String, String, usize)>,
     rules: Option<Rules>,
     message: String,
 }
@@ -32,11 +33,13 @@ impl Editor {
         if let Some(root) = s.root() {
             let prefs = Options::desktop();
             let fields = [&prefs.template, &prefs.formats, &prefs.timefmt].map(TextEdit::new);
+            let existing = existing_plugboards(&root);
             s.export_editor = Some(Self {
                 prefs,
                 fields,
                 root,
                 target: ["epub", "save_to_disk"].map(TextEdit::new),
+                existing,
                 rules: None,
                 message: String::new(),
             });
@@ -79,10 +82,31 @@ impl Editor {
                 .collect();
             plugboard::save(&self.root, &r.format, &r.device, &r.expected, rows)?;
             self.rules = None;
+            self.existing = existing_plugboards(&self.root);
             self.message = "Saved the metadata rules for this library.".into();
         }
         Ok(())
     }
+}
+
+fn existing_plugboards(root: &std::path::Path) -> Vec<(String, String, usize)> {
+    let Ok(all) = plugboard::for_library(root) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if let Some(by_fmt) = all.as_object() {
+        for (fmt, devices) in by_fmt {
+            if let Some(by_dev) = devices.as_object() {
+                for (dev, list) in by_dev {
+                    let count = list.as_array().map_or(0, Vec::len);
+                    if count > 0 {
+                        rows.push((fmt.clone(), dev.clone(), count));
+                    }
+                }
+            }
+        }
+    }
+    rows
 }
 
 fn input(
@@ -346,7 +370,7 @@ pub fn view(e: &Editor, p: Palette) -> El {
                 },
             )));
 
-        let plugboard_card = card(p)
+        let mut plugboard_card = card(p)
             .key("export-plugboard-card")
             .padding(20.)
             .gap(12.)
@@ -354,7 +378,37 @@ pub fn view(e: &Editor, p: Palette) -> El {
             .child(muted(
                 "Transform metadata fields when exporting or transferring books. Enter a format (e.g. epub or any format) and destination (e.g. save_to_disk, SMART_DEVICE_APP, or any device).",
                 p,
-            ))
+            ));
+        if !e.existing.is_empty() {
+            let mut saved_row = row().w_full().gap(6.).flex_wrap();
+            for (i, (fmt, dev, count)) in e.existing.iter().enumerate() {
+                let f = fmt.clone();
+                let d = dev.clone();
+                let label = format!(
+                    "{fmt} → {dev} ({count} rule{})",
+                    if *count == 1 { "" } else { "s" }
+                );
+                saved_row = saved_row.child(chip_button(
+                    &format!("existing-plugboard-{i}"),
+                    &label,
+                    false,
+                    p,
+                    true,
+                    move |s, _| {
+                        if let Some(ed) = s.export_editor.as_mut() {
+                            ed.target = [TextEdit::new(&f), TextEdit::new(&d)];
+                            if let Err(err) = ed.load_rules() {
+                                ed.message = err.to_string();
+                            }
+                        }
+                    },
+                ));
+            }
+            plugboard_card = plugboard_card
+                .child(section("Saved plugboards in this library", p))
+                .child(saved_row);
+        }
+        plugboard_card = plugboard_card
             .child(
                 row()
                     .w_full()
@@ -384,13 +438,15 @@ pub fn view(e: &Editor, p: Palette) -> El {
                             )),
                     ),
             )
-            .child(row().child(tonal_button("edit-rules", "Edit rules", p, true, |s, _| {
-                if let Some(ed) = s.export_editor.as_mut()
-                    && let Err(err) = ed.load_rules()
-                {
-                    ed.message = err.to_string();
-                }
-            })));
+            .child(
+                row().child(tonal_button("edit-rules", "Edit rules", p, true, |s, _| {
+                    if let Some(ed) = s.export_editor.as_mut()
+                        && let Err(err) = ed.load_rules()
+                    {
+                        ed.message = err.to_string();
+                    }
+                })),
+            );
         content = content.child(save_card).child(plugboard_card);
     }
 

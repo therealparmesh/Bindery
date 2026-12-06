@@ -126,7 +126,40 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     p.on_secondary_container,
                 ))
                 .child(button("open", "Switch", p, ready, |s, tx| {
-                    s.open(tx, false)
+                    let recent = crate::preferences::recent_libraries();
+                    if recent.is_empty() {
+                        s.open(tx, false);
+                        return;
+                    }
+                    let current = s.root();
+                    let mut menu = rune::PopupMenu::new();
+                    for (idx, path) in recent.iter().take(12).enumerate() {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let is_cur = current.as_ref().is_some_and(|c| c == path);
+                        menu = menu.item(
+                            rune::PopupItem::new(format!("recent:{idx}"), name).checked(is_cur),
+                        );
+                    }
+                    menu = menu
+                        .separator()
+                        .item(rune::PopupItem::new("browse", "Browse for library…"))
+                        .item(rune::PopupItem::new("create", "Create new library…"));
+                    tx.popup_menu(menu, "open", move |s: &mut State, picked, tx| {
+                        let Some(id) = picked else { return };
+                        if id == "browse" {
+                            s.open(tx, false);
+                        } else if id == "create" {
+                            s.open(tx, true);
+                        } else if let Some(rest) = id.strip_prefix("recent:")
+                            && let Ok(i) = rest.parse::<usize>()
+                            && let Some(path) = recent.get(i)
+                        {
+                            s.open_library_path(path.clone(), false);
+                        }
+                    });
                 })),
         );
         if in_library && !s.protected.visible {
@@ -219,7 +252,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .fill(p.primary_container)
                             .center()
                             .child(
-                                text("C")
+                                text("B")
                                     .font(TextStyle::new(26., 700.))
                                     .color(p.on_primary_container),
                             ),
@@ -252,15 +285,38 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(p.surface)
-        .on_key_preview(|s: &mut State, k, _| {
+        .on_key_preview(|s: &mut State, k, tx| {
+            if s.popup_menu.is_some() && matches!(k.key, rune::Key::Escape) {
+                s.popup_menu = None;
+                tx.resolve_popup_menu(None);
+                return true;
+            }
+            if s.cover_lightbox && matches!(k.key, rune::Key::Escape) {
+                s.cover_lightbox = false;
+                return true;
+            }
             if s.busy
-                || s.search_focused
                 || s.tools_visible
                 || s.devices.visible
                 || s.protected.visible
                 || s.library.is_none()
             {
                 return false;
+            }
+            if (k.mods.cmd || k.mods.ctrl)
+                && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("f"))
+            {
+                tx.focus("search", true);
+                return true;
+            }
+            if s.search_focused {
+                return false;
+            }
+            if (k.mods.cmd || k.mods.ctrl)
+                && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("a"))
+            {
+                s.select_all_matching();
+                return true;
             }
             if k.mods.ctrl || k.mods.alt || k.mods.cmd || k.mods.logo {
                 return false;
@@ -288,6 +344,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }
                     false
                 }
+                rune::Key::Text(ch) if ch == "/" => {
+                    tx.focus("search", true);
+                    true
+                }
                 rune::Key::Up => {
                     s.step_selection(-1);
                     true
@@ -297,6 +357,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     true
                 }
                 rune::Key::Text(ch) if ch.eq_ignore_ascii_case("e") => {
+                    if s.selected_books.len() >= 2 {
+                        s.open_bulk_editor();
+                        return true;
+                    }
                     if s.selected.is_some() {
                         s.edit();
                         return true;
@@ -333,6 +397,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }
                     false
                 }
+                rune::Key::Delete | rune::Key::Backspace => {
+                    if !s.selected_books.is_empty() {
+                        s.confirming_bulk_removal = true;
+                        s.confirming_merge = false;
+                        s.bulk_convert_visible = false;
+                        return true;
+                    }
+                    if s.selected.is_some() {
+                        s.confirming_removal = true;
+                        return true;
+                    }
+                    false
+                }
                 _ => false,
             }
         })
@@ -349,7 +426,125 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(status_banner(&s.message, s.busy, p)),
         );
     }
+    if s.cover_lightbox
+        && let (Some(cover), Some(book)) = (&s.cover, s.book())
+    {
+        root = root.child(cover_lightbox_overlay(cover, book, p));
+    }
+    if let Some(req) = &s.popup_menu {
+        root = root.child(popup_menu_overlay(req, p));
+    }
     root
+}
+
+fn cover_lightbox_overlay(cover: &rune::Image, book: &crate::Book, p: Palette) -> El {
+    let authors = if book.authors.is_empty() {
+        "Unknown author".to_owned()
+    } else {
+        book.authors.join(" & ")
+    };
+    col()
+        .key("cover-lightbox")
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.62))
+        .center()
+        .on_background_press(|s: &mut State| s.cover_lightbox = false)
+        .child(
+            elevated_card(p)
+                .w(420.)
+                .padding(20.)
+                .gap(12.)
+                .center()
+                .child(
+                    el().w(300.)
+                        .h(450.)
+                        .radius(10.)
+                        .fill(p.surface_container_highest)
+                        .border(1., p.outline_variant)
+                        .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit),
+                )
+                .child(
+                    text(&book.title)
+                        .font(TextStyle::new(15.5, 640.))
+                        .color(p.on_surface)
+                        .wrap()
+                        .align(rune::Align::Center),
+                )
+                .child(muted(authors, p).align(rune::Align::Center))
+                .child(button("close-cover-lightbox", "Close", p, true, |s, _| {
+                    s.cover_lightbox = false
+                })),
+        )
+}
+
+fn popup_menu_overlay(req: &rune::PopupMenuRequest, p: Palette) -> El {
+    let pt = req.point();
+    let mut box_el = elevated_card(p)
+        .key("in-window-popup-menu")
+        .absolute(pt.x.max(8.), pt.y.max(8.))
+        .min_w(req.min_width().max(200.))
+        .padding(6.)
+        .gap(2.);
+    for (idx, entry) in req.menu().entries().iter().enumerate() {
+        match entry {
+            rune::PopupEntry::Separator => {
+                box_el = box_el.child(row().py(3.).child(subtle_divider(p)));
+            }
+            rune::PopupEntry::Item(item) => {
+                let id = item.id().to_owned();
+                let enabled = item.is_enabled();
+                let prefix = if item.is_checked() { "✓ " } else { "   " };
+                let label = format!("{prefix}{}", item.title());
+                let mut item_row = row()
+                    .key(format!("popup-item-{idx}"))
+                    .role("menuitem")
+                    .label(item.title().to_owned())
+                    .focusable(enabled)
+                    .focus_highlight(p.primary)
+                    .w_full()
+                    .px(10.)
+                    .py(6.)
+                    .radius(8.)
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(
+                                13.,
+                                if item.is_checked() { 620. } else { 480. },
+                            ))
+                            .color(if enabled {
+                                p.on_surface
+                            } else {
+                                p.on_surface_variant.alpha(0.5)
+                            }),
+                    );
+                if enabled {
+                    item_row = item_row.hover(p.surface_container_high).on_press_tx(
+                        move |s: &mut State, tx| {
+                            s.popup_menu = None;
+                            tx.resolve_popup_menu(Some(&id));
+                        },
+                    );
+                }
+                box_el = box_el.child(item_row);
+            }
+            rune::PopupEntry::Submenu { title, .. } => {
+                box_el = box_el.child(row().px(10.).py(6.).child(muted(title, p)));
+            }
+            _ => {}
+        }
+    }
+    col()
+        .key("popup-menu-scrim")
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .on_background_press_tx(|s: &mut State, tx| {
+            s.popup_menu = None;
+            tx.resolve_popup_menu(None);
+        })
+        .child(box_el)
 }
 
 fn format_series_label(book: &crate::Book) -> Option<String> {
@@ -376,6 +571,22 @@ fn format_rating_stars(book: &crate::Book) -> Option<String> {
         .filter(|&v| v > 0.0)?;
     let count = (val.round() as usize).clamp(1, 5);
     Some("★".repeat(count))
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn tag_browser_section(
@@ -597,7 +808,7 @@ fn sort_header(key: &str, title: &str, col_idx: usize, s: &State, p: Palette) ->
         })
 }
 
-fn strip_html_description(raw: &str) -> String {
+pub(crate) fn strip_html_description(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
     let mut tag = String::new();
@@ -801,6 +1012,12 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             .on_press(move |s: &mut State| {
                 if !s.busy {
                     s.select(Some(id))
+                }
+            })
+            .on_double_press(move |s: &mut State| {
+                if !s.busy {
+                    s.select(Some(id));
+                    s.view_book();
                 }
             });
 
@@ -1207,6 +1424,16 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 },
             ))
             .child(button(
+                "bulk-move-library",
+                "Move to library…",
+                p,
+                !s.busy,
+                |s, tx| {
+                    let ids: Vec<i64> = s.selected_books.iter().copied().collect();
+                    s.copy_books_to_library(tx, ids, true);
+                },
+            ))
+            .child(button(
                 "bulk-save-selected",
                 "Save to disk…",
                 p,
@@ -1384,12 +1611,18 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
 
     let cover_thumb = if let Some(cover) = &s.cover {
         col()
+            .key("cover-preview-trigger")
+            .role("button")
+            .label("Preview cover full size")
+            .focusable(true)
+            .focus_highlight(p.primary)
             .w(88.)
             .h(132.)
             .radius(8.)
             .fill(p.surface_container_highest)
             .border(1., p.outline_variant)
             .shadow(2., 8., p.shadow)
+            .on_press(|s: &mut State| s.cover_lightbox = true)
             .child(
                 el().key("cover")
                     .role("img")
@@ -1510,7 +1743,12 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
     }
     if !book.tags.is_empty() {
         let mut tags = row().w_full().gap(4.).pt(2.).flex_wrap();
-        for (i, tag) in book.tags.iter().take(8).enumerate() {
+        let limit = if s.details_tags_expanded {
+            book.tags.len()
+        } else {
+            8
+        };
+        for (i, tag) in book.tags.iter().take(limit).enumerate() {
             let t = tag.clone();
             tags = tags.child(
                 row()
@@ -1535,6 +1773,21 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                         }
                     }),
             );
+        }
+        if book.tags.len() > 8 {
+            let more_label = if s.details_tags_expanded {
+                "Show fewer".to_owned()
+            } else {
+                format!("+{} more", book.tags.len() - 8)
+            };
+            tags = tags.child(chip_button(
+                "detail-tags-toggle",
+                &more_label,
+                false,
+                p,
+                true,
+                |s, _| s.details_tags_expanded = !s.details_tags_expanded,
+            ));
         }
         hero_meta = hero_meta.child(tags);
     }
@@ -1576,6 +1829,24 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
         .filter(|s| !s.is_empty())
     {
         info_rows.push(("Published".into(), pd));
+    }
+    if let Some(added) = book
+        .extra
+        .get("date")
+        .and_then(|v| v.first())
+        .map(|s| bindery_catalogue::display_date(s))
+        .filter(|s| !s.is_empty())
+    {
+        info_rows.push(("Added".into(), added));
+    }
+    if let Some(bytes) = book
+        .extra
+        .get("size")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+    {
+        info_rows.push(("Size".into(), format_file_size(bytes)));
     }
     if let Some(langs) = book.extra.get("languages").filter(|v| !v.is_empty()) {
         info_rows.push(("Languages".into(), langs.join(", ")));
@@ -1715,19 +1986,23 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
         if s.conversion_visible && convertible {
             let mut choices = row().w_full().gap(5.).flex_wrap();
             for &ext in bindery_formats::OUTPUT_FORMATS {
-                if ext != "oeb"
-                    && !book
+                if ext != "oeb" {
+                    let exists = book
                         .formats
                         .iter()
-                        .any(|f| f.name.eq_ignore_ascii_case(ext))
-                {
+                        .any(|f| f.name.eq_ignore_ascii_case(ext));
+                    let label = if exists {
+                        format!("{} ↻", ext.to_uppercase())
+                    } else {
+                        ext.to_uppercase()
+                    };
                     choices = choices.child(chip_button(
                         &format!("convert-{ext}"),
-                        &ext.to_uppercase(),
-                        false,
+                        &label,
+                        exists,
                         p,
                         !s.busy,
-                        move |s, _| s.attach_conversion(ext),
+                        move |s, _| s.attach_conversion(ext, exists),
                     ));
                 }
             }
@@ -1865,6 +2140,18 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                 )
                 .grow(1.),
             ),
+    );
+    panel = panel.child(
+        row().w_full().gap(6.).child(
+            button(
+                "move-to-library",
+                "Move to library…",
+                p,
+                !s.busy,
+                move |s, tx| s.copy_books_to_library(tx, vec![book_id], true),
+            )
+            .grow(1.),
+        ),
     );
 
     // Data files & containing folder

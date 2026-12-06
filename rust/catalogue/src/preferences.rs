@@ -52,6 +52,38 @@ pub fn last_library() -> Option<PathBuf> {
     None
 }
 
+/// Return recently opened calibre/Bindery libraries from `gui.json`'s `library_usage_stats`,
+/// ordered by usage count descending and filtered to existing libraries on disk.
+pub fn recent_libraries() -> Vec<PathBuf> {
+    let mut entries: Vec<(PathBuf, u64)> = read_json("gui.json")["library_usage_stats"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(path, count)| {
+            let pb = PathBuf::from(path);
+            pb.join("metadata.db")
+                .is_file()
+                .then(|| (pb, count.as_u64().unwrap_or(0)))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_unique = |p: PathBuf| {
+        let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    };
+    if let Some(last) = last_library() {
+        push_unique(last);
+    }
+    for (p, _) in entries {
+        push_unique(p);
+    }
+    out
+}
+
 pub fn remember(path: &Path) -> io::Result<()> {
     let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     fs::create_dir_all(&dir)?;
