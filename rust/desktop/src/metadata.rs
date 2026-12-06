@@ -115,6 +115,8 @@ pub(crate) struct Editor {
     scratch: TempDir,
     generation: usize,
     last_lookup: Option<(LookupQuery, std::time::Instant, Downloaded)>,
+    pub(crate) confirm_discard: bool,
+    drop_hover_cover: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LookupQuery {
@@ -473,6 +475,8 @@ impl Editor {
             crop_box: TextEdit::new(crop_box),
             generation: 0,
             last_lookup: None,
+            confirm_discard: false,
+            drop_hover_cover: false,
             scratch: tempfile::tempdir().map_err(|e| e.to_string())?,
         })
     }
@@ -1483,11 +1487,35 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     }
 
     let mut art = card(p)
+        .key("cover-drop-target")
         .w_full()
         .shrink_by(0.)
         .padding(18.)
         .gap(12.)
+        .accepts_extensions(&["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"])
+        .on_drop_hover(|s: &mut State, over, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.drop_hover_cover = over;
+            }
+        })
+        .on_drop_files(|s: &mut State, files, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.drop_hover_cover = false;
+            }
+            if !s.busy
+                && let Some(first) = files.first()
+            {
+                s.set_cover_draft(Some(first.clone()));
+            }
+        })
         .child(section("Cover art", p));
+    if editor.drop_hover_cover {
+        art = art.border(2., p.primary).child(badge(
+            "Drop image to set as cover",
+            p.primary_container,
+            p.on_primary_container,
+        ));
+    }
     if let Some(img) = &editor.preview {
         let mut preview_box = col()
             .key("cover-preview-box")
@@ -1833,6 +1861,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     }
     bar = bar
         .child(button("cancel", "Cancel", p, ready, |s, _| {
+            if let Some(ed) = s.editor.as_mut()
+                && ed.is_dirty()
+                && !ed.confirm_discard
+            {
+                ed.confirm_discard = true;
+                return;
+            }
             s.editor = None;
             s.pending_edit_book = None;
             s.message.clear();
@@ -1857,6 +1892,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 return true;
             }
             if matches!(k.key, rune::Key::Escape) {
+                if let Some(ed) = s.editor.as_mut()
+                    && ed.is_dirty()
+                    && !ed.confirm_discard
+                {
+                    ed.confirm_discard = true;
+                    return true;
+                }
                 s.editor = None;
                 s.pending_edit_book = None;
                 s.message.clear();
@@ -1865,34 +1907,82 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 false
             }
         })
-        .child(top_bar(bar, p))
-        .child(
+        .child(top_bar(bar, p));
+    if editor.confirm_discard {
+        root = root.child(
             row()
+                .key("metadata-confirm-discard")
                 .w_full()
-                .grow(1.)
-                .min_h(0.)
-                .padding(16.)
-                .gap(16.)
+                .px(16.)
+                .pt(12.)
                 .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .min_h(0.)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(fields),
-                )
-                .child(
-                    col()
-                        .w(340.)
-                        .min_h(0.)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(art),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(10.)
+                        .padding(12.)
+                        .radius(10.)
+                        .fill(p.error_container)
+                        .border(1., p.error.alpha(0.35))
+                        .child(
+                            rune::text("Discard unsaved metadata and cover changes?")
+                                .font(rune::tok::TextStyle::new(13., 580.))
+                                .color(p.on_error_container)
+                                .grow(1.),
+                        )
+                        .child(danger_button(
+                            "metadata-discard-yes",
+                            "Discard changes",
+                            p,
+                            ready,
+                            true,
+                            |s, _| {
+                                s.editor = None;
+                                s.pending_edit_book = None;
+                                s.message.clear();
+                            },
+                        ))
+                        .child(button(
+                            "metadata-discard-no",
+                            "Keep editing",
+                            p,
+                            ready,
+                            |s, _| {
+                                if let Some(ed) = s.editor.as_mut() {
+                                    ed.confirm_discard = false;
+                                }
+                            },
+                        )),
                 ),
         );
+    }
+    root = root.child(
+        row()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .padding(16.)
+            .gap(16.)
+            .child(
+                col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .min_h(0.)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(fields),
+            )
+            .child(
+                col()
+                    .w(340.)
+                    .min_h(0.)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(art),
+            ),
+    );
     if !s.message.is_empty() {
         root = root.child(
             row()

@@ -93,6 +93,18 @@ impl Tools {
             self.vl_query = TextEdit::new(current_query);
         }
     }
+    pub(crate) fn open_saved_searches_tab(&mut self, current_query: &str) {
+        self.tab = Tab::Searches;
+        if !current_query.trim().is_empty() {
+            self.search_query = TextEdit::new(current_query);
+        }
+    }
+    pub(crate) fn open_manage_category(&mut self, field: &str, value: &str) {
+        self.tab = Tab::Categories;
+        self.cat_field = field.to_owned();
+        self.cat_old = TextEdit::new(value);
+        self.cat_new = TextEdit::new("");
+    }
 }
 impl State {
     pub(crate) fn open_tools(&mut self) {

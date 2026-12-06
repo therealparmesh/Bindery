@@ -124,6 +124,12 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1. / 60.);
+    // Dirty draft asks for discard confirmation before closing.
+    assert!(rt.state.editor.is_some());
+    let (dx, dy) = rt.find("metadata-discard-yes").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(2. / 60.);
     assert!(rt.state.editor.is_none() && !draft.exists());
     assert_eq!(fs::read(&original_cover).unwrap(), original_bytes);
     assert_eq!(

@@ -12,7 +12,8 @@ pub(crate) use crate::theme::{
 };
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = theme::palette(cx.system_dark());
+    let dark = s.theme_override.unwrap_or_else(|| cx.system_dark());
+    let p = theme::palette(dark);
     if let Some(pane) = &s.full_text {
         return crate::full_text::view(s, pane, p);
     }
@@ -189,6 +190,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         bar = bar.child(el().grow(1.));
     }
+    let theme_label = match s.theme_override {
+        None => "Auto",
+        Some(false) => "Light",
+        Some(true) => "Dark",
+    };
+    bar = bar.child(button("toggle-theme", theme_label, p, ready, |s, _| {
+        s.theme_override = match s.theme_override {
+            None => Some(false),
+            Some(false) => Some(true),
+            Some(true) => None,
+        };
+    }));
 
     let workspace = if s.tools_visible {
         col()
@@ -225,11 +238,25 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.)
             .padding(16.)
             .gap(14.)
-            .fill(p.surface);
+            .fill(p.surface)
+            .on_drop_hover(|s: &mut State, over, _| s.drop_hover_library = over)
+            .on_drop_files(|s: &mut State, files, _| {
+                s.drop_hover_library = false;
+                if !s.busy && !files.is_empty() {
+                    s.import(files.to_vec());
+                }
+            });
+        if s.drop_hover_library {
+            pane = pane.border(2., p.primary);
+        }
         if s.tag_browser_open {
             pane = pane.child(tag_browser(s, lib, p));
         }
-        pane.child(catalogue(s, lib, p)).child(details(s, lib, p))
+        pane = pane.child(catalogue(s, lib, p));
+        if s.details_visible {
+            pane = pane.child(details(s, lib, p));
+        }
+        pane
     } else {
         col()
             .key("pane-welcome")
@@ -596,16 +623,28 @@ fn tag_browser_section(
     items: &[(String, usize)],
     p: Palette,
 ) -> Option<El> {
-    if items.is_empty() {
+    let needle = s.tag_browser_filter.text.trim().to_lowercase();
+    let mut filtered: Vec<(String, usize)> = items
+        .iter()
+        .filter(|(val, _)| needle.is_empty() || val.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
         return None;
     }
-    let expanded = s.tag_browser_expanded.contains(field);
+    if s.tag_browser_sort_count {
+        filtered.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+    }
+    let expanded = !needle.is_empty() || s.tag_browser_expanded.contains(field);
     let field_toggle = field.to_owned();
     let mut group = col().key(format!("tb-sec-{field}")).w_full().gap(3.).child(
         row()
             .key(format!("tb-hdr-{field}"))
             .role("button")
-            .label(format!("{title} ({})", items.len()))
+            .label(format!("{title} ({})", filtered.len()))
             .focusable(true)
             .focus_highlight(p.primary)
             .w_full()
@@ -624,7 +663,7 @@ fn tag_browser_section(
                 .color(p.on_surface)
                 .grow(1.),
             )
-            .child(muted(format!("{}", items.len()), p))
+            .child(muted(format!("{}", filtered.len()), p))
             .on_press(move |s: &mut State| {
                 if !s.tag_browser_expanded.remove(&field_toggle) {
                     s.tag_browser_expanded.insert(field_toggle.clone());
@@ -633,7 +672,10 @@ fn tag_browser_section(
     );
 
     if expanded {
-        for (idx, (val, count)) in items.iter().take(40).enumerate() {
+        let show_all = !needle.is_empty() || s.tag_browser_show_all.contains(field);
+        let limit = if show_all { filtered.len() } else { 40 };
+        let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
+        for (idx, (val, count)) in filtered.iter().take(limit).enumerate() {
             let state = s.tag_filters.get(&(field.to_owned(), val.clone())).copied();
             let display = if field == "rating" {
                 val.parse::<usize>()
@@ -649,6 +691,8 @@ fn tag_browser_section(
             };
             let f_owned = field.to_owned();
             let v_owned = val.clone();
+            let f_ctx = field.to_owned();
+            let v_ctx = val.clone();
             group = group.child(
                 row()
                     .key(format!("tb-item-{field}-{idx}"))
@@ -687,8 +731,66 @@ fn tag_browser_section(
                         if !s.busy {
                             s.toggle_tag_filter(&f_owned, &v_owned);
                         }
+                    })
+                    .on_secondary_press(move |s: &mut State, press, tx| {
+                        if s.busy {
+                            return;
+                        }
+                        let mut menu = rune::PopupMenu::new()
+                            .item(rune::PopupItem::new("include", "Include (+)"))
+                            .item(rune::PopupItem::new("exclude", "Exclude (−)"))
+                            .item(rune::PopupItem::new("clear", "Clear filter"));
+                        if manageable {
+                            menu = menu
+                                .separator()
+                                .item(rune::PopupItem::new("manage", "Rename or delete category…"));
+                        }
+                        let f_pick = f_ctx.clone();
+                        let v_pick = v_ctx.clone();
+                        tx.popup_menu(menu, press, move |s: &mut State, picked, _| {
+                            let Some(id) = picked else { return };
+                            match id {
+                                "include" => {
+                                    s.tag_filters.insert((f_pick, v_pick), true);
+                                    s.filter();
+                                }
+                                "exclude" => {
+                                    s.tag_filters.insert((f_pick, v_pick), false);
+                                    s.filter();
+                                }
+                                "clear" => {
+                                    s.tag_filters.remove(&(f_pick, v_pick));
+                                    s.filter();
+                                }
+                                "manage" => {
+                                    s.open_tools();
+                                    s.tools.open_manage_category(&f_pick, &v_pick);
+                                }
+                                _ => {}
+                            }
+                        });
                     }),
             );
+        }
+        if filtered.len() > 40 && needle.is_empty() {
+            let f_more = field.to_owned();
+            let more_label = if show_all {
+                "Show fewer".to_owned()
+            } else {
+                format!("Show all ({})", filtered.len())
+            };
+            group = group.child(row().px(8.).pt(2.).child(chip_button(
+                &format!("tb-more-{field}"),
+                &more_label,
+                false,
+                p,
+                true,
+                move |s, _| {
+                    if !s.tag_browser_show_all.remove(&f_more) {
+                        s.tag_browser_show_all.insert(f_more.clone());
+                    }
+                },
+            )));
         }
     }
     Some(group)
@@ -717,6 +819,48 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         ));
     }
 
+    let controls = row()
+        .w_full()
+        .gap(4.)
+        .flex_wrap()
+        .child(chip_button(
+            "tb-sort-toggle",
+            if s.tag_browser_sort_count {
+                "Sort: Count ↓"
+            } else {
+                "Sort: A–Z"
+            },
+            s.tag_browser_sort_count,
+            p,
+            !s.busy,
+            |s, _| s.tag_browser_sort_count = !s.tag_browser_sort_count,
+        ))
+        .child(chip_button(
+            "tb-match-mode",
+            if s.tag_browser_match_any {
+                "Match: Any"
+            } else {
+                "Match: All"
+            },
+            s.tag_browser_match_any,
+            p,
+            !s.busy,
+            |s, _| {
+                s.tag_browser_match_any = !s.tag_browser_match_any;
+                s.filter();
+            },
+        ));
+
+    let filter_box = text_field(
+        &s.tag_browser_filter,
+        "tb-filter",
+        "Filter categories",
+        "Filter categories…",
+        p,
+        !s.busy,
+        |s: &mut State| &mut s.tag_browser_filter,
+    );
+
     let mut inner = col().w_full().gap(6.).shrink_by(0.);
 
     let sections = [
@@ -744,7 +888,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         }
     }
     if !any {
-        inner = inner.child(muted("No categories in this view yet.", p));
+        inner = inner.child(muted("No matching categories.", p));
     }
     let body = col()
         .w_full()
@@ -757,7 +901,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
 
     col()
         .key("tag-browser")
-        .w(236.)
+        .w(244.)
         .min_h(0.)
         .padding(12.)
         .gap(8.)
@@ -765,7 +909,12 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         .fill(p.surface_container_low)
         .border(1., p.outline_variant)
         .child(header)
-        .child(muted("Click: + include · − exclude · clear", p))
+        .child(filter_box)
+        .child(controls)
+        .child(muted(
+            "Click: + include · − exclude · right-click for menu",
+            p,
+        ))
         .child(subtle_divider(p))
         .child(body)
 }
@@ -1030,6 +1179,46 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                     s.select(Some(id));
                     s.view_book();
                 }
+            })
+            .on_secondary_press(move |s: &mut State, press, tx| {
+                if s.busy {
+                    return;
+                }
+                s.select(Some(id));
+                let has_formats = s.book().is_some_and(|b| !b.formats.is_empty());
+                let menu = rune::PopupMenu::new()
+                    .item(rune::PopupItem::new("view", "View in default app").enabled(has_formats))
+                    .item(rune::PopupItem::new("edit", "Edit metadata & cover"))
+                    .separator()
+                    .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_formats))
+                    .item(rune::PopupItem::new("embed", "Embed metadata").enabled(has_formats))
+                    .item(rune::PopupItem::new("save", "Save to disk…"))
+                    .item(rune::PopupItem::new("copy", "Copy to library…"))
+                    .item(rune::PopupItem::new("move", "Move to library…"))
+                    .item(rune::PopupItem::new("folder", "Open book folder"))
+                    .separator()
+                    .item(rune::PopupItem::new("remove", "Remove from library…"));
+                tx.popup_menu(menu, press, move |s: &mut State, picked, tx| {
+                    let Some(action) = picked else { return };
+                    match action {
+                        "view" => s.view_book(),
+                        "edit" => s.edit(),
+                        "convert" => {
+                            s.details_visible = true;
+                            s.conversion_visible = true;
+                        }
+                        "embed" => s.embed_metadata_for(vec![id]),
+                        "save" => s.save_to_disk(tx),
+                        "copy" => s.copy_books_to_library(tx, vec![id], false),
+                        "move" => s.copy_books_to_library(tx, vec![id], true),
+                        "folder" => s.open_book_folder(),
+                        "remove" => {
+                            s.details_visible = true;
+                            s.confirming_removal = true;
+                        }
+                        _ => {}
+                    }
+                });
             });
 
         let item = row()
@@ -1159,11 +1348,17 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             .on_input_change(|s: &mut State, _| s.filter()),
         );
     if !s.query.text.is_empty() {
-        filter_bar = filter_bar.child(button("clear-search", "×", p, !s.busy, |s, _| {
-            s.query = rune::TextEdit::new("");
-            s.page = 0;
-            s.filter();
-        }));
+        filter_bar = filter_bar
+            .child(button("clear-search", "×", p, !s.busy, |s, _| {
+                s.query = rune::TextEdit::new("");
+                s.page = 0;
+                s.filter();
+            }))
+            .child(button("quick-save-search", "+ Save", p, !s.busy, |s, _| {
+                let q = s.query.text.clone();
+                s.open_tools();
+                s.tools.open_saved_searches_tab(&q);
+            }));
     }
     if !lib.saved_searches.is_empty() {
         filter_bar = filter_bar.child(chip_button(
@@ -1190,6 +1385,14 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 s.full_text = Some(Default::default());
                 s.message.clear();
             },
+        ))
+        .child(chip_button(
+            "toggle-details-pane",
+            "Details",
+            s.details_visible,
+            p,
+            !s.busy,
+            |s, _| s.details_visible = !s.details_visible,
         ));
 
     let column_header = row()

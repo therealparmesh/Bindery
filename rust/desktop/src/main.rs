@@ -91,8 +91,15 @@ struct State {
     order: usize,
     sort_desc: bool,
     tag_browser_open: bool,
+    tag_browser_filter: TextEdit,
+    tag_browser_sort_count: bool,
+    tag_browser_match_any: bool,
+    tag_browser_show_all: BTreeSet<String>,
     tag_filters: BTreeMap<(String, String), bool>,
     tag_browser_expanded: BTreeSet<String>,
+    details_visible: bool,
+    drop_hover_library: bool,
+    theme_override: Option<bool>,
     active_virtual_library: Option<String>,
     pending_edit_book: Option<i64>,
     editor: Option<metadata::Editor>,
@@ -140,11 +147,18 @@ impl Default for State {
             order: 0,
             sort_desc: false,
             tag_browser_open: false,
+            tag_browser_filter: TextEdit::new(""),
+            tag_browser_sort_count: false,
+            tag_browser_match_any: false,
+            tag_browser_show_all: BTreeSet::new(),
             tag_filters: BTreeMap::new(),
             tag_browser_expanded: ["authors", "series", "tags", "publisher", "formats"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            details_visible: true,
+            drop_hover_library: false,
+            theme_override: None,
             active_virtual_library: None,
             pending_edit_book: None,
             editor: None,
@@ -211,6 +225,9 @@ impl State {
             self.cover_lightbox = false;
             self.popup_menu = None;
             self.tag_filters.clear();
+            self.tag_browser_filter = TextEdit::new("");
+            self.tag_browser_show_all.clear();
+            self.drop_hover_library = false;
             self.active_virtual_library = None;
             self.pending_edit_book = None;
             self.query = TextEdit::new("");
@@ -568,30 +585,35 @@ impl State {
         let Some(lib) = &self.library else { return };
         let base = self.virtual_library_indices();
         let user_query = lib.search(&self.query.text);
-        let tag_queries: Vec<_> = self
-            .tag_filters
-            .iter()
-            .map(|((field, value), &include)| {
-                let expr = if field == "rating" {
-                    format!("rating:={value}")
-                } else {
-                    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-                    format!("{field}:\"={escaped}\"")
-                };
-                let full = if include {
-                    expr
-                } else {
-                    format!("not ({expr})")
-                };
-                lib.search(&full)
-            })
-            .collect();
+        let mut include_queries = Vec::new();
+        let mut exclude_queries = Vec::new();
+        for ((field, value), &include) in &self.tag_filters {
+            let expr = if field == "rating" {
+                format!("rating:={value}")
+            } else {
+                let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("{field}:\"={escaped}\"")
+            };
+            if include {
+                include_queries.push(lib.search(&expr));
+            } else {
+                exclude_queries.push(lib.search(&format!("not ({expr})")));
+            }
+        }
+        let match_any = self.tag_browser_match_any;
 
         self.matches = base
             .into_iter()
             .filter(|&i| {
                 let b = &lib.books[i];
-                user_query.matches(b) && tag_queries.iter().all(|q| q.matches(b))
+                let inc_ok = if include_queries.is_empty() {
+                    true
+                } else if match_any {
+                    include_queries.iter().any(|q| q.matches(b))
+                } else {
+                    include_queries.iter().all(|q| q.matches(b))
+                };
+                user_query.matches(b) && inc_ok && exclude_queries.iter().all(|q| q.matches(b))
             })
             .collect();
         match self.order {
@@ -1125,6 +1147,21 @@ fn main() {
     rune::App::new(spec)
         .on_popup_menu(|s: &mut State, req, _| {
             s.popup_menu = Some(req);
+        })
+        .on_open_files(|s: &mut State, files, _| {
+            if s.library.is_some() && !s.busy && !files.is_empty() {
+                s.import(files.to_vec());
+            }
+        })
+        .on_close_request(|s: &mut State, _| {
+            if let Some(ed) = s.editor.as_mut()
+                && ed.is_dirty()
+                && !ed.confirm_discard
+            {
+                ed.confirm_discard = true;
+                return rune::CloseResponse::Defer;
+            }
+            rune::CloseResponse::Close
         })
         .run();
 }
