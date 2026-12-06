@@ -110,9 +110,13 @@ const SCRIPT: &[u8] = include_bytes!("../assets/kobo.js");
 pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
 pub(crate) fn qualified(n: Node<'_, '_>, tag: &str) -> String {
-    n.tag_name()
-        .namespace()
-        .and_then(|ns| n.lookup_prefix(ns))
+    let Some(ns) = n.tag_name().namespace() else {
+        return tag.into();
+    };
+    if n.lookup_namespace_uri(None) == Some(ns) {
+        return tag.into();
+    }
+    n.lookup_prefix(ns)
         .map_or_else(|| tag.into(), |p| format!("{p}:{tag}"))
 }
 pub(crate) fn close(source: &str, n: Node<'_, '_>) -> Result<usize, String> {

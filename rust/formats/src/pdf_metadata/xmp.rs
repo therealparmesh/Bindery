@@ -8,6 +8,7 @@ const XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const ID: &str = "http://ns.adobe.com/xmp/Identifier/qual/1.0/";
 const CAL: &str = "http://calibre-ebook.com/xmp-namespace";
 const SI: &str = "http://calibre-ebook.com/xmp-namespace-series-index";
+const CC: &str = "http://calibre-ebook.com/xmp-namespace-custom-columns";
 const BLANK: &str = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
 fn children<'a>(n: Node<'a, 'a>, ns: &'a str, name: &'a str) -> impl Iterator<Item = Node<'a, 'a>> {
     n.descendants().filter(move |v| v.has_tag_name((ns, name)))
@@ -34,7 +35,7 @@ fn prop(key: &str) -> (&'static str, &'static str) {
         "rating" => (CAL, "rating"),
         "author_sort" => (CAL, "author_sort"),
         "title_sort" => (CAL, "title_sort"),
-        "user_metadata" => (CAL, "user_metadata"),
+        "user_metadata" => (CAL, "custom_metadata"),
         _ => (XMP, "MetadataDate"),
     }
 }
@@ -198,6 +199,13 @@ pub(super) fn update(
                     .filter(|a| a.name() == tag && a.namespace() == Some(ns))
                     .map(|a| a.range()),
             );
+            if key == "user_metadata" {
+                removed.extend(
+                    desc.children()
+                        .filter(|n| n.has_tag_name((CAL, "user_metadata")))
+                        .map(|n| n.range()),
+                );
+            }
             if key == "identifiers" {
                 for n in desc.children().filter(|n| {
                     matches!(
@@ -276,11 +284,18 @@ pub(super) fn update(
                     if parsed.is_empty() {
                         String::new()
                     } else {
-                        let serialized =
-                            serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
+                        let mut items = String::new();
+                        for (col, val) in &parsed {
+                            let serialized =
+                                serde_json::to_string(val).map_err(|e| e.to_string())?;
+                            items += &format!(
+                                "<rdf:li rdf:parseType=\"Resource\"><calibreCC:name>{}</calibreCC:name><rdf:value>{}</rdf:value></rdf:li>",
+                                xml_escape(col),
+                                xml_escape(&serialized)
+                            );
+                        }
                         format!(
-                            "<calibre:user_metadata>{}</calibre:user_metadata>",
-                            xml_escape(&serialized)
+                            "<calibre:custom_metadata><rdf:Bag>{items}</rdf:Bag></calibre:custom_metadata>"
                         )
                     }
                 }
@@ -294,7 +309,7 @@ pub(super) fn update(
         };
     }
     let appended = format!(
-        "<rdf:Description xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\" xmlns:xmp=\"{XMP}\" xmlns:calibre=\"{CAL}\" xmlns:calibreSI=\"{SI}\" xmlns:xmpidq=\"{ID}\" rdf:about=\"\">{new}</rdf:Description>"
+        "<rdf:Description xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\" xmlns:xmp=\"{XMP}\" xmlns:calibre=\"{CAL}\" xmlns:calibreSI=\"{SI}\" xmlns:calibreCC=\"{CC}\" xmlns:xmpidq=\"{ID}\" rdf:about=\"\">{new}</rdf:Description>"
     );
     let mut out = source.clone();
     removed.sort_by_key(|r| r.start);
@@ -334,7 +349,10 @@ pub(super) fn update(
         let end = rdf.range().end;
         out.replace_range(end - 2..end, &format!(">{appended}</{name}>"));
     } else {
-        let p = rdf.range().start + original.rfind("</").ok_or("Invalid RDF end tag")?;
+        // Insert first inside <rdf:RDF> so parsers (including stock Calibre's XMP
+        // reader) that stop on the first <rdf:Description> declaring a namespace
+        // always see the newly written properties.
+        let p = rdf.range().start + original.find('>').ok_or("Invalid RDF start tag")? + 1;
         out.insert_str(p, &appended);
     }
     Document::parse(&out).map_err(|e| e.to_string())?;

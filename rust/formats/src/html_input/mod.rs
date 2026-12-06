@@ -164,7 +164,7 @@ fn serialize(el: ElementRef<'_>, parent_ns: &str, out: &mut String, depth: usize
     out.push('>');
     Ok(())
 }
-pub(super) fn xhtml(text: &str) -> Result<String> {
+pub(crate) fn xhtml(text: &str) -> Result<String> {
     let mut markup = String::new();
     serialize(
         Html::parse_document(text).root_element(),

@@ -330,6 +330,12 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
                     "pmlz" => legacy::pmlz(&book)?,
                     "rb" => legacy::rocket_book(&mut book)?,
                     "snb" => snb::encode(&book)?,
+                    "epub" => {
+                        let raw = book
+                            .export_format_bytes(&output)
+                            .map_err(|e| e.to_string())?;
+                        normalize_epub_html_chapters(raw)?
+                    }
                     _ => book
                         .export_format_bytes(&output)
                         .map_err(|e| e.to_string())?,
@@ -588,4 +594,74 @@ fn postprocess_mobi(mobi_path: &Path, source: &Path, book: &Book) -> Result<(), 
     let fields = kindle_postprocess_fields(source);
     let toc = collect_book_toc(book);
     kindle_metadata::postprocess_converted(mobi_path, &fields, true, &toc)
+}
+
+/// Ensure HTML chapters exported into EPUB declare the XHTML namespace and contain
+/// no unexpanded HTML named entities (matching Calibre's `polish.check` rules).
+fn normalize_epub_html_chapters(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+    let mut needs_fix = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if entry.is_dir()
+            || !matches!(
+                Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("html" | "xhtml" | "htm")
+            )
+        {
+            continue;
+        }
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_ok() && !text.contains("http://www.w3.org/1999/xhtml")
+        {
+            needs_fix = true;
+            break;
+        }
+    }
+    if !needs_fix {
+        return Ok(bytes);
+    }
+    let mut out = io::Cursor::new(Vec::with_capacity(bytes.len()));
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+            let is_html = !entry.is_dir()
+                && matches!(
+                    Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("html" | "xhtml" | "htm")
+                );
+            if is_html {
+                let mut text = String::new();
+                if entry.read_to_string(&mut text).is_ok()
+                    && !text.contains("http://www.w3.org/1999/xhtml")
+                    && let Ok(fixed) = html_input::xhtml(&text)
+                {
+                    let opts = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
+                    writer.start_file(&name, opts).map_err(|e| e.to_string())?;
+                    writer
+                        .write_all(fixed.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+            }
+            drop(entry);
+            let raw_entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            writer.raw_copy_file(raw_entry).map_err(|e| e.to_string())?;
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(out.into_inner())
 }

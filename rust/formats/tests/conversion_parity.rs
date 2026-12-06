@@ -1000,9 +1000,50 @@ fn epub3_to_epub2_downgrade_preserves_series_identifiers_and_prunes_unreferenced
         !opf.contains("nav.xhtml"),
         "unreferenced nav.xhtml remained in OPF manifest: {opf}"
     );
+    assert!(
+        !opf.contains("<opf:meta"),
+        "default-namespace OPF should emit <meta>, not <opf:meta>: {opf}"
+    );
     let mut z = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
     assert!(
         z.by_name("OEBPS/nav.xhtml").is_err(),
         "unreferenced OEBPS/nav.xhtml remained in EPUB2 archive"
     );
+}
+
+#[test]
+fn htmlz_to_epub_normalizes_xhtml_namespace_and_named_entities() {
+    let dir = tempfile::tempdir().unwrap();
+    let htmlz = dir.path().join("in.htmlz");
+    let epub = dir.path().join("out.epub");
+    {
+        let mut z = ZipWriter::new(fs::File::create(&htmlz).unwrap());
+        let defl = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        z.start_file("index.html", defl).unwrap();
+        z.write_all(b"<html><head><title>H</title></head><body><p>Caf&eacute; &mdash; &ldquo;hi&rdquo;&nbsp;!</p></body></html>").unwrap();
+        z.start_file("metadata.opf", defl).unwrap();
+        z.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>H</dc:title><dc:identifier id="u">urn:uuid:h</dc:identifier><dc:language>en</dc:language></metadata></package>"#).unwrap();
+        z.finish().unwrap();
+    }
+    convert(&htmlz, &epub).unwrap();
+    let mut z = ZipArchive::new(fs::File::open(&epub).unwrap()).unwrap();
+    let mut checked = 0;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".html") || name.ends_with(".xhtml") {
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            assert!(
+                s.contains("http://www.w3.org/1999/xhtml"),
+                "{name} missing XHTML namespace: {s}"
+            );
+            assert!(
+                !s.contains("&mdash;") && !s.contains("&nbsp;") && !s.contains("&eacute;"),
+                "{name} kept named HTML entities: {s}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
 }

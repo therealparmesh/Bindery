@@ -547,7 +547,8 @@ fn custom_columns_user_metadata_epub2_epub3_and_pdf() {
     let text = String::from_utf8_lossy(&raw_pdf);
     assert!(text.contains("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"));
     assert!(text.contains("<?xpacket end=\"w\"?>"));
-    assert!(text.contains("<calibre:user_metadata>"));
+    assert!(text.contains("<calibre:custom_metadata>"));
+    assert!(text.contains("<calibreCC:name>#read</calibreCC:name>"));
 }
 
 #[test]
