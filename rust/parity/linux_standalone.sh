@@ -21,19 +21,19 @@ fi
 test -s "$pkg/Third-party notices.txt"
 test "$(find "$pkg" -type f -executable | wc -l)" -eq 1
 test "$(find "$pkg" -type l | wc -l)" -eq 0
-test -x "$pkg/calibre-rune"
-dependencies=$(ldd -r "$pkg/calibre-rune")
+test -x "$pkg/bindery"
+dependencies=$(ldd -r "$pkg/bindery")
 if echo "$dependencies" | grep -Eqi 'not found|undefined symbol|libpython|libQt|libcalibre'; then
     echo "$dependencies" >&2
     exit 1
 fi
 xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $work" sh -ec '
-    "$1/calibre-rune" >"$2/window.log" 2>&1 &
+    "$1/bindery" >"$2/window.log" 2>&1 &
     desktop=$!
     trap "kill $desktop 2>/dev/null || :" EXIT
     for attempt in $(seq 1 120); do
         if win=$(xdotool search --onlyvisible --pid "$desktop" 2>/dev/null) &&
-           xdotool getwindowname "$win" | grep -qi calibre &&
+           xdotool getwindowname "$win" | grep -qi bindery &&
            od -An -v -tx4 -w4 -j 65536 "$2/Xvfb_screen0" | awk "NF && !seen[\$0]++ && ++n >= 16 {ok=1; exit} END {exit !ok}"; then
             exit 0
         fi

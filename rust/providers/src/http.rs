@@ -107,22 +107,24 @@ impl Providers {
     }
 
     pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
-        let cache = env::var_os("CALIBRE_CACHE_DIRECTORY")
+        let cache = env::var_os("BINDERY_CACHE_DIRECTORY")
+            .or_else(|| env::var_os("CALIBRE_CACHE_DIRECTORY"))
             .map(PathBuf::from)
-            .or_else(|| dirs::cache_dir().map(|p| p.join("calibre-rune")))
+            .or_else(|| dirs::cache_dir().map(|p| p.join("bindery")))
             .ok_or("No local cache directory")?;
-        let config = env::var_os("CALIBRE_CONFIG_DIRECTORY")
+        let config = env::var_os("BINDERY_CONFIG_DIRECTORY")
+            .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
             .map(PathBuf::from)
             .or_else(|| {
                 if cfg!(target_os = "macos") {
-                    dirs::home_dir().map(|p| p.join("Library/Preferences/calibre"))
+                    dirs::home_dir().map(|p| p.join("Library/Preferences/bindery"))
                 } else {
-                    dirs::config_dir().map(|p| p.join("calibre"))
+                    dirs::config_dir().map(|p| p.join("bindery"))
                 }
             })
             .ok_or("No configuration directory")?;
         let config_http = ureq::Agent::config_builder()
-            .user_agent("Calibre-Rune/0.1")
+            .user_agent("Bindery/0.2")
             .timeout_global(Some(timeout))
             .max_redirects(0)
             .http_status_as_error(false)

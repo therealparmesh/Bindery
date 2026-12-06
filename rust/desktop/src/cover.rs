@@ -98,7 +98,7 @@ pub fn crop(
 }
 
 /// Automatically trim uniform or near-uniform borders from a cover image,
-/// matching calibre's `trim_image` behavior.
+/// Crop uniform outer margins from a cover image.
 pub fn trim(source: &Path, destination: &Path) -> Result<()> {
     let image = load(source)?;
     let rgb = image.to_rgb8();
@@ -106,7 +106,7 @@ pub fn trim(source: &Path, destination: &Path) -> Result<()> {
     if w < 3 || h < 3 {
         return save(&image, destination);
     }
-    // Use the median/corner background color (top-left pixel, matching ImageMagick/calibre trim).
+    // Use the corner background color (top-left pixel) as the trim reference.
     let bg = rgb.get_pixel(0, 0).0;
     let similar = |px: [u8; 3]| -> bool {
         px[0].abs_diff(bg[0]) <= 18 && px[1].abs_diff(bg[1]) <= 18 && px[2].abs_diff(bg[2]) <= 18
@@ -139,7 +139,7 @@ pub fn trim(source: &Path, destination: &Path) -> Result<()> {
 }
 
 pub fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {
-    let image = calibre_formats::cover::generate(title, authors)?;
+    let image = bindery_formats::cover::generate(title, authors)?;
     save(&DynamicImage::ImageRgb8(image), destination)
 }
 

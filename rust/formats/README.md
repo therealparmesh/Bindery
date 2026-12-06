@@ -1,6 +1,6 @@
 # Format Support & Conversion
 
-`calibre-formats` is Calibre Rune's in-process ebook engine. It handles format conversion, searchable text extraction, metadata read/write, and native cover art generation.
+`bindery-formats` is Bindery's in-process ebook engine. It handles format conversion, searchable text extraction, metadata read/write, and native cover art generation.
 
 ---
 
@@ -66,4 +66,4 @@ cargo test --locked --manifest-path rust/textile-punctuation/Cargo.toml
 
 ## Third-Party Format Libraries
 
-`calibre-formats` builds on [ebook-rs](https://github.com/SV-stark/ebook-rs) (MIT), [boko](https://github.com/zacharydenton/boko) (GPL-3.0-or-later), [libchm](https://github.com/trypsynth/libchm) (MIT), [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) (Apache-2.0), [rars](https://github.com/bitplane/rars) (Apache-2.0), and [djvu-bzz](https://github.com/matyushkin/djvu-rs) (MIT).
+`bindery-formats` builds on [ebook-rs](https://github.com/SV-stark/ebook-rs) (MIT), [boko](https://github.com/zacharydenton/boko) (GPL-3.0-or-later), [libchm](https://github.com/trypsynth/libchm) (MIT), [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) (Apache-2.0), [rars](https://github.com/bitplane/rars) (Apache-2.0), and [djvu-bzz](https://github.com/matyushkin/djvu-rs) (MIT).

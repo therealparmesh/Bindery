@@ -8,7 +8,7 @@ use crate::{
         status_banner, tonal_button, top_bar,
     },
 };
-use calibre_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
+use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
 use rune::{El, ScrollSpec, col, row};
 use std::{
     collections::VecDeque,
@@ -45,10 +45,10 @@ pub enum Choice {
 impl Batch {
     pub fn read(root: &Path, files: Vec<PathBuf>) -> Result<Self> {
         let mut batch = Self {
-            replace: calibre_catalogue::preferences::replace_duplicate_formats(),
+            replace: bindery_catalogue::preferences::replace_duplicate_formats(),
             ..Default::default()
         };
-        let merge = calibre_catalogue::automerge::AutoMerge::configured();
+        let merge = bindery_catalogue::automerge::AutoMerge::configured();
         for file in files {
             if let Err(e) = batch.consider(root, &file, merge.as_ref()) {
                 batch.notes.push(format!("{}: {e}", file.display()));
@@ -60,8 +60,8 @@ impl Batch {
         &mut self,
         root: &Path,
         file: &Path,
-        merge: Option<&calibre_catalogue::automerge::AutoMerge>,
-    ) -> calibre_catalogue::Result<()> {
+        merge: Option<&bindery_catalogue::automerge::AutoMerge>,
+    ) -> bindery_catalogue::Result<()> {
         let stat = fs::metadata(file)?;
         let (mi, warning) = read_import(file);
         if let Some(warning) = warning {
@@ -74,7 +74,7 @@ impl Batch {
         } else if add_unless_same_title(root, file, &mi)?.is_some() {
             self.added += 1;
         } else {
-            let candidates = calibre_catalogue::same_title_editions(root, &mi.title)?;
+            let candidates = bindery_catalogue::same_title_editions(root, &mi.title)?;
             self.pending.push_back(Incoming {
                 file: file.to_owned(),
                 title: mi.title,
@@ -100,7 +100,7 @@ impl Batch {
         }
         msg
     }
-    fn apply(&mut self, root: &Path, choice: Choice) -> calibre_catalogue::Result<()> {
+    fn apply(&mut self, root: &Path, choice: Choice) -> bindery_catalogue::Result<()> {
         let input = self.pending.front().ok_or("No duplicate selected")?;
         if matches!(choice, Choice::Skip) {
             self.skipped += 1;
@@ -251,7 +251,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 |s, _| {
                     if let Some(b) = s.duplicate_review.as_mut() {
                         let value = !b.replace;
-                        match calibre_catalogue::preferences::set_replace_duplicate_formats(value) {
+                        match bindery_catalogue::preferences::set_replace_duplicate_formats(value) {
                             Ok(()) => b.replace = value,
                             Err(e) => s.message = e.to_string(),
                         }

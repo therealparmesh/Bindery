@@ -4,7 +4,7 @@ use crate::{
     folder::Storage,
     kindle::{subdir, write_at},
 };
-use calibre_formats::xml::{Document, Node};
+use bindery_formats::xml::{Document, Node};
 use rusqlite::{OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 use std::{
@@ -380,7 +380,7 @@ pub(crate) fn xml_send(
     let sort = book.metadata["title_sort"]
         .as_str()
         .map(str::to_owned)
-        .unwrap_or_else(|| calibre_catalogue::title_sort(title));
+        .unwrap_or_else(|| bindery_catalogue::title_sort(title));
     let attrs = [
         ("title", title),
         ("titleSorter", &sort),

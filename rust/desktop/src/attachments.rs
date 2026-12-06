@@ -7,7 +7,7 @@ use crate::{
         heading, muted, section, text_field, tonal_button,
     },
 };
-use calibre_catalogue::data_files::{BookData, Entry};
+use bindery_catalogue::data_files::{BookData, Entry};
 use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, row};
 use std::path::{Path, PathBuf};
 
@@ -37,13 +37,13 @@ impl State {
     fn change_attachment(
         &mut self,
         label: &str,
-        action: impl FnOnce(&BookData) -> calibre_catalogue::Result<()> + Send + 'static,
+        action: impl FnOnce(&BookData) -> bindery_catalogue::Result<()> + Send + 'static,
     ) {
         let (Some(root), Some(id)) = (self.root(), self.selected) else {
             return;
         };
         self.run(label, move || {
-            let operation = || -> calibre_catalogue::Result<Vec<Entry>> {
+            let operation = || -> bindery_catalogue::Result<Vec<Entry>> {
                 let store = BookData::open(&root, id)?;
                 action(&store)?;
                 store.list()
@@ -289,12 +289,12 @@ impl State {
         self.run("Updating book formats…", move || {
             let (root, message) = match change {
                 FormatChange::Replace { root, id, file, .. } => {
-                    calibre_catalogue::attach_format(&root, id, &file, true)
+                    bindery_catalogue::attach_format(&root, id, &file, true)
                         .map_err(|e| e.to_string())?;
                     (root, "Format replaced")
                 }
                 FormatChange::Remove { root, id, fmt } => {
-                    calibre_catalogue::remove_format(&root, id, &fmt).map_err(|e| e.to_string())?;
+                    bindery_catalogue::remove_format(&root, id, &fmt).map_err(|e| e.to_string())?;
                     (root, "Format moved to library trash")
                 }
             };

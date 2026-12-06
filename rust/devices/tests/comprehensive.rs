@@ -1,4 +1,4 @@
-use calibre_devices::{
+use bindery_devices::{
     DRIVERS, DeviceBook, EXTENSIONS, drivers, folder, folder_books, kobo_catalogue, kobo_covers,
     kobo_send, kobo_shelves, preferred_format, scanner, send_to_folder, xteink,
 };
@@ -7,13 +7,13 @@ use std::fs;
 fn setup_library() -> (tempfile::TempDir, std::path::PathBuf, i64) {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let txt = dir.path().join("voyage.txt");
     fs::write(&txt, "Voyage prose for device transfer.").unwrap();
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &txt,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Sea Voyage".into(),
             authors: vec!["Ana Garcia".into()],
             ..Default::default()
@@ -23,7 +23,7 @@ fn setup_library() -> (tempfile::TempDir, std::path::PathBuf, i64) {
     (dir, lib, id)
 }
 
-fn driver_by_config(config: &str) -> &'static calibre_devices::Driver {
+fn driver_by_config(config: &str) -> &'static bindery_devices::Driver {
     DRIVERS
         .iter()
         .find(|d| d.profile.as_ref().is_some_and(|p| p.config == config))
@@ -412,15 +412,15 @@ fn send_mounted_with_kindle_profile_places_book_in_documents_folder() {
 fn send_mounted_with_nook_profile_sanitizes_special_chars_and_places_book() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let txt = dir.path().join("book.txt");
     let epub = dir.path().join("book.epub");
     fs::write(&txt, "Nook book body.").unwrap();
-    calibre_formats::convert(&txt, &epub).unwrap();
-    let id = calibre_catalogue::add(
+    bindery_formats::convert(&txt, &epub).unwrap();
+    let id = bindery_catalogue::add(
         &lib,
         &epub,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Book #1 100%".into(),
             authors: vec!["Ada Lovelace".into()],
             ..Default::default()
@@ -475,15 +475,15 @@ fn mounted_remove_rejects_path_traversal_outside_device_root() {
 fn send_to_folder_sanitizes_windows_reserved_names_and_caps_total_path_at_250() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let txt = dir.path().join("r.txt");
     fs::write(&txt, "Reserved name test.").unwrap();
 
     // 1. Windows/FAT32 reserved device names ("CON" author, "AUX" title) are safely suffixed.
-    let id1 = calibre_catalogue::add(
+    let id1 = bindery_catalogue::add(
         &lib,
         &txt,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "AUX".into(),
             authors: vec!["CON".into()],
             ..Default::default()
@@ -504,10 +504,10 @@ fn send_to_folder_sanitizes_windows_reserved_names_and_caps_total_path_at_250() 
     assert!(device.join(&sent1.path).is_file());
 
     // 2. Overlong author + title exceeding 250 chars is shortened proportionally within 250 chars.
-    let id2 = calibre_catalogue::add(
+    let id2 = bindery_catalogue::add(
         &lib,
         &txt,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: format!("Title {}", "B".repeat(180)),
             authors: vec![format!("Author {}", "A".repeat(160))],
             ..Default::default()

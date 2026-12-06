@@ -1,6 +1,6 @@
-# Calibre Rune
+# Bindery
 
-**Calibre Rune** is a standalone native Rust desktop application for managing calibre ebook libraries. It runs entirely locally—with no Python, Qt, or external calibre installation required—while staying compatible with standard `metadata.db` library folders and OPF backups.
+**Bindery** is a standalone native Rust desktop application for managing calibre ebook libraries. It runs entirely locally—with no Python, Qt, or external calibre installation required—while staying compatible with standard `metadata.db` library folders and OPF backups.
 
 > **Tip:** Close other calibre library managers before writing to the same library folder. When testing a new build, try it on a copy of your library first.
 
@@ -10,11 +10,11 @@
 
 | Platform | How to run | Requirements |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | Open `rust/dist/Standalone/macOS/Calibre Rune.app` | macOS system frameworks only |
-| **Windows (x64)** | Extract `Calibre-Rune-Standalone-Windows-x64.zip` and launch `calibre-rune.exe` | Standard Windows 10/11 system DLLs |
-| **Linux (ARM64 / x86-64)** | Extract `calibre-rune-standalone-linux-*.tar.gz` and run `./calibre-rune` | X11 or Wayland session, GPU driver, D-Bus |
+| **macOS (Apple Silicon)** | Open `rust/dist/Standalone/macOS/Bindery.app` | macOS system frameworks only |
+| **Windows (x64)** | Extract `Bindery-Standalone-Windows-x64.zip` and launch `bindery.exe` | Standard Windows 10/11 system DLLs |
+| **Linux (ARM64 / x86-64)** | Extract `bindery-standalone-linux-*.tar.gz` and run `./bindery` | X11 or Wayland session, GPU driver, D-Bus |
 
-On first launch, choose **Open library** to pick an existing folder containing `metadata.db`, or **Create library** to start fresh. Calibre Rune remembers your last opened library automatically.
+On first launch, choose **Open library** to pick an existing folder containing `metadata.db`, or **Create library** to start fresh. Bindery remembers your last opened library automatically.
 
 ---
 
@@ -60,7 +60,7 @@ On first launch, choose **Open library** to pick an existing folder containing `
 
 ## Deliberate Scope Exclusions
 
-Calibre Rune focuses on a fast, reliable native library and device workflow. The following features are intentionally excluded:
+Bindery focuses on a fast, reliable native library and device workflow. The following features are intentionally excluded:
 
 - Built-in ebook viewer and annotations *(books open in your OS default reader app instead)*
 - Ebook content editor and Polish Books
@@ -103,11 +103,11 @@ cargo run --locked --manifest-path rust/packager/Cargo.toml -- linux --target aa
 Verify the resulting tarball in a clean container with a virtual display:
 
 ```sh
-docker build --platform linux/arm64 -t calibre-rune-linux-test - < rust/parity/linux-standalone.Dockerfile
+docker build --platform linux/arm64 -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
 docker run --rm --platform linux/arm64 \
-  -v "$PWD/rust/dist/Standalone/Linux/calibre-rune-standalone-linux-aarch64.tar.gz:/release.tar.gz:ro" \
+  -v "$PWD/rust/dist/Standalone/Linux/bindery-standalone-linux-aarch64.tar.gz:/release.tar.gz:ro" \
   -v "$PWD/rust/parity/linux_standalone.sh:/check.sh:ro" \
-  calibre-rune-linux-test sh /check.sh /release.tar.gz
+  bindery-linux-test sh /check.sh /release.tar.gz
 ```
 
 ### Package for Windows (x64)

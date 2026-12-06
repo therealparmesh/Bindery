@@ -265,7 +265,7 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                     .get("authors")
                     .cloned()
                     .unwrap_or_else(|| read_field_text(&meta, "authors"));
-                match calibre_formats::cover::generate(&title, &authors) {
+                match bindery_formats::cover::generate(&title, &authors) {
                     Ok(img) => {
                         let mut buf = std::io::Cursor::new(Vec::new());
                         if let Err(e) = img.write_to(&mut buf, image::ImageFormat::Jpeg) {

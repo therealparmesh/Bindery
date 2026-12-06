@@ -3,7 +3,7 @@ use crate::{
     theme::Palette,
     ui::{button, chip_button, field_label, filled_button, heading, text_field},
 };
-use calibre_catalogue::kepub_preferences::Defaults;
+use bindery_catalogue::kepub_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
@@ -11,7 +11,7 @@ pub struct Editor {
     fields: [TextEdit; 6],
 }
 impl Editor {
-    fn load() -> calibre_catalogue::Result<Self> {
+    fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
         let fields = [
             prefs.kepub_hyphenation_min_chars.to_string(),
@@ -24,7 +24,7 @@ impl Editor {
         .map(|s| TextEdit::new(s.as_str()));
         Ok(Self { prefs, fields })
     }
-    fn save(&self) -> calibre_catalogue::Result<()> {
+    fn save(&self) -> bindery_catalogue::Result<()> {
         let mut cfg = self.prefs.clone();
         let number = |i: usize| {
             self.fields[i]

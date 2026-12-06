@@ -33,7 +33,7 @@ pub struct Tools {
     vl_name: TextEdit,
     vl_query: TextEdit,
     recover_folder: Option<std::path::PathBuf>,
-    pub(crate) check_report: Option<calibre_catalogue::check::Report>,
+    pub(crate) check_report: Option<bindery_catalogue::check::Report>,
 }
 #[derive(PartialEq)]
 enum Tab {
@@ -97,11 +97,11 @@ impl State {
     }
     pub(crate) fn refresh_trash(&mut self) {
         if let Some(root) = self.root() {
-            match calibre_catalogue::removed_formats(&root) {
+            match bindery_catalogue::removed_formats(&root) {
                 Ok(formats) => self.tools.removed_formats = formats,
                 Err(e) => self.message = e.to_string(),
             }
-            match calibre_catalogue::removed(&root) {
+            match bindery_catalogue::removed(&root) {
                 Ok(ids) => self.tools.removed = ids,
                 Err(e) => self.message = e.to_string(),
             }
@@ -112,7 +112,7 @@ impl State {
             return;
         };
         self.run("Rebuilding library database…", move || {
-            let report = calibre_catalogue::recovery::restore(&path).map_err(|e| e.to_string())?;
+            let report = bindery_catalogue::recovery::restore(&path).map_err(|e| e.to_string())?;
             let mut message = format!("Recovered {} books.", report.books);
             if let Some(backup) = report.previous {
                 message.push_str(&format!(
@@ -137,7 +137,7 @@ impl State {
         let name = self.tools.search_name.text.trim().to_owned();
         let query = self.tools.search_query.text.clone();
         self.run("Updating saved searches…", move || {
-            calibre_catalogue::saved::update(&root, &name, (!delete).then_some(query.as_str()))
+            bindery_catalogue::saved::update(&root, &name, (!delete).then_some(query.as_str()))
                 .map_err(|e| e.to_string())?;
             let msg = if delete {
                 "Removed saved search"
@@ -160,7 +160,7 @@ impl State {
             self.active_virtual_library = None;
         }
         self.run("Updating virtual libraries…", move || {
-            calibre_catalogue::saved::update_virtual_library(
+            bindery_catalogue::saved::update_virtual_library(
                 &root,
                 &name,
                 (!delete).then_some(query.as_str()),
@@ -188,7 +188,7 @@ impl State {
             self.tools.multiple,
         );
         self.run("Adding custom column…", move || {
-            calibre_catalogue::custom::create(
+            bindery_catalogue::custom::create(
                 &root,
                 &label,
                 &name,
@@ -207,7 +207,7 @@ impl State {
         let Some(root) = self.root() else { return };
         self.tools.confirm_delete_column = None;
         self.run("Removing custom column…", move || {
-            calibre_catalogue::custom::delete(&root, &key).map_err(|e| e.to_string())?;
+            bindery_catalogue::custom::delete(&root, &key).map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("Removed custom column {key}."),
@@ -231,7 +231,7 @@ impl State {
         }
         self.run("Updating category across library…", move || {
             let count =
-                calibre_catalogue::bulk::rename_category(&root, &field, &old, new_val.as_deref())
+                bindery_catalogue::bulk::rename_category(&root, &field, &old, new_val.as_deref())
                     .map_err(|e| e.to_string())?;
             let msg = if let Some(rep) = &new_val {
                 format!("Renamed “{old}” to “{rep}” across {count} book(s).")
@@ -266,7 +266,7 @@ pub fn view(s: &State, p: Palette) -> El {
             .padding(20.)
             .child(heading("Library management", 17., p))
             .child(muted(
-                "Create a new calibre library or rebuild an existing library database from book metadata backups.",
+                "Create a new library or rebuild an existing library database from book metadata backups.",
                 p,
             ));
         if let Some(path) = &s.tools.recover_folder {
@@ -500,7 +500,7 @@ pub fn view(s: &State, p: Palette) -> El {
                                     tx.save_file(options, move |s: &mut State, answer, _| {
                                         if let Some(out) = s.picked(answer) {
                                             s.run("Generating catalogue…", move || {
-                                                calibre_catalogue::catalog::generate(
+                                                bindery_catalogue::catalog::generate(
                                                     &root, &ids, &out, &title, &fields, &sort,
                                                 )
                                                 .map_err(|e| e.to_string())?;
@@ -565,7 +565,7 @@ pub fn view(s: &State, p: Palette) -> El {
                             |s, _| {
                                 if let Some(root) = s.root() {
                                     s.run("Writing book metadata backups…", move || {
-                                        let saved = calibre_catalogue::backup_metadata(&root, true)
+                                        let saved = bindery_catalogue::backup_metadata(&root, true)
                                             .map_err(|e| e.to_string())?;
                                         Ok(Update::Catalogue(
                                             crate::Library::open(&root)?,
@@ -583,7 +583,7 @@ pub fn view(s: &State, p: Palette) -> El {
                             |s, _| {
                                 if let Some(root) = s.root() {
                                     s.run("Checking library files…", move || {
-                                        let report = calibre_catalogue::check::library(&root)
+                                        let report = bindery_catalogue::check::library(&root)
                                             .map_err(|e| e.to_string())?;
                                         Ok(Update::LibraryCheck(report))
                                     });
@@ -603,7 +603,7 @@ pub fn view(s: &State, p: Palette) -> El {
                     )));
                 } else {
                     report_box = report_box.child(section("Library check report", p));
-                    for &(key, label) in calibre_catalogue::check::REPORTS {
+                    for &(key, label) in bindery_catalogue::check::REPORTS {
                         if let Some(items) = report.get(key)
                             && !items.is_empty()
                         {
@@ -688,7 +688,7 @@ pub fn view(s: &State, p: Palette) -> El {
                                     move |s: &mut State, answer, _| {
                                         if let Some(target) = s.picked(answer) {
                                             s.run("Copying library settings…", move || {
-                                                calibre_catalogue::recovery::clone_settings(
+                                                bindery_catalogue::recovery::clone_settings(
                                                     &root, &target,
                                                 )
                                                 .map_err(|e| e.to_string())?;
@@ -744,7 +744,7 @@ pub fn view(s: &State, p: Palette) -> El {
                             if let Some(root) = s.root() {
                                 let fmt = fmt.clone();
                                 s.run("Restoring format…", move || {
-                                    calibre_catalogue::restore_format(&root, id, &fmt)
+                                    bindery_catalogue::restore_format(&root, id, &fmt)
                                         .map_err(|e| e.to_string())?;
                                     Ok(Update::Catalogue(
                                         crate::Library::open(&root)?,
@@ -1110,7 +1110,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 .gap(12.)
                 .child(heading("Virtual libraries", 17., p))
                 .child(muted(
-                    "Create named subsets of your library using any Calibre search expression. Active virtual libraries scope both the book list and Tag Browser.",
+                    "Create named subsets of your library using any search expression. Active virtual libraries scope both the book list and Tag Browser.",
                     p,
                 ))
                 .child(

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Result, library::Library};
-use calibre_devices::conversion::Offer;
+use bindery_devices::conversion::Offer;
 
 type SendJob = Box<dyn FnOnce() -> Result<Update> + Send>;
 pub(crate) struct AfterConversion {
@@ -122,7 +122,7 @@ pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
                         p,
                         true,
                         |s, _| {
-                            if let Err(e) = calibre_devices::conversion::set_auto_confirm(true) {
+                            if let Err(e) = bindery_devices::conversion::set_auto_confirm(true) {
                                 s.message = e.to_string();
                                 return;
                             }
@@ -171,11 +171,11 @@ mod tests {
         let lib = tmp.path().join("Library");
         let volume = tmp.path().join("Reader");
         fs::create_dir(&volume).unwrap();
-        calibre_catalogue::create(&lib).unwrap();
+        bindery_catalogue::create(&lib).unwrap();
         let src = tmp.path().join("Orchard.txt");
         let contents = b"The orchard keeps its leaves.";
         fs::write(&src, contents).unwrap();
-        let (id, _) = calibre_catalogue::import_file(&lib, &src).unwrap();
+        let (id, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
         let mut s = State::default();
         s.set_library(Library::open(&lib).unwrap());
         s.select(Some(id));

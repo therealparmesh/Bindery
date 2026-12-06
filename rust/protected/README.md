@@ -1,6 +1,6 @@
 # Purchased-Book Import
 
-`calibre-protected` powers **Import purchased** in Calibre Rune. It unlocks locally stored ebooks in a temporary file using your own exported key or password file, then adds the readable copy to your library while leaving the original file untouched. Closing the panel or switching libraries clears the key selection from memory.
+`bindery-protected` powers **Import purchased** in Bindery. It unlocks locally stored ebooks in a temporary file using your own exported key or password file, then adds the readable copy to your library while leaving the original file untouched. Closing the panel or switching libraries clears the key selection from memory.
 
 ---
 

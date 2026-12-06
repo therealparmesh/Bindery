@@ -11,10 +11,10 @@ fn make_library(count: usize) -> (tempfile::TempDir, PathBuf) {
     for i in 0..count {
         let txt = dir.path().join(format!("book_{i}.txt"));
         fs::write(&txt, format!("Book content number {i}.")).unwrap();
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &lib,
             &txt,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: format!("Title {:02}", count - i),
                 authors: vec![format!("Author {:02}", i)],
                 fields: [
@@ -69,7 +69,7 @@ fn actions_create_and_set_fields_updates_metadata_and_rejects_bad_pairs() {
     let reloaded = Library::open(&lib).unwrap();
     assert_eq!(reloaded.books[0].title, "Updated Novel");
     assert_eq!(
-        calibre_catalogue::metadata(&lib, id).unwrap()["publisher"],
+        bindery_catalogue::metadata(&lib, id).unwrap()["publisher"],
         "Harbour Press"
     );
 
@@ -106,7 +106,7 @@ fn actions_convert_writes_outside_and_refuses_destination_inside_library() {
     let outside = dir.path().join("converted.epub");
     actions::convert(&lib, book.id, &src, &outside).unwrap();
     assert!(outside.is_file());
-    let meta = calibre_formats::read_metadata(&outside).unwrap();
+    let meta = bindery_formats::read_metadata(&outside).unwrap();
     assert_eq!(meta.title, book.title);
 }
 
@@ -118,11 +118,11 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
     let txt = dir.path().join("raw.txt");
     let epub = dir.path().join("raw.epub");
     fs::write(&txt, "Exportable prose.").unwrap();
-    calibre_formats::convert(&txt, &epub).unwrap();
-    let id = calibre_catalogue::add(
+    bindery_formats::convert(&txt, &epub).unwrap();
+    let id = bindery_catalogue::add(
         &lib,
         &epub,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Original Title".into(),
             authors: vec!["Author A".into()],
             ..Default::default()
@@ -140,7 +140,7 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
     let out = dir.path().join("exported.epub");
     actions::export_copy(&lib, id, &src, &out).unwrap();
     assert_eq!(
-        calibre_formats::read_metadata(&out).unwrap().title,
+        bindery_formats::read_metadata(&out).unwrap().title,
         "Exported Title"
     );
 }
@@ -349,13 +349,13 @@ fn convert_and_export_reject_library_destination_even_through_symlink() {
 fn pdf_format_disables_conversion_controls_while_keeping_view() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("PdfLib");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let pdf = dir.path().join("paper.pdf");
     fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
-    calibre_catalogue::add(
+    bindery_catalogue::add(
         &lib,
         &pdf,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Sample PDF".into(),
             authors: vec!["Ada".into()],
             ..Default::default()
@@ -446,10 +446,10 @@ fn series_sort_orders_numerically_and_places_standalone_books_last() {
             fields.insert("series".into(), s.into());
             fields.insert("series_index".into(), idx.into());
         }
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &lib,
             &path,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: title.into(),
                 authors: vec!["Author".into()],
                 fields,
@@ -517,15 +517,15 @@ fn metadata_autocomplete_picker_series_autonumber_tags_stars_sorts_and_stepping(
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("MetaParity");
     actions::create(&lib).unwrap();
-    calibre_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
         .unwrap();
     let add = |file: &str, title: &str, author: &str, extra: &[(&str, &str)]| {
         let p = dir.path().join(file);
         fs::write(&p, "text").unwrap();
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &lib,
             &p,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: title.into(),
                 authors: vec![author.into()],
                 fields: extra
@@ -566,7 +566,7 @@ fn metadata_autocomplete_picker_series_autonumber_tags_stars_sorts_and_stepping(
         "Ada North",
         &[("publisher", "")],
     );
-    calibre_catalogue::edit(
+    bindery_catalogue::edit(
         &lib,
         id1,
         &std::collections::BTreeMap::from([("#shelf".into(), "Top".into())]),
@@ -663,10 +663,10 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     let add = |file: &str, title: &str, author: &str, extra: &[(&str, &str)]| {
         let p = dir.path().join(file);
         fs::write(&p, "hello").unwrap();
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &lib,
             &p,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: title.into(),
                 authors: vec![author.into()],
                 fields: extra
@@ -700,7 +700,7 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
         "Author C",
         &[("tags", "History"), ("rating", "4"), ("publisher", "Orbit")],
     );
-    calibre_catalogue::saved::update_virtual_library(&lib, "Sci-Fi", Some("tags:\"=Sci-Fi\""))
+    bindery_catalogue::saved::update_virtual_library(&lib, "Sci-Fi", Some("tags:\"=Sci-Fi\""))
         .unwrap();
 
     let mut rt = rune::Runtime::new(
@@ -775,10 +775,10 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
     let add = |file: &str, title: &str, author: &str, extra: &[(&str, &str)]| {
         let p = dir.path().join(file);
         fs::write(&p, "hello").unwrap();
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &lib,
             &p,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: title.into(),
                 authors: vec![author.into()],
                 fields: extra
@@ -812,7 +812,7 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
         "Ben South",
         &[("publisher", "Tor"), ("tags", "Drama")],
     );
-    calibre_catalogue::saved::update(&lib, "Orbit Books", Some("publisher:\"=Orbit\"")).unwrap();
+    bindery_catalogue::saved::update(&lib, "Orbit Books", Some("publisher:\"=Orbit\"")).unwrap();
 
     // Open folder boundary check rejects outside path and missing folder
     let outside = dir.path().join("outside_dir");
@@ -878,9 +878,9 @@ fn metadata_editor_extracts_embedded_metadata_and_sets_pubdate_today() {
     actions::create(&lib).unwrap();
     let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../formats/tests/fixtures/harbour.epub");
-    let (id, _) = calibre_catalogue::import_file(&lib, &epub).unwrap();
+    let (id, _) = bindery_catalogue::import_file(&lib, &epub).unwrap();
     // Overwrite title in DB so we verify reading from the EPUB restores embedded metadata
-    calibre_catalogue::edit(
+    bindery_catalogue::edit(
         &lib,
         id,
         &std::collections::BTreeMap::from([("title".into(), "Overwritten Title".into())]),
@@ -935,14 +935,14 @@ fn tools_custom_columns_delete_and_manage_categories_ui() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("ToolsParity");
     actions::create(&lib).unwrap();
-    calibre_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
         .unwrap();
     let p = dir.path().join("book.txt");
     fs::write(&p, "prose").unwrap();
-    calibre_catalogue::add(
+    bindery_catalogue::add(
         &lib,
         &p,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Solaris".into(),
             authors: vec!["Stanislaw Lem".into()],
             fields: [
@@ -1002,10 +1002,10 @@ fn live_autocomplete_click_survives_focus_within_and_min_window_size_renders() {
     let add = |file: &str, title: &str, pub_name: &str| {
         let p = dir.path().join(file);
         fs::write(&p, "hello").unwrap();
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &lib,
             &p,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: title.into(),
                 authors: vec!["Ada North".into()],
                 fields: [("publisher".into(), pub_name.into())]
@@ -1018,8 +1018,8 @@ fn live_autocomplete_click_survives_focus_within_and_min_window_size_renders() {
     };
     let id1 = add("1.txt", "First", "Chilton");
     let id2 = add("2.txt", "Second", "");
-    calibre_catalogue::saved::update_virtual_library(&lib, "All", Some("title:First")).unwrap();
-    calibre_catalogue::saved::update(&lib, "Quick", Some("publisher:=Chilton")).unwrap();
+    bindery_catalogue::saved::update_virtual_library(&lib, "All", Some("title:First")).unwrap();
+    bindery_catalogue::saved::update(&lib, "Quick", Some("publisher:=Chilton")).unwrap();
 
     let mut rt = rune::Runtime::new(
         State::default(),
@@ -1089,10 +1089,10 @@ fn live_autocomplete_click_survives_focus_within_and_min_window_size_renders() {
 fn bulk_edit_focus_within_autocomplete_replaces_partial_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("lib");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let src = dir.path().join("1.txt");
     fs::write(&src, b"hello").unwrap();
-    let mi = calibre_catalogue::Import {
+    let mi = bindery_catalogue::Import {
         title: "Dune".into(),
         authors: vec!["Frank Herbert".into()],
         fields: [
@@ -1103,7 +1103,7 @@ fn bulk_edit_focus_within_autocomplete_replaces_partial_tokens() {
         .collect(),
         cover: None,
     };
-    calibre_catalogue::add(&lib, &src, &mi).unwrap();
+    bindery_catalogue::add(&lib, &src, &mi).unwrap();
 
     let mut rt = rune::Runtime::new(
         State::default(),

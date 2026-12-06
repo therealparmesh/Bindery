@@ -1,1 +1,1 @@
-pub use calibre_catalogue::library::{Book, Library};
+pub use bindery_catalogue::library::{Book, Library};

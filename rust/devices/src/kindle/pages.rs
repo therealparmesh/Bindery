@@ -112,7 +112,7 @@ pub(super) fn offsets(
         _ => default,
     };
     if matches!(method, "accurate" | "pagebreak")
-        && let Ok(text) = calibre_formats::mobi_page_text(&book.file)
+        && let Ok(text) = bindery_formats::mobi_page_text(&book.file)
     {
         let pages = if method == "accurate" {
             accurate(&text).unwrap_or_default()

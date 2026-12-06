@@ -65,6 +65,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bindery-protected"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "base64",
+ "flate2",
+ "lopdf",
+ "lzma-rust2",
+ "md-5",
+ "roxmltree",
+ "rsa",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "uuid",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -112,29 +135,6 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
-
-[[package]]
-name = "calibre-protected"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "base64",
- "flate2",
- "lopdf",
- "lzma-rust2",
- "md-5",
- "roxmltree",
- "rsa",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tempfile",
- "uuid",
- "zeroize",
- "zip",
-]
 
 [[package]]
 name = "cbc"

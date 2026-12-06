@@ -308,7 +308,7 @@ pub(crate) fn plan(
                 .optional()
                 .map_err(io::Error::other)?;
             if let Some(id) = id {
-                let fields = calibre_catalogue::metadata(lib, id).map_err(io::Error::other)?;
+                let fields = bindery_catalogue::metadata(lib, id).map_err(io::Error::other)?;
                 for k in [
                     "title",
                     "title_sort",
@@ -328,7 +328,7 @@ pub(crate) fn plan(
                     m[k] = fields[k].clone();
                 }
                 m["user_metadata"] = Value::Object(
-                    calibre_catalogue::custom::device_fields(lib, Some(id))
+                    bindery_catalogue::custom::device_fields(lib, Some(id))
                         .map_err(io::Error::other)?,
                 );
                 refresh = true;
@@ -383,7 +383,7 @@ pub(crate) fn plan(
                         sort: m["title_sort"]
                             .as_str()
                             .map(str::to_owned)
-                            .unwrap_or_else(|| calibre_catalogue::title_sort(title)),
+                            .unwrap_or_else(|| bindery_catalogue::title_sort(title)),
                         size: i64::try_from(file.len()).map_err(io::Error::other)?,
                         modified: chrono::DateTime::<chrono::Utc>::from(file.modified()?)
                             .timestamp_millis(),

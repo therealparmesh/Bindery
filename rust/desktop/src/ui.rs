@@ -42,12 +42,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .fill(p.primary)
                 .center()
                 .child(
-                    text("C")
+                    text("B")
                         .font(TextStyle::new(15., 700.))
                         .color(p.on_primary),
                 ),
         )
-        .child(heading("Calibre", 18., p));
+        .child(heading("Bindery", 18., p));
 
     let nav_group = row()
         .center_y()
@@ -224,10 +224,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .color(p.on_primary_container),
                             ),
                     )
-                    .child(display("Welcome to Calibre", p))
+                    .child(display("Welcome to Bindery", p))
                     .child(
                         muted(
-                            "Open an existing calibre library folder containing metadata.db, or create a fresh library to start organizing your books.",
+                            "Open an existing library folder containing metadata.db, or create a fresh library to start organizing your books.",
                             p,
                         )
                         .w_full()
@@ -1290,7 +1290,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         if s.bulk_convert_visible {
             let mut fmts = row().w_full().gap(5.).flex_wrap().center_y();
             fmts = fmts.child(muted("Convert & attach format:", p));
-            for &ext in calibre_formats::OUTPUT_FORMATS {
+            for &ext in bindery_formats::OUTPUT_FORMATS {
                 if ext != "oeb" {
                     fmts = fmts.child(chip_button(
                         &format!("bulk-conv-{ext}"),
@@ -1568,7 +1568,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
             .get(fmt_idx)
             .map(|f| f.name.as_str())
             .unwrap_or_default();
-        let convertible = calibre_formats::INPUT_FORMATS
+        let convertible = bindery_formats::INPUT_FORMATS
             .iter()
             .any(|ext| ext.eq_ignore_ascii_case(selected_fmt));
 
@@ -1607,7 +1607,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
         }
         if s.conversion_visible && convertible {
             let mut choices = row().w_full().gap(5.).flex_wrap();
-            for &ext in calibre_formats::OUTPUT_FORMATS {
+            for &ext in bindery_formats::OUTPUT_FORMATS {
                 if ext != "oeb"
                     && !book
                         .formats

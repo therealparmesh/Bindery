@@ -52,7 +52,7 @@ pub(crate) fn write_pdb(book: &Book) -> Result<Vec<u8>, String> {
     let mut records = vec![doc];
     for i in 0..count {
         records.push(
-            calibre_palmdoc::compress(&encoded[i * 4096..((i + 1) * 4096).min(encoded.len())])
+            bindery_palmdoc::compress(&encoded[i * 4096..((i + 1) * 4096).min(encoded.len())])
                 .map_err(|e| e.to_string())?,
         );
     }
@@ -126,7 +126,7 @@ pub(crate) fn read_pdb(bytes: &[u8]) -> Result<Book, String> {
         if method == 1 {
             data.extend_from_slice(record);
         } else {
-            data.extend(calibre_palmdoc::decompress(record).map_err(|e| e.to_string())?);
+            data.extend(bindery_palmdoc::decompress(record).map_err(|e| e.to_string())?);
         }
         if data.len() > declared + 4096 {
             return Err("PalmDOC records exceed declared text size".into());

@@ -139,8 +139,8 @@ pub fn library(root: &Path) -> Result<Report> {
                 | "full-text-search.db"
                 | ".caltrash"
                 | ".calnotes"
-                | ".calibre-rune.lock"
-                | ".calibre-rune-pending"
+                | ".bindery.lock"
+                | ".bindery-pending"
         ) {
             continue;
         }

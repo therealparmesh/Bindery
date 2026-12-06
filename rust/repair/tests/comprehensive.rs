@@ -1,4 +1,4 @@
-use calibre_repair::{Edition, Mode, Sources, edition, preview_with};
+use bindery_repair::{Edition, Mode, Sources, edition, preview_with};
 use std::{
     collections::BTreeMap,
     fs,
@@ -117,15 +117,15 @@ fn edition_read_handles_epub_without_isbns() {
 fn preview_and_apply_merge_mode_preserves_personal_fields_and_epub_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let epub = dir.path().join("book.epub");
     epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
     let orig_bytes = fs::read(&epub).unwrap();
 
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &epub,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Draft Title".into(),
             authors: vec!["Draft Author".into()],
             fields: [
@@ -176,7 +176,7 @@ fn preview_and_apply_merge_mode_preserves_personal_fields_and_epub_bytes() {
     assert!(!p.descriptions().is_empty());
     assert!(p.apply(&lib).unwrap());
 
-    let updated = calibre_catalogue::metadata(&lib, id).unwrap();
+    let updated = bindery_catalogue::metadata(&lib, id).unwrap();
     assert_eq!(updated["title"], "Draft Title: Complete Edition");
     assert_eq!(updated["authors"], serde_json::json!(["Draft Author"]));
     assert_eq!(updated["publisher"], "Verified Press");
@@ -185,9 +185,9 @@ fn preview_and_apply_merge_mode_preserves_personal_fields_and_epub_bytes() {
     assert_eq!(updated["rating"], 5.0);
 
     // Original EPUB payload stays byte-identical after rename/apply.
-    let opened = calibre_catalogue::library::Library::open(&lib).unwrap();
+    let opened = bindery_catalogue::library::Library::open(&lib).unwrap();
     let book = &opened.books[0];
-    let saved = calibre_catalogue::library::format_file(
+    let saved = bindery_catalogue::library::format_file(
         &lib,
         &book.directory,
         &book.title,
@@ -201,14 +201,14 @@ fn preview_and_apply_merge_mode_preserves_personal_fields_and_epub_bytes() {
 fn preview_and_apply_wipe_mode_clears_personal_tags_and_comments() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let epub = dir.path().join("book.epub");
     epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
 
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &epub,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Draft Title".into(),
             authors: vec!["Draft Author".into()],
             fields: [
@@ -238,7 +238,7 @@ fn preview_and_apply_wipe_mode_clears_personal_tags_and_comments() {
     let previews = preview_with(&lib, &[id], Mode::Wipe, &cancel, &mut sources).unwrap();
     assert!(previews[0].apply(&lib).unwrap());
 
-    let updated = calibre_catalogue::metadata(&lib, id).unwrap();
+    let updated = bindery_catalogue::metadata(&lib, id).unwrap();
     assert_eq!(updated["title"], "Draft Title: Revised");
     assert_eq!(updated["tags"], serde_json::json!([]));
 }
@@ -247,13 +247,13 @@ fn preview_and_apply_wipe_mode_clears_personal_tags_and_comments() {
 fn apply_refuses_stale_preview_after_concurrent_edit() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let epub = dir.path().join("book.epub");
     epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &epub,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Draft Title".into(),
             authors: vec!["Draft Author".into()],
             ..Default::default()
@@ -284,7 +284,7 @@ fn apply_refuses_stale_preview_after_concurrent_edit() {
     assert!(previews[0].actionable());
 
     // Mutate book between preview and apply -> apply must reject stale preview.
-    calibre_catalogue::edit(
+    bindery_catalogue::edit(
         &lib,
         id,
         &BTreeMap::from([("title".into(), "Edited Elsewhere".into())]),
@@ -293,7 +293,7 @@ fn apply_refuses_stale_preview_after_concurrent_edit() {
     .unwrap();
     assert!(previews[0].apply(&lib).is_err());
     assert_eq!(
-        calibre_catalogue::metadata(&lib, id).unwrap()["title"],
+        bindery_catalogue::metadata(&lib, id).unwrap()["title"],
         "Edited Elsewhere"
     );
 }
@@ -302,13 +302,13 @@ fn apply_refuses_stale_preview_after_concurrent_edit() {
 fn preview_rejects_conflicting_store_edition_identity() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let epub = dir.path().join("book.epub");
     epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &epub,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Draft Title".into(),
             authors: vec!["Draft Author".into()],
             ..Default::default()
@@ -343,13 +343,13 @@ fn preview_rejects_conflicting_store_edition_identity() {
 fn preview_skips_book_when_no_identifiers_or_sources_match() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let txt = dir.path().join("note.txt");
     fs::write(&txt, "No ISBN anywhere.").unwrap();
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &txt,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Mystery".into(),
             authors: vec!["Unknown".into()],
             ..Default::default()
@@ -377,13 +377,13 @@ fn preview_skips_book_when_no_identifiers_or_sources_match() {
 fn preview_stops_cleanly_when_cancelled() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
-    calibre_catalogue::create(&lib).unwrap();
+    bindery_catalogue::create(&lib).unwrap();
     let txt = dir.path().join("a.txt");
     fs::write(&txt, "body").unwrap();
-    let id = calibre_catalogue::add(
+    let id = bindery_catalogue::add(
         &lib,
         &txt,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Cancel Me".into(),
             authors: vec!["Author".into()],
             ..Default::default()

@@ -1,17 +1,17 @@
 [package]
-name = "calibre-rune"
+name = "bindery"
 version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-calibre-repair = {path="../repair"}
-calibre-providers = { path = "../providers" }
-calibre-formats = { path = "../formats" }
-calibre-catalogue = { path = "../catalogue" }
+bindery-repair = {path="../repair"}
+bindery-providers = { path = "../providers" }
+bindery-formats = { path = "../formats" }
+bindery-catalogue = { path = "../catalogue" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", features = ["native-file-dialog"] }
-calibre-devices = { path = "../devices" }
+bindery-devices = { path = "../devices" }
 tempfile = "3"
 serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }

@@ -1,10 +1,10 @@
 [package]
-name = "calibre-packager"
+name = "bindery-packager"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "Pure-Rust standalone packager for Calibre Rune (macOS, Linux, Windows)"
+description = "Pure-Rust standalone packager for Bindery (macOS, Linux, Windows)"
 
 [dependencies]
 flate2 = "1"

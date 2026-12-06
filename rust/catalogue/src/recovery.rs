@@ -82,7 +82,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     if record != Some(id) {
         return Err(format!("OPF book ID {record:?} differs from the folder ID {id}").into());
     }
-    let (fields, _) = Import::from(calibre_formats::read_opf_metadata(&path)?).into_edit();
+    let (fields, _) = Import::from(bindery_formats::read_opf_metadata(&path)?).into_edit();
     Ok(Book {
         id,
         dir,
@@ -105,8 +105,7 @@ fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if rel.as_os_str().is_empty()
-                && (name.starts_with(".calibre-rune")
-                    || matches!(&*name, ".caltrash" | ".calnotes"))
+                && (name.starts_with(".bindery") || matches!(&*name, ".caltrash" | ".calnotes"))
             {
                 continue;
             }
@@ -390,7 +389,7 @@ pub fn restore(root: &Path) -> Result<Recovery> {
         return Err("No recoverable book sidecars found. Existing database preserved.".into());
     }
     let stage = tempfile::Builder::new()
-        .prefix(".calibre-rune-restore-")
+        .prefix(".bindery-restore-")
         .tempdir_in(&root)?;
     crate::create(stage.path())?;
     let prefs = match fs::read(journal::path_inside(
@@ -500,7 +499,7 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
         return Err("Choose a different folder for the cloned library".into());
     }
     let _lock = journal::LibraryLock::take(&dest)?;
-    if fs::read_dir(&dest)?.any(|e| e.map_or(true, |e| e.file_name() != ".calibre-rune.lock")) {
+    if fs::read_dir(&dest)?.any(|e| e.map_or(true, |e| e.file_name() != ".bindery.lock")) {
         return Err("Choose an empty folder for the cloned library".into());
     }
     journal::recover(&source)?;

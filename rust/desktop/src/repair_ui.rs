@@ -6,7 +6,7 @@ use crate::{
         tonal_button,
     },
 };
-use calibre_repair::{Mode, Preview};
+use bindery_repair::{Mode, Preview};
 use rune::{El, Image, ScrollSpec, SurfaceFit, TextEdit, col, el, row};
 use std::{
     path::PathBuf,
@@ -52,7 +52,7 @@ impl RepairTools {
 }
 impl State {
     fn open_repair_settings(&mut self) {
-        match calibre_providers::repair::google_key_configured() {
+        match bindery_providers::repair::google_key_configured() {
             Ok(configured) => {
                 self.tools.repair.settings = Some(Settings {
                     configured,
@@ -70,7 +70,7 @@ impl State {
         if !clear && key.is_empty() {
             return;
         }
-        match calibre_providers::repair::set_google_key(key) {
+        match bindery_providers::repair::set_google_key(key) {
             Ok(()) => {
                 self.tools.repair.settings = None;
                 self.message = if clear {
@@ -106,7 +106,7 @@ impl State {
         self.run("Looking up ebook editions…", move || {
             Ok(Update::Repair(
                 path.clone(),
-                calibre_repair::preview(&path, &ids, mode, &token),
+                bindery_repair::preview(&path, &ids, mode, &token),
             ))
         });
     }
@@ -459,7 +459,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
 mod tests {
     use super::*;
     use crate::{Library, ui};
-    use calibre_repair::{Edition, Sources};
+    use bindery_repair::{Edition, Sources};
     use rune::{Env, Runtime};
     use std::{
         fs,
@@ -489,7 +489,7 @@ mod tests {
         }
     }
     fn previews(root: &Path, source: &mut Recorded) -> Vec<Preview> {
-        calibre_repair::preview_with(
+        bindery_repair::preview_with(
             root,
             &[1, 999],
             Mode::Merge,
@@ -511,13 +511,13 @@ mod tests {
     fn review_discard_page_and_apply_from_rune() {
         let work = tempfile::tempdir().unwrap();
         let root = work.path().join("Library");
-        calibre_catalogue::create(&root).unwrap();
+        bindery_catalogue::create(&root).unwrap();
         let path = work.path().join("text.txt");
         fs::write(&path, b"original text").unwrap();
-        calibre_catalogue::add(
+        bindery_catalogue::add(
             &root,
             &path,
-            &calibre_catalogue::Import {
+            &bindery_catalogue::Import {
                 title: "The Harbor".into(),
                 authors: vec!["Ada North".into()],
                 fields: [("identifiers".into(), "isbn:9781736110591".into())].into(),
@@ -571,7 +571,7 @@ mod tests {
         click(&mut rt, "repair-discard");
         assert!(rt.state.tools.repair.previews.is_empty());
         assert_ne!(
-            calibre_catalogue::metadata(&root, 1).unwrap()["publisher"],
+            bindery_catalogue::metadata(&root, 1).unwrap()["publisher"],
             "Harbor Press"
         );
         load(&mut rt.state, &mut source);
@@ -587,7 +587,7 @@ mod tests {
         };
         assert!(matches!(result, Ok(Update::Catalogue(_, _))));
         assert_eq!(
-            calibre_catalogue::metadata(&root, 1).unwrap()["publisher"],
+            bindery_catalogue::metadata(&root, 1).unwrap()["publisher"],
             "Harbor Press"
         );
         assert!(
@@ -598,7 +598,7 @@ mod tests {
     }
     #[test]
     fn repair_settings_add_replace_cancel_and_clear() {
-        const CHILD: &str = "CALIBRE_TEST_ISOLATED_REPAIR_PREFS";
+        const CHILD: &str = "BINDERY_TEST_ISOLATED_REPAIR_PREFS";
         if std::env::var_os(CHILD).is_none() {
             let temp = tempfile::tempdir().unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -607,7 +607,7 @@ mod tests {
                     "tools::repair_ui::tests::repair_settings_add_replace_cancel_and_clear",
                 ])
                 .env(CHILD, "yes")
-                .env("CALIBRE_CONFIG_DIRECTORY", temp.path())
+                .env("BINDERY_CONFIG_DIRECTORY", temp.path())
                 .output()
                 .unwrap();
             assert!(
@@ -617,9 +617,9 @@ mod tests {
             );
             return;
         }
-        let config = PathBuf::from(std::env::var_os("CALIBRE_CONFIG_DIRECTORY").unwrap());
+        let config = PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
         let root = config.join("Empty library");
-        calibre_catalogue::create(&root).unwrap();
+        bindery_catalogue::create(&root).unwrap();
         let mut state = State::default();
         state.set_library(Library::open(&root).unwrap());
         let mut rt = Runtime::new(
@@ -657,6 +657,6 @@ mod tests {
         enter(&mut rt, "");
         click(&mut rt, "repair-key-clear");
         assert_eq!(value(), "");
-        assert!(!calibre_providers::repair::google_key_configured().unwrap());
+        assert!(!bindery_providers::repair::google_key_configured().unwrap());
     }
 }

@@ -258,7 +258,7 @@ pub(crate) fn save(db: &Connection, id: i64, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn standalone(m: &calibre_formats::BookMetadata, art: Option<&str>) -> String {
+pub fn standalone(m: &bindery_formats::BookMetadata, art: Option<&str>) -> String {
     let uuid = m
         .identifiers
         .get("uuid")

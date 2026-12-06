@@ -56,7 +56,7 @@ pub(super) async fn embedded(
     // The stock MTP driver uses the generic metadata registry, including for
     // Kindle .sdr/assets/metadata.kfx. That registry has no built-in KFX reader.
     let m = if extension.eq_ignore_ascii_case("kfx") {
-        calibre_formats::BookMetadata::default()
+        bindery_formats::BookMetadata::default()
     } else {
         transfer(
             storage,
@@ -65,7 +65,7 @@ pub(super) async fn embedded(
             &mut File::create(&path)?,
         )
         .await?;
-        calibre_formats::read_metadata(&path).unwrap_or_default()
+        bindery_formats::read_metadata(&path).unwrap_or_default()
     };
     let filename_title = stem.replace('_', " ");
     let cap = pattern.captures(&filename_title);
@@ -132,7 +132,7 @@ pub(crate) fn library_fields(
         0
     });
     book.metadata["user_metadata"] = Value::Object(
-        calibre_catalogue::custom::device_fields(root, Some(id)).map_err(io::Error::other)?,
+        bindery_catalogue::custom::device_fields(root, Some(id)).map_err(io::Error::other)?,
     );
     book.metadata["mime"] = Value::Null;
     if let Ok(Some(thumb)) =

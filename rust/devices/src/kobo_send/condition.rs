@@ -20,7 +20,7 @@ fn field(metadata: &Value, key: &str) -> String {
 pub(super) fn matches(template: &str, book: &TransferBook) -> io::Result<bool> {
     let data = book.template_metadata();
     let lookup = |name: &str| Ok(field(&data, name));
-    let result = calibre_catalogue::template::Context {
+    let result = bindery_catalogue::template::Context {
         metadata: &data,
         field: &lookup,
         stored: Some(&book.stored),

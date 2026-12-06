@@ -1,6 +1,6 @@
 # Ebook Metadata Repair
 
-`calibre-repair` brings edition-verified bibliographic cleanup into **Library tools → Repair ebook metadata**, porting [therealparmesh/calibre-plugins (`ebook-metadata-repair`)](https://github.com/therealparmesh/calibre-plugins/tree/b6dcde5715f9cee38b7cfad2dcec28e2a0f1d78d/ebook-metadata-repair) to native Rust.
+`bindery-repair` brings edition-verified bibliographic cleanup into **Library tools → Repair ebook metadata**, porting [therealparmesh/calibre-plugins (`ebook-metadata-repair`)](https://github.com/therealparmesh/calibre-plugins/tree/b6dcde5715f9cee38b7cfad2dcec28e2a0f1d78d/ebook-metadata-repair) to native Rust.
 
 ---
 

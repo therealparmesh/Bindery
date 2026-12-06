@@ -192,7 +192,7 @@ fn preferred(
 ) -> (Option<String>, bool) {
     let key = |v: &str| {
         if field == "authors" {
-            return calibre_catalogue::split_authors(v)
+            return bindery_catalogue::split_authors(v)
                 .iter()
                 .map(|a| norm(a))
                 .collect::<Vec<_>>()

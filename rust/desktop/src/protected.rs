@@ -3,7 +3,7 @@ use crate::{
     theme::Palette,
     ui::{badge, button, card, chip_button, filled_button, heading, headline, muted, tonal_button},
 };
-use calibre_catalogue::protected::{
+use bindery_catalogue::protected::{
     self, Duplicates,
     kobo::{Book, Library as Kobo},
 };

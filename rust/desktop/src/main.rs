@@ -34,22 +34,22 @@ use std::{
 
 const PAGE_SIZE: usize = 40;
 enum Update {
-    FullText(calibre_catalogue::full_text::Results),
-    Attachments(PathBuf, i64, Vec<calibre_catalogue::data_files::Entry>),
+    FullText(bindery_catalogue::full_text::Results),
+    Attachments(PathBuf, i64, Vec<bindery_catalogue::data_files::Entry>),
     Duplicates(Library, duplicates::Batch),
-    Kobo(PathBuf, Vec<calibre_catalogue::protected::kobo::Book>),
-    Repair(PathBuf, Result<Vec<calibre_repair::Preview>>),
+    Kobo(PathBuf, Vec<bindery_catalogue::protected::kobo::Book>),
+    Repair(PathBuf, Result<Vec<bindery_repair::Preview>>),
     Xteink(device::xteink::Response),
     Mtp(device::mtp::Response),
     Folder(
         PathBuf,
-        Vec<calibre_devices::DeviceBook>,
+        Vec<bindery_devices::DeviceBook>,
         Option<device::Mounted>,
         String,
     ),
     Catalogue(Library, String),
     CreatedEmptyBook(Library, i64),
-    LibraryCheck(calibre_catalogue::check::Report),
+    LibraryCheck(bindery_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion),
     Notice(String),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
@@ -165,7 +165,7 @@ impl State {
         let mut state = Self::default();
         let cli_library = parse_library_arg(std::env::args_os().skip(1));
         if let Some(path) = cli_library
-            .or_else(|| std::env::var_os("CALIBRE_RUNE_LIBRARY"))
+            .or_else(|| std::env::var_os("BINDERY_LIBRARY"))
             .or_else(|| preferences::last_library().map(PathBuf::into_os_string))
         {
             match Library::open(Path::new(&path)) {
@@ -260,7 +260,7 @@ impl State {
             .zip(self.book())
             .and_then(|(lib, book)| {
                 let path = book.cover(&lib.root)?;
-                // Calibre replaces cover.jpg in place. Key this preview by its bytes so
+                // Bindery replaces cover.jpg in place. Key this preview by its bytes so
                 // an older rendered frame cannot keep the previous cover on screen.
                 Some(
                     self.images
@@ -338,10 +338,10 @@ impl State {
     pub(crate) fn add_empty_book(&mut self) {
         let Some(root) = self.root() else { return };
         self.run("Creating empty book entry…", move || {
-            let id = calibre_catalogue::add_checked(
+            let id = bindery_catalogue::add_checked(
                 &root,
                 None,
-                &calibre_catalogue::Import::default(),
+                &bindery_catalogue::Import::default(),
                 true,
             )
             .map_err(|e| e.to_string())?
@@ -387,7 +387,7 @@ impl State {
         self.selected_books.clear();
         self.run("Merging book records…", move || {
             let rep =
-                calibre_catalogue::bulk::merge_books(&root, target_id, &sources, delete_others)
+                bindery_catalogue::bulk::merge_books(&root, target_id, &sources, delete_others)
                     .map_err(|e| e.to_string())?;
             let msg = if delete_others {
                 format!(
@@ -423,7 +423,7 @@ impl State {
         self.run(
             "Embedding metadata and cover into book files…",
             move || {
-                let rep = calibre_catalogue::bulk::embed_metadata(&root, &ids)
+                let rep = bindery_catalogue::bulk::embed_metadata(&root, &ids)
                     .map_err(|e| e.to_string())?;
                 let msg = if rep.errors.is_empty() {
                     format!(
@@ -449,9 +449,9 @@ impl State {
             return;
         }
         let title = if delete_after {
-            "Choose destination calibre library (move books)"
+            "Choose destination library (move books)"
         } else {
-            "Choose destination calibre library (copy books)"
+            "Choose destination library (copy books)"
         };
         tx.open_folder(dialog(title), move |s: &mut State, answer, _| {
             if let Some(dst_root) = s.picked(answer) {
@@ -464,7 +464,7 @@ impl State {
                         "Copying books to destination library…"
                     },
                     move || {
-                        let rep = calibre_catalogue::bulk::copy_to_library(
+                        let rep = bindery_catalogue::bulk::copy_to_library(
                             &src,
                             &dst_root,
                             &ids,
@@ -672,7 +672,7 @@ impl State {
         let title = if create {
             "Choose an empty folder for the new library"
         } else {
-            "Open a calibre library"
+            "Open a library"
         };
         tx.open_folder(dialog(title), move |s: &mut State, answer, _| {
             if let Some(path) = s.picked(answer) {
@@ -717,7 +717,7 @@ impl State {
     fn restore_removed(&mut self, id: i64) {
         if let Some(root) = self.root() {
             self.run("Restoring book…", move || {
-                calibre_catalogue::restore_book(&root, id).map_err(|e| e.to_string())?;
+                bindery_catalogue::restore_book(&root, id).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     Library::open(&root)?,
                     "Book restored".into(),
@@ -757,7 +757,7 @@ impl State {
                         });
                     } else {
                         state.run("Adding format…", move || {
-                            calibre_catalogue::attach_format(&root, id, &path, false)
+                            bindery_catalogue::attach_format(&root, id, &path, false)
                                 .map_err(|e| e.to_string())?;
                             Ok(Update::Catalogue(
                                 Library::open(&root)?,
@@ -778,7 +778,7 @@ impl State {
             move |s: &mut State, answer, _| {
                 if let Some(out) = s.picked(answer) {
                     s.run("Saving book…", move || {
-                        let options = calibre_catalogue::export::Options::desktop();
+                        let options = bindery_catalogue::export::Options::desktop();
                         options
                             .save_book(&root, &book, &out)
                             .map_err(|e| e.to_string())?;
@@ -822,7 +822,7 @@ impl State {
         };
         self.confirming_removal = false;
         self.run("Removing book…", move || {
-            calibre_catalogue::remove(&root, id).map_err(|e| e.to_string())?;
+            bindery_catalogue::remove(&root, id).map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 Library::open(&root)?,
                 "Book removed".into(),
@@ -845,7 +845,7 @@ impl State {
             let mut removed = 0usize;
             let mut errors = Vec::new();
             for id in ids {
-                match calibre_catalogue::remove(&root, id) {
+                match bindery_catalogue::remove(&root, id) {
                     Ok(()) => removed += 1,
                     Err(e) => errors.push(format!("#{id}: {e}")),
                 }
@@ -876,7 +876,7 @@ impl State {
             move |s: &mut State, answer, _| {
                 if let Some(out) = s.picked(answer) {
                     s.run("Saving selected books…", move || {
-                        let options = calibre_catalogue::export::Options::desktop();
+                        let options = bindery_catalogue::export::Options::desktop();
                         let mut saved = 0usize;
                         for book in &books {
                             options
@@ -904,7 +904,7 @@ impl State {
             .filter(|b| !b.formats.iter().any(|f| f.name.eq_ignore_ascii_case(ext)))
             .filter_map(|b| {
                 let fmt = b.formats.iter().find(|f| {
-                    calibre_formats::INPUT_FORMATS
+                    bindery_formats::INPUT_FORMATS
                         .iter()
                         .any(|i| i.eq_ignore_ascii_case(&f.name))
                 })?;
@@ -925,8 +925,8 @@ impl State {
             let mut errors = Vec::new();
             for (id, src) in jobs {
                 let out = temp.path().join(format!("book-{id}.{ext}"));
-                match calibre_catalogue::conversion::convert(&root, id, &src, &out)
-                    .and_then(|()| calibre_catalogue::attach_format(&root, id, &out, false))
+                match bindery_catalogue::conversion::convert(&root, id, &src, &out)
+                    .and_then(|()| bindery_catalogue::attach_format(&root, id, &out, false))
                 {
                     Ok(()) => converted += 1,
                     Err(e) => errors.push(format!("#{id}: {e}")),
@@ -959,9 +959,9 @@ impl State {
         self.run("Converting for the library…", move || {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let out = temp.path().join(format!("book.{ext}"));
-            calibre_catalogue::conversion::convert(&root, id, &source, &out)
+            bindery_catalogue::conversion::convert(&root, id, &source, &out)
                 .map_err(|e| e.to_string())?;
-            calibre_catalogue::attach_format(&root, id, &out, false).map_err(|e| e.to_string())?;
+            bindery_catalogue::attach_format(&root, id, &out, false).map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 Library::open(&root)?,
                 format!("Added {} to this book", ext.to_uppercase()),
@@ -1074,7 +1074,7 @@ fn main() {
             }
             true
         }),
-        ..AppSpec::new("Calibre · Library", (1180.0, 760.0), State::init, ui::view)
+        ..AppSpec::new("Bindery · Library", (1180.0, 760.0), State::init, ui::view)
     };
     rune::App::new(spec).run();
 }

@@ -59,7 +59,7 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
     for book in &library.books {
         for format in &book.formats {
             let ext = format.name.to_ascii_lowercase();
-            if !calibre_formats::INPUT_FORMATS.contains(&ext.as_str())
+            if !bindery_formats::INPUT_FORMATS.contains(&ext.as_str())
                 || matches!(ext.as_str(), "cbz" | "cb7" | "cbc" | "cbr")
             {
                 continue;
@@ -85,7 +85,7 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
                     )
                     .optional()?;
                 if old.as_ref() != Some(&stamp) {
-                    let text: String = calibre_formats::searchable_text(&path)?
+                    let text: String = bindery_formats::searchable_text(&path)?
                         .nfc()
                         .filter(|c| *c != '\u{ad}')
                         .collect();

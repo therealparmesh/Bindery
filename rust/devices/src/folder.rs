@@ -35,7 +35,7 @@ pub struct TransferBook {
     pub metadata: Value,
     pub format: String,
     pub plugboards: Value,
-    pub stored: calibre_catalogue::template::Stored,
+    pub stored: bindery_catalogue::template::Stored,
     pub template_fields: serde_json::Map<String, Value>,
 }
 
@@ -83,7 +83,7 @@ impl TransferBook {
         // POBI uses the same container as MOBI but stock registers no device
         // metadata writer for that extension.
         if self.format == "pobi"
-            || !calibre_formats::WRITABLE_METADATA.contains(&self.format.as_str())
+            || !bindery_formats::WRITABLE_METADATA.contains(&self.format.as_str())
         {
             return Ok(original());
         }
@@ -95,7 +95,7 @@ impl TransferBook {
             return Ok(original());
         }
         let source = self.template_metadata();
-        let metadata = calibre_catalogue::plugboard::apply_with_stored(
+        let metadata = bindery_catalogue::plugboard::apply_with_stored(
             &source,
             &self.plugboards,
             &self.format,
@@ -171,16 +171,16 @@ impl TransferBook {
         // signed, malformed or unsupported book, transfer the original bytes.
         // The candidate copy is private and is discarded even if a writer
         // partially changes it before returning an error.
-        let target = calibre_formats::MetadataTarget::Device;
+        let target = bindery_formats::MetadataTarget::Device;
         let written = if let Some(cover) = cover.as_deref() {
-            calibre_formats::edit_library_metadata(&path, fields.clone(), Some(Some(cover)), target)
+            bindery_formats::edit_library_metadata(&path, fields.clone(), Some(Some(cover)), target)
                 .or_else(|_| {
                     // A bad cover need not prevent writing valid book properties.
                     fs::copy(&self.file, &path).map_err(|e| e.to_string())?;
-                    calibre_formats::edit_library_metadata(&path, fields, None, target)
+                    bindery_formats::edit_library_metadata(&path, fields, None, target)
                 })
         } else {
-            calibre_formats::edit_library_metadata(&path, fields, None, target)
+            bindery_formats::edit_library_metadata(&path, fields, None, target)
         };
         if written.is_err() {
             return Ok(original());
@@ -270,11 +270,11 @@ impl TransferBook {
                 |r| r.get(0),
             )
             .map_err(db_error)?;
-        let file = calibre_catalogue::library::format_file(
+        let file = bindery_catalogue::library::format_file(
             &root,
             Path::new(&directory),
             m["title"].as_str().unwrap_or("Unknown"),
-            &calibre_catalogue::library::Format {
+            &bindery_catalogue::library::Format {
                 name: format.clone(),
                 stem,
             },
@@ -285,13 +285,13 @@ impl TransferBook {
                 .first_or_octet_stream()
                 .essence_str()
         );
-        let plugboards = calibre_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
+        let plugboards = bindery_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
         let template_fields =
-            calibre_catalogue::custom::device_fields(&root, Some(id)).map_err(io::Error::other)?;
+            bindery_catalogue::custom::device_fields(&root, Some(id)).map_err(io::Error::other)?;
         Ok(Self {
             file,
             plugboards,
-            stored: calibre_catalogue::template::Stored::read(&db).map_err(io::Error::other)?,
+            stored: bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?,
             template_fields,
             metadata: m,
             format,
@@ -342,7 +342,7 @@ impl TransferBook {
                 "title" | "series" if maximum.is_some() => {
                     m[&key].as_str().unwrap_or_default().to_owned()
                 }
-                _ => calibre_catalogue::export::filename_field(
+                _ => bindery_catalogue::export::filename_field(
                     m,
                     &key,
                     m["application_id"].as_i64().unwrap_or_default(),
@@ -351,7 +351,7 @@ impl TransferBook {
             };
             Ok(value.replace(['/', '\\'], "_"))
         };
-        let rendered = calibre_catalogue::template::Context {
+        let rendered = bindery_catalogue::template::Context {
             metadata: m,
             stored: Some(&self.stored),
             field: &lookup,
@@ -873,9 +873,9 @@ pub fn mounted_books(
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
                 {
-                    Ok(calibre_formats::kfx_metadata::on_reader(&path, &root))
+                    Ok(bindery_formats::kfx_metadata::on_reader(&path, &root))
                 } else {
-                    calibre_formats::read_metadata(&path)
+                    bindery_formats::read_metadata(&path)
                 };
                 if let Ok(metadata) = metadata
                     && !metadata.title.is_empty()
@@ -1221,7 +1221,7 @@ pub fn send_mounted(
     let record = DeviceBook::from_metadata(&book.metadata)?;
     let sony_plan = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
         book.metadata["user_metadata"] = Value::Object(
-            calibre_catalogue::custom::device_fields(&library, Some(id))
+            bindery_catalogue::custom::device_fields(&library, Some(id))
                 .map_err(io::Error::other)?,
         );
         Some(crate::sony::plan(
@@ -1339,19 +1339,20 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("CALIBRE_CONFIG_DIRECTORY")
+    std::env::var_os("BINDERY_CONFIG_DIRECTORY")
+        .or_else(|| std::env::var_os("CALIBRE_CONFIG_DIRECTORY"))
         .map(PathBuf::from)
         .or_else(|| {
             if cfg!(target_os = "macos") {
                 std::env::var_os("HOME")
-                    .map(|v| PathBuf::from(v).join("Library/Preferences/calibre"))
+                    .map(|v| PathBuf::from(v).join("Library/Preferences/bindery"))
             } else if cfg!(windows) {
-                std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("calibre"))
+                std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("bindery"))
             } else {
                 std::env::var_os("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
                     .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
-                    .map(|v| v.join("calibre"))
+                    .map(|v| v.join("bindery"))
             }
         })
 }

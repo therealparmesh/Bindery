@@ -1,6 +1,6 @@
 //! Read and write calibre's saved KEPUB conversion defaults.
 use crate::{Result, preferences::config_dir};
-use calibre_formats::KepubOptions;
+use bindery_formats::KepubOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -27,7 +27,7 @@ impl Default for Defaults {
     fn default() -> Self {
         let k = KepubOptions::default();
         Self {
-            flow_size: calibre_formats::FlowOptions::KEPUB.size_kb,
+            flow_size: bindery_formats::FlowOptions::KEPUB.size_kb,
             dont_split_on_page_breaks: false,
             kepub_prefer_justification: k.prefer_justification,
             kepub_affect_hyphenation: k.affect_hyphenation,

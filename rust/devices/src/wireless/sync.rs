@@ -1,7 +1,7 @@
 //! Apply negotiated reader changes only after the configured handshake succeeds.
 use super::{Event, LibraryIdentity, peer::Peer};
 use crate::{DeviceBook, TransferBook};
-use calibre_catalogue::{custom, wireless_sync};
+use bindery_catalogue::{custom, wireless_sync};
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::{
@@ -127,7 +127,7 @@ impl Peer {
                     Err(_) => {
                         // A reader can retain a book after its format was removed locally.
                         let library =
-                            calibre_catalogue::metadata(&root, id).map_err(io::Error::other)?;
+                            bindery_catalogue::metadata(&root, id).map_err(io::Error::other)?;
                         if library["uuid"] != item["uuid"] {
                             continue;
                         }

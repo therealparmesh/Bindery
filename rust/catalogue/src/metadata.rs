@@ -78,7 +78,7 @@ pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
     }
     Ok(result.join(" & "))
 }
-pub use calibre_formats::split_authors;
+pub use bindery_formats::split_authors;
 fn csv(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
@@ -997,7 +997,7 @@ pub fn import_file(root: &Path, source: &Path) -> Result<(i64, Option<String>)> 
     Ok((add(root, source, &mi)?, warning))
 }
 pub fn read_import(source: &Path) -> (Import, Option<String>) {
-    let (mut mi, warning) = match calibre_formats::read_metadata(source) {
+    let (mut mi, warning) = match bindery_formats::read_metadata(source) {
         Ok(m) => (Import::from(m), None),
         Err(e) => (
             Import::default(),
@@ -1014,8 +1014,8 @@ pub fn read_import(source: &Path) -> (Import, Option<String>) {
     (mi, warning)
 }
 
-impl From<calibre_formats::BookMetadata> for Import {
-    fn from(m: calibre_formats::BookMetadata) -> Self {
+impl From<bindery_formats::BookMetadata> for Import {
+    fn from(m: bindery_formats::BookMetadata) -> Self {
         let mut mi = Self {
             title: m.title,
             authors: m.authors,

@@ -5,7 +5,7 @@ use crate::{
     Result,
     kepub_preferences::{load_output, save_output},
 };
-use calibre_formats::oeb::PipelineOptions;
+use bindery_formats::oeb::PipelineOptions;
 use serde::{Deserialize, Deserializer, Serialize};
 
 fn null_as_zero<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
@@ -252,7 +252,7 @@ impl Defaults {
         }
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
-            calibre_formats::oeb::transforms::apply_search_replace(
+            bindery_formats::oeb::transforms::apply_search_replace(
                 "",
                 &[(pat.clone(), String::new())],
             )?;

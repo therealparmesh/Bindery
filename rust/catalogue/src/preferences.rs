@@ -5,18 +5,20 @@ use std::{
 };
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("CALIBRE_CONFIG_DIRECTORY") {
+    if let Some(path) =
+        env::var_os("BINDERY_CONFIG_DIRECTORY").or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
+    {
         return Some(PathBuf::from(path));
     }
     if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|path| PathBuf::from(path).join("Library/Preferences/calibre"))
+        env::var_os("HOME").map(|path| PathBuf::from(path).join("Library/Preferences/bindery"))
     } else if cfg!(target_os = "windows") {
-        env::var_os("APPDATA").map(|path| PathBuf::from(path).join("calibre"))
+        env::var_os("APPDATA").map(|path| PathBuf::from(path).join("bindery"))
     } else {
         env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|path| PathBuf::from(path).join(".config")))
-            .map(|dir| dir.join("calibre"))
+            .map(|dir| dir.join("bindery"))
     }
 }
 
@@ -29,7 +31,7 @@ pub(crate) fn read_json(name: &str) -> serde_json::Value {
 
 pub fn last_library() -> Option<PathBuf> {
     let config = config_dir()?;
-    for name in ["calibre-rune.json", "global.py.json"] {
+    for name in ["bindery.json", "global.py.json"] {
         if let Some(path) = fs::read(config.join(name))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -43,7 +45,7 @@ pub fn last_library() -> Option<PathBuf> {
 }
 
 pub fn remember(path: &Path) -> io::Result<()> {
-    let dir = config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))?;
+    let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     serde_json::to_writer(
@@ -51,7 +53,7 @@ pub fn remember(path: &Path) -> io::Result<()> {
         &serde_json::json!({"library_path":path}),
     )?;
     file.flush()?;
-    file.persist(dir.join("calibre-rune.json"))?;
+    file.persist(dir.join("bindery.json"))?;
     edit_gui(&dir, |prefs| {
         let stats = prefs
             .entry("library_usage_stats")

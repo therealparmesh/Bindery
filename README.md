@@ -1,4 +1,4 @@
-# Calibre Rune
+# Bindery
 
 A standalone, 100% native Rust desktop application for managing calibre ebook libraries — built with [Rune](https://github.com/anomalyco/rune), with zero Python, Qt, or external calibre runtime dependencies.
 

@@ -1,4 +1,4 @@
-use calibre_catalogue::{
+use bindery_catalogue::{
     Import, add, add_checked, add_unless_same_title, attach_format, backup_metadata, backup_opf,
     catalog, check, create, custom, data_files, default_author_sort, edit, export, full_text,
     library::Library, metadata, plugboard, recovery, remove, remove_format, removed,
@@ -108,7 +108,7 @@ fn add_edit_preserves_uuid_and_moves_book_directory_cleanly() {
 
     let opened = Library::open(&lib).unwrap();
     let book = &opened.books[0];
-    let path = calibre_catalogue::library::format_file(
+    let path = bindery_catalogue::library::format_file(
         &lib,
         &book.directory,
         &book.title,
@@ -452,7 +452,7 @@ fn gpm_templates_evaluate_expressions_loops_functions_and_reject_python_template
         "series_index": 2.0,
         "tags": ["SciFi", "Adventure"]
     });
-    let lookup = |k: &str| -> calibre_catalogue::Result<String> {
+    let lookup = |k: &str| -> bindery_catalogue::Result<String> {
         Ok(match k {
             "title" => "The Starlight Map".into(),
             "authors" => "Ada Lovelace & Grace Hopper".into(),
@@ -721,7 +721,7 @@ fn stored_gpm_template_modules_and_database_functions_work_in_computed_columns()
     assert_eq!(m1["#computed"], "[East]");
 
     let loaded = template::Stored::for_library(&lib).unwrap();
-    let lookup = |_: &str| -> calibre_catalogue::Result<String> { Ok(String::new()) };
+    let lookup = |_: &str| -> bindery_catalogue::Result<String> { Ok(String::new()) };
     let ctx = template::Context {
         metadata: &m1,
         field: &lookup,
@@ -769,7 +769,7 @@ fn template_database_book_values_works_outside_composites_and_is_refused_inside(
     );
 
     let loaded = template::Stored::for_library(&lib).unwrap();
-    let lookup = |_: &str| -> calibre_catalogue::Result<String> { Ok(String::new()) };
+    let lookup = |_: &str| -> bindery_catalogue::Result<String> { Ok(String::new()) };
     let ctx = template::Context {
         metadata: &m,
         field: &lookup,
@@ -886,7 +886,7 @@ fn metadata_for_books_batches_multiple_records_consistently() {
         "b",
         import("Second", &["B"], &[]),
     );
-    let batch = calibre_catalogue::metadata_for_books(&lib, [id1, id2]).unwrap();
+    let batch = bindery_catalogue::metadata_for_books(&lib, [id1, id2]).unwrap();
     assert_eq!(batch.len(), 2);
     assert_eq!(batch[0]["title"], "First");
     assert_eq!(batch[1]["title"], "Second");
@@ -1007,23 +1007,23 @@ fn filename_field_formats_identifiers_and_sanitizes_separators() {
 
 #[test]
 fn epub_and_kepub_preferences_defaults_and_options_conversion() {
-    let epub = calibre_catalogue::epub_preferences::Defaults::default();
+    let epub = bindery_catalogue::epub_preferences::Defaults::default();
     assert!(epub.options().is_ok());
     assert!(epub.flow().size_kb > 0);
 
-    let kepub = calibre_catalogue::kepub_preferences::Defaults::default();
+    let kepub = bindery_catalogue::kepub_preferences::Defaults::default();
     assert!(kepub.options().is_ok());
 }
 
 #[test]
 fn kepub_decode_recommendations_parses_python_dict_payload() {
-    let map = calibre_catalogue::kepub_preferences::decode_recommendations(
+    let map = bindery_catalogue::kepub_preferences::decode_recommendations(
         b"{'kobo_hyphenate': True, 'flow_size': 256}",
     )
     .unwrap();
     assert_eq!(map["kobo_hyphenate"], true);
     assert_eq!(map["flow_size"], 256);
-    assert!(calibre_catalogue::kepub_preferences::decode_recommendations(b"not-a-dict").is_err());
+    assert!(bindery_catalogue::kepub_preferences::decode_recommendations(b"not-a-dict").is_err());
 }
 
 #[test]
@@ -1052,7 +1052,7 @@ fn check_library_reports_missing_format_file() {
     );
     let opened = Library::open(&lib).unwrap();
     let book = &opened.books[0];
-    let p = calibre_catalogue::library::format_file(
+    let p = bindery_catalogue::library::format_file(
         &lib,
         &book.directory,
         &book.title,
@@ -1075,7 +1075,7 @@ fn import_file_reads_txt_book_and_sets_stem_title() {
     let (dir, lib) = new_library();
     let src = dir.path().join("Voyage Home.txt");
     fs::write(&src, "Chapter 1\n\nAll aboard.").unwrap();
-    let (id, _warn) = calibre_catalogue::import_file(&lib, &src).unwrap();
+    let (id, _warn) = bindery_catalogue::import_file(&lib, &src).unwrap();
     let m = metadata(&lib, id).unwrap();
     assert_eq!(m["title"], "Voyage Home");
 }
@@ -1090,7 +1090,7 @@ fn edit_checked_aborts_when_precondition_callback_fails() {
         "body",
         import("Original", &["A"], &[]),
     );
-    let res = calibre_catalogue::edit_checked(
+    let res = bindery_catalogue::edit_checked(
         &lib,
         id,
         &fields(&[("title", "Changed")]),
@@ -1135,7 +1135,7 @@ fn export_options_includes_filters_requested_formats() {
 #[test]
 fn template_handles_escaped_braces_and_reports_unmatched_closing_brace() {
     let meta = json!({"title": "Echo"});
-    let lookup = |k: &str| -> calibre_catalogue::Result<String> {
+    let lookup = |k: &str| -> bindery_catalogue::Result<String> {
         Ok(if k == "title" {
             "Echo".into()
         } else {
@@ -1329,7 +1329,7 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
         ),
     );
 
-    let sr = calibre_catalogue::bulk::SearchReplace {
+    let sr = bindery_catalogue::bulk::SearchReplace {
         field: "publisher".into(),
         search: r"Old (\w+)".into(),
         replace: "New $1".into(),
@@ -1337,22 +1337,22 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
         case_sensitive: false,
     };
     let preview =
-        calibre_catalogue::bulk::preview_search_replace(&lib, &[id1, id2], &sr, 5).unwrap();
+        bindery_catalogue::bulk::preview_search_replace(&lib, &[id1, id2], &sr, 5).unwrap();
     assert_eq!(preview.len(), 2);
     assert_eq!(preview[0].1, "Old Press");
     assert_eq!(preview[0].2, "New Press");
 
-    let spec = calibre_catalogue::bulk::BulkEdit {
+    let spec = bindery_catalogue::bulk::BulkEdit {
         series: Some("Starlight".into()),
         auto_number_series: true,
         add_tags: vec!["Reviewed".into()],
         remove_tags: vec!["draft".into()],
-        title_case: Some(calibre_catalogue::bulk::TitleCase::Title),
-        cover: Some(calibre_catalogue::bulk::CoverAction::Generate),
+        title_case: Some(bindery_catalogue::bulk::TitleCase::Title),
+        cover: Some(bindery_catalogue::bulk::CoverAction::Generate),
         search_replace: Some(sr),
         ..Default::default()
     };
-    let report = calibre_catalogue::bulk::apply(&lib, &[id1, id2], &spec).unwrap();
+    let report = bindery_catalogue::bulk::apply(&lib, &[id1, id2], &spec).unwrap();
     assert_eq!(report.updated, 2);
     assert!(report.errors.is_empty());
 
@@ -1374,12 +1374,12 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
             .all(|b| b.cover(&lib).is_some())
     );
 
-    let remove_cover = calibre_catalogue::bulk::BulkEdit {
-        cover: Some(calibre_catalogue::bulk::CoverAction::Remove),
+    let remove_cover = bindery_catalogue::bulk::BulkEdit {
+        cover: Some(bindery_catalogue::bulk::CoverAction::Remove),
         clear_tags: true,
         ..Default::default()
     };
-    let r2 = calibre_catalogue::bulk::apply(&lib, &[id1], &remove_cover).unwrap();
+    let r2 = bindery_catalogue::bulk::apply(&lib, &[id1], &remove_cover).unwrap();
     assert_eq!(r2.updated, 1);
     assert_eq!(metadata(&lib, id1).unwrap()["tags"], json!([]));
 }
@@ -1387,10 +1387,10 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
 #[test]
 fn add_empty_book_and_merge_books_combines_formats_metadata_cover_and_trashes_sources() {
     let (dir, lib) = new_library();
-    let empty_id = calibre_catalogue::add_checked(
+    let empty_id = bindery_catalogue::add_checked(
         &lib,
         None,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Empty Target".into(),
             authors: vec!["Ada North".into()],
             fields: [
@@ -1407,17 +1407,17 @@ fn add_empty_book_and_merge_books_combines_formats_metadata_cover_and_trashes_so
     .unwrap()
     .unwrap();
 
-    let cover_img = calibre_formats::cover::generate("Source", "Ada North").unwrap();
+    let cover_img = bindery_formats::cover::generate("Source", "Ada North").unwrap();
     let mut cover_buf = std::io::Cursor::new(Vec::new());
     cover_img
         .write_to(&mut cover_buf, image::ImageFormat::Jpeg)
         .unwrap();
     let src_md = dir.path().join("source.md");
     fs::write(&src_md, "# Chapter 1\n\nMerged prose.").unwrap();
-    let src_id = calibre_catalogue::add(
+    let src_id = bindery_catalogue::add(
         &lib,
         &src_md,
-        &calibre_catalogue::Import {
+        &bindery_catalogue::Import {
             title: "Duplicate Edition".into(),
             authors: vec!["Ada North".into()],
             fields: [
@@ -1436,7 +1436,7 @@ fn add_empty_book_and_merge_books_combines_formats_metadata_cover_and_trashes_so
     )
     .unwrap();
 
-    let report = calibre_catalogue::bulk::merge_books(&lib, empty_id, &[src_id], true).unwrap();
+    let report = bindery_catalogue::bulk::merge_books(&lib, empty_id, &[src_id], true).unwrap();
     assert_eq!(report.merged_books, 1);
     assert_eq!(report.added_formats, 1);
     assert_eq!(report.removed_books, 1);
@@ -1461,7 +1461,7 @@ fn add_empty_book_and_merge_books_combines_formats_metadata_cover_and_trashes_so
     assert!(m["comments"].as_str().unwrap().contains("Target note"));
     assert!(m["comments"].as_str().unwrap().contains("Source note"));
     // Source book is recoverable in trash
-    assert!(calibre_catalogue::removed(&lib).unwrap().contains(&src_id));
+    assert!(bindery_catalogue::removed(&lib).unwrap().contains(&src_id));
 }
 
 #[test]
@@ -1478,7 +1478,7 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
 
     // Add real EPUB fixture and update library metadata, then embed metadata into stored EPUB
     let epub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/tests/fixtures/harbour.epub");
-    let (id, _) = calibre_catalogue::import_file(&lib1, &epub).unwrap();
+    let (id, _) = bindery_catalogue::import_file(&lib1, &epub).unwrap();
     edit(
         &lib1,
         id,
@@ -1491,7 +1491,7 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
     )
     .unwrap();
 
-    let embed_rep = calibre_catalogue::bulk::embed_metadata(&lib1, &[id]).unwrap();
+    let embed_rep = bindery_catalogue::bulk::embed_metadata(&lib1, &[id]).unwrap();
     assert_eq!(embed_rep.updated_formats, 1);
     assert!(embed_rep.errors.is_empty());
     let opened1 = Library::open(&lib1).unwrap();
@@ -1499,18 +1499,18 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
         .file(&lib1, &opened1.books[0].formats[0])
         .unwrap();
     assert_eq!(
-        calibre_formats::read_metadata(&stored_epub).unwrap().title,
+        bindery_formats::read_metadata(&stored_epub).unwrap().title,
         "Embedded Title"
     );
 
     // Rename & delete categories globally
     assert_eq!(
-        calibre_catalogue::bulk::rename_category(&lib1, "publisher", "OldPub", Some("Orbit"))
+        bindery_catalogue::bulk::rename_category(&lib1, "publisher", "OldPub", Some("Orbit"))
             .unwrap(),
         1
     );
     assert_eq!(
-        calibre_catalogue::bulk::rename_category(&lib1, "tags", "DraftTag", None).unwrap(),
+        bindery_catalogue::bulk::rename_category(&lib1, "tags", "DraftTag", None).unwrap(),
         1
     );
     let m = metadata(&lib1, id).unwrap();
@@ -1518,8 +1518,8 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
     assert_eq!(m["tags"], json!(["Sci-Fi"]));
 
     // Copy to second library preserves metadata & EPUB format; same-library copy is rejected
-    assert!(calibre_catalogue::bulk::copy_to_library(&lib1, &lib1, &[id], false).is_err());
-    let copy_rep = calibre_catalogue::bulk::copy_to_library(&lib1, &lib2, &[id], false).unwrap();
+    assert!(bindery_catalogue::bulk::copy_to_library(&lib1, &lib1, &[id], false).is_err());
+    let copy_rep = bindery_catalogue::bulk::copy_to_library(&lib1, &lib2, &[id], false).unwrap();
     assert_eq!(copy_rep.copied_books, 1);
     assert!(copy_rep.errors.is_empty());
     let opened2 = Library::open(&lib2).unwrap();
@@ -1533,7 +1533,7 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
 
     // Exact same-case category rename is a clean no-op
     assert_eq!(
-        calibre_catalogue::bulk::rename_category(&lib1, "publisher", "Orbit", Some("Orbit"))
+        bindery_catalogue::bulk::rename_category(&lib1, "publisher", "Orbit", Some("Orbit"))
             .unwrap(),
         0
     );
@@ -1547,7 +1547,7 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
         d.add("notes.txt", std::io::Cursor::new(b"reader note"), false)
             .unwrap();
     }
-    let copy2 = calibre_catalogue::bulk::copy_to_library(&lib1, &lib2, &[id], false).unwrap();
+    let copy2 = bindery_catalogue::bulk::copy_to_library(&lib1, &lib2, &[id], false).unwrap();
     assert_eq!(copy2.copied_books, 1);
     let copied_id = Library::open(&lib2)
         .unwrap()

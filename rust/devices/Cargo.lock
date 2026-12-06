@@ -154,6 +154,130 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bindery-catalogue"
+version = "0.1.0"
+dependencies = [
+ "bindery-formats",
+ "bindery-protected",
+ "chrono",
+ "deunicode",
+ "fancy-regex",
+ "icu_collator",
+ "icu_locale_core",
+ "image",
+ "py_literal",
+ "regex",
+ "roxmltree 0.21.2",
+ "rusqlite",
+ "same-file",
+ "scraper",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "trash",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
+name = "bindery-devices"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bindery-catalogue",
+ "bindery-formats",
+ "bytes",
+ "calibre-mac-mounts",
+ "calibre-win-mounts",
+ "chrono",
+ "deunicode",
+ "futures-lite",
+ "hostname",
+ "icu_collator",
+ "icu_locale_core",
+ "if-addrs",
+ "image",
+ "mdns-sd",
+ "mime_guess",
+ "mtp-rs",
+ "nusb",
+ "percent-encoding",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "unicase",
+ "unicode-normalization",
+ "ureq",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "bindery-formats"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bindery-palmdoc",
+ "boko",
+ "bzip2",
+ "chrono",
+ "cosmic-text",
+ "cssparser 0.38.0",
+ "djvu-bzz",
+ "ebook-rs",
+ "encoding_rs",
+ "flate2",
+ "hayro",
+ "image",
+ "isolang",
+ "libchm",
+ "lopdf",
+ "percent-encoding",
+ "rars",
+ "regex",
+ "roxmltree 0.21.2",
+ "rustextile",
+ "scraper",
+ "serde_json",
+ "sevenz-rust2",
+ "tempfile",
+ "textile-punctuation",
+ "trash",
+ "unicode-segmentation",
+ "zip",
+]
+
+[[package]]
+name = "bindery-palmdoc"
+version = "0.1.0"
+
+[[package]]
+name = "bindery-protected"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "base64 0.22.1",
+ "flate2",
+ "lopdf",
+ "lzma-rust2",
+ "md-5",
+ "roxmltree 0.21.2",
+ "rsa",
+ "rusqlite",
+ "serde",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "uuid",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -317,136 +441,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "calibre-catalogue"
-version = "0.1.0"
-dependencies = [
- "calibre-formats",
- "calibre-protected",
- "chrono",
- "deunicode",
- "fancy-regex",
- "icu_collator",
- "icu_locale_core",
- "image",
- "py_literal",
- "regex",
- "roxmltree 0.21.2",
- "rusqlite",
- "same-file",
- "scraper",
- "serde",
- "serde_json",
- "tempfile",
- "trash",
- "unicode-normalization",
- "uuid",
-]
-
-[[package]]
-name = "calibre-devices"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "calibre-catalogue",
- "calibre-formats",
- "calibre-mac-mounts",
- "calibre-win-mounts",
- "chrono",
- "deunicode",
- "futures-lite",
- "hostname",
- "icu_collator",
- "icu_locale_core",
- "if-addrs",
- "image",
- "mdns-sd",
- "mime_guess",
- "mtp-rs",
- "nusb",
- "percent-encoding",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tempfile",
- "unicase",
- "unicode-normalization",
- "ureq",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "calibre-formats"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "boko",
- "bzip2",
- "calibre-palmdoc",
- "chrono",
- "cosmic-text",
- "cssparser 0.38.0",
- "djvu-bzz",
- "ebook-rs",
- "encoding_rs",
- "flate2",
- "hayro",
- "image",
- "isolang",
- "libchm",
- "lopdf",
- "percent-encoding",
- "rars",
- "regex",
- "roxmltree 0.21.2",
- "rustextile",
- "scraper",
- "serde_json",
- "sevenz-rust2",
- "tempfile",
- "textile-punctuation",
- "trash",
- "unicode-segmentation",
- "zip",
-]
-
-[[package]]
 name = "calibre-mac-mounts"
 version = "0.1.0"
 dependencies = [
  "core-foundation",
  "io-kit-sys",
  "libc",
-]
-
-[[package]]
-name = "calibre-palmdoc"
-version = "0.1.0"
-
-[[package]]
-name = "calibre-protected"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "base64 0.22.1",
- "flate2",
- "lopdf",
- "lzma-rust2",
- "md-5",
- "roxmltree 0.21.2",
- "rsa",
- "rusqlite",
- "serde",
- "sha1",
- "sha2",
- "tempfile",
- "uuid",
- "zeroize",
- "zip",
 ]
 
 [[package]]

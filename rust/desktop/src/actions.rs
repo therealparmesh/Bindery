@@ -5,7 +5,7 @@ use std::path::Path;
 pub type Result<T> = std::result::Result<T, String>;
 
 pub fn create(dir: &Path) -> Result<Library> {
-    calibre_catalogue::create(dir).map_err(|e| e.to_string())?;
+    bindery_catalogue::create(dir).map_err(|e| e.to_string())?;
     Library::open(dir)
 }
 
@@ -28,7 +28,7 @@ pub fn set_fields(dir: &Path, id: i64, changes: &[std::ffi::OsString]) -> Result
             fields.insert(key.to_owned(), val.to_owned());
         }
     }
-    calibre_catalogue::edit(dir, id, &fields, cover.as_ref().map(|v| v.as_deref()))
+    bindery_catalogue::edit(dir, id, &fields, cover.as_ref().map(|v| v.as_deref()))
         .map_err(|e| e.to_string())
 }
 
@@ -45,7 +45,7 @@ pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Resul
                 .into(),
         );
     }
-    calibre_catalogue::conversion::convert(root, id, source, destination).map_err(|e| e.to_string())
+    bindery_catalogue::conversion::convert(root, id, source, destination).map_err(|e| e.to_string())
 }
 
 pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
@@ -72,8 +72,8 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
         .map_err(|e| e.to_string())?
         .into_temp_path();
     std::fs::copy(source, &temp).map_err(|e| e.to_string())?;
-    if calibre_catalogue::conversion::can_embed(source) {
-        calibre_catalogue::conversion::embed(root, id, &temp).map_err(|e| e.to_string())?;
+    if bindery_catalogue::conversion::can_embed(source) {
+        bindery_catalogue::conversion::embed(root, id, &temp).map_err(|e| e.to_string())?;
     }
     temp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())

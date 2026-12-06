@@ -5,13 +5,13 @@ use crate::{
         badge, button, card, danger_button, filled_button, heading, muted, text_field, tonal_button,
     },
 };
-use calibre_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
+use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
 use rune::{El, FileDialogOptions, TextEdit, Tx, row};
 
 #[derive(Default)]
 pub(super) struct Panel {
     devices: Vec<ReaderInfo>,
-    usb: Vec<calibre_devices::UsbReader>,
+    usb: Vec<bindery_devices::UsbReader>,
     live: Option<Browser>,
     rename: Option<TextEdit>,
 }
@@ -28,7 +28,7 @@ pub(crate) struct Browser {
     pending_remove: Option<u64>,
 }
 pub(crate) enum Response {
-    Scan(Vec<ReaderInfo>, Vec<calibre_devices::UsbReader>),
+    Scan(Vec<ReaderInfo>, Vec<bindery_devices::UsbReader>),
     Page(Browser),
 }
 
@@ -76,12 +76,12 @@ impl State {
                                     .as_ref()
                                     .and_then(|v| v["location_code"].as_str())
                                 {
-                                    Some("main") => Some(calibre_devices::folder::Storage::Main),
+                                    Some("main") => Some(bindery_devices::folder::Storage::Main),
                                     Some("A" | "carda") => {
-                                        Some(calibre_devices::folder::Storage::CardA)
+                                        Some(bindery_devices::folder::Storage::CardA)
                                     }
                                     Some("B" | "cardb") => {
-                                        Some(calibre_devices::folder::Storage::CardB)
+                                        Some(bindery_devices::folder::Storage::CardB)
                                     }
                                     _ if (p.kobo()
                                         && path.join(".kobo/KoboReader.sqlite").is_file())
@@ -89,12 +89,12 @@ impl State {
                                             && path.join("system").is_dir()
                                             && path.join("documents").is_dir()) =>
                                     {
-                                        Some(calibre_devices::folder::Storage::Main)
+                                        Some(bindery_devices::folder::Storage::Main)
                                     }
                                     _ => None,
                                 }?;
                                 if p.config == "PRS505"
-                                    && store != calibre_devices::folder::Storage::Main
+                                    && store != bindery_devices::folder::Storage::Main
                                 {
                                     return None;
                                 }
@@ -139,7 +139,7 @@ impl State {
             let device = Reader::open(location).map_err(|e| e.to_string())?;
             let uuid = library
                 .as_deref()
-                .map(calibre_devices::folder::library_uuid)
+                .map(bindery_devices::folder::library_uuid)
                 .transpose()
                 .map_err(|e| e.to_string())?;
             let catalogue_warning = device
@@ -189,7 +189,7 @@ impl State {
                     .download(volume, &entry, &local)
                     .map_err(|e| e.to_string())?;
                 let (_, warning) =
-                    calibre_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
+                    bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     crate::Library::open(&root)?,
                     warning.unwrap_or_else(|| format!("Added {}", entry.name)),
@@ -234,7 +234,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 s.run("Identifying USB readers…", || {
                     Ok(Update::Mtp(Response::Scan(
                         mtp::readers().map_err(|e| e.to_string())?,
-                        calibre_devices::connected_usb().map_err(|e| e.to_string())?,
+                        bindery_devices::connected_usb().map_err(|e| e.to_string())?,
                     )))
                 })
             },
@@ -249,7 +249,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let model = super::Mounted {
                     name: driver.name.clone(),
                     profile: Box::new(profile.clone()),
-                    storage: calibre_devices::folder::Storage::Main,
+                    storage: bindery_devices::folder::Storage::Main,
                 };
                 section_ui = section_ui.child(button(
                     &format!("mount-db-{i}-{j}"),
@@ -268,9 +268,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 continue;
             }
             for (slot, label, storage) in [
-                (0, "main storage", calibre_devices::folder::Storage::Main),
-                (1, "card A", calibre_devices::folder::Storage::CardA),
-                (2, "card B", calibre_devices::folder::Storage::CardB),
+                (0, "main storage", bindery_devices::folder::Storage::Main),
+                (1, "card A", bindery_devices::folder::Storage::CardA),
+                (2, "card B", bindery_devices::folder::Storage::CardB),
             ] {
                 if (profile.kobo() || profile.config == "PRST1") && slot == 2 {
                     continue;

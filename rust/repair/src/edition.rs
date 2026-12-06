@@ -174,7 +174,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("epub") || s.eq_ignore_ascii_case("kepub"))
     {
-        let m = calibre_formats::read_metadata(path)?;
+        let m = bindery_formats::read_metadata(path)?;
         e.add_ids(&m.identifiers);
         e.title = m.title;
         e.authors = m.authors;
@@ -184,7 +184,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let container = entry(&mut z, "META-INF/container.xml", 256_000)?;
-    let container = calibre_formats::decode_xml_text(&container, "META-INF/container.xml")?;
+    let container = bindery_formats::decode_xml_text(&container, "META-INF/container.xml")?;
     let options = || roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
@@ -196,7 +196,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         .and_then(|n| n.attribute("full-path"))
         .ok_or("No EPUB rootfile")?;
     let opf = entry(&mut z, pkg, 2_000_000)?;
-    let opf = calibre_formats::decode_xml_text(&opf, pkg)?;
+    let opf = bindery_formats::decode_xml_text(&opf, pkg)?;
     let doc = Document::parse_with_options(&opf, options()).map_err(|e| e.to_string())?;
     let m = doc
         .descendants()
@@ -274,7 +274,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             continue;
         }
         let bytes = entry(&mut z, p, 512_000)?;
-        let text = calibre_formats::decode_xml_text(&bytes, p)
+        let text = bindery_formats::decode_xml_text(&bytes, p)
             .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
         let html = Html::parse_document(&text);
         for block in html.select(&blocks) {

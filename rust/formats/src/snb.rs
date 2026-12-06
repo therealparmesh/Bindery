@@ -50,7 +50,7 @@ pub(crate) fn encode(book: &Book) -> Result<Vec<u8>, String> {
         .and_then(|i| image_names.get(i))
         .map_or("", String::as_str);
     let info = format!(
-        "<book-snbf version=\"1.0\"><head><name>{}</name><author>{}</author><language>{}</language><publisher>{}</publisher><rights>{}</rights><abstract>{}</abstract><cover>{cover}</cover><generator>Calibre Rune</generator></head></book-snbf>",
+        "<book-snbf version=\"1.0\"><head><name>{}</name><author>{}</author><language>{}</language><publisher>{}</publisher><rights>{}</rights><abstract>{}</abstract><cover>{cover}</cover><generator>Bindery</generator></head></book-snbf>",
         esc(&m.title),
         esc(&m.creators.join(" & ")),
         esc(m.language()),

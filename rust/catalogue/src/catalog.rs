@@ -673,7 +673,7 @@ pub fn generate(
             let source = work.path().join("catalogue.html");
             fs::write(&source, &out)?;
             let output = work.path().join(format!("catalogue.{ext}"));
-            calibre_formats::convert(&source, &output)?;
+            bindery_formats::convert(&source, &output)?;
             std::io::copy(&mut fs::File::open(output)?, tmp.as_file_mut())?;
             out.clear();
         }

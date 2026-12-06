@@ -166,7 +166,7 @@ pub(crate) fn write_notices(
     });
 
     let mut out = fs::File::create(destination).map_err(|e| e.to_string())?;
-    writeln!(out, "Calibre Rune dependency notices\n").map_err(|e| e.to_string())?;
+    writeln!(out, "Bindery dependency notices\n").map_err(|e| e.to_string())?;
     writeln!(
         out,
         "Ebook Metadata Repair — Parmesh, https://github.com/therealparmesh/calibre-plugins"

@@ -2,7 +2,7 @@
 use crate::{Result, metadata};
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub use calibre_formats::WRITABLE_METADATA as WRITABLE;
+pub use bindery_formats::WRITABLE_METADATA as WRITABLE;
 pub fn can_embed(path: &Path) -> bool {
     path.extension()
         .and_then(|v| v.to_str())
@@ -98,11 +98,11 @@ fn edit_metadata(
     } else {
         Some(cover)
     };
-    calibre_formats::edit_library_metadata(
+    bindery_formats::edit_library_metadata(
         path,
         fields,
         change_cover,
-        calibre_formats::MetadataTarget::Library,
+        bindery_formats::MetadataTarget::Library,
     )?;
     Ok(())
 }
@@ -110,34 +110,34 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let meta = tmp.path().join("book.epub");
     let transformed = tmp.path().join("transformed.epub");
-    calibre_formats::convert(source, &meta)?;
+    bindery_formats::convert(source, &meta)?;
     embed(root, id, &meta)?;
     let pipeline = crate::conversion_preferences::Defaults::load()?.pipeline()?;
-    calibre_formats::oeb::transform_epub(&meta, &transformed, &pipeline)?;
+    bindery_formats::oeb::transform_epub(&meta, &transformed, &pipeline)?;
     if dest.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
         let name = s.to_ascii_lowercase();
         name.ends_with(".kepub") || name.ends_with(".kepub.epub")
     }) {
         let prefs = crate::kepub_preferences::Defaults::load()?;
-        let flow = calibre_formats::FlowOptions {
+        let flow = bindery_formats::FlowOptions {
             size_kb: prefs.flow_size,
             dont_split_on_page_breaks: prefs.dont_split_on_page_breaks,
         };
-        calibre_formats::convert_kepub_flow(&transformed, dest, &prefs.options()?, flow)?;
+        bindery_formats::convert_kepub_flow(&transformed, dest, &prefs.options()?, flow)?;
     } else if dest
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
     {
         let settings = crate::epub_preferences::Defaults::load()?;
-        calibre_formats::convert_epub_flow(
+        bindery_formats::convert_epub_flow(
             &transformed,
             dest,
             &settings.options()?,
             settings.flow(),
         )?;
     } else {
-        calibre_formats::convert(&transformed, dest)?;
+        bindery_formats::convert(&transformed, dest)?;
     }
     Ok(())
 }

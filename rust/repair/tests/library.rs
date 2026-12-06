@@ -1,5 +1,5 @@
-use calibre_catalogue::{self as catalogue, Import, library::Library};
-use calibre_repair::{Edition, Mode, Sources, edition, preview_with};
+use bindery_catalogue::{self as catalogue, Import, library::Library};
+use bindery_repair::{Edition, Mode, Sources, edition, preview_with};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use std::{
     collections::BTreeMap,

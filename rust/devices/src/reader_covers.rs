@@ -18,7 +18,7 @@ fn generated(book: &TransferBook) -> io::Result<DynamicImage> {
         .filter_map(|v| v.as_str())
         .collect::<Vec<_>>()
         .join(" & ");
-    calibre_formats::cover::generate(title, &author)
+    bindery_formats::cover::generate(title, &author)
         .map(DynamicImage::ImageRgb8)
         .map_err(io::Error::other)
 }

@@ -1,5 +1,5 @@
 [package]
-name = "calibre-catalogue"
+name = "bindery-catalogue"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
@@ -18,11 +18,11 @@ uuid = { version = "1", features = ["v4"] }
 deunicode = "1.6"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","gif","tiff","bmp"] }
-calibre-formats = { path = "../formats" }
+bindery-formats = { path = "../formats" }
 roxmltree = "0.21"
 same-file = "1"
 unicode-normalization = "0.1"
-calibre-protected = { path = "../protected" }
+bindery-protected = { path = "../protected" }
 
 chrono = { version = "0.4", default-features=false, features=["clock"] }
 trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded", "chrono"] }

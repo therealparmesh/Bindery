@@ -1,6 +1,6 @@
 # Reader & Device Compatibility
 
-`calibre-devices` implements Calibre Rune's native reader transports: **Wireless SmartDevice**, **USB Mass Storage**, **USB MTP**, **Local folders**, and **XTEINK X4** Wi-Fi transfer. Open **Devices** in the top navigation bar to connect or manage readers.
+`bindery-devices` implements Bindery's native reader transports: **Wireless SmartDevice**, **USB Mass Storage**, **USB MTP**, **Local folders**, and **XTEINK X4** Wi-Fi transfer. Open **Devices** in the top navigation bar to connect or manage readers.
 
 ---
 

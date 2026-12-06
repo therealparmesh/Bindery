@@ -1,6 +1,6 @@
 //! Apply a complete ordered collection to existing firmware records without replacing books.
 use super::{Edits, append, collections::Plan, reserve, set_attr, xml_escape};
-use calibre_formats::xml::Node;
+use bindery_formats::xml::Node;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{BTreeMap, BTreeSet},

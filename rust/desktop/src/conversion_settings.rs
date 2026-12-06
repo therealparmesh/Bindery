@@ -1,4 +1,4 @@
-//! Rune desktop panel for Calibre's shared conversion pipeline preferences
+//! Desktop panel for Bindery's shared conversion pipeline preferences
 //! (Look & Feel, Page Setup, Structure Detection, and Search & Replace).
 
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     theme::Palette,
     ui::{button, chip_button, field_label, filled_button, heading, text_field},
 };
-use calibre_catalogue::conversion_preferences::Defaults;
+use bindery_catalogue::conversion_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
@@ -15,7 +15,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub(crate) fn load() -> calibre_catalogue::Result<Self> {
+    pub(crate) fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
         let lf = &prefs.look_and_feel;
         let ps = &prefs.page_setup;
@@ -37,7 +37,7 @@ impl Editor {
         Ok(Self { prefs, fields })
     }
 
-    pub(crate) fn save(&self) -> calibre_catalogue::Result<()> {
+    pub(crate) fn save(&self) -> bindery_catalogue::Result<()> {
         let mut prefs = self.prefs.clone();
         prefs.look_and_feel.base_font_size = parse_f64(&self.fields[0].text, "Base font size")?;
         prefs.look_and_feel.minimum_line_height =
@@ -53,7 +53,7 @@ impl Editor {
             .text
             .split(',')
             .map(|p| parse_f64(p, "Page margins (top,right,bottom,left)"))
-            .collect::<calibre_catalogue::Result<Vec<_>>>()?;
+            .collect::<bindery_catalogue::Result<Vec<_>>>()?;
         if margins.len() != 4 {
             return Err(
                 "Enter four comma-separated page margins in pt (top, right, bottom, left).".into(),
@@ -75,7 +75,7 @@ impl Editor {
     }
 }
 
-fn parse_f64(raw: &str, label: &str) -> calibre_catalogue::Result<f64> {
+fn parse_f64(raw: &str, label: &str) -> bindery_catalogue::Result<f64> {
     raw.trim()
         .parse::<f64>()
         .ok()

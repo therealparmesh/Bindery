@@ -160,7 +160,7 @@ pub(super) fn prepare(
     if !convert && (css.trim().is_empty() || can_convert) {
         return Ok(None);
     }
-    if calibre_formats::epub_has_encrypted_content(source).map_err(io::Error::other)? {
+    if bindery_formats::epub_has_encrypted_content(source).map_err(io::Error::other)? {
         return Ok(None);
     }
     let new = Copy {
@@ -168,19 +168,19 @@ pub(super) fn prepare(
         kepub: convert,
     };
     if convert {
-        let opts = calibre_formats::KepubOptions {
+        let opts = bindery_formats::KepubOptions {
             affect_hyphenation: prefs.affect_hyphenation,
             disable_hyphenation: prefs.disable_hyphenation,
             min_chars: prefs.hyphenation_min_chars,
             min_chars_before: prefs.hyphenation_min_chars_before,
             min_chars_after: prefs.hyphenation_min_chars_after,
             limit_lines: prefs.hyphenation_limit_lines,
-            prefer_justification: calibre_catalogue::kepub_preferences::Defaults::load()
+            prefer_justification: bindery_catalogue::kepub_preferences::Defaults::load()
                 .is_ok_and(|p| p.kepub_prefer_justification),
             extra_css: css,
             ..Default::default()
         };
-        calibre_formats::kepubify_epub(source, &new.file(), &opts).map_err(io::Error::other)?;
+        bindery_formats::kepubify_epub(source, &new.file(), &opts).map_err(io::Error::other)?;
     } else if !append_styles(source, &new.file(), &css)? {
         return Ok(None);
     }
@@ -195,17 +195,17 @@ fn append_styles(src: &Path, dest: &Path, css: &str) -> io::Result<bool> {
     fn xml(z: &mut ZipArchive<fs::File>, name: &str) -> io::Result<String> {
         let mut buf = Vec::new();
         z.by_name(name)?.read_to_end(&mut buf)?;
-        calibre_formats::decode_xml_text(&buf, name).map_err(io::Error::other)
+        bindery_formats::decode_xml_text(&buf, name).map_err(io::Error::other)
     }
     let container = xml(&mut input, "META-INF/container.xml")?;
-    let c = calibre_formats::xml::Document::parse(&container).map_err(io::Error::other)?;
+    let c = bindery_formats::xml::Document::parse(&container).map_err(io::Error::other)?;
     let opf = c
         .descendants()
         .find(|n| n.has_tag_name("rootfile"))
         .and_then(|n| n.attribute("full-path"))
         .ok_or_else(|| io::Error::other("EPUB has no rootfile"))?;
     let text = xml(&mut input, opf)?;
-    let doc = calibre_formats::xml::Document::parse(&text).map_err(io::Error::other)?;
+    let doc = bindery_formats::xml::Document::parse(&text).map_err(io::Error::other)?;
     let mut selected = HashSet::new();
     for node in doc.descendants().filter(|n| {
         n.has_tag_name("item")
@@ -244,7 +244,7 @@ fn append_styles(src: &Path, dest: &Path, css: &str) -> io::Result<bool> {
             entry.read_to_string(&mut old)?;
             let options = SimpleFileOptions::default().compression_method(entry.compression());
             out.start_file(name, options)?;
-            out.write_all(calibre_formats::kobo_css_overrides(&old, css, false).as_bytes())?;
+            out.write_all(bindery_formats::kobo_css_overrides(&old, css, false).as_bytes())?;
             out.write_all(b"\n\n")?;
             out.write_all(css.as_bytes())?;
             out.write_all(b"\n")?;

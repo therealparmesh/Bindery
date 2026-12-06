@@ -1,14 +1,14 @@
 [package]
-name = "calibre-repair"
+name = "bindery-repair"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
-calibre-catalogue = { path = "../catalogue" }
-calibre-formats = { path = "../formats" }
-calibre-providers = { path = "../providers" }
+bindery-catalogue = { path = "../catalogue" }
+bindery-formats = { path = "../formats" }
+bindery-providers = { path = "../providers" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp"] }
 md5 = "0.8"

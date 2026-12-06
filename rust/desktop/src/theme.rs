@@ -1,5 +1,5 @@
 //! Material Design 3 color palette, typography, and accessible interactive primitives
-//! shared across every Calibre Rune desktop screen.
+//! shared across every Bindery desktop screen.
 
 use crate::State;
 use rune::{

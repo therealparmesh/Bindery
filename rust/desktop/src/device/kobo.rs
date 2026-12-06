@@ -4,7 +4,7 @@ use crate::{
     theme::Palette,
     ui::{button, chip_button, field_label, filled_button, muted, text_field, tonal_button},
 };
-use calibre_devices::{
+use bindery_devices::{
     folder::{self, Storage},
     kobo_shelves::{self, Action},
 };
@@ -72,12 +72,12 @@ impl State {
 
 pub(super) struct CoverEditor {
     legacy: bool,
-    options: calibre_devices::kobo_covers::Preferences,
+    options: bindery_devices::kobo_covers::Preferences,
     color: TextEdit,
 }
 
 fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
-    use calibre_devices::kobo_covers::Preferences;
+    use bindery_devices::kobo_covers::Preferences;
     let Some(editor) = s.devices.kobo_cover.as_ref().filter(|e| e.legacy == legacy) else {
         return button(
             "kobo-cover-settings",
@@ -252,7 +252,7 @@ pub(super) fn view(s: &State, p: Palette) -> Option<El> {
 }
 
 fn visibility(s: &State, p: Palette) -> El {
-    use calibre_devices::kobo_catalogue::Visibility;
+    use bindery_devices::kobo_catalogue::Visibility;
     let Some(options) = s.devices.kobo_visibility else {
         return button(
             "kobo-show-visibility",
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn rune_saves_kobo_cover_preferences_for_both_drivers() {
-        // Scope calibre's actual configuration directory to this fixture process.
+        // Scope Bindery's configuration directory to this fixture process.
         const CHILD: &str = "RUNE_KOBO_COVER_EDITOR_TEST";
         if env::var_os(CHILD).is_none() {
             let cfg = tempfile::tempdir().unwrap();
@@ -413,7 +413,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("CALIBRE_CONFIG_DIRECTORY", cfg.path())
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -430,13 +430,13 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(1. / 60.);
         }
-        let cfg = std::path::PathBuf::from(env::var_os("CALIBRE_CONFIG_DIRECTORY").unwrap());
+        let cfg = std::path::PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
         for legacy in [true, false] {
             let name = if legacy { "KOBO" } else { "KOBOTOUCH" };
             let path = cfg.join(format!("device_drivers_{name}.py.json"));
             fs::write(&path, br#"{"save_template":"Books/{title}"}"#).unwrap();
             let mut state = State::default();
-            let profile = calibre_devices::drivers()
+            let profile = bindery_devices::drivers()
                 .into_iter()
                 .filter_map(|d| d.profile)
                 .find(|p| p.config == name)

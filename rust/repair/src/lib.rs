@@ -5,7 +5,7 @@ mod covers;
 pub mod edition;
 mod plan;
 mod sort;
-pub use calibre_providers::repair::{Batch, Edition};
+pub use bindery_providers::repair::{Batch, Edition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -130,7 +130,7 @@ impl Preview {
             return Err("Library changed during lookup; skipped".into());
         }
         let expected = self.original.as_ref().ok_or("Missing original snapshot")?;
-        calibre_catalogue::edit_checked(
+        bindery_catalogue::edit_checked(
             root,
             self.id,
             &self.changes,
@@ -149,13 +149,13 @@ impl Preview {
 }
 fn prepare(
     root: &Path,
-    book: &calibre_catalogue::library::Book,
+    book: &bindery_catalogue::library::Book,
     preview: &mut Preview,
     mode: Mode,
     stop: &AtomicBool,
     sources: &mut impl Sources,
 ) -> Result<(), String> {
-    let fields = calibre_catalogue::metadata(root, book.id).map_err(err)?;
+    let fields = bindery_catalogue::metadata(root, book.id).map_err(err)?;
     let folder = book.directory.clone();
     if !folder
         .components()
@@ -215,9 +215,9 @@ fn prepare(
     )?;
     let authors = changes
         .get("authors")
-        .map(|s| calibre_catalogue::split_authors(s))
+        .map(|s| bindery_catalogue::split_authors(s))
         .unwrap_or_else(|| plan::strings(&origin.fields["authors"]));
-    let author_sort = calibre_catalogue::sort_authors(root, &authors).map_err(err)?;
+    let author_sort = bindery_catalogue::sort_authors(root, &authors).map_err(err)?;
     if plan::previous(&origin.fields, "author_sort") != author_sort
         || changes.contains_key("authors")
     {
@@ -247,7 +247,7 @@ pub fn preview_with(
     sources: &mut impl Sources,
 ) -> Result<Vec<Preview>, String> {
     let root = root.canonicalize().map_err(err)?;
-    let lib = calibre_catalogue::library::Library::open(&root)?;
+    let lib = bindery_catalogue::library::Library::open(&root)?;
     let mut results = vec![];
     let mut seen = BTreeSet::new();
     for &id in ids {

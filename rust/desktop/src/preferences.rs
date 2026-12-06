@@ -1,1 +1,1 @@
-pub use calibre_catalogue::preferences::{last_library, remember};
+pub use bindery_catalogue::preferences::{last_library, remember};

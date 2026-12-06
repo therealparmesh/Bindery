@@ -1,4 +1,4 @@
-use calibre_formats::{
+use bindery_formats::{
     DocxNotes, EpubOptions, EpubVersion, FlowOptions, INPUT_FORMATS, ImageSize, KepubOptions,
     MetadataTarget, OUTPUT_FORMATS, TextFormatting, TextOptions, WRITABLE_METADATA, convert,
     convert_docx, convert_epub, convert_epub_flow, convert_kepub, convert_text, cover,
@@ -583,7 +583,7 @@ fn oeb_pipeline_applies_flatcss_unsmarten_linearize_jacket_and_search_replace() 
     let src = dir.path().join("book.epub");
     sample_epub(&src);
     let dst = dir.path().join("out.epub");
-    let opts = calibre_formats::oeb::PipelineOptions {
+    let opts = bindery_formats::oeb::PipelineOptions {
         remove_paragraph_spacing: true,
         remove_paragraph_spacing_indent_size: 1.5,
         change_justification: "left".into(),
@@ -594,7 +594,7 @@ fn oeb_pipeline_applies_flatcss_unsmarten_linearize_jacket_and_search_replace() 
         search_replace: vec![("brass lantern".into(), "silver beacon".into())],
         ..Default::default()
     };
-    calibre_formats::convert_with_pipeline(&src, &dst, &opts).unwrap();
+    bindery_formats::convert_with_pipeline(&src, &dst, &opts).unwrap();
     let text = searchable_text(&dst).unwrap();
     assert!(text.contains("silver beacon"), "{text}");
     assert!(!text.contains("brass lantern"), "{text}");

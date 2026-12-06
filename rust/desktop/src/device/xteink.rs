@@ -1,5 +1,5 @@
 use super::*;
-use calibre_devices::xteink::{Book, Entry, Session, Settings};
+use bindery_devices::xteink::{Book, Entry, Session, Settings};
 use std::{
     io,
     sync::mpsc::{self, Receiver, Sender},
@@ -302,7 +302,7 @@ impl State {
                 let book = tmp.path().join(&name);
                 session.download(&path, &book).map_err(|e| e.to_string())?;
                 let (_, warning) =
-                    calibre_catalogue::import_file(&root, &book).map_err(|e| e.to_string())?;
+                    bindery_catalogue::import_file(&root, &book).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     crate::Library::open(&root)?,
                     warning.unwrap_or_else(|| format!("Added {name}")),
@@ -598,7 +598,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         !s.busy && s.library.is_some(),
                         |s, tx| s.xteink_receive(tx, true),
                     ));
-                if let Ok((dir, name)) = calibre_devices::xteink::split_file(&b.path) {
+                if let Ok((dir, name)) = bindery_devices::xteink::split_file(&b.path) {
                     let selection = (
                         dir.to_owned(),
                         Entry {

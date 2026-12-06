@@ -13,18 +13,18 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const LINUX_README: &str = "\
-# Calibre Rune for Linux
+# Bindery for Linux
 
-Extract the archive for your CPU and launch `./calibre-rune`. Choose **Open library** to select a folder containing `metadata.db`, or **Create library** to start fresh.
+Extract the archive for your CPU and launch `./bindery`. Choose **Open library** to select a folder containing `metadata.db`, or **Create library** to start fresh.
 
 Requires an X11 or Wayland session, a graphics driver, D-Bus, and standard desktop runtime libraries.
 ";
 
 const WINDOWS_README: &str = "\
-Calibre Rune for Windows x64
+Bindery for Windows x64
 
-Extract the archive and open calibre-rune.exe. Choose Open library to use a
-calibre library, or Create library to start a new collection.
+Extract the archive and open bindery.exe. Choose Open library to use an
+existing library, or Create library to start a new collection.
 ";
 
 const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -32,15 +32,15 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Calibre Rune</string>
+	<string>Bindery</string>
 	<key>CFBundleExecutable</key>
-	<string>calibre-rune</string>
+	<string>bindery</string>
 	<key>CFBundleIconFile</key>
-	<string>calibre.icns</string>
+	<string>bindery.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.calibre.rune</string>
+	<string>local.bindery.app</string>
 	<key>CFBundleName</key>
-	<string>Calibre Rune</string>
+	<string>Bindery</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -132,7 +132,7 @@ fn build_desktop(
         "--manifest-path",
     ])
     .arg(&manifest)
-    .args(["--bin", "calibre-rune"])
+    .args(["--bin", "bindery"])
     .env("CARGO_TARGET_DIR", &default_target_dir);
     if let Some(t) = target {
         cmd.args(["--target", t]);
@@ -143,9 +143,9 @@ fn build_desktop(
     run_checked(&mut cmd, "cargo build")?;
     let td = target_directory(&manifest, Some(&default_target_dir))?;
     let exe_name = if target.is_some_and(|t| t.contains("windows")) {
-        "calibre-rune.exe"
+        "bindery.exe"
     } else {
-        "calibre-rune"
+        "bindery"
     };
     Ok(match target {
         Some(t) => td.join(t).join("release").join(exe_name),
@@ -210,7 +210,7 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
     if !cfg!(target_os = "macos") {
         return Err("macOS app bundles must be built on macOS".into());
     }
-    let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Calibre Rune.app"));
+    let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Bindery.app"));
     if output.exists() {
         return Err(format!(
             "output already exists: {} (remove it or pass --output)",
@@ -228,7 +228,7 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
     fs::create_dir_all(&resources).map_err(|e| e.to_string())?;
 
     let built = build_desktop(rust, None, false)?;
-    let desktop = mac.join("calibre-rune");
+    let desktop = mac.join("bindery");
     fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -250,7 +250,7 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
     )
     .map_err(|e| e.to_string())?;
 
-    let icons = stage.path().join("calibre.iconset");
+    let icons = stage.path().join("bindery.iconset");
     fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
     let icon_src = rust.join("desktop/assets/icon.png");
     for size in [16u32, 32, 128, 256, 512] {
@@ -277,7 +277,7 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
             .args(["-c", "icns"])
             .arg(&icons)
             .arg("-o")
-            .arg(resources.join("calibre.icns")),
+            .arg(resources.join("bindery.icns")),
         "iconutil",
     )?;
     fs::write(app.join("Contents/Info.plist"), MACOS_INFO_PLIST).map_err(|e| e.to_string())?;
@@ -322,14 +322,14 @@ fn package_linux(
             }
         }
     };
-    let folder = format!("calibre-rune-standalone-linux-{arch}");
+    let folder = format!("bindery-standalone-linux-{arch}");
     let archive =
         output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Linux/{folder}.tar.gz")));
     let parent = archive.parent().ok_or("invalid output archive path")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let binary = match bin_dir {
-        Some(dir) => dir.join("calibre-rune"),
+        Some(dir) => dir.join("bindery"),
         None => build_desktop(rust, target.as_deref(), false)?,
     };
     check_elf(&binary, arch)?;
@@ -346,7 +346,7 @@ fn package_linux(
         (&license_path, "LICENSE", 0o644),
         (&readme_path, "README.md", 0o644),
         (&notices_path, "Third-party notices.txt", 0o644),
-        (&binary, "calibre-rune", 0o755),
+        (&binary, "bindery", 0o755),
     ];
     tar::write_tar_gz(&temp_archive, &folder, &entries).map_err(|e| e.to_string())?;
     fs::rename(&temp_archive, &archive).map_err(|e| e.to_string())?;
@@ -366,7 +366,7 @@ fn package_windows(
     ) {
         return Err(format!("unsupported Windows target: {target}"));
     }
-    let name = "Calibre-Rune-Standalone-Windows-x64";
+    let name = "Bindery-Standalone-Windows-x64";
     let output = output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Windows/{name}.zip")));
     if output.exists() {
         return Err(format!(
@@ -382,7 +382,7 @@ fn package_windows(
 
     let exe = build_desktop(rust, Some(&target), true)?;
     check_pe32_plus(&exe)?;
-    fs::copy(&exe, stage.join("calibre-rune.exe")).map_err(|e| e.to_string())?;
+    fs::copy(&exe, stage.join("bindery.exe")).map_err(|e| e.to_string())?;
     notices::write_notices(rust, &stage.join("Third-party notices.txt"), Some(&target))?;
     fs::copy(root.join("LICENSE"), stage.join("LICENSE")).map_err(|e| e.to_string())?;
     fs::copy(
@@ -445,7 +445,7 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         return Err(
-            "usage: calibre-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH]"
+            "usage: bindery-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH]"
                 .into(),
         );
     };

@@ -1,6 +1,6 @@
 //! KoboTouch preferences used while sending EPUBs.
 use super::*;
-use calibre_devices::kobo_send::Settings;
+use bindery_devices::kobo_send::Settings;
 pub(in crate::device) struct Editor {
     options: Settings,
     condition: TextEdit,
@@ -110,7 +110,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
             p,
             !s.busy,
             move |s, _| {
-                let pid = calibre_devices::kobo_send::effective_product(product, main.as_deref());
+                let pid = bindery_devices::kobo_send::effective_product(product, main.as_deref());
                 match Editor::load(pid, &formats) {
                     Ok(editor) => s.devices.kobo_epub = Some(editor),
                     Err(err) => s.message = err,

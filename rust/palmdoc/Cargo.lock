@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "calibre-palmdoc"
+name = "bindery-palmdoc"
 version = "0.1.0"

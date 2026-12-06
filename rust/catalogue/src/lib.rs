@@ -19,7 +19,7 @@ pub mod plugboard;
 mod schema;
 pub mod template;
 mod title_order;
-use calibre_formats::languages;
+use bindery_formats::languages;
 pub mod library;
 mod metadata;
 mod opf;
@@ -114,7 +114,7 @@ fn connect_read(root: &Path) -> Result<Connection> {
 pub fn create(root: &Path) -> Result<()> {
     fs::create_dir_all(root)?;
     let _lock = journal::LibraryLock::take(root)?;
-    if fs::read_dir(root)?.any(|e| e.map_or(true, |e| e.file_name() != ".calibre-rune.lock")) {
+    if fs::read_dir(root)?.any(|e| e.map_or(true, |e| e.file_name() != ".bindery.lock")) {
         return Err("Choose an empty folder for a new library.".into());
     }
     let temp = tempfile::NamedTempFile::new_in(root)?;

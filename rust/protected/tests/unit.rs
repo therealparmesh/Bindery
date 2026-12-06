@@ -1,4 +1,4 @@
-use calibre_protected::{kobo, open_book};
+use bindery_protected::{kobo, open_book};
 use std::{fs, io::Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
 

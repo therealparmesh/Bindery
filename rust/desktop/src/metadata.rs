@@ -97,7 +97,7 @@ impl CompletionCatalog {
 pub(crate) struct Editor {
     book_id: i64,
     original: Values,
-    editions: Option<(LookupQuery, Vec<calibre_providers::BookMetadata>)>,
+    editions: Option<(LookupQuery, Vec<bindery_providers::BookMetadata>)>,
     custom: Vec<(String, String, String, TextEdit)>,
     fields: Vec<TextEdit>,
     catalog: CompletionCatalog,
@@ -126,8 +126,8 @@ pub(crate) struct LookupQuery {
 
 #[derive(Clone, Default)]
 pub(crate) struct Downloaded {
-    choices: Vec<calibre_providers::BookMetadata>,
-    preferences: calibre_providers::ApplyPreferences,
+    choices: Vec<bindery_providers::BookMetadata>,
+    preferences: bindery_providers::ApplyPreferences,
     values: Values,
     cover: Option<PathBuf>,
     notices: Vec<String>,
@@ -412,7 +412,7 @@ impl Editor {
     }
 
     pub(crate) fn compute_title_sort(&mut self) {
-        let sort = calibre_catalogue::title_sort(self.value("title"));
+        let sort = bindery_catalogue::title_sort(self.value("title"));
         self.set_field_text("title_sort", sort);
     }
 
@@ -421,7 +421,7 @@ impl Editor {
             .into_iter()
             .filter(|a| !a.is_empty())
             .collect();
-        let sort = calibre_catalogue::default_author_sort(&authors);
+        let sort = bindery_catalogue::default_author_sort(&authors);
         self.set_field_text("author_sort", sort);
     }
 
@@ -444,7 +444,7 @@ impl Editor {
             .iter()
             .filter_map(|f| Some((f.name.clone(), book.file(root, f).ok()?)))
             .collect();
-        let custom = calibre_catalogue::custom::editable_fields(root, book.id)
+        let custom = bindery_catalogue::custom::editable_fields(root, book.id)
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|(key, name, value)| {
@@ -536,14 +536,14 @@ impl Editor {
     }
 }
 
-fn provider_query(query: &LookupQuery) -> calibre_providers::Lookup {
+fn provider_query(query: &LookupQuery) -> bindery_providers::Lookup {
     let identifiers = query
         .identifiers
         .split(',')
         .filter_map(|s| s.trim().split_once(':'))
         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
         .collect();
-    calibre_providers::Lookup {
+    bindery_providers::Lookup {
         title: query.title.clone(),
         authors: query.authors.clone(),
         identifiers,
@@ -566,7 +566,7 @@ fn comment_html(value: &str) -> String {
 }
 
 fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
-    let providers = calibre_providers::Providers::new()?;
+    let providers = bindery_providers::Providers::new()?;
     let mut editions = providers.desktop_editions(&provider_query(query))?;
     if editions.len() > 1 {
         return Ok(Downloaded {
@@ -582,7 +582,7 @@ fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
     Ok(result)
 }
 
-fn stage_download(result: calibre_providers::BookMetadata, dir: &Path) -> Result<Downloaded> {
+fn stage_download(result: bindery_providers::BookMetadata, dir: &Path) -> Result<Downloaded> {
     let stage_image = |data: &[u8], path: PathBuf| -> Result<PathBuf> {
         let decoded =
             image::load_from_memory(data).map_err(|e| format!("Invalid retailer cover: {e}"))?;
@@ -742,7 +742,7 @@ impl State {
         else {
             return;
         };
-        let meta = match calibre_formats::read_metadata(&path) {
+        let meta = match bindery_formats::read_metadata(&path) {
             Ok(m) => m,
             Err(e) => {
                 self.message = format!("Could not read metadata from {fmt_name}: {e}");
@@ -874,7 +874,7 @@ impl State {
             return;
         }
         self.run("Looking up the selected edition’s cover…", move || {
-            let providers = calibre_providers::Providers::new()?;
+            let providers = bindery_providers::Providers::new()?;
             let book = providers.finish_edition(&provider_query(&query), book, true)?;
             let mut result = stage_download(book, &dir)?;
             result.preferences = providers.desktop_apply_preferences();
@@ -1717,7 +1717,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                         "Download Kindle covers",
                         p,
                         ready,
-                        |s, _| s.download_metadata(Some(calibre_providers::KINDLE_COVERS)),
+                        |s, _| s.download_metadata(Some(bindery_providers::KINDLE_COVERS)),
                     )
                     .grow(1.),
                 ),

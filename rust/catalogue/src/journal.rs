@@ -10,7 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PENDING: &str = ".calibre-rune-pending";
+const PENDING: &str = ".bindery-pending";
 #[derive(Serialize, Deserialize)]
 struct Change {
     id: String,
@@ -60,7 +60,7 @@ fn duplicate(src: &Path, dst: &Path) -> Result<()> {
 pub(crate) struct LibraryLock(fs::File);
 impl LibraryLock {
     pub(crate) fn take(root: &Path) -> Result<Self> {
-        let path = path_inside(root, Path::new(".calibre-rune.lock"))?;
+        let path = path_inside(root, Path::new(".bindery.lock"))?;
         let f = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -153,7 +153,7 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
     }
     // Rename the finished journal out of the way before recursive removal.
     // A crash halfway through removing the backup cannot make it replayable.
-    let garbage = root.join(format!(".calibre-rune-finished-{}", Uuid::new_v4()));
+    let garbage = root.join(format!(".bindery-finished-{}", Uuid::new_v4()));
     fs::rename(&dir, &garbage)?;
     fs::remove_dir_all(garbage)?;
     db.execute("DELETE FROM rune_file_commits", [])?;

@@ -3,7 +3,7 @@ use crate::{
     theme::Palette,
     ui::{button, chip_button, field_label, filled_button, heading, text_field},
 };
-use calibre_catalogue::epub_preferences::Defaults;
+use bindery_catalogue::epub_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
@@ -11,7 +11,7 @@ pub struct Editor {
     fields: [TextEdit; 2],
 }
 impl Editor {
-    fn load() -> calibre_catalogue::Result<Self> {
+    fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
         let fields = [
             TextEdit::new(&prefs.epub_max_image_size),
@@ -19,7 +19,7 @@ impl Editor {
         ];
         Ok(Self { prefs, fields })
     }
-    fn save(&self) -> calibre_catalogue::Result<()> {
+    fn save(&self) -> bindery_catalogue::Result<()> {
         let mut prefs = self.prefs.clone();
         prefs.epub_max_image_size = self.fields[0].text.trim().into();
         prefs.flow_size = self.fields[1]

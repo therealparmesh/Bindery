@@ -2,7 +2,7 @@
 //! big-endian u64 length followed by that many bytes, in either direction.
 #![forbid(unsafe_code)]
 
-use calibre_palmdoc::{CodecError, compress, decompress};
+use bindery_palmdoc::{CodecError, compress, decompress};
 use std::io::{self, Read, Write};
 
 fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {

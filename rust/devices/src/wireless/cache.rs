@@ -16,13 +16,13 @@ fn directory() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let base = env("CALIBRE_CACHE_DIRECTORY").or_else(|| {
         if cfg!(windows) {
-            env("LOCALAPPDATA").map(|p| p.join("calibre-rune/cache"))
+            env("LOCALAPPDATA").map(|p| p.join("bindery/cache"))
         } else if cfg!(target_os = "macos") {
-            env("HOME").map(|p| p.join("Library/Caches/calibre-rune"))
+            env("HOME").map(|p| p.join("Library/Caches/bindery"))
         } else {
             env("XDG_CACHE_HOME")
                 .or_else(|| env("HOME").map(|p| p.join(".cache")))
-                .map(|p| p.join("calibre-rune"))
+                .map(|p| p.join("bindery"))
         }
     })?;
     Some(base.join("wireless"))

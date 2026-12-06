@@ -1,6 +1,6 @@
 //! Import selected titles into a calibre library without replacing existing payloads.
 use crate::{Result, library::Library};
-pub use calibre_protected::{kobo, open_book};
+pub use bindery_protected::{kobo, open_book};
 use std::path::Path;
 
 pub fn import_file(root: &Path, source: &Path, key: &Path) -> Result<Option<i64>> {

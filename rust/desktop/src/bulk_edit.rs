@@ -1,5 +1,4 @@
-//! Rich bulk metadata editor matching stock calibre's MetadataBulkDialog
-//! (Basic metadata tab + Search & replace tab with live preview).
+//! Bulk metadata editor (Basic metadata tab + Search & replace tab with live preview).
 use crate::{
     State, Update,
     metadata::{apply_completion_value, completion_suggestions},
@@ -9,7 +8,7 @@ use crate::{
         muted, section, subtle_divider, text_field, tonal_button,
     },
 };
-use calibre_catalogue::bulk::{self, BulkEdit, CoverAction, SearchReplace, TitleCase};
+use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, SearchReplace, TitleCase};
 use rune::{El, TextEdit, col, row};
 use std::collections::BTreeMap;
 

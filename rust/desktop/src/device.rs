@@ -10,7 +10,7 @@ use crate::{
         heading, headline, muted, text_field, tonal_button,
     },
 };
-use calibre_devices::{
+use bindery_devices::{
     DeviceBook, Driver, TransferBook, folder,
     wireless::{Event, LibraryIdentity, Options, Wireless},
 };
@@ -38,7 +38,7 @@ pub(crate) struct Devices {
     pub mounted_selected: Option<usize>,
     confirm_mounted: Option<std::path::PathBuf>,
     kobo_shelf: TextEdit,
-    kobo_visibility: Option<calibre_devices::kobo_catalogue::Visibility>,
+    kobo_visibility: Option<bindery_devices::kobo_catalogue::Visibility>,
     kobo_cover: Option<kobo::CoverEditor>,
     kobo_epub: Option<kobo::epub::Editor>,
     pub books: Vec<DeviceBook>,
@@ -125,11 +125,11 @@ impl State {
         if self.devices.loaded {
             return;
         }
-        self.devices.drivers = calibre_devices::drivers();
-        if let Ok(v) = folder::config_file(calibre_devices::wireless::preferences::FILE) {
+        self.devices.drivers = bindery_devices::drivers();
+        if let Ok(v) = folder::config_file(bindery_devices::wireless::preferences::FILE) {
             let prefs = &v["extra_customization"];
             self.devices.ignore_reader_space = prefs
-                [calibre_devices::wireless::preferences::IGNORE_FREE_SPACE]
+                [bindery_devices::wireless::preferences::IGNORE_FREE_SPACE]
                 .as_bool()
                 .unwrap_or(false);
             self.devices.wireless_autostart =
@@ -150,7 +150,7 @@ impl State {
                 self.devices.bind = TextEdit::new(p);
             }
         }
-        self.devices.auto_convert = calibre_devices::conversion::auto_confirm().unwrap_or(false);
+        self.devices.auto_convert = bindery_devices::conversion::auto_confirm().unwrap_or(false);
         self.devices.loaded = true;
     }
     pub(crate) fn init_device_connections(&mut self) {
@@ -175,7 +175,7 @@ impl State {
     }
     fn toggle_wireless_startup(&mut self) {
         let desired = !self.devices.wireless_autostart;
-        if let Err(e) = calibre_devices::wireless::preferences::set_autostart(desired) {
+        if let Err(e) = bindery_devices::wireless::preferences::set_autostart(desired) {
             self.message = e.to_string();
             return;
         }
@@ -259,7 +259,7 @@ impl State {
             .map_err(|_| "Enter a port between 0 and 65535")?;
         let root = self
             .root()
-            .ok_or("Open a calibre library before connecting a wireless reader")?;
+            .ok_or("Open a library before connecting a wireless reader")?;
         let library = LibraryIdentity {
             name: root
                 .file_name()
@@ -268,7 +268,7 @@ impl State {
                 .into(),
             uuid: folder::library_uuid(&root).map_err(|e| e.to_string())?,
             root: Some(root.clone()),
-            custom_fields: calibre_catalogue::custom::device_fields(&root, None)
+            custom_fields: bindery_catalogue::custom::device_fields(&root, None)
                 .map_err(|e| e.to_string())?,
         };
         let service = Wireless::start(
@@ -478,7 +478,7 @@ impl State {
                 let local = temp.path().join(name);
                 std::fs::copy(&source, &local).map_err(|e| e.to_string())?;
                 let (_, warning) =
-                    calibre_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
+                    bindery_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     crate::Library::open(&library)?,
                     warning.unwrap_or_else(|| format!("Added {title}")),
@@ -619,7 +619,7 @@ impl State {
                     .download(book.path, local.clone())
                     .map_err(|e| e.to_string())?;
                 let (_, warning) =
-                    calibre_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
+                    bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     crate::Library::open(&root)?,
                     warning.unwrap_or_else(|| format!("Added {}", book.title)),
@@ -728,7 +728,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     !s.busy,
                     |s, _| {
                         let ignore = !s.devices.ignore_reader_space;
-                        match calibre_devices::wireless::preferences::set_ignore_free_space(ignore)
+                        match bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
                         {
                             Ok(()) => s.devices.ignore_reader_space = ignore,
                             Err(e) => s.message = e.to_string(),
@@ -742,7 +742,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             "Ask before converting books for a reader",
             p,
             !s.busy,
-            |s, _| match calibre_devices::conversion::set_auto_confirm(false) {
+            |s, _| match bindery_devices::conversion::set_auto_confirm(false) {
                 Ok(()) => s.devices.auto_convert = false,
                 Err(e) => s.message = e.to_string(),
             },
@@ -1121,7 +1121,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
     }
     let mut inventory = card(p).child(row().child(button(
         "driver-inventory",
-        &format!("Supported calibre device drivers ({})", d.drivers.len()),
+        &format!("Supported device drivers ({})", d.drivers.len()),
         p,
         true,
         |s, _| s.devices.inventory_visible = !s.devices.inventory_visible,
@@ -1171,14 +1171,14 @@ mod wireless_storage_tests {
                     "--nocapture",
                 ])
                 .env(child, "1")
-                .env("CALIBRE_CONFIG_DIRECTORY", cfg.path())
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
                 .status()
                 .unwrap();
             assert!(status.success());
             return;
         }
-        let dir = PathBuf::from(env::var_os("CALIBRE_CONFIG_DIRECTORY").unwrap());
-        let saved = dir.join(calibre_devices::wireless::preferences::FILE);
+        let dir = PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        let saved = dir.join(bindery_devices::wireless::preferences::FILE);
         fs::write(
             &saved,
             r#"{"save_template":"Old/{title}","extra_customization":[false,"","remembered"]}"#,

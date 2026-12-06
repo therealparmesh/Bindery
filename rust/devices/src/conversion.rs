@@ -1,6 +1,6 @@
 //! Select a device conversion only when none of the reader's preferred formats is attached.
 use crate::folder;
-use calibre_catalogue::{conversion, library::Book};
+use bindery_catalogue::{conversion, library::Book};
 use rusqlite::{OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
@@ -43,7 +43,7 @@ fn last_input(root: &Path, id: i64) -> io::Result<Option<String>> {
         _ => None,
     };
     Ok(payload
-        .and_then(|b| calibre_catalogue::kepub_preferences::decode_recommendations(b).ok())
+        .and_then(|b| bindery_catalogue::kepub_preferences::decode_recommendations(b).ok())
         .and_then(|v| {
             v.get("gui_preferred_input_format")?
                 .as_str()
@@ -62,7 +62,7 @@ impl Offer {
         let output = accepted
             .iter()
             .map(|f| f.to_ascii_lowercase())
-            .find(|f| calibre_formats::OUTPUT_FORMATS.contains(&f.as_str()))
+            .find(|f| bindery_formats::OUTPUT_FORMATS.contains(&f.as_str()))
             .ok_or_else(|| {
                 io::Error::other(
                     "No book format accepted by this reader and no supported conversion output",
@@ -77,7 +77,7 @@ impl Offer {
             .iter()
             .filter_map(|f| {
                 let lower = f.name.to_ascii_lowercase();
-                calibre_formats::INPUT_FORMATS
+                bindery_formats::INPUT_FORMATS
                     .contains(&lower.as_str())
                     .then_some((lower, f))
             })
@@ -103,11 +103,11 @@ impl Offer {
         }))
     }
 
-    pub fn attach(self, root: &Path, id: i64) -> calibre_catalogue::Result<()> {
+    pub fn attach(self, root: &Path, id: i64) -> bindery_catalogue::Result<()> {
         let tmp = tempfile::tempdir()?;
         let dest = tmp.path().join(format!("converted.{}", self.output));
         conversion::convert(root, id, &self.source, &dest)?;
-        calibre_catalogue::attach_format(root, id, &dest, false)
+        bindery_catalogue::attach_format(root, id, &dest, false)
     }
 }
 pub fn auto_confirm() -> io::Result<bool> {

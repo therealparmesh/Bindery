@@ -7,7 +7,7 @@ use crate::{
         text_field, title_sm, top_bar,
     },
 };
-use calibre_catalogue::full_text::Results;
+use bindery_catalogue::full_text::Results;
 use rune::{El, ScrollSpec, TextEdit, col, row};
 
 pub struct Pane {
@@ -37,7 +37,7 @@ impl State {
         self.run(
             "Searching book text and indexing changed formats…",
             move || {
-                let result = calibre_catalogue::full_text::search(&root, &query, stemming)
+                let result = bindery_catalogue::full_text::search(&root, &query, stemming)
                     .map_err(|e| e.to_string())?;
                 Ok(Update::FullText(result))
             },

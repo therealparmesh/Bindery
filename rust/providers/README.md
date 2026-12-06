@@ -1,8 +1,8 @@
 # Metadata & Cover Providers
 
-`calibre-providers` handles online bibliographic lookups, cover downloads, edition merging, and rate-limit caching natively in Rust over HTTPS (`ureq` + `rustls`).
+`bindery-providers` handles online bibliographic lookups, cover downloads, edition merging, and rate-limit caching natively in Rust over HTTPS (`ureq` + `rustls`).
 
-> **Scope note:** Bookstores ("Get Books" store search and price comparison) is intentionally excluded from Calibre Rune.
+> **Scope note:** Bookstores ("Get Books" store search and price comparison) is intentionally excluded from Bindery.
 
 ---
 
@@ -17,7 +17,7 @@
 | **Kindle High-Resolution Covers** | Searches US/regional ASINs and Goodreads editions to rank and present selectable high-resolution edition covers directly inside Rune's metadata editor. |
 | **Barnes & Noble (NOOK)** | Direct `nook:PRODUCT_URL` metadata lookup (publisher, date, description, ISBN, and optional cover) plus edition-repair lookups. |
 | **Edelweiss** | Explicit SKU lookup (when enabled in calibre's source config) for bibliographic metadata and cached covers. |
-| **Ebook Metadata Repair stores** | Dedicated Google Books, Amazon Kindle, and Barnes & Noble lookups tailored for `calibre-repair` edition verification. |
+| **Ebook Metadata Repair stores** | Dedicated Google Books, Amazon Kindle, and Barnes & Noble lookups tailored for `bindery-repair` edition verification. |
 
 ---
 

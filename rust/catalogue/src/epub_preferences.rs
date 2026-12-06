@@ -3,7 +3,7 @@ use crate::{
     Result,
     kepub_preferences::{load_output, save_output},
 };
-use calibre_formats::{EpubOptions, EpubVersion, FlowOptions};
+use bindery_formats::{EpubOptions, EpubVersion, FlowOptions};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -10,14 +10,14 @@ use std::{
 };
 
 fn seed_library(work: &Path, library: &Path) {
-    calibre_catalogue::create(library).unwrap();
+    bindery_catalogue::create(library).unwrap();
     let source = work.join("fixture.txt");
     fs::write(&source, b"unchanged text").unwrap();
     let cover = work.join("original.jpg");
     image::RgbImage::from_pixel(30, 42, image::Rgb([15, 102, 70]))
         .save(&cover)
         .unwrap();
-    let mi = calibre_catalogue::Import {
+    let mi = bindery_catalogue::Import {
         title: "An earlier title".into(),
         authors: vec!["Zeta, Ada".into(), "Alpha and Bob".into()],
         fields: [
@@ -35,7 +35,7 @@ fn seed_library(work: &Path, library: &Path) {
         .collect(),
         cover: Some(fs::read(cover).unwrap()),
     };
-    assert_eq!(calibre_catalogue::add(library, &source, &mi).unwrap(), 1);
+    assert_eq!(bindery_catalogue::add(library, &source, &mi).unwrap(), 1);
     let db = Connection::open(library.join("metadata.db")).unwrap();
     let (folder, stem): (String, String) = db
         .query_row(
@@ -280,12 +280,12 @@ fn metadata_and_cover_survive_real_library_round_trip() {
 fn saving_a_copy_embeds_current_metadata_and_leaves_the_attached_file_intact() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().join("library");
-    calibre_catalogue::create(&root).unwrap();
+    bindery_catalogue::create(&root).unwrap();
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/tests/fixtures/harbour.epub");
     let original = std::fs::read(&source).unwrap();
-    let (id, _) = calibre_catalogue::import_file(&root, &source).unwrap();
-    calibre_catalogue::edit(
+    let (id, _) = bindery_catalogue::import_file(&root, &source).unwrap();
+    bindery_catalogue::edit(
         &root,
         id,
         &std::collections::BTreeMap::from([("title".into(), "Saved from Rune".into())]),
@@ -298,7 +298,7 @@ fn saving_a_copy_embeds_current_metadata_and_leaves_the_attached_file_intact() {
     let export = scratch.path().join("book.epub");
     actions::export_copy(&root, id, &attached, &export).unwrap();
     assert_eq!(
-        calibre_formats::read_metadata(&export).unwrap().title,
+        bindery_formats::read_metadata(&export).unwrap().title,
         "Saved from Rune"
     );
     assert_eq!(std::fs::read(attached).unwrap(), original);
@@ -309,7 +309,7 @@ fn kindle_edition_covers_are_individually_selectable_drafts() {
     let dir = tempfile::tempdir().unwrap();
     let a = include_bytes!("../../providers/tests/kindle/cover-1.png");
     let b = include_bytes!("../../providers/tests/kindle/cover-2.png");
-    let mut metadata = calibre_providers::BookMetadata {
+    let mut metadata = bindery_providers::BookMetadata {
         cover: Some(b.to_vec()),
         ..Default::default()
     };
@@ -319,7 +319,7 @@ fn kindle_edition_covers_are_individually_selectable_drafts() {
     ] {
         metadata
             .kindle_editions
-            .push(calibre_providers::KindleCover {
+            .push(bindery_providers::KindleCover {
                 asin: asin.into(),
                 image: bytes.into(),
                 dimensions: size,
@@ -353,7 +353,7 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         identifiers: String::new(),
         source: Some("Google"),
     };
-    let edition = |title: &str, isbn: &str| calibre_providers::BookMetadata {
+    let edition = |title: &str, isbn: &str| bindery_providers::BookMetadata {
         values: Values::from([
             ("title".into(), title.into()),
             ("authors".into(), "Ada Reader".into()),
@@ -424,7 +424,7 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
             ("tags".into(), "Collected, Sea".into()),
             ("comments".into(), "New line".into()),
         ]),
-        preferences: calibre_providers::ApplyPreferences {
+        preferences: bindery_providers::ApplyPreferences {
             ignored: ["title".into()].into_iter().collect(),
             append_comments: true,
         },

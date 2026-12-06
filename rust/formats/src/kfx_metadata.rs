@@ -36,18 +36,19 @@ impl Record {
 }
 
 fn config() -> Option<PathBuf> {
-    env::var_os("CALIBRE_CONFIG_DIRECTORY")
+    env::var_os("BINDERY_CONFIG_DIRECTORY")
+        .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY"))
         .map(PathBuf::from)
         .or_else(|| {
             if cfg!(windows) {
-                env::var_os("APPDATA").map(|p| PathBuf::from(p).join("calibre"))
+                env::var_os("APPDATA").map(|p| PathBuf::from(p).join("bindery"))
             } else if cfg!(target_os = "macos") {
-                env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Preferences/calibre"))
+                env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Preferences/bindery"))
             } else {
                 env::var_os("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
                     .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-                    .map(|p| p.join("calibre"))
+                    .map(|p| p.join("bindery"))
             }
         })
 }

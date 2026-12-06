@@ -6,7 +6,7 @@ use crate::{
         muted, section, status_banner, text_field, tonal_button, top_bar,
     },
 };
-use calibre_catalogue::{export::Options, plugboard};
+use bindery_catalogue::{export::Options, plugboard};
 use rune::{El, ScrollSpec, TextEdit, col, row};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -42,7 +42,7 @@ impl Editor {
             });
         }
     }
-    fn load_rules(&mut self) -> calibre_catalogue::Result<()> {
+    fn load_rules(&mut self) -> bindery_catalogue::Result<()> {
         let format = self.target[0].text.trim().to_lowercase();
         let device = self.target[1].text.trim().to_owned();
         if format.is_empty() || device.is_empty() {
@@ -70,7 +70,7 @@ impl Editor {
         self.message.clear();
         Ok(())
     }
-    fn save_rules(&mut self) -> calibre_catalogue::Result<()> {
+    fn save_rules(&mut self) -> bindery_catalogue::Result<()> {
         if let Some(r) = &self.rules {
             let rows = r
                 .rows

@@ -1,5 +1,5 @@
 [package]
-name = "calibre-formats"
+name = "bindery-formats"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
@@ -23,7 +23,7 @@ djvu-bzz = "=0.46.0"
 unicode-segmentation = "1"
 bzip2 = "0.6"
 flate2 = "1"
-calibre-palmdoc = { path = "../palmdoc" }
+bindery-palmdoc = { path = "../palmdoc" }
 encoding_rs = "0.8"
 boko = { version = "=0.6.0", default-features = false }
 cosmic-text = "0.19"
