@@ -295,16 +295,12 @@ fn system_open_command_and_library_boundary_validation() {
     let (dir, lib) = make_library(1);
     let outside = dir.path().join("outside.txt");
     fs::write(&outside, "not in library").unwrap();
+    let mut tx = rune::Tx::default();
     // Refuses files outside the managed library root and missing paths.
-    assert!(actions::open_with_system(&lib, &outside).is_err());
-    assert!(actions::open_with_system(&lib, &lib.join("missing.epub")).is_err());
+    assert!(actions::open_with_system(&lib, &outside, &mut tx).is_err());
+    assert!(actions::open_with_system(&lib, &lib.join("missing.epub"), &mut tx).is_err());
 
-    let sample = lib.join("sample.epub");
-    let (program, args) = actions::system_open_command(&sample);
-    assert!(!program.is_empty());
-    assert!(args.iter().any(|a| a == sample.as_os_str()));
-
-    // Verify View button renders when a book with a format is selected.
+    // Verify View and Reveal folder emit real Rune OS path requests without spawning subprocesses.
     let mut rt = rune::Runtime::new(
         State::default(),
         ui::view,
@@ -317,7 +313,23 @@ fn system_open_command_and_library_boundary_validation() {
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.invalidate();
     rt.frame(1. / 60.);
-    assert!(rt.find("view-book").is_some(), "missing view-book button");
+    let (vx, vy) = rt.find("view-book").expect("missing view-book button");
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    rt.frame(2. / 60.);
+    let open_reqs = rt.take_path_requests();
+    assert_eq!(open_reqs.len(), 1);
+    assert_eq!(open_reqs[0].action, rune::PathAction::Open);
+    assert!(open_reqs[0].path.starts_with(lib.canonicalize().unwrap()));
+
+    let (fx, fy) = rt.find("open-folder").expect("missing open-folder button");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(3. / 60.);
+    let reveal_reqs = rt.take_path_requests();
+    assert_eq!(reveal_reqs.len(), 1);
+    assert_eq!(reveal_reqs[0].action, rune::PathAction::Reveal);
+    assert!(reveal_reqs[0].path.starts_with(lib.canonicalize().unwrap()));
 
     // Verify Conversion settings (Look & Feel) panel opens and renders cleanly.
     rt.state.conversion_visible = true;
@@ -824,7 +836,8 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
     // Open folder boundary check rejects outside path and missing folder
     let outside = dir.path().join("outside_dir");
     fs::create_dir(&outside).unwrap();
-    assert!(actions::open_folder_with_system(&lib, &outside).is_err());
+    let mut tx = rune::Tx::default();
+    assert!(actions::open_folder_with_system(&lib, &outside, &mut tx).is_err());
 
     let mut rt = rune::Runtime::new(
         State::default(),
@@ -1306,4 +1319,77 @@ fn waves_1_to_4_cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     click(&mut rt, "bulk-tab-sr");
     assert!(rt.find("bulk-sr-dest-same").is_some());
     assert!(rt.find("bulk-sr-mode-append").is_some());
+}
+
+#[test]
+fn rune_kit_panes_clipboard_drag_out_and_native_menus() {
+    let (_dir, lib) = make_library(3);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 880.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Resizable rune_kit::SplitPane handles exist for both Tag Browser and Book Details.
+    assert!(
+        rt.find("split-details-handle").is_some(),
+        "missing split-details-handle"
+    );
+    assert!(
+        rt.find("split-tags-handle").is_some(),
+        "missing split-tags-handle"
+    );
+
+    // Copy metadata triggers Rune clipboard copy and updates status message.
+    let (cx, cy) = rt
+        .find("copy-metadata")
+        .expect("missing copy-metadata button");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.6);
+    assert!(
+        rt.state.message.starts_with("Copied metadata for"),
+        "unexpected copy status: {}",
+        rt.state.message
+    );
+
+    // Drag-out produces a native DragItem with the real book file(s).
+    let first_id = rt.state.library.as_ref().unwrap().books[0].id;
+    let second_id = rt.state.library.as_ref().unwrap().books[1].id;
+    let single_drag = rt
+        .state
+        .drag_item_for_book(first_id)
+        .expect("single book should produce DragItem");
+    assert!(!single_drag.is_empty());
+    rt.state.selected_books.insert(first_id);
+    rt.state.selected_books.insert(second_id);
+    let multi_drag = rt
+        .state
+        .drag_item_for_book(first_id)
+        .expect("multi-selected books should produce DragItem");
+    assert!(!multi_drag.is_empty());
+
+    // Native application menu bar items cover File, Book, View, Tools, Help.
+    let items = crate::native_menu_items();
+    assert!(items.len() >= 20);
+
+    // Window sync tracks title, represented file, color scheme, and announcements.
+    rt.update(|s, tx| {
+        s.cycle_theme(tx);
+        s.sync_window(tx);
+    });
+    assert!(rt.state.last_window_title.starts_with("Bindery · "));
+    assert_eq!(
+        rt.state.last_represented_file.as_deref(),
+        Some(lib.as_path())
+    );
+    assert_eq!(rt.state.last_color_scheme, rune::ColorScheme::Light);
 }

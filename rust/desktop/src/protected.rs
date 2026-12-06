@@ -317,15 +317,18 @@ pub fn view(s: &State, p: Palette) -> El {
             },
         ));
     }
-    let list = col()
-        .key("kobo-list")
-        .w_full()
-        .min_h(0.)
-        .grow(1.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list_inner);
+    let list = crate::theme::with_scroll_bar(
+        col()
+            .key("kobo-list")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list_inner),
+        p,
+    );
     body.child(list).child(
         row()
             .key("kobo-pager")

@@ -477,17 +477,20 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         panel = panel.child(results);
     }
-    outer.child(panel.child(button(
-        "repair-close",
-        "Back to maintenance",
+    crate::theme::with_scroll_bar(
+        outer.child(panel.child(button(
+            "repair-close",
+            "Back to maintenance",
+            p,
+            ready,
+            |s, _| {
+                let has_checked = !s.selected_books.is_empty();
+                s.tools.repair.reset(has_checked);
+                s.tools.tab = Tab::Library;
+            },
+        ))),
         p,
-        ready,
-        |s, _| {
-            let has_checked = !s.selected_books.is_empty();
-            s.tools.repair.reset(has_checked);
-            s.tools.tab = Tab::Library;
-        },
-    )))
+    )
 }
 
 #[cfg(test)]

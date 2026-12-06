@@ -185,14 +185,17 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     ),
             );
         }
-        let list = col()
-            .w_full()
-            .grow(1.)
-            .min_h(0.)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list_inner);
+        let list = crate::theme::with_scroll_bar(
+            col()
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list_inner),
+            p,
+        );
         content = content.child(list);
         if n > 25 {
             content = content.child(

@@ -433,7 +433,7 @@ pub fn view(e: &Editor, p: Palette) -> El {
         .w_full()
         .h_full()
         .child(top_bar(bar, p))
-        .child(
+        .child(crate::theme::with_scroll_bar(
             col()
                 .w_full()
                 .grow(1.)
@@ -450,5 +450,6 @@ pub fn view(e: &Editor, p: Palette) -> El {
                         .child(content)
                         .child(rune::el().grow(1.)),
                 ),
-        )
+            p,
+        ))
 }

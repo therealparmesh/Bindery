@@ -1372,9 +1372,12 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         .child(folder_card)
         .child(xteink::view(s, p));
 
-    page_viewport.child(
-        page.child(row().w_full().gap(16.).child(left_col).child(right_col))
-            .child(inventory),
+    crate::theme::with_scroll_bar(
+        page_viewport.child(
+            page.child(row().w_full().gap(16.).child(left_col).child(right_col))
+                .child(inventory),
+        ),
+        p,
     )
 }
 

@@ -492,6 +492,7 @@ dependencies = [
  "bindery-repair",
  "image",
  "rune",
+ "rune-kit",
  "rusqlite",
  "serde_json",
  "tempfile",
@@ -5076,6 +5077,17 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=96cdb8d0c7d75ba23fea0107171741bf876b5b9c#96cdb8d0c7d75ba23fea0107171741bf876b5b9c"
 
 [[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=96cdb8d0c7d75ba23fea0107171741bf876b5b9c#96cdb8d0c7d75ba23fea0107171741bf876b5b9c"
+dependencies = [
+ "icu_normalizer",
+ "rune",
+ "rune-motion",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "rune-media"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=96cdb8d0c7d75ba23fea0107171741bf876b5b9c#96cdb8d0c7d75ba23fea0107171741bf876b5b9c"
@@ -5909,7 +5921,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.40.0",
  "yazi",
  "zeno",
 ]

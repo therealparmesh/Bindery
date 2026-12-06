@@ -1,10 +1,15 @@
-//! Material Design 3 color palette, typography, and accessible interactive primitives
+//! Editorial Indigo theme built on [`rune_kit::Kit`] and `rune-kit` controls,
 //! shared across every Bindery desktop screen.
 
 use crate::State;
 use rune::{
-    Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+    Color, El, ScrollSpec, TextEdit, Tx, col, row, text, text_input,
     tok::{TextStyle, type_},
+};
+use rune_kit::{
+    Button, ButtonMetrics, ButtonSkin, ButtonVariant, BySize, Checkbox, CheckboxColors,
+    ControlSize, Divider, Keybind, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar, StateColors,
+    Switch,
 };
 
 /// Convert an sRGB channel (`0..=255`) into linear sRGB for Rune's [`Color`].
@@ -18,7 +23,7 @@ fn srgb_channel(byte: u8) -> f32 {
     }
 }
 
-/// Construct a Rune linear-sRGB [`Color`] from a Material Design hex color (`0xRRGGBB`).
+/// Construct a Rune linear-sRGB [`Color`] from a hex color (`0xRRGGBB`).
 #[inline]
 pub fn hex(rgb: u32) -> Color {
     Color {
@@ -29,9 +34,10 @@ pub fn hex(rgb: u32) -> Color {
     }
 }
 
-/// Complete Material Design 3 tonal color scheme (Editorial Indigo seed `#3B5BA9`).
+/// Complete tonal color scheme (Editorial Indigo seed `#3B5BA9`).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub dark: bool,
     pub surface: Color,
     pub surface_container_lowest: Color,
     pub surface_container_low: Color,
@@ -44,19 +50,14 @@ pub struct Palette {
     pub outline_variant: Color,
     pub primary: Color,
     pub on_primary: Color,
-    pub primary_hover: Color,
-    pub primary_press: Color,
     pub primary_container: Color,
     pub on_primary_container: Color,
     pub secondary_container: Color,
     pub on_secondary_container: Color,
-    pub secondary_hover: Color,
-    pub secondary_press: Color,
     pub tertiary_container: Color,
     pub on_tertiary_container: Color,
     pub error: Color,
     pub on_error: Color,
-    pub error_hover: Color,
     pub error_container: Color,
     pub on_error_container: Color,
     pub success_container: Color,
@@ -67,6 +68,7 @@ pub struct Palette {
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
+            dark: true,
             surface: hex(0x121318),
             surface_container_lowest: hex(0x0D0E13),
             surface_container_low: hex(0x1A1B21),
@@ -79,19 +81,14 @@ pub fn palette(dark: bool) -> Palette {
             outline_variant: hex(0x45464F),
             primary: hex(0xB2C5FF),
             on_primary: hex(0x002B73),
-            primary_hover: hex(0xC5D4FF),
-            primary_press: hex(0x9BB5FF),
             primary_container: hex(0x21428F),
             on_primary_container: hex(0xDAE2FF),
             secondary_container: hex(0x3E4659),
             on_secondary_container: hex(0xDDE2F9),
-            secondary_hover: hex(0x4A5368),
-            secondary_press: hex(0x333A4B),
             tertiary_container: hex(0x553F5D),
             on_tertiary_container: hex(0xF7D8FF),
             error: hex(0xFFB4AB),
             on_error: hex(0x690005),
-            error_hover: hex(0xFFC8C1),
             error_container: hex(0x93000A),
             on_error_container: hex(0xFFDAD6),
             success_container: hex(0x00522A),
@@ -100,6 +97,7 @@ pub fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
+            dark: false,
             surface: hex(0xFAF9FD),
             surface_container_lowest: hex(0xFFFFFF),
             surface_container_low: hex(0xF4F3FA),
@@ -112,19 +110,14 @@ pub fn palette(dark: bool) -> Palette {
             outline_variant: hex(0xC6C5D0),
             primary: hex(0x3B5BA9),
             on_primary: hex(0xFFFFFF),
-            primary_hover: hex(0x314E94),
-            primary_press: hex(0x27407D),
             primary_container: hex(0xDAE2FF),
             on_primary_container: hex(0x001946),
             secondary_container: hex(0xDDE2F9),
             on_secondary_container: hex(0x141B2C),
-            secondary_hover: hex(0xD0D7F2),
-            secondary_press: hex(0xC2CBEB),
             tertiary_container: hex(0xF7D8FF),
             on_tertiary_container: hex(0x27132F),
             error: hex(0xBA1A1A),
             on_error: hex(0xFFFFFF),
-            error_hover: hex(0x9E1414),
             error_container: hex(0xFFDAD6),
             on_error_container: hex(0x410002),
             success_container: hex(0xC8F2D3),
@@ -132,6 +125,81 @@ pub fn palette(dark: bool) -> Palette {
             shadow: Color::BLACK.alpha(0.08),
         }
     }
+}
+
+/// Derive a [`rune_kit::Kit`] aligned with Bindery's Editorial Indigo palette `p`.
+pub fn kit_for(p: Palette) -> Kit {
+    let mut k = Kit::from_palette_focus(
+        PaletteSeed {
+            bg: p.surface,
+            fg: p.on_surface,
+            accent: p.primary,
+        },
+        PaletteFocus::Accent,
+    );
+    k.c.page = p.surface;
+    k.c.bg_base = p.surface_container_lowest;
+    k.c.bg_deep = p.surface;
+    k.c.layer_01 = p.surface_container_low;
+    k.c.layer_02 = p.surface_container;
+    k.c.layer_03 = p.surface_container_high;
+    k.c.layer_04 = p.surface_container_highest;
+    k.c.bg_contrast = p.primary;
+    k.c.text_contrast = p.on_primary;
+    k.c.icon_contrast = p.on_primary;
+    k.c.bg_accent = p.primary;
+    k.c.bg_button_neutral = p.secondary_container;
+    k.c.text_base = p.on_surface;
+    k.c.text_muted = p.on_surface_variant;
+    k.c.text_accent = p.primary;
+    k.c.icon_base = p.on_surface;
+    k.c.icon_muted = p.on_surface_variant;
+    k.c.icon_accent = p.primary;
+    k.c.border_base = p.outline_variant;
+    k.c.border_muted = p.outline_variant;
+    k.c.border_strong = p.outline;
+    k.c.border_focus = p.primary;
+    k.c.surface_base = p.surface_container_lowest;
+    k.c.surface_raised = p.surface_container_low;
+    k.c.surface_raised_base = p.surface_container_low;
+    k.c.surface_hover = p.surface_container_high;
+    k.c.border_weak = p.outline_variant;
+    k.c.border_hover = p.outline;
+    k.c.std_text = p.on_surface;
+    k.c.std_icon = p.on_surface;
+    k.c.danger = StateColors {
+        bg: p.error_container,
+        fg: p.on_error_container,
+        border: p.error.alpha(0.35),
+        icon: p.error,
+    };
+    k.c.success = StateColors {
+        bg: p.success_container,
+        fg: p.on_success_container,
+        border: p.on_success_container.alpha(0.25),
+        icon: p.on_success_container,
+    };
+    k.c.scrim = Color::BLACK.alpha(if p.dark { 0.62 } else { 0.48 });
+
+    k.metrics.checkbox = Some(CheckboxColors {
+        fill: p.primary,
+        border: p.primary,
+        mark: p.on_primary,
+    });
+    let bm = |height, padding_x, radius, icon| ButtonMetrics {
+        height,
+        padding_x,
+        radius,
+        icon,
+    };
+    k.metrics.button = Some(BySize {
+        mini: bm(24.0, 8.0, 6.0, 12.0),
+        small: bm(28.0, 10.0, 8.0, 14.0),
+        regular: bm(32.0, 11.0, 8.0, 16.0),
+        large: bm(34.0, 12.0, 10.0, 16.0),
+        extra_large: bm(36.0, 16.0, 18.0, 16.0),
+    });
+    k
 }
 
 pub fn display(value: impl Into<String>, p: Palette) -> El {
@@ -178,15 +246,18 @@ pub fn muted(value: impl Into<String>, p: Palette) -> El {
 }
 
 pub fn divider(p: Palette) -> El {
-    el().h(1.).w_full().fill(p.outline_variant)
+    let k = kit_for(p);
+    Divider::horizontal().build(&k)
 }
 
 pub fn subtle_divider(p: Palette) -> El {
-    el().h(1.).w_full().fill(p.outline_variant.alpha(0.5))
+    let k = kit_for(p);
+    Divider::horizontal().build(&k).opacity(0.5)
 }
 
 pub fn v_divider(p: Palette) -> El {
-    el().w(1.).h(20.).fill(p.outline_variant)
+    let k = kit_for(p);
+    Divider::vertical().build(&k).h(20.)
 }
 
 /// Edge-to-edge native desktop top bar with subtle hairline bottom divider.
@@ -216,11 +287,21 @@ pub fn surface_card(p: Palette) -> El {
 }
 
 pub fn badge(label: impl Into<String>, fill: Color, fg: Color) -> El {
-    row().px(8.).py(2.).radius(6.).fill(fill).center().child(
-        text(label.into())
-            .font(TextStyle::new(11.5, 620.))
-            .color(fg),
-    )
+    let label = label.into();
+    row()
+        .role("status")
+        .label(label.clone())
+        .px(8.)
+        .py(2.)
+        .radius(6.)
+        .fill(fill)
+        .center()
+        .child(
+            text(label)
+                .font(TextStyle::new(11.5, 620.))
+                .color(fg)
+                .a11y_hidden(),
+        )
 }
 
 pub fn card(p: Palette) -> El {
@@ -243,55 +324,7 @@ pub fn elevated_card(p: Palette) -> El {
         .shadow(2., 8., p.shadow)
 }
 
-struct ButtonStyle {
-    fill: Color,
-    fg: Color,
-    border: Option<Color>,
-    hover: Color,
-    press: Color,
-    radius: f32,
-    height: f32,
-    px: f32,
-}
-
-fn interactive_button(
-    key: &str,
-    label: &str,
-    style: ButtonStyle,
-    p: Palette,
-    enabled: bool,
-    action: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    let mut item = row()
-        .key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .focus_highlight(p.primary)
-        .h(style.height)
-        .px(style.px)
-        .center()
-        .radius(style.radius)
-        .fill(style.fill)
-        .child(
-            text(label.to_owned())
-                .font(TextStyle::new(13., 580.))
-                .color(style.fg),
-        );
-    if let Some(bc) = style.border {
-        item = item.border(1., bc);
-    }
-    if enabled {
-        item.hover(style.hover)
-            .press_fill(style.press)
-            .press_scale(0.985)
-            .on_press_tx(action)
-    } else {
-        item.disabled(true).opacity(0.42)
-    }
-}
-
-/// Material Design 3 Filled Primary Button (high emphasis — single primary action per view).
+/// Primary Filled Button backed by [`rune_kit::Button`] (`ButtonVariant::Contrast`).
 pub fn filled_button(
     key: &str,
     label: &str,
@@ -299,26 +332,17 @@ pub fn filled_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    interactive_button(
-        key,
-        label,
-        ButtonStyle {
-            fill: p.primary,
-            fg: p.on_primary,
-            border: None,
-            hover: p.primary_hover,
-            press: p.primary_press,
-            radius: 18.,
-            height: 36.,
-            px: 16.,
-        },
-        p,
-        enabled,
-        action,
-    )
+    let k = kit_for(p);
+    Button::new(label)
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::ExtraLarge)
+        .disabled(!enabled)
+        .on_press_tx(action)
+        .build(&k)
+        .key(key.to_owned())
 }
 
-/// Material Design 3 Filled Tonal Button (medium emphasis — key secondary actions).
+/// Medium-emphasis Tonal Button backed by [`rune_kit::Button`] (`ButtonVariant::Neutral`).
 pub fn tonal_button(
     key: &str,
     label: &str,
@@ -326,26 +350,18 @@ pub fn tonal_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    interactive_button(
-        key,
-        label,
-        ButtonStyle {
-            fill: p.secondary_container,
-            fg: p.on_secondary_container,
-            border: None,
-            hover: p.secondary_hover,
-            press: p.secondary_press,
-            radius: 18.,
-            height: 34.,
-            px: 14.,
-        },
-        p,
-        enabled,
-        action,
-    )
+    let mut k = kit_for(p);
+    k.c.text_base = p.on_secondary_container;
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Large)
+        .disabled(!enabled)
+        .on_press_tx(action)
+        .build(&k)
+        .key(key.to_owned())
 }
 
-/// Material Design 3 Outlined Button (standard emphasis — default utility/secondary button).
+/// Standard Outlined Button backed by [`rune_kit::Button`] (`ButtonVariant::Outline`).
 pub fn button(
     key: &str,
     label: &str,
@@ -353,26 +369,17 @@ pub fn button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    interactive_button(
-        key,
-        label,
-        ButtonStyle {
-            fill: p.surface_container_lowest,
-            fg: p.on_surface,
-            border: Some(p.outline_variant),
-            hover: p.surface_container_high,
-            press: p.surface_container_highest,
-            radius: 10.,
-            height: 34.,
-            px: 12.,
-        },
-        p,
-        enabled,
-        action,
-    )
+    let k = kit_for(p);
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Large)
+        .disabled(!enabled)
+        .on_press_tx(action)
+        .build(&k)
+        .key(key.to_owned())
 }
 
-/// Material Design 3 Destructive / Error Button.
+/// Destructive / Error Button painted via [`rune_kit::ButtonSkin`].
 /// `solid = true` uses solid `error` for final irreversible confirmation;
 /// `solid = false` uses tonal `error_container` for initial destructive actions.
 pub fn danger_button(
@@ -383,33 +390,64 @@ pub fn danger_button(
     solid: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let style = if solid {
-        ButtonStyle {
+    let k = kit_for(p);
+    let skin = if solid {
+        ButtonSkin {
             fill: p.error,
-            fg: p.on_error,
-            border: None,
-            hover: p.error_hover,
-            press: p.error,
-            radius: 18.,
-            height: 34.,
-            px: 14.,
+            sheen: None,
+            shadows: k.elevation.button_contrast.clone(),
+            ring: None,
+            hover: k.on(k.c.contrast_hover, p.error),
+            pressed: k.on(k.c.contrast_pressed, p.error),
+            ink: p.on_error,
+            icon: p.on_error,
+            disabled_opacity: 0.42,
         }
     } else {
-        ButtonStyle {
+        ButtonSkin {
             fill: p.error_container,
-            fg: p.on_error_container,
-            border: Some(p.error.alpha(0.35)),
-            hover: p.error_container,
-            press: p.error_container,
-            radius: 10.,
-            height: 34.,
-            px: 12.,
+            sheen: None,
+            shadows: Vec::new(),
+            ring: Some((1.0, p.error.alpha(0.35))),
+            hover: k.c.hover,
+            pressed: k.c.pressed,
+            ink: p.on_error_container,
+            icon: p.on_error_container,
+            disabled_opacity: 0.42,
         }
     };
-    interactive_button(key, label, style, p, enabled, action)
+    let state = if enabled {
+        rune_kit::State::Rest
+    } else {
+        rune_kit::State::Disabled
+    };
+    let base = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(34.)
+        .px(if solid { 14. } else { 12. })
+        .center()
+        .radius(if solid { 18. } else { 10. })
+        .child(
+            text(label.to_owned())
+                .font(k.ty.ui_medium)
+                .color(skin.ink)
+                .a11y_hidden(),
+        );
+    let painted = k.disabled_dim_alpha(
+        skin.paint(&k, base, state, true),
+        !enabled,
+        skin.disabled_opacity,
+    );
+    if enabled {
+        painted.on_press_tx(action)
+    } else {
+        painted.disabled(true)
+    }
 }
 
-/// Material Design 3 Navigation Pill for top bar and section tabs.
+/// Navigation Pill for top bar and section tabs backed by [`rune_kit::Button`].
 pub fn nav_button(
     key: &str,
     label: &str,
@@ -418,41 +456,27 @@ pub fn nav_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let (fill, fg, hover, press) = if active {
-        (
-            p.primary_container,
-            p.on_primary_container,
-            p.primary_container,
-            p.primary_container,
-        )
+    let mut k = kit_for(p);
+    if active {
+        k.c.bg_button_neutral = p.primary_container;
+        k.c.text_base = p.on_primary_container;
+    }
+    let variant = if active {
+        ButtonVariant::Neutral
     } else {
-        (
-            Color::TRANSPARENT,
-            p.on_surface_variant,
-            p.surface_container_high,
-            p.surface_container_highest,
-        )
+        ButtonVariant::GhostMuted
     };
-    interactive_button(
-        key,
-        label,
-        ButtonStyle {
-            fill,
-            fg,
-            border: None,
-            hover,
-            press,
-            radius: 18.,
-            height: 34.,
-            px: 14.,
-        },
-        p,
-        enabled,
-        action,
-    )
+    Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Large)
+        .pressed(active)
+        .disabled(!enabled)
+        .on_press_tx(action)
+        .build(&k)
+        .key(key.to_owned())
 }
 
-/// Material Design 3 Navigation Drawer / Settings Sidebar item (full-width, left-aligned).
+/// Navigation Drawer / Settings Sidebar item (full-width, left-aligned).
 pub fn sidebar_item(
     key: &str,
     label: &str,
@@ -461,6 +485,7 @@ pub fn sidebar_item(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let k = kit_for(p);
     let (fill, fg, hover, press, weight) = if active {
         (
             p.primary_container,
@@ -482,7 +507,7 @@ pub fn sidebar_item(
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .focusable(true)
+        .focusable(enabled)
         .focus_highlight(p.primary)
         .w_full()
         .h(36.)
@@ -490,6 +515,7 @@ pub fn sidebar_item(
         .center_y()
         .radius(10.)
         .fill(fill)
+        .token_motion(k.motion.control)
         .child(
             text(label.to_owned())
                 .font(TextStyle::new(13.5, weight))
@@ -503,7 +529,7 @@ pub fn sidebar_item(
     }
 }
 
-/// Material Design 3 Choice / Filter / Toggle Chip.
+/// Choice / Filter / Toggle Chip backed by [`rune_kit::Button`].
 pub fn chip_button(
     key: &str,
     label: &str,
@@ -512,43 +538,74 @@ pub fn chip_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let (fill, fg, border, hover, press) = if selected {
-        (
-            p.primary_container,
-            p.on_primary_container,
-            Some(p.primary),
-            p.primary_container,
-            p.primary_container,
-        )
+    let mut k = kit_for(p);
+    let variant = if selected {
+        k.c.bg_button_neutral = p.primary_container;
+        k.c.text_base = p.on_primary_container;
+        ButtonVariant::Neutral
     } else {
-        (
-            p.surface_container_lowest,
-            p.on_surface,
-            Some(p.outline_variant),
-            p.surface_container_high,
-            p.surface_container_highest,
-        )
+        ButtonVariant::Outline
     };
-    interactive_button(
-        key,
-        label,
-        ButtonStyle {
-            fill,
-            fg,
-            border,
-            hover,
-            press,
-            radius: 8.,
-            height: 32.,
-            px: 11.,
-        },
-        p,
-        enabled,
-        action,
-    )
+    Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Regular)
+        .pressed(selected)
+        .disabled(!enabled)
+        .on_press_tx(action)
+        .build(&k)
+        .key(key.to_owned())
 }
 
-/// Material Design 3 Single-line Outlined Text Field with accessible caret, selection, and focus ring.
+/// Accessible icon-only checkbox backed by [`rune_kit::Checkbox`].
+pub fn checkbox(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    checked: bool,
+    p: Palette,
+    enabled: bool,
+    on_toggle: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let k = kit_for(p);
+    Checkbox::new(checked)
+        .label(label)
+        .hide_label()
+        .disabled(!enabled)
+        .on_toggle_tx(on_toggle)
+        .build(&k)
+        .key(key.into())
+}
+
+/// Accessible toggle switch backed by [`rune_kit::Switch`].
+pub fn switch_control(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    checked: bool,
+    p: Palette,
+    enabled: bool,
+    on_toggle: impl Fn(&mut State) + 'static,
+) -> El {
+    let k = kit_for(p);
+    Switch::new(checked)
+        .label(label)
+        .disabled(!enabled)
+        .on_toggle(on_toggle)
+        .build(&k)
+        .key(key.into())
+}
+
+/// Native keycap badge row backed by [`rune_kit::Keybind`].
+pub fn keybind<S: AsRef<str>>(keys: &[S], p: Palette) -> El {
+    let k = kit_for(p);
+    Keybind::new(keys).build(&k)
+}
+
+/// Wrap any scrollable container with Rune Kit's live-driven native scroll bar.
+pub fn with_scroll_bar(viewport: El, p: Palette) -> El {
+    let k = kit_for(p);
+    viewport.scroll_bar(&k)
+}
+
+/// Single-line Outlined Text Field with Rune Kit tokens and accessible caret/focus ring.
 pub fn text_field(
     edit: &TextEdit,
     key: impl Into<String>,
@@ -558,6 +615,7 @@ pub fn text_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
+    let k = kit_for(p);
     let mut field = text_input(edit, type_::BODY)
         .key(key.into())
         .label(label.into())
@@ -565,10 +623,10 @@ pub fn text_field(
         .single_line()
         .h(38.)
         .color(p.on_surface)
-        .caret(p.primary, p.primary_container)
+        .caret(p.primary, k.selection())
         .fill(p.surface_container_lowest)
         .border(1., p.outline)
-        .focus_border(p.primary)
+        .focus_border(k.c.border_focus)
         .radius(10.)
         .px(12.)
         .py(7.)
@@ -580,7 +638,7 @@ pub fn text_field(
     field
 }
 
-/// Material Design 3 Multi-line Outlined Text Area.
+/// Multi-line Outlined Text Area.
 pub fn multiline_field(
     edit: &TextEdit,
     key: impl Into<String>,
@@ -589,16 +647,17 @@ pub fn multiline_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
+    let k = kit_for(p);
     text_input(edit, type_::BODY)
         .key(key.into())
         .label(label.into())
         .disabled(!enabled)
         .min_h(76.)
         .color(p.on_surface)
-        .caret(p.primary, p.primary_container)
+        .caret(p.primary, k.selection())
         .fill(p.surface_container_lowest)
         .border(1., p.outline)
-        .focus_border(p.primary)
+        .focus_border(k.c.border_focus)
         .radius(10.)
         .px(12.)
         .py(8.)
@@ -606,22 +665,29 @@ pub fn multiline_field(
         .on_edit(on_edit)
 }
 
-/// Semantic Material Design 3 status/feedback banner for the bottom of any screen.
-pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
+/// Classify status text for semantic banner styling and screen-reader priority.
+pub fn is_error_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    let is_error = !busy
-        && (lower.contains("failed")
-            || lower.contains("could not")
-            || lower.contains("invalid")
-            || lower.contains("error")
-            || lower.contains("disconnected")
-            || lower.contains("unavailable")
-            || lower.contains("outside the managed library")
-            || lower.contains("must be")
-            || lower.contains("enter ")
-            || lower.contains("no results")
-            || lower.contains("not found")
-            || lower.contains("stopped at"));
+    lower.contains("failed")
+        || lower.contains("could not")
+        || lower.contains("invalid")
+        || lower.contains("error")
+        || lower.contains("disconnected")
+        || lower.contains("unavailable")
+        || lower.contains("outside the managed library")
+        || lower.contains("must be")
+        || lower.contains("enter ")
+        || lower.contains("no results")
+        || lower.contains("not found")
+        || lower.contains("stopped at")
+}
+
+/// Semantic status/feedback banner for the bottom of any screen, with a live
+/// [`rune_kit::Loader`] spinner when a background job is running.
+pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
+    let k = kit_for(p);
+    let lower = message.to_ascii_lowercase();
+    let is_error = !busy && is_error_message(message);
     let is_success = !busy
         && !is_error
         && (lower.starts_with("saved")
@@ -633,6 +699,8 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
             || lower.starts_with("wrote")
             || lower.starts_with("created")
             || lower.starts_with("opened")
+            || lower.starts_with("copied")
+            || lower.starts_with("revealed")
             || lower.contains("saved.")
             || lower.contains("no problems found"));
     let (fill, fg, border) = if busy {
@@ -652,6 +720,17 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
     } else {
         (p.surface_container_high, p.on_surface, p.outline_variant)
     };
+    let mut content = row().w_full().center_y().gap(8.);
+    if busy {
+        content = content.child(Loader::new().size(15.).color(fg).build(&k));
+    }
+    content = content.child(
+        text(message.to_owned())
+            .font(TextStyle::new(13., 500.))
+            .color(fg)
+            .wrap()
+            .grow(1.),
+    );
     col()
         .key("status")
         .role("status")
@@ -665,12 +744,8 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            text(message.to_owned())
-                .font(TextStyle::new(13., 500.))
-                .color(fg)
-                .wrap(),
-        )
+        .child(content)
+        .scroll_bar(&k)
 }
 
 /// WCAG 2.1 relative contrast ratio between two Rune linear-sRGB colors.
@@ -689,7 +764,10 @@ mod tests {
     fn material_design_palettes_meet_wcag_aa_contrast_in_light_and_dark() {
         for dark in [false, true] {
             let p = palette(dark);
+            let k = kit_for(p);
             let mode = if dark { "dark" } else { "light" };
+            assert!(contrast_ratio(k.c.text_base, k.c.page) >= 7.0);
+            assert!(contrast_ratio(k.c.text_contrast, k.c.bg_contrast) >= 4.5);
             for (name, bg) in [
                 ("surface", p.surface),
                 ("surface_container_lowest", p.surface_container_lowest),

@@ -109,6 +109,9 @@ impl Tools {
         self.cat_old = TextEdit::new(value);
         self.cat_new = TextEdit::new("");
     }
+    pub(crate) fn open_preferences_tab(&mut self) {
+        self.tab = Tab::AddingPrefs;
+    }
 }
 impl State {
     pub(crate) fn open_tools(&mut self) {
@@ -352,22 +355,25 @@ pub fn view(s: &State, p: Palette) -> El {
                     )),
             );
         }
-        return col()
-            .w_full()
-            .grow(1.)
-            .min_h(0.)
-            .gap(14.)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(headline("Library tools", p).grow(1.)),
-            )
-            .child(recovery_card)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            });
+        return crate::theme::with_scroll_bar(
+            col()
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .gap(14.)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(headline("Library tools", p).grow(1.)),
+                )
+                .child(recovery_card)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                }),
+            p,
+        );
     }
 
     let sidebar = card(p)
@@ -1466,14 +1472,17 @@ pub fn view(s: &State, p: Palette) -> El {
     let content = if s.tools.tab == Tab::Repair {
         panel
     } else {
-        col()
-            .grow(1.)
-            .min_w(0.)
-            .min_h(0.)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(panel.shrink_by(0.))
+        crate::theme::with_scroll_bar(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .min_h(0.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(panel.shrink_by(0.)),
+            p,
+        )
     };
 
     row()

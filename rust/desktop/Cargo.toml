@@ -11,6 +11,7 @@ bindery-formats = { path = "../formats" }
 bindery-catalogue = { path = "../catalogue" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", default-features = false }
 bindery-devices = { path = "../devices" }
 tempfile = "3"
 serde_json = "1"

@@ -128,17 +128,13 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             p,
         ))
         .child(section("Duplicate handling on Add books", p))
-        .child(row().child(chip_button(
+        .child(row().child(crate::theme::switch_control(
             "pref-automerge-toggle",
-            if st.adding.add_formats_to_existing {
-                "Auto-merge books with same author & title: On"
-            } else {
-                "Auto-merge books with same author & title: Off"
-            },
+            "Auto-merge books with same author & title",
             st.adding.add_formats_to_existing,
             p,
             ready,
-            |s, _| {
+            |s| {
                 s.tools.prefs.adding.add_formats_to_existing =
                     !s.tools.prefs.adding.add_formats_to_existing
             },
@@ -158,17 +154,13 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     card_el
         .child(subtle_divider(p))
         .child(section("Device send behavior", p))
-        .child(row().child(chip_button(
+        .child(row().child(crate::theme::switch_control(
             "pref-auto-convert-send",
-            if st.auto_convert {
-                "Auto-convert incompatible books before sending without asking: On"
-            } else {
-                "Auto-convert incompatible books before sending without asking: Off"
-            },
+            "Auto-convert incompatible books before sending without asking",
             st.auto_convert,
             p,
             ready,
-            |s, _| s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert,
+            |s| s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert,
         )))
         .child(row().pt(4.).child(filled_button(
             "pref-save-adding",
@@ -304,17 +296,13 @@ pub(crate) fn metadata_view(s: &State, p: Palette) -> El {
         .child(region_chips)
         .child(subtle_divider(p))
         .child(section("Result merging", p))
-        .child(row().child(chip_button(
+        .child(row().child(crate::theme::switch_control(
             "pref-md-append-comments",
-            if m.append_comments {
-                "Append downloaded description: On"
-            } else {
-                "Append downloaded description: Off"
-            },
+            "Append downloaded description to existing comments",
             m.append_comments,
             p,
             ready,
-            |s, _| {
+            |s| {
                 s.tools.prefs.metadata.append_comments = !s.tools.prefs.metadata.append_comments
             },
         )))

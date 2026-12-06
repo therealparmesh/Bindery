@@ -760,6 +760,39 @@ impl State {
         });
     }
 
+    pub(crate) fn paste_cover_from_clipboard(&mut self, tx: &mut rune::Tx) {
+        tx.read_clipboard(|s: &mut State, content, _| {
+            let Some(img) = content.image() else {
+                s.message = "Clipboard does not contain an image.".into();
+                return;
+            };
+            let Some(path) = s.editor.as_mut().map(|e| {
+                e.generation += 1;
+                e.scratch
+                    .path()
+                    .join(format!("pasted-{}.png", e.generation))
+            }) else {
+                return;
+            };
+            match std::fs::write(&path, img.png()) {
+                Ok(()) => {
+                    s.set_cover_draft(Some(path));
+                    s.message = "Pasted cover image from clipboard.".into();
+                }
+                Err(err) => s.message = format!("Could not paste cover: {err}"),
+            }
+        });
+    }
+
+    pub(crate) fn copy_cover_to_clipboard(&mut self, tx: &mut rune::Tx) {
+        let Some(img) = self.editor.as_ref().and_then(|e| e.preview.clone()) else {
+            self.message = "No cover image loaded to copy.".into();
+            return;
+        };
+        tx.copy_image(&img);
+        self.message = "Copied cover image to clipboard.".into();
+    }
+
     fn set_cover_draft(&mut self, path: Option<PathBuf>) {
         if let Some(e) = &mut self.editor {
             if let Some(ref p) = path {
@@ -1667,31 +1700,53 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .child(muted("No cover image", p)),
         );
     }
-    art = art.child(
-        row()
-            .w_full()
-            .gap(6.)
-            .child(
-                tonal_button("replace-cover", "Choose image…", p, ready, |_, tx| {
-                    tx.open_file(
-                        dialog("Choose a book cover")
-                            .filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
-                        |s: &mut State, answer, _| {
-                            if let Some(path) = s.picked(answer) {
-                                s.set_cover_draft(Some(path))
-                            }
-                        },
+    art = art
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .child(
+                    tonal_button("replace-cover", "Choose image…", p, ready, |_, tx| {
+                        tx.open_file(
+                            dialog("Choose a book cover")
+                                .filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
+                            |s: &mut State, answer, _| {
+                                if let Some(path) = s.picked(answer) {
+                                    s.set_cover_draft(Some(path))
+                                }
+                            },
+                        )
+                    })
+                    .grow(1.),
+                )
+                .child(
+                    button("generate-cover", "Generate", p, ready, |s, _| {
+                        s.change_cover("generate")
+                    })
+                    .grow(1.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .child(
+                    button("paste-cover", "Paste cover", p, ready, |s, tx| {
+                        s.paste_cover_from_clipboard(tx)
+                    })
+                    .grow(1.),
+                )
+                .child(
+                    button(
+                        "copy-cover",
+                        "Copy cover",
+                        p,
+                        ready && editor.preview.is_some(),
+                        |s, tx| s.copy_cover_to_clipboard(tx),
                     )
-                })
-                .grow(1.),
-            )
-            .child(
-                button("generate-cover", "Generate", p, ready, |s, _| {
-                    s.change_cover("generate")
-                })
-                .grow(1.),
-            ),
-    );
+                    .grow(1.),
+                ),
+        );
     if let Some((_, editions)) = &editor.editions {
         let mut list = col()
             .key("metadata-editions")
@@ -2074,7 +2129,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             .min_h(0.)
             .padding(16.)
             .gap(16.)
-            .child(
+            .child(crate::theme::with_scroll_bar(
                 col()
                     .grow(1.)
                     .min_w(0.)
@@ -2083,8 +2138,9 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                         stick_bottom: false,
                     })
                     .child(fields),
-            )
-            .child(
+                p,
+            ))
+            .child(crate::theme::with_scroll_bar(
                 col()
                     .w(340.)
                     .min_h(0.)
@@ -2092,7 +2148,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                         stick_bottom: false,
                     })
                     .child(art),
-            ),
+                p,
+            )),
     );
     if !s.message.is_empty() {
         root = root.child(

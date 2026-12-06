@@ -196,12 +196,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Some(true) => "Dark",
     };
     bar = bar
-        .child(button("toggle-theme", theme_label, p, ready, |s, _| {
-            s.theme_override = match s.theme_override {
-                None => Some(false),
-                Some(false) => Some(true),
-                Some(true) => None,
-            };
+        .child(button("toggle-theme", theme_label, p, ready, |s, tx| {
+            s.cycle_theme(tx);
         }))
         .child(button("toggle-shortcuts", "?", p, ready, |s, _| {
             s.shortcuts_open = !s.shortcuts_open;
@@ -235,13 +231,38 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(p.surface)
             .child(crate::protected::view(s, p))
     } else if let Some(lib) = &s.library {
+        let kit = theme::kit_for(p);
+        let cat_el = catalogue(s, lib, p);
+        let center_and_right = if s.details_visible {
+            rune_kit::SplitPane::horizontal(s.details_split, cat_el, details(s, lib, p))
+                .key("split-details")
+                .min_sizes(320.0, 280.0)
+                .label("Resize catalogue and book details")
+                .tab_stop(true)
+                .on_change(|s: &mut State, r| s.details_split = r)
+                .on_double_press(|s: &mut State| s.details_split = 0.68)
+                .build(&kit)
+        } else {
+            cat_el
+        };
+        let split_body = if s.tag_browser_open {
+            rune_kit::SplitPane::horizontal(s.tag_split, tag_browser(s, lib, p), center_and_right)
+                .key("split-tags")
+                .min_sizes(190.0, 420.0)
+                .label("Resize tag browser")
+                .tab_stop(true)
+                .on_change(|s: &mut State, r| s.tag_split = r)
+                .on_double_press(|s: &mut State| s.tag_split = 0.21)
+                .build(&kit)
+        } else {
+            center_and_right
+        };
         let mut pane = row()
             .key("pane-library")
             .w_full()
             .grow(1.)
             .min_h(0.)
             .padding(16.)
-            .gap(14.)
             .fill(p.surface)
             .on_drop_hover(|s: &mut State, over, _| s.drop_hover_library = over)
             .on_drop_files(|s: &mut State, files, _| {
@@ -249,16 +270,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 if !s.busy && !files.is_empty() {
                     s.import(files.to_vec());
                 }
-            });
+            })
+            .child(split_body);
         if s.drop_hover_library {
             pane = pane.border(2., p.primary);
-        }
-        if s.tag_browser_open {
-            pane = pane.child(tag_browser(s, lib, p));
-        }
-        pane = pane.child(catalogue(s, lib, p));
-        if s.details_visible {
-            pane = pane.child(details(s, lib, p));
         }
         pane
     } else {
@@ -404,7 +419,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 rune::Key::Text(ch) if ch.eq_ignore_ascii_case("v") => {
                     if s.selected.is_some() {
-                        s.view_book();
+                        s.view_book(tx);
                         return true;
                     }
                     false
@@ -418,7 +433,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 rune::Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
                     if s.selected.is_some() {
-                        s.open_book_folder();
+                        s.open_book_folder(tx);
                         return true;
                     }
                     false
@@ -461,188 +476,131 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(status_banner(&s.message, s.busy, p)),
         );
     }
+    let kit = theme::kit_for(p);
+    let mut overlays = Vec::new();
     if s.shortcuts_open {
-        root = root.child(shortcuts_overlay(p));
+        mount_shortcuts_dialog(p, &kit, &mut overlays);
     }
     if s.cover_lightbox
         && let (Some(cover), Some(book)) = (&s.cover, s.book())
     {
-        root = root.child(cover_lightbox_overlay(cover, book, p));
+        mount_cover_preview(s, cover, book, cx, p, &kit, &mut overlays);
     }
     if let Some(req) = &s.popup_menu {
-        root = root.child(popup_menu_overlay(req, p));
+        let _ = rune_kit::Menu::from_popup_menu(
+            "in-window-popup-menu",
+            req,
+            |s: &mut State, picked, tx| {
+                s.popup_menu = None;
+                tx.resolve_popup_menu(picked);
+            },
+        )
+        .build(&kit, &mut overlays);
     }
-    root
+    rune_kit::root(root, overlays)
 }
 
-fn shortcuts_overlay(p: Palette) -> El {
-    let entries = [
-        ("↑ / ↓", "Move book selection"),
-        ("Double-click", "View book in default reader app"),
-        ("Right-click", "Open book or category context menu"),
-        ("E", "Edit metadata (or Bulk edit when 2+ books checked)"),
-        ("V", "View selected book"),
-        ("C", "Toggle Convert & add formats"),
-        ("O", "Open book folder on disk"),
-        ("M", "Merge checked books (2+)"),
-        ("Delete / Backspace", "Remove selected or checked books"),
-        ("/ or Cmd/Ctrl+F", "Focus library search box"),
-        ("Cmd/Ctrl+A", "Select all matching books"),
-        ("Shift+Click", "Select range of books"),
-        ("Cmd/Ctrl+Click", "Toggle book checkbox"),
-        ("Cmd/Ctrl+S", "Save inside Edit metadata"),
-        ("Esc", "Close open dialog, menu, or prompt"),
+fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El>) {
+    let entries: &[(&[&str], &str)] = &[
+        (&["↑", "↓"], "Move book selection"),
+        (&["Double-click"], "View book in default reader app"),
+        (&["Right-click"], "Open book or category context menu"),
+        (&["E"], "Edit metadata (or Bulk edit when 2+ books checked)"),
+        (&["V"], "View selected book"),
+        (&["C"], "Toggle Convert & add formats"),
+        (&["O"], "Reveal book folder on disk"),
+        (&["M"], "Merge checked books (2+)"),
+        (&["Delete"], "Remove selected or checked books"),
+        (&["/"], "Focus library search box (or Cmd/Ctrl+F)"),
+        (&["Cmd", "A"], "Select all matching books"),
+        (&["Shift", "Click"], "Select range of books"),
+        (&["Cmd", "Click"], "Toggle book checkbox"),
+        (&["Cmd", "S"], "Save inside Edit metadata"),
+        (&["Esc"], "Close open dialog, menu, or prompt"),
     ];
-    let mut list = col().w_full().gap(6.);
-    for (key, desc) in entries {
+    let mut list = col()
+        .key("shortcuts-overlay")
+        .w_full()
+        .px(18.)
+        .pb(16.)
+        .gap(7.);
+    for (keys, desc) in entries {
         list = list.child(
             row()
                 .w_full()
                 .center_y()
                 .gap(12.)
-                .child(
-                    row()
-                        .w(150.)
-                        .child(badge(key, p.surface_container_high, p.on_surface)),
-                )
-                .child(muted(desc, p).grow(1.)),
+                .child(row().w(146.).child(theme::keybind(keys, p)))
+                .child(muted(*desc, p).grow(1.)),
         );
     }
-    col()
-        .key("shortcuts-overlay")
-        .absolute(0., 0.)
-        .w_full()
-        .h_full()
-        .fill(Color::BLACK.alpha(0.55))
-        .center()
-        .on_background_press(|s: &mut State| s.shortcuts_open = false)
-        .child(
-            elevated_card(p)
-                .w(480.)
-                .padding(20.)
-                .gap(12.)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(heading("Keyboard shortcuts & gestures", 17., p).grow(1.))
-                        .child(button("close-shortcuts", "Close", p, true, |s, _| {
-                            s.shortcuts_open = false
-                        })),
-                )
-                .child(subtle_divider(p))
-                .child(list),
-        )
+    list = list.child(row().w_full().pt(8.).child(el().grow(1.)).child(button(
+        "close-shortcuts",
+        "Close",
+        p,
+        true,
+        |s, _| s.shortcuts_open = false,
+    )));
+    rune_kit::Dialog::new("shortcuts", "Keyboard shortcuts & gestures")
+        .description("Drag books out of Bindery to export files, or drop ebooks and covers directly onto the window.")
+        .open(true)
+        .width(540.)
+        .fit()
+        .on_close(|s: &mut State| s.shortcuts_open = false)
+        .child(list)
+        .build(kit, overlays);
 }
 
-fn cover_lightbox_overlay(cover: &rune::Image, book: &crate::Book, p: Palette) -> El {
+fn mount_cover_preview(
+    s: &State,
+    cover: &rune::Image,
+    book: &crate::Book,
+    cx: &Cx<State>,
+    p: Palette,
+    kit: &rune_kit::Kit,
+    overlays: &mut Vec<El>,
+) {
+    let (win_w, win_h) = cx.window_size();
+    let window = [win_w, win_h];
+    let reduced_motion = cx.is_reduced_motion();
     let authors = if book.authors.is_empty() {
         "Unknown author".to_owned()
     } else {
         book.authors.join(" & ")
     };
-    col()
-        .key("cover-lightbox")
-        .absolute(0., 0.)
-        .w_full()
-        .h_full()
-        .fill(Color::BLACK.alpha(0.62))
-        .center()
-        .on_background_press(|s: &mut State| s.cover_lightbox = false)
-        .child(
-            elevated_card(p)
-                .w(420.)
-                .padding(20.)
-                .gap(12.)
-                .center()
-                .child(
-                    el().w(300.)
-                        .h(450.)
-                        .radius(10.)
-                        .fill(p.surface_container_highest)
-                        .border(1., p.outline_variant)
-                        .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit),
-                )
-                .child(
-                    text(&book.title)
-                        .font(TextStyle::new(15.5, 640.))
-                        .color(p.on_surface)
-                        .wrap()
-                        .align(rune::Align::Center),
-                )
-                .child(muted(authors, p).align(rune::Align::Center))
-                .child(button("close-cover-lightbox", "Close", p, true, |s, _| {
-                    s.cover_lightbox = false
-                })),
-        )
-}
-
-fn popup_menu_overlay(req: &rune::PopupMenuRequest, p: Palette) -> El {
-    let pt = req.point();
-    let mut box_el = elevated_card(p)
-        .key("in-window-popup-menu")
-        .absolute(pt.x.max(8.), pt.y.max(8.))
-        .min_w(req.min_width().max(200.))
-        .padding(6.)
-        .gap(2.);
-    for (idx, entry) in req.menu().entries().iter().enumerate() {
-        match entry {
-            rune::PopupEntry::Separator => {
-                box_el = box_el.child(row().py(3.).child(subtle_divider(p)));
-            }
-            rune::PopupEntry::Item(item) => {
-                let id = item.id().to_owned();
-                let enabled = item.is_enabled();
-                let prefix = if item.is_checked() { "✓ " } else { "   " };
-                let label = format!("{prefix}{}", item.title());
-                let mut item_row = row()
-                    .key(format!("popup-item-{idx}"))
-                    .role("menuitem")
-                    .label(item.title().to_owned())
-                    .focusable(enabled)
-                    .focus_highlight(p.primary)
-                    .w_full()
-                    .px(10.)
-                    .py(6.)
-                    .radius(8.)
-                    .child(
-                        text(label)
-                            .font(TextStyle::new(
-                                13.,
-                                if item.is_checked() { 620. } else { 480. },
-                            ))
-                            .color(if enabled {
-                                p.on_surface
-                            } else {
-                                p.on_surface_variant.alpha(0.5)
-                            }),
-                    );
-                if enabled {
-                    item_row = item_row.hover(p.surface_container_high).on_press_tx(
-                        move |s: &mut State, tx| {
-                            s.popup_menu = None;
-                            tx.resolve_popup_menu(Some(&id));
-                        },
-                    );
-                }
-                box_el = box_el.child(item_row);
-            }
-            rune::PopupEntry::Submenu { title, .. } => {
-                box_el = box_el.child(row().px(10.).py(6.).child(muted(title, p)));
-            }
-            _ => {}
-        }
-    }
-    col()
-        .key("popup-menu-scrim")
-        .absolute(0., 0.)
-        .w_full()
-        .h_full()
-        .on_background_press_tx(|s: &mut State, tx| {
-            s.popup_menu = None;
-            tx.resolve_popup_menu(None);
+    overlays.push(
+        rune_kit::scrim("cover-lightbox-scrim", |s: &mut State| {
+            s.cover_lightbox = false
         })
-        .child(box_el)
+        .fill(kit.c.scrim),
+    );
+    let caption = row()
+        .px(12.)
+        .py(6.)
+        .radius(10.)
+        .fill(p.surface_container_low)
+        .border(1., p.outline_variant)
+        .child(
+            text(format!("{} — {authors}", book.title))
+                .font(TextStyle::new(12.5, 560.))
+                .color(p.on_surface)
+                .truncate(),
+        );
+    let image_el = el()
+        .key("cover-lightbox")
+        .role("img")
+        .label(format!("Cover of {}", book.title))
+        .fill(p.surface_container_highest)
+        .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit);
+    overlays.push(
+        rune_kit::Preview::new(|s: &mut State| &mut s.cover_zoom, [380.0, 560.0], image_el)
+            .leading(caption)
+            .trailing(button("close-cover-lightbox", "Close", p, true, |s, _| {
+                s.cover_lightbox = false
+            }))
+            .on_close(|s: &mut State, _| s.cover_lightbox = false)
+            .build(&s.cover_zoom, kit, window, reduced_motion),
+    );
 }
 
 fn format_series_label(book: &crate::Book) -> Option<String> {
@@ -961,18 +919,23 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     if !any {
         inner = inner.child(muted("No matching categories.", p));
     }
-    let body = col()
-        .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(inner);
+    let body = theme::with_scroll_bar(
+        col()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(inner),
+        p,
+    );
 
     col()
         .key("tag-browser")
-        .w(244.)
+        .w_full()
+        .grow(1.)
+        .min_w(0.)
         .min_h(0.)
         .padding(12.)
         .gap(8.)
@@ -1118,7 +1081,8 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
         .item(rune::PopupItem::new("save", "Save to disk…"))
         .item(rune::PopupItem::new("copy", "Copy to library…"))
         .item(rune::PopupItem::new("move", "Move to library…"))
-        .item(rune::PopupItem::new("folder", "Open book folder"));
+        .item(rune::PopupItem::new("folder", "Reveal book folder"))
+        .item(rune::PopupItem::new("copy-meta", "Copy book metadata"));
     if connected {
         menu = menu.item(rune::PopupItem::new(
             "send-device",
@@ -1131,7 +1095,7 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx| {
         let Some(action) = picked else { return };
         match action {
-            "view" => s.view_book(),
+            "view" => s.view_book(tx),
             "edit" => s.edit(),
             "convert" => {
                 s.details_visible = true;
@@ -1141,7 +1105,8 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
             "save" => s.save_to_disk(tx),
             "copy" => s.copy_books_to_library(tx, vec![id], false),
             "move" => s.copy_books_to_library(tx, vec![id], true),
-            "folder" => s.open_book_folder(),
+            "folder" => s.open_book_folder(tx),
+            "copy-meta" => s.copy_book_metadata(tx),
             "send-device" => s.send_current_to_connected(),
             "remove" => {
                 s.details_visible = true;
@@ -1296,15 +1261,16 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                         }
                     }
                 })
-                .on_double_press(move |s: &mut State| {
+                .on_double_press_tx(move |s: &mut State, tx| {
                     if !s.busy {
                         s.select(Some(id));
-                        s.view_book();
+                        s.view_book(tx);
                     }
                 })
                 .on_secondary_press(move |s: &mut State, press, tx| {
                     open_book_context_menu(id, s, press, tx);
-                });
+                })
+                .drag_out(move |s: &State| s.drag_item_for_book(id));
             grid = grid.child(card_item);
         }
         col().w_full().shrink_by(0.).child(grid)
@@ -1366,43 +1332,20 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             }
 
             let checked = s.selected_books.contains(&id);
-            let checkbox = row()
-                .key(format!("select-book-{id}"))
-                .role("checkbox")
-                .label(format!("Select {}", book.title))
-                .focusable(true)
-                .focus_highlight(p.primary)
-                .w(20.)
-                .h(20.)
-                .radius(5.)
-                .center()
-                .fill(if checked {
-                    p.primary
-                } else {
-                    p.surface_container_lowest
-                })
-                .border(
-                    1.,
-                    if checked {
-                        p.primary
+            let checkbox = theme::checkbox(
+                format!("select-book-{id}"),
+                format!("Select {}", book.title),
+                checked,
+                p,
+                !s.busy,
+                move |s: &mut State, tx| {
+                    if tx.mods().shift {
+                        s.select_range_checked(id);
                     } else {
-                        p.outline_variant
-                    },
-                )
-                .child(
-                    text(if checked { "✓" } else { "" })
-                        .font(TextStyle::new(12., 700.))
-                        .color(p.on_primary),
-                )
-                .on_press_tx(move |s: &mut State, tx| {
-                    if !s.busy {
-                        if tx.mods().shift {
-                            s.select_range_checked(id);
-                        } else {
-                            s.toggle_book_checked(id);
-                        }
+                        s.toggle_book_checked(id);
                     }
-                });
+                },
+            );
 
             let accent = el().w(3.).h(30.).radius(2.).fill(if chosen {
                 p.primary
@@ -1509,15 +1452,16 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                         }
                     }
                 })
-                .on_double_press(move |s: &mut State| {
+                .on_double_press_tx(move |s: &mut State, tx| {
                     if !s.busy {
                         s.select(Some(id));
-                        s.view_book();
+                        s.view_book(tx);
                     }
                 })
                 .on_secondary_press(move |s: &mut State, press, tx| {
                     open_book_context_menu(id, s, press, tx);
-                });
+                })
+                .drag_out(move |s: &State| s.drag_item_for_book(id));
 
             let item = row()
                 .key(format!("book-row-{id}"))
@@ -1579,15 +1523,18 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .align(rune::Align::Center),
             )
     } else {
-        col()
-            .key(format!("books-{}-{}", s.page, s.cover_grid))
-            .w_full()
-            .grow(1.)
-            .min_h(0.)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list_body)
+        theme::with_scroll_bar(
+            col()
+                .key(format!("books-{}-{}", s.page, s.cover_grid))
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list_body),
+            p,
+        )
     };
 
     let from = if s.matches.is_empty() {
@@ -2191,7 +2138,9 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
     }
     let outer_panel = col()
         .key("details")
-        .w(368.)
+        .w_full()
+        .grow(1.)
+        .min_w(0.)
         .min_h(0.)
         .padding(16.)
         .radius(14.)
@@ -2201,12 +2150,15 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
             stick_bottom: false,
         });
     let Some(book) = s.book() else {
-        return outer_panel.center().child(
-            muted(
-                "Select a book from your library to view its formats, metadata, and actions.",
-                p,
-            )
-            .align(rune::Align::Center),
+        return theme::with_scroll_bar(
+            outer_panel.center().child(
+                muted(
+                    "Select a book from your library to view its formats, metadata, and actions.",
+                    p,
+                )
+                .align(rune::Align::Center),
+            ),
+            p,
         );
     };
     let mut panel = col().w_full().gap(12.).shrink_by(0.);
@@ -2224,7 +2176,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
             .fill(p.surface_container_highest)
             .border(1., p.outline_variant)
             .shadow(2., 8., p.shadow)
-            .on_press(|s: &mut State| s.cover_lightbox = true)
+            .on_press(|s: &mut State| s.open_cover_lightbox())
             .child(
                 el().key("cover")
                     .role("img")
@@ -2402,7 +2354,8 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .w_full()
                 .gap(8.)
                 .child(
-                    filled_button("view-book", "View", p, !s.busy, |s, _| s.view_book()).grow(1.),
+                    filled_button("view-book", "View", p, !s.busy, |s, tx| s.view_book(tx))
+                        .grow(1.),
                 )
                 .child(
                     tonal_button("metadata", "Edit metadata", p, !s.busy, |s, _| s.edit()).grow(1.),
@@ -2760,16 +2713,25 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
             ),
     );
     panel = panel.child(
-        row().w_full().gap(6.).child(
-            button(
-                "move-to-library",
-                "Move to library…",
-                p,
-                !s.busy,
-                move |s, tx| s.copy_books_to_library(tx, vec![book_id], true),
+        row()
+            .w_full()
+            .gap(6.)
+            .child(
+                button(
+                    "move-to-library",
+                    "Move to library…",
+                    p,
+                    !s.busy,
+                    move |s, tx| s.copy_books_to_library(tx, vec![book_id], true),
+                )
+                .grow(1.),
             )
-            .grow(1.),
-        ),
+            .child(
+                button("copy-metadata", "Copy metadata", p, !s.busy, |s, tx| {
+                    s.copy_book_metadata(tx)
+                })
+                .grow(1.),
+            ),
     );
 
     // Data files & containing folder
@@ -2784,8 +2746,8 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .grow(1.),
             )
             .child(
-                button("open-folder", "Open folder", p, !s.busy, |s, _| {
-                    s.open_book_folder()
+                button("open-folder", "Reveal folder", p, !s.busy, |s, tx| {
+                    s.open_book_folder(tx)
                 })
                 .grow(1.),
             ),
@@ -2837,5 +2799,5 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
             |s, _| s.confirming_removal = true,
         )))
     };
-    outer_panel.child(panel)
+    theme::with_scroll_bar(outer_panel.child(panel), p)
 }

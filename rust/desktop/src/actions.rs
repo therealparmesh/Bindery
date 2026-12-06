@@ -79,67 +79,32 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
     Ok(())
 }
 
-pub(crate) fn system_open_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
-    #[cfg(target_os = "macos")]
-    {
-        ("open", vec![path.as_os_str().to_owned()])
-    }
-    #[cfg(target_os = "windows")]
-    {
-        (
-            "cmd",
-            vec![
-                "/C".into(),
-                "start".into(),
-                "".into(),
-                path.as_os_str().to_owned(),
-            ],
-        )
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        ("xdg-open", vec![path.as_os_str().to_owned()])
-    }
-}
-
-fn launch_system(target: std::path::PathBuf, err_prefix: &str) -> Result<()> {
-    #[cfg(target_os = "windows")]
-    let target = target
-        .to_str()
-        .and_then(|s| s.strip_prefix(r"\\?\"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or(target);
-    let (program, args) = system_open_command(&target);
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("{err_prefix}: {e}"))
-}
-
-pub fn open_with_system(root: &Path, path: &Path) -> Result<()> {
+pub fn validated_library_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let target = path.canonicalize().map_err(|e| e.to_string())?;
     if !target.starts_with(&root) || !target.is_file() {
         return Err("Selected book file is not inside the open library.".into());
     }
-    launch_system(target, "Could not open book in default reader app")
+    Ok(target)
 }
 
-pub fn open_folder_with_system(root: &Path, dir: &Path) -> Result<()> {
+pub fn validated_library_dir(root: &Path, dir: &Path) -> Result<std::path::PathBuf> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let target = dir.canonicalize().map_err(|e| e.to_string())?;
     if !target.starts_with(&root) || !target.is_dir() {
         return Err("Selected book folder is not inside the open library.".into());
     }
-    launch_system(target, "Could not open book folder")
+    Ok(target)
+}
+
+pub fn open_with_system(root: &Path, path: &Path, tx: &mut rune::Tx) -> Result<()> {
+    let target = validated_library_file(root, path)?;
+    tx.open_path(&target)
+        .map_err(|e| format!("Could not open book in default reader app: {e}"))
+}
+
+pub fn open_folder_with_system(root: &Path, dir: &Path, tx: &mut rune::Tx) -> Result<()> {
+    let target = validated_library_dir(root, dir)?;
+    tx.reveal_path(&target)
+        .map_err(|e| format!("Could not reveal book folder: {e}"))
 }
