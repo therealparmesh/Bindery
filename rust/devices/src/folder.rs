@@ -977,7 +977,7 @@ pub fn remove_mounted(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".rune-device.lock"))?;
+        .open(root.join(".bindery-device.lock"))?;
     lock.lock()?;
     let rel = Path::new(&selected.path);
     if !rel.components().all(|c| matches!(c, Component::Normal(_)))
@@ -1047,7 +1047,7 @@ pub fn remove_mounted(
     serde_json::to_writer_pretty(&mut cache, &records)?;
     cache.as_file().sync_all()?;
     let stage = tempfile::Builder::new()
-        .prefix(".rune-remove-")
+        .prefix(".bindery-remove-")
         .tempdir_in(&root)?
         .keep();
     let mut moved = Vec::new();
@@ -1075,7 +1075,7 @@ pub fn remove_mounted(
                 if main_stage.is_none() {
                     main_stage = Some(
                         tempfile::Builder::new()
-                            .prefix(".rune-remove-")
+                            .prefix(".bindery-remove-")
                             .tempdir_in(main.as_ref().unwrap())?
                             .keep(),
                     );
@@ -1205,7 +1205,7 @@ pub fn send_mounted(
         .write(true)
         .truncate(false)
         .create(true)
-        .open(root.join(".rune-device.lock"))?;
+        .open(root.join(".bindery-device.lock"))?;
     lock.lock()?;
     let mut records = metadata_cache(&root, &profile.cache)?;
     let mut dest = root.clone();
@@ -1353,11 +1353,12 @@ pub struct DriverPreferences {
 impl DriverPreferences {
     pub fn save(&self) -> io::Result<()> {
         let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+        let mut seen = std::collections::BTreeSet::new();
         let formats: Vec<String> = self
             .format_map
             .iter()
             .map(|f| f.trim().to_ascii_lowercase())
-            .filter(|f| !f.is_empty())
+            .filter(|f| !f.is_empty() && seen.insert(f.clone()))
             .collect();
         if formats.is_empty() {
             return Err(io::Error::new(
@@ -1372,6 +1373,14 @@ impl DriverPreferences {
                 "Save template cannot be empty.",
             ));
         }
+        fs::create_dir_all(&dir)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(".bindery-device-driver.lock"))?;
+        lock.lock()?;
         let name = format!("device_drivers_{}.py.json", self.config);
         let mut settings = config_file(&name)?;
         if !settings.is_object() {
@@ -1433,5 +1442,50 @@ pub fn config_file(name: &str) -> io::Result<Value> {
         Ok(v) => serde_json::from_slice(&v).map_err(io::Error::other),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod driver_prefs_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn driver_preferences_roundtrip_preserves_extra_customization() {
+        let child = "BINDERY_DRIVER_PREFS_ROUNDTRIP_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "folder::driver_prefs_tests::driver_preferences_roundtrip_preserves_extra_customization",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = config_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
+        fs::write(&file, r#"{"extra_customization": ["preserve-me", true]}"#).unwrap();
+
+        let profile = Profile::folder();
+        let mut prefs = profile.driver_preferences().unwrap();
+        prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
+        prefs.save_template = "{authors}/{title}".into();
+        prefs.use_subdirs = false;
+        prefs.save().unwrap();
+
+        let reloaded = profile.driver_preferences().unwrap();
+        assert_eq!(reloaded.format_map, vec!["epub", "azw3"]);
+        assert_eq!(reloaded.save_template, "{authors}/{title}");
+        assert!(!reloaded.use_subdirs);
+
+        let raw: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["extra_customization"], json!(["preserve-me", true]));
     }
 }

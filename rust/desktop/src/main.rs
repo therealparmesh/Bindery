@@ -898,17 +898,14 @@ impl State {
     pub(crate) fn bulk_convert_and_add(&mut self, ext: &'static str) {
         let Some(lib) = &self.library else { return };
         let root = lib.root.clone();
+        let order = bindery_catalogue::preferences::input_format_order();
         let jobs: Vec<(i64, PathBuf)> = lib
             .books
             .iter()
             .filter(|b| self.selected_books.contains(&b.id))
             .filter(|b| !b.formats.iter().any(|f| f.name.eq_ignore_ascii_case(ext)))
             .filter_map(|b| {
-                let fmt = b.formats.iter().find(|f| {
-                    bindery_formats::INPUT_FORMATS
-                        .iter()
-                        .any(|i| i.eq_ignore_ascii_case(&f.name))
-                })?;
+                let fmt = preferred_convertible_format(&b.formats, &order)?;
                 Some((b.id, b.file(&root, fmt).ok()?))
             })
             .collect();
@@ -1058,6 +1055,7 @@ fn main() {
                 Ok(Update::Mtp(response)) => s.apply_mtp(response),
                 Ok(Update::Folder(dir, books, model, msg)) => {
                     s.devices.mounted_selected = None;
+                    s.devices.clear_mounted_editors();
                     s.devices.model = model;
                     s.devices.folder = Some(dir);
                     s.devices.books = books;
@@ -1078,4 +1076,26 @@ fn main() {
         ..AppSpec::new("Bindery · Library", (1180.0, 760.0), State::init, ui::view)
     };
     rune::App::new(spec).run();
+}
+
+pub(crate) fn preferred_convertible_format<'a>(
+    formats: &'a [bindery_catalogue::library::Format],
+    order: &[String],
+) -> Option<&'a bindery_catalogue::library::Format> {
+    formats
+        .iter()
+        .filter(|f| {
+            bindery_formats::INPUT_FORMATS
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(&f.name))
+        })
+        .min_by_key(|f| {
+            (
+                order
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(&f.name))
+                    .unwrap_or(usize::MAX),
+                f.name.to_ascii_lowercase(),
+            )
+        })
 }

@@ -146,7 +146,16 @@ impl Devices {
         self.remote.clear();
         self.selected = None;
         self.confirm_delete = false;
+        self.driver_editor = None;
+        self.kobo_cover = None;
+        self.kobo_epub = None;
         self.status.clear();
+    }
+    pub(crate) fn clear_mounted_editors(&mut self) {
+        self.driver_editor = None;
+        self.kobo_cover = None;
+        self.kobo_epub = None;
+        self.confirm_mounted = None;
     }
 }
 impl State {
@@ -1191,9 +1200,6 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             box_el = box_el.child(
                 row()
                     .gap(6.)
-                    .child(button("driver-cancel", "Cancel", p, !s.busy, |s, _| {
-                        s.devices.driver_editor = None;
-                    }))
                     .child(filled_button(
                         "driver-save",
                         "Save driver settings",
@@ -1210,7 +1216,10 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                                 }
                             }
                         },
-                    )),
+                    ))
+                    .child(button("driver-cancel", "Cancel", p, !s.busy, |s, _| {
+                        s.devices.driver_editor = None;
+                    })),
             );
             folder_card = folder_card.child(box_el);
         } else {

@@ -467,11 +467,11 @@ impl Options {
     }
     /// Update the desktop export defaults, leaving the device-send preferences in the same file intact.
     pub fn save_desktop(&self) -> Result<()> {
-        let dir = crate::preferences::config_dir().ok_or("Missing calibre settings directory")?;
+        let dir = crate::preferences::config_dir().ok_or("No Bindery settings directory")?;
         crate::preferences::edit_config(
             &dir,
             "save_to_disk.py.json",
-            ".rune-save-to-disk.lock",
+            ".bindery-save-to-disk.lock",
             |prefs| {
                 for (k, v) in [
                     ("template", &self.template),

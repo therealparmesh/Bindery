@@ -34,13 +34,14 @@ On first launch, choose **Open library** to pick an existing folder containing `
 - **Online metadata & covers:** Look up editions and covers from Amazon, Google Books, Open Library, Edelweiss, direct Barnes & Noble URLs, and **Kindle high-resolution covers** (with multi-edition selection and rate-limit caching).
 - **Ebook Metadata Repair:** Preview and apply edition-verified bibliographic updates and cover replacements in **Merge** or **Wipe & rebuild** mode without modifying your original ebook files.
 
-### Conversion, Viewing & Export
-- **Native conversion pipeline:** Convert across 45 input formats and 18 reflowable output formats using a native Rust port of calibre's OEB conversion pipeline, with configurable Look & Feel, EPUB, and KEPUB preferences.
+### Conversion, Viewing, Export & Preferences
+- **Native conversion pipeline:** Convert across 45 input formats and 18 reflowable output formats using a native Rust port of calibre's OEB conversion pipeline, with configurable Look & Feel, Page Setup, Structure Detection, Search & Replace, EPUB, KEPUB, and preferred input-format order defaults.
+- **Focused Preferences hub (`Library tools → Preferences`):** Configure **Adding books** (auto-merge duplicates, merge mode, manual duplicate replacement, and auto-convert before device send), **Conversion** (preferred input order, Look & Feel, EPUB, and KEPUB settings), **Metadata download** (enable/disable providers, Amazon regional store, `MOBI-ASIN`, max tags, and merge rules), and **Export & plugboards…**—all persisted directly to calibre-compatible JSON files.
 - **View in default app:** Open the selected book format directly in your operating system's default reader application without touching library files.
 - **Export & plugboards:** **Save to disk…** exports books with companion files using customizable filename templates; **Save a copy…** exports a single format with fresh embedded metadata and artwork; **Metadata plugboards** transform outgoing fields per format and destination.
 
 ### E-Readers & Purchased Books
-- **Reader transports:** Connect over **Wireless SmartDevice** (KOReader, XTEINK X4 Pro, and compatible apps—with optional Start at Launch, read-status sync, and automatic format refresh), **USB Mass Storage** (103 reader profiles including Kobo, KoboTouch, Kindle, and Sony PRS), **USB MTP** (Kindle Scribe/Paperwhite/Colorsoft, NOOK, Supernote), **Local folders**, and **XTEINK X4** Wi-Fi transfer.
+- **Reader transports & driver settings:** Connect over **Wireless SmartDevice** (KOReader, XTEINK X4 Pro, and compatible apps—with optional Start at Launch, read-status sync, and automatic format refresh), **USB Mass Storage** (103 reader profiles including Kobo, KoboTouch, Kindle, and Sony PRS), **USB MTP** (Kindle Scribe/Paperwhite/Colorsoft, NOOK, Supernote), **Local folders**, and **XTEINK X4** Wi-Fi transfer. Edit accepted format priority, filename save templates, and subdirectory settings directly from any connected USB/Folder reader via **Driver settings**.
 - **Purchased-book import:** Unlock and import locally stored books using your own exported keys or passwords (Kobo Desktop/device libraries, Adobe ADEPT & NOOK EPUB/PDF, PID-bound Kindle/Mobipocket, Kindle KFX-ZIP, legacy eReader PDB, and password-protected PDFs).
 
 ---

@@ -1204,3 +1204,39 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-amazon-domain-uk");
     assert_eq!(rt.state.tools.prefs.metadata.amazon_domain, "uk");
 }
+
+#[test]
+fn preferred_convertible_format_respects_input_format_order() {
+    use bindery_catalogue::library::Format;
+    let formats = vec![
+        Format {
+            name: "PDF".into(),
+            stem: "book".into(),
+        },
+        Format {
+            name: "TXT".into(),
+            stem: "book".into(),
+        },
+        Format {
+            name: "EPUB".into(),
+            stem: "book".into(),
+        },
+        Format {
+            name: "AZW3".into(),
+            stem: "book".into(),
+        },
+    ];
+    let picked = crate::preferred_convertible_format(
+        &formats,
+        &["AZW3".into(), "EPUB".into(), "TXT".into()],
+    );
+    assert_eq!(picked.map(|f| f.name.as_str()), Some("AZW3"));
+    let picked2 = crate::preferred_convertible_format(&formats, &["TXT".into(), "EPUB".into()]);
+    assert_eq!(picked2.map(|f| f.name.as_str()), Some("TXT"));
+    // Non-convertible PDF alone returns None.
+    let pdf_only = vec![Format {
+        name: "PDF".into(),
+        stem: "paper".into(),
+    }];
+    assert!(crate::preferred_convertible_format(&pdf_only, &["PDF".into()]).is_none());
+}

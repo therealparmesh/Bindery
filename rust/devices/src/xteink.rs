@@ -23,7 +23,7 @@ fn json_read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     }
 }
 fn config() -> io::Result<PathBuf> {
-    folder::config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))
+    folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]

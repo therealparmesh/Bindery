@@ -8,10 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DEFAULT_ORDER: &[&str] = &[
-    "epub", "azw3", "mobi", "lit", "prc", "fb2", "html", "htm", "xhtm", "shtml", "xhtml", "zip",
-    "docx", "odt", "rtf", "pdf", "txt",
-];
 const SKIP: &str = "auto_convert_before_send";
 
 pub struct Offer {
@@ -69,8 +65,16 @@ impl Offer {
                 )
             })?;
         let settings = folder::config_file("global.py.json")?;
-        let order: Vec<String> = serde_json::from_value(settings["input_format_order"].clone())
-            .unwrap_or_else(|_| DEFAULT_ORDER.iter().map(|s| s.to_string()).collect());
+        let stored: Vec<String> =
+            serde_json::from_value(settings["input_format_order"].clone()).unwrap_or_default();
+        let order: Vec<String> = if stored.is_empty() {
+            bindery_catalogue::preferences::DEFAULT_INPUT_FORMAT_ORDER
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            stored
+        };
         let last = last_input(root, book.id)?;
         let input = book
             .formats
@@ -117,7 +121,7 @@ pub fn auto_confirm() -> io::Result<bool> {
 }
 pub fn set_auto_confirm(enabled: bool) -> io::Result<()> {
     let dir =
-        folder::config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))?;
+        folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     let mut settings = folder::config_file("gui.json")?;
     if settings.is_null() {
         settings = serde_json::json!({})

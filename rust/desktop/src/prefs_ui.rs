@@ -18,7 +18,6 @@ pub(crate) struct PrefsState {
     pub(crate) input_order: TextEdit,
     pub(crate) metadata: MetadataSourcePrefs,
     pub(crate) max_tags: TextEdit,
-    pub(crate) loaded: bool,
 }
 
 impl Default for PrefsState {
@@ -44,7 +43,6 @@ impl Default for PrefsState {
                 keep_dups: false,
             },
             max_tags: TextEdit::new("20"),
-            loaded: false,
         }
     }
 }
@@ -58,7 +56,6 @@ impl PrefsState {
             self.metadata = MetadataSourcePrefs::load(&providers);
             self.max_tags = TextEdit::new(self.metadata.max_tags.to_string());
         }
-        self.loaded = true;
     }
 
     pub(crate) fn save_adding(&self) -> Result<(), String> {
@@ -68,7 +65,7 @@ impl PrefsState {
         Ok(())
     }
 
-    pub(crate) fn save_input_order(&self) -> Result<(), String> {
+    pub(crate) fn save_input_order(&mut self) -> Result<(), String> {
         let items: Vec<String> = self
             .input_order
             .text
@@ -76,7 +73,9 @@ impl PrefsState {
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty())
             .collect();
-        cat_prefs::set_input_format_order(&items).map_err(|e| e.to_string())
+        cat_prefs::set_input_format_order(&items).map_err(|e| e.to_string())?;
+        self.input_order = TextEdit::new(cat_prefs::input_format_order().join(", "));
+        Ok(())
     }
 
     pub(crate) fn save_metadata(&mut self) -> Result<(), String> {

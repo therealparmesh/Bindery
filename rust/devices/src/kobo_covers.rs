@@ -206,7 +206,7 @@ impl Preferences {
         use std::io::Error;
         let name = Self::filename(legacy);
         let dir = crate::folder::config_dir()
-            .ok_or_else(|| Error::other("No calibre settings directory"))?;
+            .ok_or_else(|| Error::other("No Bindery settings directory"))?;
         let mut settings = crate::folder::config_file(name)?;
         self.update(&mut settings, legacy)?;
         crate::folder::save_json(&dir.join(name), &settings)

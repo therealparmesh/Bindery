@@ -294,7 +294,7 @@ fn lock_main(root: &Path, main: Option<&Path>) -> io::Result<Option<fs::File>> {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(main.join(".rune-device.lock"))?;
+            .open(main.join(".bindery-device.lock"))?;
         f.lock()?;
         Some(f)
     } else {
@@ -658,7 +658,7 @@ pub(crate) fn reconnect(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".rune-device.lock"))?;
+        .open(root.join(".bindery-device.lock"))?;
     lock.lock()?;
     let raw = fs::read(&cache)?;
     let mut rows: Vec<Value> = serde_json::from_slice(&raw)?;

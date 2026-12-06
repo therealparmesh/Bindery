@@ -66,7 +66,7 @@ impl Settings {
         let _: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&self.per_device_css).map_err(io::Error::other)?;
         let dir = folder::config_dir()
-            .ok_or_else(|| io::Error::other("No calibre settings directory"))?;
+            .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
         let mut v = folder::config_file(Self::FILE)?;
         if v.is_null() {
             v = serde_json::json!({});

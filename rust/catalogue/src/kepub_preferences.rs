@@ -77,7 +77,7 @@ where
 
 pub(crate) fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
     let dir = config_dir()
-        .ok_or("Missing calibre settings directory")?
+        .ok_or("No Bindery settings directory")?
         .join("conversion");
     fs::create_dir_all(&dir)?;
     let lock = fs::OpenOptions::new()
@@ -85,7 +85,10 @@ pub(crate) fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(format!(".rune-{}.lock", name.trim_end_matches("_output"))))?;
+        .open(dir.join(format!(
+            ".bindery-{}.lock",
+            name.trim_end_matches("_output")
+        )))?;
     lock.lock()?;
     let dest = dir.join(format!("{name}.py"));
     let mut existing = decode_recommendations(&contents(&dest)?)?;

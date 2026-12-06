@@ -6,7 +6,7 @@ pub const IGNORE_FREE_SPACE: usize = 17;
 
 fn set_flag(index: usize, value: bool) -> io::Result<()> {
     let config =
-        folder::config_dir().ok_or_else(|| io::Error::other("No calibre settings directory"))?;
+        folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     let mut prefs = folder::config_file(FILE)?;
     if prefs.is_null() {
         prefs = serde_json::json!({})

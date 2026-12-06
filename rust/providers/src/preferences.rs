@@ -155,8 +155,22 @@ fn edit_json_object(
         .parent()
         .ok_or_else(|| "Missing configuration directory".to_owned())?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!(".bindery-{n}.lock"))
+        .unwrap_or_else(|| ".bindery-prefs.lock".into());
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(lock_name))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
     let mut obj: Map<String, Value> = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(e.to_string()),
     };
@@ -221,5 +235,11 @@ mod tests {
         assert_eq!(raw["enabled_plugins"]["__value__"], json!(["Edelweiss"]));
         assert_eq!(raw["disabled_plugins"]["__class__"], "set");
         assert_eq!(raw["disabled_plugins"]["__value__"], json!(["Google"]));
+
+        // Invalid existing JSON must fail rather than clobbering the file.
+        let bad = providers.config.join("customize.py.json");
+        fs::write(&bad, b"{corrupt").unwrap();
+        assert!(prefs.save(&providers).is_err());
+        assert_eq!(fs::read(&bad).unwrap(), b"{corrupt");
     }
 }
