@@ -416,6 +416,7 @@ fn resize(bytes: &[u8], size: ImageSize) -> Result<Option<Vec<u8>>, String> {
 struct PackageChanges {
     opf: String,
     resources: BTreeMap<String, Vec<u8>>,
+    removals: BTreeSet<String>,
     manifest: Vec<Item>,
 }
 fn package(
@@ -515,6 +516,7 @@ fn package(
         .collect();
     let directory = package.rfind('/').map_or("", |i| &package[..=i]);
     let mut added_items = String::new();
+    let mut removals = BTreeSet::new();
     let item_tag = qualified(manifest, "item");
     let mut resource = |stem: &str, ext: &str, mime: &str, properties: &str| {
         let path = free_name(&mut files, &format!("{directory}{stem}"), ext);
@@ -751,12 +753,21 @@ fn package(
                     ),
                 )?;
             }
+            let mut downgraded_meta = String::new();
+            let has_meta_name = |name: &str| {
+                metadata
+                    .children()
+                    .any(|m| m.attribute("name") == Some(name))
+            };
+            let mut series_written = has_meta_name("calibre:series");
+            let mut series_idx_written = has_meta_name("calibre:series_index");
+            let mut rating_written = has_meta_name("calibre:rating");
             for n in metadata
                 .children()
                 .filter(|n| n.attribute("property").is_some())
             {
                 let property = n.attribute("property").unwrap_or_default();
-                let val = n.text().unwrap_or_default();
+                let val = n.text().unwrap_or_default().trim();
                 if matches!(property, "file-as" | "role")
                     && let Some(id) = n.attribute("refines").and_then(|s| s.strip_prefix('#'))
                     && let Some(target) =
@@ -785,14 +796,138 @@ fn package(
                         pos,
                         format!(r#" opf:{property}="{}""#, xml_escape(val)),
                     );
+                } else if property == "belongs-to-collection" && !series_written && !val.is_empty()
+                {
+                    let coll_id = n.attribute("id");
+                    let is_series = coll_id.is_none_or(|cid| {
+                        let ref_val = format!("#{cid}");
+                        metadata
+                            .children()
+                            .find(|m| {
+                                m.attribute("refines") == Some(ref_val.as_str())
+                                    && m.attribute("property") == Some("collection-type")
+                            })
+                            .and_then(|m| m.text())
+                            .map(str::trim)
+                            .is_none_or(|t| t.eq_ignore_ascii_case("series"))
+                    });
+                    if is_series {
+                        downgraded_meta += &format!(
+                            r#"<{mt} name="calibre:series" content="{}"/>"#,
+                            xml_escape(val)
+                        );
+                        series_written = true;
+                        if !series_idx_written && let Some(cid) = coll_id {
+                            let ref_val = format!("#{cid}");
+                            if let Some(pos_val) = metadata
+                                .children()
+                                .find(|m| {
+                                    m.attribute("refines") == Some(ref_val.as_str())
+                                        && m.attribute("property") == Some("group-position")
+                                })
+                                .and_then(|m| m.text())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                downgraded_meta += &format!(
+                                    r#"<{mt} name="calibre:series_index" content="{}"/>"#,
+                                    xml_escape(pos_val)
+                                );
+                                series_idx_written = true;
+                            }
+                        }
+                    }
+                } else if property == "calibre:rating" && !rating_written && !val.is_empty() {
+                    downgraded_meta += &format!(
+                        r#"<{mt} name="calibre:rating" content="{}"/>"#,
+                        xml_escape(val)
+                    );
+                    rating_written = true;
+                } else if property == "calibre:user_metadata"
+                    && let Ok(serde_json::Value::Object(map)) =
+                        serde_json::from_str::<serde_json::Value>(val)
+                {
+                    for (col, col_val) in map {
+                        let meta_name = format!("calibre:user_metadata:{col}");
+                        if !has_meta_name(&meta_name)
+                            && let Ok(encoded) = serde_json::to_string(&col_val)
+                        {
+                            downgraded_meta += &format!(
+                                r#"<{mt} name="{}" content="{}"/>"#,
+                                xml_escape(&meta_name),
+                                xml_escape(&encoded)
+                            );
+                        }
+                    }
                 }
                 edits.push((n.range(), String::new()));
             }
+            if !downgraded_meta.is_empty() {
+                add_child(&mut edits, &src, metadata, downgraded_meta)?;
+            }
+            for n in metadata
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "identifier")
+            {
+                if n.attribute((crate::metadata::OPF, "scheme")).is_some() {
+                    continue;
+                }
+                let raw = n.text().unwrap_or_default().trim();
+                if let Some((scheme, val)) = raw.split_once(':') {
+                    let lower = scheme.to_ascii_lowercase();
+                    if !lower.is_empty()
+                        && !val.is_empty()
+                        && !matches!(lower.as_str(), "urn" | "http" | "https" | "mailto")
+                        && lower.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                        })
+                    {
+                        let pos = src[n.range()]
+                            .find([' ', '\t', '\r', '\n', '>'])
+                            .ok_or("Invalid identifier element")?
+                            + n.range().start;
+                        let ns = if n.lookup_namespace_uri(Some("opf")).is_none() {
+                            r#" xmlns:opf="http://www.idpf.org/2007/opf""#
+                        } else {
+                            ""
+                        };
+                        insert(
+                            &mut edits,
+                            pos,
+                            format!(
+                                r#"{ns} opf:scheme="{}""#,
+                                xml_escape(&lower.to_ascii_uppercase())
+                            ),
+                        );
+                        if let Some(t) = n.children().find(|c| c.is_text()) {
+                            edits.push((t.range(), xml_escape(val)));
+                        }
+                    }
+                }
+            }
+            let spine_refs: BTreeSet<&str> = spine
+                .children()
+                .filter(|n| n.tag_name().name() == "itemref")
+                .filter_map(|n| n.attribute("idref"))
+                .collect();
             for n in manifest
                 .children()
                 .chain(spine.children())
                 .chain([root, spine])
             {
+                if n.tag_name().name() == "item"
+                    && n.attribute("properties")
+                        .is_some_and(|p| p.split_whitespace().any(|w| w == "nav"))
+                    && n.attribute("id").is_some_and(|id| !spine_refs.contains(id))
+                {
+                    if let Some(href) = n.attribute("href")
+                        && let Some(path) = resolve(package, href)
+                    {
+                        removals.insert(path);
+                    }
+                    edits.push((n.range(), String::new()));
+                    continue;
+                }
                 for a in n.attributes().filter(|a| {
                     matches!(
                         a.name(),
@@ -869,6 +1004,7 @@ fn package(
     Ok(PackageChanges {
         opf: src,
         resources: additions,
+        removals,
         manifest: items,
     })
 }
@@ -899,8 +1035,12 @@ fn transform(
     let PackageChanges {
         opf: package,
         resources: mut changes,
+        removals,
         manifest: items,
     } = package(source, &opf, &mut zip, &names, opts)?;
+    for removed in &removals {
+        names.remove(removed);
+    }
     changes.insert(opf.clone(), codec.encode(&package));
     let (container, encoding) = crate::metadata::xml_source(&mut zip, "META-INF/container.xml")?;
     let mut edits = vec![];

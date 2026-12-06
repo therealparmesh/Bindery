@@ -939,3 +939,70 @@ fn azw3_output_generates_resized_jpeg_cover_thumbnail() {
         .unwrap();
     assert!(tw <= 200 && th <= 300, "thumbnail too large: {tw}x{th}");
 }
+
+#[test]
+fn epub3_to_epub2_downgrade_preserves_series_identifiers_and_prunes_unreferenced_nav() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("v3.epub");
+    let out = dir.path().join("v2.epub");
+    write_epub(
+        &src,
+        &[
+            (
+                "META-INF/container.xml",
+                br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                br##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u" prefix="calibre: https://calibre-ebook.com"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Downgrade</dc:title><dc:identifier id="u">urn:uuid:dg</dc:identifier><dc:identifier>goodreads:12345</dc:identifier><dc:identifier>mobi-asin:B00TEST123</dc:identifier><dc:language>en</dc:language><meta property="belongs-to-collection" id="id-series">Test Saga</meta><meta refines="#id-series" property="collection-type">series</meta><meta refines="#id-series" property="group-position">2.5</meta><meta property="calibre:rating">8</meta><meta property="dcterms:modified">2025-01-01T00:00:00Z</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"##,
+            ),
+            (
+                "OEBPS/nav.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">One</a></li></ol></nav></body></html>"#,
+            ),
+            (
+                "OEBPS/ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>1</title></head><body><p>One</p></body></html>"#,
+            ),
+        ],
+    );
+    convert_epub(
+        &src,
+        &out,
+        &EpubOptions {
+            version: EpubVersion::Two,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opf = read_zip_str(&out, "OEBPS/content.opf");
+    assert!(
+        opf.contains(r#"name="calibre:series" content="Test Saga""#),
+        "missing downgraded series: {opf}"
+    );
+    assert!(
+        opf.contains(r#"name="calibre:series_index" content="2.5""#),
+        "missing downgraded series_index: {opf}"
+    );
+    assert!(
+        opf.contains(r#"name="calibre:rating" content="8""#),
+        "missing downgraded rating: {opf}"
+    );
+    assert!(
+        opf.contains(r#"opf:scheme="GOODREADS">12345<"#),
+        "missing downgraded goodreads identifier: {opf}"
+    );
+    assert!(
+        opf.contains(r#"opf:scheme="MOBI-ASIN">B00TEST123<"#),
+        "missing downgraded mobi-asin identifier: {opf}"
+    );
+    assert!(
+        !opf.contains("nav.xhtml"),
+        "unreferenced nav.xhtml remained in OPF manifest: {opf}"
+    );
+    let mut z = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+    assert!(
+        z.by_name("OEBPS/nav.xhtml").is_err(),
+        "unreferenced OEBPS/nav.xhtml remained in EPUB2 archive"
+    );
+}
