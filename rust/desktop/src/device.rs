@@ -396,6 +396,51 @@ impl State {
             },
         );
     }
+    fn send_selected_folder(&mut self) {
+        let (Some(dir), Some(lib)) = (self.devices.folder.clone(), self.root()) else {
+            return;
+        };
+        let ids: Vec<i64> = self.selected_books.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let model = self.devices.model.clone();
+        self.run("Sending selected books to reader storage…", move || {
+            let mut sent = 0usize;
+            let mut errors = Vec::new();
+            for id in ids {
+                let res = if let Some(m) = &model {
+                    folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
+                } else {
+                    folder::send_to_folder(&dir, &lib, id)
+                };
+                match res {
+                    Ok(_) => sent += 1,
+                    Err(e) => errors.push(format!("#{id}: {e}")),
+                }
+            }
+            let books = if let Some(m) = &model {
+                folder::mounted_books(&dir, &m.profile, m.storage)
+            } else {
+                folder::folder_books(&dir)
+            };
+            let msg = if errors.is_empty() {
+                format!("Sent {sent} books to reader storage")
+            } else {
+                format!(
+                    "Sent {sent} books ({} error(s): {})",
+                    errors.len(),
+                    errors.join("; ")
+                )
+            };
+            Ok(Update::Folder(
+                dir,
+                books.map_err(|e| e.to_string())?,
+                model,
+                msg,
+            ))
+        });
+    }
     fn receive_mounted(&mut self, tx: &mut Tx, import: bool) {
         let (Some(folder), Some(book)) = (
             &self.devices.folder,
@@ -492,6 +537,39 @@ impl State {
             self.device_send(Ok(accepted), true, "Sending book to reader…", send);
         }
     }
+    fn send_selected_wireless(&mut self) {
+        let (Some(w), Some(root)) = (&self.devices.wireless, self.root()) else {
+            return;
+        };
+        let ids: Vec<i64> = self.selected_books.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let formats = self.devices.accepted.clone();
+        let connection = w.connection.clone();
+        self.run("Sending selected books to wireless reader…", move || {
+            let mut sent = 0usize;
+            let mut errors = Vec::new();
+            for id in ids {
+                match TransferBook::from_wireless_library(&root, id, &formats)
+                    .and_then(|book| connection.send(book))
+                {
+                    Ok(()) => sent += 1,
+                    Err(e) => errors.push(format!("#{id}: {e}")),
+                }
+            }
+            let msg = if errors.is_empty() {
+                format!("Sent {sent} books to wireless reader")
+            } else {
+                format!(
+                    "Sent {sent} books ({} error(s): {})",
+                    errors.len(),
+                    errors.join("; ")
+                )
+            };
+            Ok(Update::Notice(msg))
+        });
+    }
     fn delete_wireless(&mut self) {
         if !self.devices.confirm_delete {
             return;
@@ -574,26 +652,21 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
     if let Some(prompt) = &d.conversion {
         return convert::view(prompt, p);
     }
-    let page = col()
-        .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .gap(16.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.)
-                .child(headline("Devices & e-readers", p).grow(1.))
-                .child(badge(
-                    format!("{} built-in drivers", d.drivers.len()),
-                    p.secondary_container,
-                    p.on_secondary_container,
-                )),
-        );
+    let page_viewport = col().w_full().grow(1.).min_h(0.).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
+    let page = col().w_full().gap(16.).shrink_by(0.).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.)
+            .child(headline("Devices & e-readers", p).grow(1.))
+            .child(badge(
+                format!("{} built-in drivers", d.drivers.len()),
+                p.secondary_container,
+                p.on_secondary_container,
+            )),
+    );
 
     // Wireless Reader card
     let mut wireless_card = card(p)
@@ -718,6 +791,15 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         Ok(Update::Notice("Reader refreshed".into()))
                     })
                 }));
+            if s.selected_books.len() >= 2 {
+                actions = actions.child(filled_button(
+                    "wireless-send-selected",
+                    &format!("Send {} selected books", s.selected_books.len()),
+                    p,
+                    !s.busy,
+                    |s, _| s.send_selected_wireless(),
+                ));
+            }
             if d.selected.is_some() {
                 actions = actions
                     .child(button(
@@ -913,16 +995,29 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 p,
             ));
         }
-        if d.model.as_ref().is_none_or(|m| m.profile.standalone())
-            && let Some(b) = s.book()
-        {
-            folder_card = folder_card.child(filled_button(
-                "send",
-                &format!("Send “{}” to folder", b.title),
-                p,
-                !s.busy,
-                |s, _| s.send_folder(),
-            ));
+        if d.model.as_ref().is_none_or(|m| m.profile.standalone()) {
+            let mut send_row = row().w_full().gap(6.).flex_wrap();
+            if let Some(b) = s.book() {
+                send_row = send_row.child(filled_button(
+                    "send",
+                    &format!("Send “{}” to folder", b.title),
+                    p,
+                    !s.busy,
+                    |s, _| s.send_folder(),
+                ));
+            }
+            if s.selected_books.len() >= 2 {
+                send_row = send_row.child(tonal_button(
+                    "send-selected-folder",
+                    &format!("Send {} selected books", s.selected_books.len()),
+                    p,
+                    !s.busy,
+                    |s, _| s.send_selected_folder(),
+                ));
+            }
+            if s.book().is_some() || s.selected_books.len() >= 2 {
+                folder_card = folder_card.child(send_row);
+            }
         }
         let selected = d.mounted_selected.and_then(|i| d.books.get(i));
         if let Some(info) = selected.and_then(|b| b.kobo.as_deref()) {
@@ -1052,8 +1147,10 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         .child(folder_card)
         .child(xteink::view(s, p));
 
-    page.child(row().w_full().gap(16.).child(left_col).child(right_col))
-        .child(inventory)
+    page_viewport.child(
+        page.child(row().w_full().gap(16.).child(left_col).child(right_col))
+            .child(inventory),
+    )
 }
 
 #[cfg(test)]

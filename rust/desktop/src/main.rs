@@ -48,6 +48,7 @@ enum Update {
         String,
     ),
     Catalogue(Library, String),
+    CreatedEmptyBook(Library, i64),
     LibraryCheck(calibre_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion),
     Notice(String),
@@ -70,7 +71,10 @@ struct State {
     selected_books: BTreeSet<i64>,
     confirming_removal: bool,
     confirming_bulk_removal: bool,
+    confirming_merge: bool,
     bulk_convert_visible: bool,
+    saved_searches_open: bool,
+    details_description_expanded: bool,
     format: usize,
     conversion_visible: bool,
     conversion_editor: Option<conversion_settings::Editor>,
@@ -112,7 +116,10 @@ impl Default for State {
             selected_books: BTreeSet::new(),
             confirming_removal: false,
             confirming_bulk_removal: false,
+            confirming_merge: false,
             bulk_convert_visible: false,
+            saved_searches_open: false,
+            details_description_expanded: false,
             format: 0,
             conversion_visible: false,
             conversion_editor: None,
@@ -186,7 +193,10 @@ impl State {
             self.selected = None;
             self.selected_books.clear();
             self.confirming_bulk_removal = false;
+            self.confirming_merge = false;
             self.bulk_convert_visible = false;
+            self.saved_searches_open = false;
+            self.details_description_expanded = false;
             self.tag_filters.clear();
             self.active_virtual_library = None;
             self.pending_edit_book = None;
@@ -231,6 +241,7 @@ impl State {
     fn select(&mut self, id: Option<i64>) {
         self.selected = id;
         self.confirming_removal = false;
+        self.details_description_expanded = false;
         self.load_cover();
         self.attachments = None;
         self.format_change = None;
@@ -299,6 +310,7 @@ impl State {
             self.selected_books.insert(id);
         }
         self.confirming_bulk_removal = false;
+        self.confirming_merge = false;
         self.bulk_convert_visible = false;
     }
 
@@ -306,12 +318,101 @@ impl State {
         let Some(lib) = &self.library else { return };
         self.selected_books = self.matches.iter().map(|&i| lib.books[i].id).collect();
         self.confirming_bulk_removal = false;
+        self.confirming_merge = false;
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.selected_books.clear();
         self.confirming_bulk_removal = false;
+        self.confirming_merge = false;
         self.bulk_convert_visible = false;
+    }
+
+    pub(crate) fn filter_by_field(&mut self, field: &str, value: &str) {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        self.query = TextEdit::new(format!("{field}:\"={escaped}\""));
+        self.page = 0;
+        self.filter();
+    }
+
+    pub(crate) fn add_empty_book(&mut self) {
+        let Some(root) = self.root() else { return };
+        self.run("Creating empty book entry…", move || {
+            let id = calibre_catalogue::add_checked(
+                &root,
+                None,
+                &calibre_catalogue::Import::default(),
+                true,
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Could not create empty book entry.".to_string())?;
+            Ok(Update::CreatedEmptyBook(Library::open(&root)?, id))
+        });
+    }
+
+    pub(crate) fn merge_target_id(&self) -> Option<i64> {
+        if self.selected_books.len() < 2 {
+            return None;
+        }
+        if let Some(sel) = self.selected
+            && self.selected_books.contains(&sel)
+        {
+            return Some(sel);
+        }
+        if let Some(lib) = &self.library
+            && let Some(&idx) = self
+                .matches
+                .iter()
+                .find(|&&i| self.selected_books.contains(&lib.books[i].id))
+        {
+            return Some(lib.books[idx].id);
+        }
+        self.selected_books.iter().next().copied()
+    }
+
+    pub(crate) fn merge_selected_books(&mut self, delete_others: bool) {
+        let (Some(root), Some(target_id)) = (self.root(), self.merge_target_id()) else {
+            return;
+        };
+        let sources: Vec<i64> = self
+            .selected_books
+            .iter()
+            .copied()
+            .filter(|&id| id != target_id)
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        self.confirming_merge = false;
+        self.selected_books.clear();
+        self.run("Merging book records…", move || {
+            let rep =
+                calibre_catalogue::bulk::merge_books(&root, target_id, &sources, delete_others)
+                    .map_err(|e| e.to_string())?;
+            let msg = if delete_others {
+                format!(
+                    "Merged {} book(s) ({} format(s) added, {} moved to trash).",
+                    rep.merged_books, rep.added_formats, rep.removed_books
+                )
+            } else {
+                format!(
+                    "Merged {} book(s) ({} format(s) added; source records kept).",
+                    rep.merged_books, rep.added_formats
+                )
+            };
+            Ok(Update::Catalogue(Library::open(&root)?, msg))
+        });
+    }
+
+    pub(crate) fn open_book_folder(&mut self) {
+        let (Some(root), Some(book)) = (self.root(), self.book()) else {
+            return;
+        };
+        let dir = root.join(&book.directory);
+        match actions::open_folder_with_system(&root, &dir) {
+            Ok(()) => self.message = format!("Opened folder for “{}”.", book.title),
+            Err(e) => self.message = e,
+        }
     }
 
     pub(crate) fn sort_by(&mut self, column: usize) {
@@ -854,6 +955,11 @@ fn main() {
                 Ok(Update::Catalogue(lib, message)) => {
                     s.set_library(lib);
                     s.message = message;
+                }
+                Ok(Update::CreatedEmptyBook(lib, id)) => {
+                    s.pending_edit_book = Some(id);
+                    s.set_library(lib);
+                    s.message = "Created empty book — edit its metadata and save.".into();
                 }
                 Ok(Update::LibraryCheck(report)) => {
                     let count: usize = report.values().map(Vec::len).sum();

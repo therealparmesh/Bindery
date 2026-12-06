@@ -212,15 +212,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     })),
             );
     }
-    let mut panel = card(p)
+    let outer = card(p)
         .key("repair-scroll")
         .grow(1.)
         .min_h(0.)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .gap(10.)
-        .child(heading("Repair ebook metadata", 18., p));
+        });
+    let mut panel =
+        col()
+            .w_full()
+            .gap(10.)
+            .shrink_by(0.)
+            .child(heading("Repair ebook metadata", 18., p));
     if pane.previews.is_empty() {
         let scope = if pane.matched {
             format!(
@@ -439,7 +443,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         panel = panel.child(results);
     }
-    panel.child(button(
+    outer.child(panel.child(button(
         "repair-close",
         "Back to maintenance",
         p,
@@ -448,7 +452,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             s.tools.repair.reset();
             s.tools.tab = Tab::Library;
         },
-    ))
+    )))
 }
 
 #[cfg(test)]

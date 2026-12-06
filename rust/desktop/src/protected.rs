@@ -281,15 +281,7 @@ pub fn view(s: &State, p: Palette) -> El {
             )),
     );
 
-    let mut list = col()
-        .key("kobo-list")
-        .w_full()
-        .min_h(0.)
-        .grow(1.)
-        .gap(4.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+    let mut list_inner = col().w_full().gap(4.).shrink_by(0.);
     for book in pane.books.iter().skip(pane.page * 50).take(50) {
         let id = book.id.clone();
         let selected = pane.selected.contains(&id);
@@ -312,7 +304,7 @@ pub fn view(s: &State, p: Palette) -> El {
             author,
             status
         );
-        list = list.child(chip_button(
+        list_inner = list_inner.child(chip_button(
             &format!("kobo-book-{id}"),
             &label,
             selected,
@@ -325,6 +317,15 @@ pub fn view(s: &State, p: Palette) -> El {
             },
         ));
     }
+    let list = col()
+        .key("kobo-list")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list_inner);
     body.child(list).child(
         row()
             .key("kobo-pager")

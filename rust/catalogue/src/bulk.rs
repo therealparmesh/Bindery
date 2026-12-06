@@ -296,6 +296,224 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
     Ok(report)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MergeReport {
+    pub merged_books: usize,
+    pub added_formats: usize,
+    pub removed_books: usize,
+}
+
+/// Merge `source_ids` into `target_id` matching stock calibre's Merge Book Records:
+/// - Keeps target's populated scalar fields and fills missing ones from sources
+/// - Unions tags and identifiers (target wins on duplicate identifier keys)
+/// - Appends distinct non-empty descriptions
+/// - Attaches missing formats from sources without overwriting target's formats
+/// - Copies cover from the first source that has one if target has none
+/// - Optionally moves merged source books to the library trash (`delete_others`)
+pub fn merge_books(
+    root: &Path,
+    target_id: i64,
+    source_ids: &[i64],
+    delete_others: bool,
+) -> Result<MergeReport> {
+    let sources: Vec<i64> = source_ids
+        .iter()
+        .copied()
+        .filter(|&id| id != target_id)
+        .collect();
+    if sources.is_empty() {
+        return Err("Select at least two distinct books to merge.".into());
+    }
+
+    let lib = crate::library::Library::open(root)?;
+    let target_book = lib
+        .books
+        .iter()
+        .find(|b| b.id == target_id)
+        .ok_or("Target book not found in library")?
+        .clone();
+    let target_meta = metadata(root, target_id)?;
+
+    let mut fields = BTreeMap::<String, String>::new();
+    let mut tags: Vec<String> = target_meta["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let mut ids_map = BTreeMap::<String, String>::new();
+    if let Some(obj) = target_meta["identifiers"].as_object() {
+        for (k, v) in obj {
+            if let Some(val) = v.as_str()
+                && !val.trim().is_empty()
+            {
+                ids_map.insert(k.to_lowercase(), val.trim().to_owned());
+            }
+        }
+    }
+    let mut comments = read_field_text(&target_meta, "comments");
+    let mut publisher = read_field_text(&target_meta, "publisher");
+    let mut series = read_field_text(&target_meta, "series");
+    let mut series_index = read_field_text(&target_meta, "series_index");
+    let mut languages = read_field_text(&target_meta, "languages");
+    let mut pubdate = read_field_text(&target_meta, "pubdate");
+    if pubdate.starts_with("0101-") {
+        pubdate.clear();
+    }
+    let mut rating = target_meta["rating"].as_f64().unwrap_or(0.0);
+    let mut existing_formats: std::collections::BTreeSet<String> = target_book
+        .formats
+        .iter()
+        .map(|f| f.name.to_ascii_uppercase())
+        .collect();
+    let mut cover_bytes: Option<Vec<u8>> = None;
+    let target_has_cover = target_book.cover(root).is_some();
+
+    let mut formats_to_attach = Vec::new();
+    let mut report = MergeReport::default();
+
+    for &src_id in &sources {
+        let Some(src_book) = lib.books.iter().find(|b| b.id == src_id) else {
+            continue;
+        };
+        let src_meta = metadata(root, src_id)?;
+        report.merged_books += 1;
+
+        for t in src_meta["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !tags.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                tags.push(trimmed.to_owned());
+            }
+        }
+        if let Some(obj) = src_meta["identifiers"].as_object() {
+            for (k, v) in obj {
+                if let Some(val) = v.as_str()
+                    && !val.trim().is_empty()
+                {
+                    ids_map
+                        .entry(k.to_lowercase())
+                        .or_insert_with(|| val.trim().to_owned());
+                }
+            }
+        }
+        let src_comments = read_field_text(&src_meta, "comments");
+        if !src_comments.trim().is_empty() && !comments.contains(src_comments.trim()) {
+            if comments.trim().is_empty() {
+                comments = src_comments;
+            } else {
+                comments.push_str("\n\n");
+                comments.push_str(&src_comments);
+            }
+        }
+        if publisher.trim().is_empty() {
+            let p = read_field_text(&src_meta, "publisher");
+            if !p.trim().is_empty() {
+                publisher = p;
+            }
+        }
+        if series.trim().is_empty() {
+            let s = read_field_text(&src_meta, "series");
+            if !s.trim().is_empty() {
+                series = s;
+                let si = read_field_text(&src_meta, "series_index");
+                if !si.trim().is_empty() {
+                    series_index = si;
+                }
+            }
+        }
+        if languages.trim().is_empty() {
+            let l = read_field_text(&src_meta, "languages");
+            if !l.trim().is_empty() {
+                languages = l;
+            }
+        }
+        if pubdate.trim().is_empty() {
+            let pd = read_field_text(&src_meta, "pubdate");
+            if !pd.trim().is_empty() && !pd.starts_with("0101-") {
+                pubdate = pd;
+            }
+        }
+        if rating <= 0.0 {
+            let sr = src_meta["rating"].as_f64().unwrap_or(0.0);
+            if sr > 0.0 {
+                rating = sr;
+            }
+        }
+        if !target_has_cover
+            && cover_bytes.is_none()
+            && let Some(cpath) = src_book.cover(root)
+            && let Ok(bytes) = std::fs::read(cpath)
+        {
+            cover_bytes = Some(bytes);
+        }
+        for fmt in &src_book.formats {
+            let upper = fmt.name.to_ascii_uppercase();
+            if !existing_formats.contains(&upper)
+                && let Ok(path) = src_book.file(root, fmt)
+            {
+                existing_formats.insert(upper);
+                formats_to_attach.push(path);
+            }
+        }
+    }
+
+    fields.insert("tags".into(), tags.join(", "));
+    fields.insert(
+        "identifiers".into(),
+        ids_map
+            .into_iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    if !comments.trim().is_empty() {
+        fields.insert("comments".into(), comments);
+    }
+    if !publisher.trim().is_empty() {
+        fields.insert("publisher".into(), publisher);
+    }
+    if !series.trim().is_empty() {
+        fields.insert("series".into(), series);
+        if !series_index.trim().is_empty() {
+            fields.insert("series_index".into(), series_index);
+        }
+    }
+    if !languages.trim().is_empty() {
+        fields.insert("languages".into(), languages);
+    }
+    if !pubdate.trim().is_empty() {
+        fields.insert("pubdate".into(), pubdate);
+    }
+    if rating > 0.0 {
+        fields.insert("rating".into(), rating.to_string());
+    }
+
+    let cover_opt = cover_bytes.as_deref().map(Some);
+    edit(root, target_id, &fields, cover_opt)?;
+
+    for path in formats_to_attach {
+        crate::attach_format(root, target_id, &path, false)?;
+        report.added_formats += 1;
+    }
+
+    if delete_others {
+        for &src_id in &sources {
+            if lib.books.iter().any(|b| b.id == src_id) {
+                crate::remove(root, src_id)?;
+                report.removed_books += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

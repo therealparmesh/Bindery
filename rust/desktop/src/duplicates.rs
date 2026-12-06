@@ -328,6 +328,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 .child(
                     row()
                         .w_full()
+                        .shrink_by(0.)
                         .child(rune::el().grow(1.))
                         .child(content)
                         .child(rune::el().grow(1.)),

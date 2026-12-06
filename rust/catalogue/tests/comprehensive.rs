@@ -1383,3 +1383,83 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
     assert_eq!(r2.updated, 1);
     assert_eq!(metadata(&lib, id1).unwrap()["tags"], json!([]));
 }
+
+#[test]
+fn add_empty_book_and_merge_books_combines_formats_metadata_cover_and_trashes_sources() {
+    let (dir, lib) = new_library();
+    let empty_id = calibre_catalogue::add_checked(
+        &lib,
+        None,
+        &calibre_catalogue::Import {
+            title: "Empty Target".into(),
+            authors: vec!["Ada North".into()],
+            fields: [
+                ("tags".into(), "Primary".into()),
+                ("identifiers".into(), "isbn:1111111111".into()),
+                ("comments".into(), "<p>Target note</p>".into()),
+            ]
+            .into_iter()
+            .collect(),
+            cover: None,
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+
+    let cover_img = calibre_formats::cover::generate("Source", "Ada North").unwrap();
+    let mut cover_buf = std::io::Cursor::new(Vec::new());
+    cover_img
+        .write_to(&mut cover_buf, image::ImageFormat::Jpeg)
+        .unwrap();
+    let src_md = dir.path().join("source.md");
+    fs::write(&src_md, "# Chapter 1\n\nMerged prose.").unwrap();
+    let src_id = calibre_catalogue::add(
+        &lib,
+        &src_md,
+        &calibre_catalogue::Import {
+            title: "Duplicate Edition".into(),
+            authors: vec!["Ada North".into()],
+            fields: [
+                ("tags".into(), "Extra, primary".into()),
+                ("publisher".into(), "Orbit".into()),
+                ("series".into(), "Star".into()),
+                ("series_index".into(), "2".into()),
+                ("rating".into(), "4".into()),
+                ("identifiers".into(), "isbn:9999999999, google:abc".into()),
+                ("comments".into(), "<p>Source note</p>".into()),
+            ]
+            .into_iter()
+            .collect(),
+            cover: Some(cover_buf.into_inner()),
+        },
+    )
+    .unwrap();
+
+    let report = calibre_catalogue::bulk::merge_books(&lib, empty_id, &[src_id], true).unwrap();
+    assert_eq!(report.merged_books, 1);
+    assert_eq!(report.added_formats, 1);
+    assert_eq!(report.removed_books, 1);
+
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(opened.books.len(), 1);
+    let merged = &opened.books[0];
+    assert_eq!(merged.id, empty_id);
+    assert_eq!(merged.title, "Empty Target");
+    assert_eq!(merged.formats.len(), 1);
+    assert_eq!(merged.formats[0].name, "MD");
+    assert!(merged.cover(&lib).is_some());
+
+    let m = metadata(&lib, empty_id).unwrap();
+    assert_eq!(m["publisher"], "Orbit");
+    assert_eq!(m["series"], "Star");
+    assert_eq!(m["series_index"], 2.0);
+    assert_eq!(m["rating"], 4.0);
+    assert_eq!(m["tags"], json!(["Primary", "Extra"]));
+    assert_eq!(m["identifiers"]["isbn"], "1111111111");
+    assert_eq!(m["identifiers"]["google"], "abc");
+    assert!(m["comments"].as_str().unwrap().contains("Target note"));
+    assert!(m["comments"].as_str().unwrap().contains("Source note"));
+    // Source book is recoverable in trash
+    assert!(calibre_catalogue::removed(&lib).unwrap().contains(&src_id));
+}

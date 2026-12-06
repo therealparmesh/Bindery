@@ -71,13 +71,13 @@ impl State {
 pub fn view(s: &State, p: Palette) -> El {
     let pane = s.attachments.as_ref().unwrap();
     let ready = !s.busy;
-    let mut el = elevated_card(p)
-        .w(320.)
-        .min_h(0.)
+    let outer = elevated_card(p).w(320.).min_h(0.).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
+    let mut el = rune::col()
+        .w_full()
         .gap(10.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        .shrink_by(0.)
         .child(
             row()
                 .w_full()
@@ -258,7 +258,7 @@ pub fn view(s: &State, p: Palette) -> El {
             },
         ));
     }
-    el
+    outer.child(el)
 }
 
 pub enum FormatChange {

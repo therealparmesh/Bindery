@@ -766,3 +766,166 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     click(&mut rt, "bulk-sr-preview");
     assert!(!rt.state.tools.bulk.sr_preview.is_empty());
 }
+
+#[test]
+fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Pass2Parity");
+    actions::create(&lib).unwrap();
+    let add = |file: &str, title: &str, author: &str, extra: &[(&str, &str)]| {
+        let p = dir.path().join(file);
+        fs::write(&p, "hello").unwrap();
+        calibre_catalogue::add(
+            &lib,
+            &p,
+            &calibre_catalogue::Import {
+                title: title.into(),
+                authors: vec![author.into()],
+                fields: extra
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let long_desc = format!("<p>{}</p>", "A long rich description sentence. ".repeat(14));
+    let id1 = add(
+        "a.txt",
+        "Starlight",
+        "Ada North",
+        &[
+            ("publisher", "Orbit"),
+            ("series", "Voyager"),
+            ("series_index", "1"),
+            ("tags", "Sci-Fi, Epic"),
+            ("languages", "eng"),
+            ("pubdate", "2024-06-15"),
+            ("identifiers", "isbn:9780143127741"),
+            ("comments", &long_desc),
+        ],
+    );
+    let id2 = add(
+        "b.txt",
+        "Quiet Harbor",
+        "Ben South",
+        &[("publisher", "Tor"), ("tags", "Drama")],
+    );
+    calibre_catalogue::saved::update(&lib, "Orbit Books", Some("publisher:\"=Orbit\"")).unwrap();
+
+    // Open folder boundary check rejects outside path and missing folder
+    let outside = dir.path().join("outside_dir");
+    fs::create_dir(&outside).unwrap();
+    assert!(actions::open_folder_with_system(&lib, &outside).is_err());
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 880.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id1));
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // Clickable tag & publisher in Book Details filter library; clear button resets
+    click(&mut rt, "detail-publisher");
+    assert_eq!(rt.state.matches.len(), 1);
+    assert!(rt.state.query.text.contains("publisher:"));
+    click(&mut rt, "clear-search");
+    assert_eq!(rt.state.matches.len(), 2);
+
+    // Quick Saved Searches bar in main workspace
+    click(&mut rt, "toggle-saved-searches");
+    click(&mut rt, "quick-ss-Orbit Books");
+    assert_eq!(rt.state.matches.len(), 1);
+    click(&mut rt, "clear-search");
+    assert_eq!(rt.state.matches.len(), 2);
+
+    // Description expand toggle + Open folder button exist
+    rt.state.select(Some(id1));
+    click(&mut rt, "toggle-detail-desc");
+    assert!(rt.state.details_description_expanded);
+    assert!(rt.find("open-folder").is_some());
+
+    // Multi-select opens Merge confirmation bar
+    click(&mut rt, &format!("select-book-{id1}"));
+    click(&mut rt, &format!("select-book-{id2}"));
+    click(&mut rt, "bulk-merge-selected");
+    assert!(rt.state.confirming_merge);
+    assert!(rt.find("bulk-merge-delete").is_some());
+    assert!(rt.find("bulk-merge-keep").is_some());
+}
+
+#[test]
+fn metadata_editor_extracts_embedded_metadata_and_sets_pubdate_today() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("ExtractLib");
+    actions::create(&lib).unwrap();
+    let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../formats/tests/fixtures/harbour.epub");
+    let (id, _) = calibre_catalogue::import_file(&lib, &epub).unwrap();
+    // Overwrite title in DB so we verify reading from the EPUB restores embedded metadata
+    calibre_catalogue::edit(
+        &lib,
+        id,
+        &std::collections::BTreeMap::from([("title".into(), "Overwritten Title".into())]),
+        None,
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1240., 880.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id));
+    rt.state.edit();
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("title"),
+        "Overwritten Title"
+    );
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    click(&mut rt, "extract-meta-format");
+    assert_ne!(
+        rt.state.editor.as_ref().unwrap().value("title"),
+        "Overwritten Title"
+    );
+
+    click(&mut rt, "pubdate-today");
+    let today = rt.state.editor.as_ref().unwrap().value("pubdate");
+    assert_eq!(today.len(), 10);
+    assert_eq!(&today[4..5], "-");
+    click(&mut rt, "pubdate-clear");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("pubdate"), "");
+}

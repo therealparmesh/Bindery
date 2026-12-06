@@ -129,9 +129,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             p.secondary_container,
             p.on_secondary_container,
         )));
-        let mut list = col().gap(8.).grow(1.).min_h(0.).scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+        let mut list_inner = col().w_full().gap(8.).shrink_by(0.);
         for hit in results.hits.iter().skip(25 * pane.page).take(25) {
             let id = hit.book_id;
             let title = s
@@ -141,7 +139,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .map(|b| b.title.as_str())
                 .unwrap_or("Untitled book");
             let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-            list = list.child(
+            list_inner = list_inner.child(
                 card(p)
                     .padding(14.)
                     .gap(6.)
@@ -172,7 +170,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             );
         }
         if results.hits.is_empty() {
-            list = list.child(
+            list_inner = list_inner.child(
                 card(p)
                     .center()
                     .py(32.)
@@ -187,6 +185,14 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     ),
             );
         }
+        let list = col()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list_inner);
         content = content.child(list);
         if n > 25 {
             content = content.child(

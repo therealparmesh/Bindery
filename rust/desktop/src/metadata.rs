@@ -104,6 +104,9 @@ pub(crate) struct Editor {
     focused_field: Option<String>,
     picker_field: Option<String>,
     tag_manager_open: bool,
+    book_formats: Vec<(String, PathBuf)>,
+    selected_format: usize,
+    cover_dims: Option<(u32, u32)>,
     cover_path: Option<PathBuf>,
     kindle_editions: Vec<(String, PathBuf)>,
     original_cover: Option<PathBuf>,
@@ -401,11 +404,17 @@ impl Editor {
             .map(|(k, _)| TextEdit::new(&original[*k]))
             .collect();
         let original_cover = book.cover(root);
-        let crop_box = original_cover
+        let cover_dims = original_cover
             .as_deref()
-            .and_then(|path| cover::dimensions(path).ok())
+            .and_then(|path| cover::dimensions(path).ok());
+        let crop_box = cover_dims
             .map(|(w, h)| format!("0, 0, {w}, {h}"))
             .unwrap_or_default();
+        let book_formats: Vec<(String, PathBuf)> = book
+            .formats
+            .iter()
+            .filter_map(|f| Some((f.name.clone(), book.file(root, f).ok()?)))
+            .collect();
         let custom = calibre_catalogue::custom::editable_fields(root, book.id)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -422,6 +431,9 @@ impl Editor {
             focused_field: None,
             picker_field: None,
             tag_manager_open: false,
+            book_formats,
+            selected_format: 0,
+            cover_dims,
             original,
             editions: None,
             cover_path: original_cover.clone(),
@@ -671,12 +683,17 @@ impl State {
         if let Some(e) = &mut self.editor {
             if let Some(ref p) = path {
                 match cover::dimensions(p) {
-                    Ok((w, h)) => e.crop_box = TextEdit::new(format!("0, 0, {w}, {h}")),
+                    Ok((w, h)) => {
+                        e.cover_dims = Some((w, h));
+                        e.crop_box = TextEdit::new(format!("0, 0, {w}, {h}"));
+                    }
                     Err(err) => {
                         self.message = err;
                         return;
                     }
                 }
+            } else {
+                e.cover_dims = None;
             }
             e.preview = path.as_ref().and_then(|p| {
                 self.images
@@ -685,6 +702,96 @@ impl State {
             });
             e.cover_path = path;
         }
+    }
+
+    pub(crate) fn extract_from_format(&mut self, cover_only: bool) {
+        let Some((fmt_name, path)) = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.book_formats.get(e.selected_format).cloned())
+        else {
+            return;
+        };
+        let meta = match calibre_formats::read_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.message = format!("Could not read metadata from {fmt_name}: {e}");
+                return;
+            }
+        };
+        if cover_only {
+            let Some(bytes) = meta.cover else {
+                self.message = format!("No embedded cover found inside {fmt_name}.");
+                return;
+            };
+            let to = self.editor.as_mut().unwrap().output();
+            match image::load_from_memory(&bytes)
+                .map_err(|e| format!("Invalid embedded cover: {e}"))
+                .and_then(|img| img.to_rgb8().save(&to).map_err(|e| e.to_string()))
+            {
+                Ok(()) => {
+                    self.set_cover_draft(Some(to));
+                    self.message = format!("Extracted cover from {fmt_name}. Review and save.");
+                }
+                Err(e) => self.message = e,
+            }
+            return;
+        }
+        let Some(e) = self.editor.as_mut() else {
+            return;
+        };
+        if !meta.title.trim().is_empty() {
+            e.set_field_text("title", meta.title.trim().to_owned());
+        }
+        if !meta.authors.is_empty() {
+            let joined = meta
+                .authors
+                .iter()
+                .map(|a| a.replace('&', "&&"))
+                .collect::<Vec<_>>()
+                .join(" & ");
+            e.set_field_text("authors", joined);
+        }
+        if let Some(s) = meta.title_sort.filter(|s| !s.trim().is_empty()) {
+            e.set_field_text("title_sort", s);
+        }
+        if let Some(s) = meta.author_sort.filter(|s| !s.trim().is_empty()) {
+            e.set_field_text("author_sort", s);
+        }
+        if let Some(p) = meta.publisher.filter(|s| !s.trim().is_empty()) {
+            e.set_field_text("publisher", p);
+        }
+        if let Some(s) = meta.series.filter(|s| !s.trim().is_empty()) {
+            e.set_field_text("series", s);
+            if let Some(idx) = meta.series_index {
+                e.set_field_text("series_index", idx.to_string());
+            }
+        }
+        if !meta.tags.is_empty() {
+            e.set_field_text("tags", meta.tags.join(", "));
+        }
+        if !meta.languages.is_empty() {
+            e.set_field_text("languages", meta.languages.join(", "));
+        }
+        if let Some(r) = meta.rating {
+            e.set_field_text("rating", (r / 2.0).to_string());
+        }
+        if let Some(pd) = meta.pubdate.filter(|s| !s.trim().is_empty()) {
+            e.set_field_text("pubdate", pd);
+        }
+        if let Some(c) = meta.comments.filter(|s| !s.trim().is_empty()) {
+            e.set_field_text("comments", c);
+        }
+        if !meta.identifiers.is_empty() {
+            let joined = meta
+                .identifiers
+                .into_iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            e.set_field_text("identifiers", joined);
+        }
+        self.message = format!("Loaded embedded metadata from {fmt_name}. Review and save.");
     }
 
     fn change_cover(&mut self, operation: &str) {
@@ -860,6 +967,20 @@ impl State {
     }
 }
 
+fn format_iso_date(unix_secs: u64) -> String {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 fn field_supports_picker(key: &str) -> bool {
     matches!(
         key,
@@ -1024,6 +1145,37 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
                 }
             },
         ));
+    }
+    if key == "pubdate" {
+        header = header
+            .child(chip_button(
+                "pubdate-today",
+                "Today",
+                false,
+                p,
+                ready,
+                |s, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        ed.set_field_text("pubdate", format_iso_date(secs));
+                    }
+                },
+            ))
+            .child(chip_button(
+                "pubdate-clear",
+                "Clear",
+                false,
+                p,
+                ready,
+                |s, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        ed.set_field_text("pubdate", String::new());
+                    }
+                },
+            ));
     }
 
     let mut box_col = col()
@@ -1259,29 +1411,32 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
         .gap(12.)
         .child(section("Cover art", p));
     if let Some(img) = &editor.preview {
-        art = art.child(
-            col()
-                .key("cover-preview-box")
-                .w_full()
-                .py(14.)
-                .radius(12.)
-                .fill(p.surface_container_high)
-                .border(1., p.outline_variant)
-                .center()
-                .child(
-                    col()
-                        .w(128.)
-                        .h(192.)
-                        .radius(6.)
-                        .shadow(2., 10., p.shadow)
-                        .child(
-                            el().w(128.)
-                                .h(192.)
-                                .radius(6.)
-                                .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
-                        ),
-                ),
-        );
+        let mut preview_box = col()
+            .key("cover-preview-box")
+            .w_full()
+            .py(14.)
+            .gap(8.)
+            .radius(12.)
+            .fill(p.surface_container_high)
+            .border(1., p.outline_variant)
+            .center()
+            .child(
+                col()
+                    .w(128.)
+                    .h(192.)
+                    .radius(6.)
+                    .shadow(2., 10., p.shadow)
+                    .child(
+                        el().w(128.)
+                            .h(192.)
+                            .radius(6.)
+                            .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
+                    ),
+            );
+        if let Some((w, h)) = editor.cover_dims {
+            preview_box = preview_box.child(muted(format!("{w} × {h} px"), p));
+        }
+        art = art.child(preview_box);
     } else {
         art = art.child(
             col()
@@ -1435,6 +1590,49 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                                 .child(button("crop", "Crop", p, ready, |s, _| {
                                     s.change_cover("crop")
                                 })),
+                        ),
+                ),
+        );
+    }
+    if !editor.book_formats.is_empty() {
+        let mut fmt_chips = row().w_full().gap(5.).flex_wrap();
+        for (idx, (fmt_name, _)) in editor.book_formats.iter().enumerate() {
+            fmt_chips = fmt_chips.child(chip_button(
+                &format!("meta-fmt-{idx}"),
+                fmt_name,
+                editor.selected_format == idx,
+                p,
+                ready,
+                move |s, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        ed.selected_format = idx;
+                    }
+                },
+            ));
+        }
+        art = art.child(
+            col()
+                .key("metadata-from-format")
+                .w_full()
+                .gap(8.)
+                .child(subtle_divider(p))
+                .child(heading("From book format", 15., p))
+                .child(fmt_chips)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .child(
+                            button("extract-meta-format", "Read metadata", p, ready, |s, _| {
+                                s.extract_from_format(false)
+                            })
+                            .grow(1.),
+                        )
+                        .child(
+                            button("extract-cover-format", "Extract cover", p, ready, |s, _| {
+                                s.extract_from_format(true)
+                            })
+                            .grow(1.),
                         ),
                 ),
         );

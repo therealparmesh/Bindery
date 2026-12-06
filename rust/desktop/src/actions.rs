@@ -102,12 +102,7 @@ pub(crate) fn system_open_command(path: &Path) -> (&'static str, Vec<std::ffi::O
     }
 }
 
-pub fn open_with_system(root: &Path, path: &Path) -> Result<()> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let target = path.canonicalize().map_err(|e| e.to_string())?;
-    if !target.starts_with(&root) || !target.is_file() {
-        return Err("Selected book file is not inside the open library.".into());
-    }
+fn launch_system(target: std::path::PathBuf, err_prefix: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     let target = target
         .to_str()
@@ -128,5 +123,23 @@ pub fn open_with_system(root: &Path, path: &Path) -> Result<()> {
     }
     cmd.spawn()
         .map(|_| ())
-        .map_err(|e| format!("Could not open book in default reader app: {e}"))
+        .map_err(|e| format!("{err_prefix}: {e}"))
+}
+
+pub fn open_with_system(root: &Path, path: &Path) -> Result<()> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let target = path.canonicalize().map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) || !target.is_file() {
+        return Err("Selected book file is not inside the open library.".into());
+    }
+    launch_system(target, "Could not open book in default reader app")
+}
+
+pub fn open_folder_with_system(root: &Path, dir: &Path) -> Result<()> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let target = dir.canonicalize().map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) || !target.is_dir() {
+        return Err("Selected book folder is not inside the open library.".into());
+    }
+    launch_system(target, "Could not open book folder")
 }
