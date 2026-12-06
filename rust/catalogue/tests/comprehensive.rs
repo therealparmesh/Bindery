@@ -1564,3 +1564,64 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
     assert_eq!(dst_files.len(), 1);
     assert_eq!(dst_files[0].name, "notes.txt");
 }
+
+#[test]
+fn pubdate_and_datetime_normalize_to_calibre_utc_without_day_shift() {
+    use bindery_catalogue::{UNDEFINED_DATE, display_date, normalize_datetime, normalize_pubdate};
+
+    assert_eq!(
+        normalize_pubdate("2024-05-10").unwrap(),
+        "2024-05-10 12:00:00+00:00"
+    );
+    assert_eq!(
+        normalize_pubdate("2024-05").unwrap(),
+        "2024-05-15 12:00:00+00:00"
+    );
+    assert_eq!(
+        normalize_pubdate("2024").unwrap(),
+        "2024-01-01 12:00:00+00:00"
+    );
+    assert_eq!(
+        normalize_pubdate("2024-05-10T00:00:00Z").unwrap(),
+        "2024-05-10 12:00:00+00:00"
+    );
+    assert_eq!(
+        normalize_pubdate("2024-05-10T15:30:00+02:00").unwrap(),
+        "2024-05-10 13:30:00+00:00"
+    );
+    assert_eq!(normalize_pubdate("").unwrap(), UNDEFINED_DATE);
+    assert_eq!(normalize_pubdate("0101-01-01").unwrap(), UNDEFINED_DATE);
+    assert!(normalize_pubdate("not-a-date").is_err());
+    assert_eq!(
+        normalize_datetime("2024-08-20").unwrap(),
+        "2024-08-20 12:00:00+00:00"
+    );
+
+    // Display never shifts UTC midnight or UTC noon back a day
+    assert_eq!(display_date("2024-05-10 00:00:00+00:00"), "2024-05-10");
+    assert_eq!(display_date("2024-05-10 12:00:00+00:00"), "2024-05-10");
+    assert_eq!(display_date(UNDEFINED_DATE), "");
+
+    let (dir, lib) = new_library();
+    custom::create(&lib, "read_on", "Read On", "datetime", false, json!({})).unwrap();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "d.txt",
+        "body",
+        import("Date Book", &["Author"], &[]),
+    );
+    edit(
+        &lib,
+        id,
+        &fields(&[("pubdate", "2024-05-10"), ("#read_on", "2025-01-20")]),
+        None,
+    )
+    .unwrap();
+    let m = metadata(&lib, id).unwrap();
+    assert_eq!(m["pubdate"], "2024-05-10 12:00:00+00:00");
+    assert_eq!(m["#read_on"], "2025-01-20 12:00:00+00:00");
+
+    edit(&lib, id, &fields(&[("pubdate", "")]), None).unwrap();
+    assert_eq!(metadata(&lib, id).unwrap()["pubdate"], UNDEFINED_DATE);
+}

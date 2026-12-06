@@ -182,7 +182,8 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
         rating.to_string(),
         comments,
         pubdate
-            .filter(|s| !s.starts_with("0101-"))
+            .as_deref()
+            .map(bindery_catalogue::display_date)
             .unwrap_or_default(),
         title_sort,
         author_sort,
@@ -809,7 +810,7 @@ impl State {
             e.set_field_text("rating", (r / 2.0).to_string());
         }
         if let Some(pd) = meta.pubdate.filter(|s| !s.trim().is_empty()) {
-            e.set_field_text("pubdate", pd);
+            e.set_field_text("pubdate", bindery_catalogue::display_date(&pd));
         }
         if let Some(c) = meta.comments.filter(|s| !s.trim().is_empty()) {
             e.set_field_text("comments", c);
@@ -999,20 +1000,6 @@ impl State {
     }
 }
 
-fn format_iso_date(unix_secs: u64) -> String {
-    let z = (unix_secs / 86_400) as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}")
-}
-
 fn field_supports_picker(key: &str) -> bool {
     matches!(
         key,
@@ -1176,11 +1163,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
                 ready,
                 |s, _| {
                     if let Some(ed) = s.editor.as_mut() {
-                        let secs = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        ed.set_field_text("pubdate", format_iso_date(secs));
+                        ed.set_field_text("pubdate", bindery_catalogue::local_today());
                     }
                 },
             ))
@@ -1580,26 +1563,12 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                         ),
                 )
                 .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .child(
-                            button("trim-cover", "Trim borders", p, ready, |s, _| {
-                                s.change_cover("trim")
-                            })
-                            .grow(1.),
-                        )
-                        .child(
-                            danger_button(
-                                "remove-cover",
-                                "Remove cover",
-                                p,
-                                ready,
-                                false,
-                                |s, _| s.set_cover_draft(None),
-                            )
-                            .grow(1.),
-                        ),
+                    row().w_full().child(
+                        button("trim-cover", "Trim borders", p, ready, |s, _| {
+                            s.change_cover("trim")
+                        })
+                        .grow(1.),
+                    ),
                 )
                 .child(
                     col()
@@ -1628,6 +1597,14 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                                     s.change_cover("crop")
                                 })),
                         ),
+                )
+                .child(
+                    row().w_full().pt(2.).child(
+                        danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
+                            s.set_cover_draft(None)
+                        })
+                        .grow(1.),
+                    ),
                 ),
         );
     }

@@ -1547,96 +1547,6 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                     tonal_button("metadata", "Edit metadata", p, !s.busy, |s, _| s.edit()).grow(1.),
                 ),
         );
-
-        panel = panel
-            .child(subtle_divider(p))
-            .child(section("Formats & conversion", p));
-        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
-        let mut formats = row().w_full().gap(6.).flex_wrap();
-        for (i, f) in book.formats.iter().enumerate() {
-            formats = formats.child(chip_button(
-                &format!("format-{i}"),
-                &f.name,
-                i == fmt_idx,
-                p,
-                !s.busy,
-                move |s, _| s.format = i,
-            ));
-        }
-        let selected_fmt = book
-            .formats
-            .get(fmt_idx)
-            .map(|f| f.name.as_str())
-            .unwrap_or_default();
-        let convertible = bindery_formats::INPUT_FORMATS
-            .iter()
-            .any(|ext| ext.eq_ignore_ascii_case(selected_fmt));
-
-        panel = panel.child(formats).child(
-            row()
-                .w_full()
-                .gap(6.)
-                .child(
-                    button(
-                        "convert",
-                        "Convert to file…",
-                        p,
-                        !s.busy && convertible,
-                        |s, tx| s.convert(tx),
-                    )
-                    .grow(1.),
-                )
-                .child(
-                    button(
-                        "convert-library",
-                        "Convert & add…",
-                        p,
-                        !s.busy && convertible,
-                        |s, _| s.conversion_visible = !s.conversion_visible,
-                    )
-                    .grow(1.),
-                ),
-        );
-        if !convertible && !selected_fmt.is_empty() {
-            let note = if selected_fmt.eq_ignore_ascii_case("pdf") {
-                "PDF conversion is excluded; View and device transfer work directly."
-            } else {
-                "This format cannot be converted."
-            };
-            panel = panel.child(row().key("convert-disabled-note").child(muted(note, p)));
-        }
-        if s.conversion_visible && convertible {
-            let mut choices = row().w_full().gap(5.).flex_wrap();
-            for &ext in bindery_formats::OUTPUT_FORMATS {
-                if ext != "oeb"
-                    && !book
-                        .formats
-                        .iter()
-                        .any(|f| f.name.eq_ignore_ascii_case(ext))
-                {
-                    choices = choices.child(chip_button(
-                        &format!("convert-{ext}"),
-                        &ext.to_uppercase(),
-                        false,
-                        p,
-                        !s.busy,
-                        move |s, _| s.attach_conversion(ext),
-                    ));
-                }
-            }
-            panel = panel.child(
-                surface_card(p)
-                    .key("conversion-panel")
-                    .padding(12.)
-                    .gap(8.)
-                    .child(section("Choose target format", p))
-                    .child(choices)
-                    .child(subtle_divider(p))
-                    .child(crate::conversion_settings::view(s, p))
-                    .child(crate::epub_settings::view(s, p))
-                    .child(crate::kepub_settings::view(s, p)),
-            );
-        }
     } else {
         panel = panel
             .child(
@@ -1650,155 +1560,16 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
             .child(muted("No ebook formats attached yet.", p));
     }
 
-    panel = panel
-        .child(subtle_divider(p))
-        .child(section("Files & export", p));
-
-    // Export row
-    let mut export_row = row().w_full().gap(6.).child(
-        button("save-to-disk", "Save to disk…", p, !s.busy, |s, tx| {
-            s.save_to_disk(tx)
-        })
-        .grow(1.),
-    );
-    if !book.formats.is_empty() {
-        export_row = export_row.child(
-            button("export-copy", "Save a copy…", p, !s.busy, |s, tx| {
-                s.export_copy(tx)
-            })
-            .grow(1.),
-        );
-    }
-    panel = panel.child(export_row);
-
-    let book_id = book.id;
-    let has_embeddable = !book.formats.is_empty();
-    panel = panel.child(
-        row()
-            .w_full()
-            .gap(6.)
-            .child(
-                button(
-                    "embed-metadata",
-                    "Embed metadata",
-                    p,
-                    !s.busy && has_embeddable,
-                    move |s, _| s.embed_metadata_for(vec![book_id]),
-                )
-                .grow(1.),
-            )
-            .child(
-                button(
-                    "copy-to-library",
-                    "Copy to library…",
-                    p,
-                    !s.busy,
-                    move |s, tx| s.copy_books_to_library(tx, vec![book_id], false),
-                )
-                .grow(1.),
-            ),
-    );
-
-    // Format attachment / removal row
-    if let Some(change) = &s.format_change {
-        panel = panel.child(
-            col()
-                .key("format-change-box")
-                .w_full()
-                .gap(8.)
-                .child(
-                    row().w_full().child(
-                        button("attach-format", "Add format…", p, !s.busy, |s, tx| {
-                            s.attach_format(tx)
-                        })
-                        .grow(1.),
-                    ),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .padding(12.)
-                        .gap(8.)
-                        .radius(10.)
-                        .fill(p.error_container)
-                        .border(1., p.error.alpha(0.35))
-                        .child(
-                            text(change.question())
-                                .font(TextStyle::new(13., 560.))
-                                .color(p.on_error_container)
-                                .wrap(),
-                        )
-                        .child(
-                            row()
-                                .gap(6.)
-                                .child(danger_button(
-                                    "format-confirm",
-                                    "Confirm",
-                                    p,
-                                    !s.busy,
-                                    true,
-                                    |s, _| s.finish_format_change(),
-                                ))
-                                .child(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
-                                    s.format_change = None
-                                })),
-                        ),
-                ),
-        );
-    } else {
-        let mut fmt_row = row().key("format-actions-row").w_full().gap(6.).child(
-            button("attach-format", "Add format…", p, !s.busy, |s, tx| {
-                s.attach_format(tx)
-            })
-            .grow(1.),
-        );
-        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
-        if let Some(format) = book.formats.get(fmt_idx) {
-            let fmt = format.name.clone();
-            fmt_row = fmt_row.child(
-                button("remove-format", "Remove format", p, !s.busy, move |s, _| {
-                    if let (Some(root), Some(id)) = (s.root(), s.selected) {
-                        s.format_change = Some(crate::attachments::FormatChange::Remove {
-                            root,
-                            id,
-                            fmt: fmt.clone(),
-                        });
-                    }
-                })
-                .grow(1.),
-            );
-        }
-        panel = panel.child(fmt_row);
-    }
-
-    // Data files & containing folder
-    panel = panel.child(
-        row()
-            .w_full()
-            .gap(6.)
-            .child(
-                button("data-files", "Data files…", p, !s.busy, |s, _| {
-                    s.open_attachments()
-                })
-                .grow(1.),
-            )
-            .child(
-                button("open-folder", "Open folder", p, !s.busy, |s, _| {
-                    s.open_book_folder()
-                })
-                .grow(1.),
-            ),
-    );
-
     // Rich book details (publication date, languages, identifiers, custom columns, description)
     let mut info_rows = Vec::<(String, String)>::new();
     if let Some(pd) = book
         .extra
         .get("pubdate")
         .and_then(|v| v.first())
-        .filter(|s| !s.starts_with("0101-"))
+        .map(|s| bindery_catalogue::display_date(s))
+        .filter(|s| !s.is_empty())
     {
-        info_rows.push(("Published".into(), pd.chars().take(10).collect()));
+        info_rows.push(("Published".into(), pd));
     }
     if let Some(langs) = book.extra.get("languages").filter(|v| !v.is_empty()) {
         info_rows.push(("Languages".into(), langs.join(", ")));
@@ -1876,6 +1647,238 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
         }
         panel = panel.child(meta_box);
     }
+
+    panel = panel
+        .child(subtle_divider(p))
+        .child(section("Formats & conversion", p));
+    if !book.formats.is_empty() {
+        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
+        let mut formats = row().w_full().gap(6.).flex_wrap();
+        for (i, f) in book.formats.iter().enumerate() {
+            formats = formats.child(chip_button(
+                &format!("format-{i}"),
+                &f.name,
+                i == fmt_idx,
+                p,
+                !s.busy,
+                move |s, _| s.format = i,
+            ));
+        }
+        let selected_fmt = book
+            .formats
+            .get(fmt_idx)
+            .map(|f| f.name.as_str())
+            .unwrap_or_default();
+        let convertible = bindery_formats::INPUT_FORMATS
+            .iter()
+            .any(|ext| ext.eq_ignore_ascii_case(selected_fmt));
+
+        panel = panel.child(formats).child(
+            row()
+                .w_full()
+                .gap(6.)
+                .child(
+                    button(
+                        "convert-library",
+                        "Convert & add…",
+                        p,
+                        !s.busy && convertible,
+                        |s, _| s.conversion_visible = !s.conversion_visible,
+                    )
+                    .grow(1.),
+                )
+                .child(
+                    button(
+                        "convert",
+                        "Convert to file…",
+                        p,
+                        !s.busy && convertible,
+                        |s, tx| s.convert(tx),
+                    )
+                    .grow(1.),
+                ),
+        );
+        if !convertible && !selected_fmt.is_empty() {
+            let note = if selected_fmt.eq_ignore_ascii_case("pdf") {
+                "PDF conversion is excluded; View and device transfer work directly."
+            } else {
+                "This format cannot be converted."
+            };
+            panel = panel.child(row().key("convert-disabled-note").child(muted(note, p)));
+        }
+        if s.conversion_visible && convertible {
+            let mut choices = row().w_full().gap(5.).flex_wrap();
+            for &ext in bindery_formats::OUTPUT_FORMATS {
+                if ext != "oeb"
+                    && !book
+                        .formats
+                        .iter()
+                        .any(|f| f.name.eq_ignore_ascii_case(ext))
+                {
+                    choices = choices.child(chip_button(
+                        &format!("convert-{ext}"),
+                        &ext.to_uppercase(),
+                        false,
+                        p,
+                        !s.busy,
+                        move |s, _| s.attach_conversion(ext),
+                    ));
+                }
+            }
+            panel = panel.child(
+                surface_card(p)
+                    .key("conversion-panel")
+                    .padding(12.)
+                    .gap(8.)
+                    .child(section("Choose target format", p))
+                    .child(choices)
+                    .child(subtle_divider(p))
+                    .child(crate::conversion_settings::view(s, p))
+                    .child(crate::epub_settings::view(s, p))
+                    .child(crate::kepub_settings::view(s, p)),
+            );
+        }
+    }
+
+    // Format attachment / removal row (grouped inside Formats & conversion)
+    if let Some(change) = &s.format_change {
+        panel = panel.child(
+            col()
+                .key("format-change-box")
+                .w_full()
+                .gap(8.)
+                .child(
+                    row().w_full().child(
+                        button("attach-format", "Add format…", p, !s.busy, |s, tx| {
+                            s.attach_format(tx)
+                        })
+                        .grow(1.),
+                    ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .padding(12.)
+                        .gap(8.)
+                        .radius(10.)
+                        .fill(p.error_container)
+                        .border(1., p.error.alpha(0.35))
+                        .child(
+                            text(change.question())
+                                .font(TextStyle::new(13., 560.))
+                                .color(p.on_error_container)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(6.)
+                                .child(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
+                                    s.format_change = None
+                                }))
+                                .child(danger_button(
+                                    "format-confirm",
+                                    "Confirm",
+                                    p,
+                                    !s.busy,
+                                    true,
+                                    |s, _| s.finish_format_change(),
+                                )),
+                        ),
+                ),
+        );
+    } else {
+        let mut fmt_row = row().key("format-actions-row").w_full().gap(6.).child(
+            button("attach-format", "Add format…", p, !s.busy, |s, tx| {
+                s.attach_format(tx)
+            })
+            .grow(1.),
+        );
+        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
+        if let Some(format) = book.formats.get(fmt_idx) {
+            let fmt = format.name.clone();
+            fmt_row = fmt_row.child(
+                button("remove-format", "Remove format", p, !s.busy, move |s, _| {
+                    if let (Some(root), Some(id)) = (s.root(), s.selected) {
+                        s.format_change = Some(crate::attachments::FormatChange::Remove {
+                            root,
+                            id,
+                            fmt: fmt.clone(),
+                        });
+                    }
+                })
+                .grow(1.),
+            );
+        }
+        panel = panel.child(fmt_row);
+    }
+
+    panel = panel
+        .child(subtle_divider(p))
+        .child(section("Files & export", p));
+
+    // Export row
+    let mut export_row = row().w_full().gap(6.).child(
+        button("save-to-disk", "Save to disk…", p, !s.busy, |s, tx| {
+            s.save_to_disk(tx)
+        })
+        .grow(1.),
+    );
+    if !book.formats.is_empty() {
+        export_row = export_row.child(
+            button("export-copy", "Save a copy…", p, !s.busy, |s, tx| {
+                s.export_copy(tx)
+            })
+            .grow(1.),
+        );
+    }
+    panel = panel.child(export_row);
+
+    let book_id = book.id;
+    let has_embeddable = !book.formats.is_empty();
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(6.)
+            .child(
+                button(
+                    "embed-metadata",
+                    "Embed metadata",
+                    p,
+                    !s.busy && has_embeddable,
+                    move |s, _| s.embed_metadata_for(vec![book_id]),
+                )
+                .grow(1.),
+            )
+            .child(
+                button(
+                    "copy-to-library",
+                    "Copy to library…",
+                    p,
+                    !s.busy,
+                    move |s, tx| s.copy_books_to_library(tx, vec![book_id], false),
+                )
+                .grow(1.),
+            ),
+    );
+
+    // Data files & containing folder
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(6.)
+            .child(
+                button("data-files", "Data files…", p, !s.busy, |s, _| {
+                    s.open_attachments()
+                })
+                .grow(1.),
+            )
+            .child(
+                button("open-folder", "Open folder", p, !s.busy, |s, _| {
+                    s.open_book_folder()
+                })
+                .grow(1.),
+            ),
+    );
 
     panel = panel.child(subtle_divider(p));
     panel = if s.confirming_removal {

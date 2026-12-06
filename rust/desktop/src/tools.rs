@@ -348,35 +348,8 @@ pub fn view(s: &State, p: Palette) -> El {
                 .px(8.)
                 .pt(2.)
                 .pb(4.)
-                .child(section("Library tools", p)),
+                .child(section("Organize & edit", p)),
         )
-        .child(sidebar_item(
-            "library-settings",
-            "Maintenance & integrity",
-            matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
-            p,
-            ready,
-            |s, _| s.tools.tab = Tab::Library,
-        ))
-        .child(sidebar_item(
-            "custom-columns",
-            "Custom columns",
-            s.tools.tab == Tab::Columns,
-            p,
-            ready,
-            |s, _| {
-                s.tools.confirm_delete_column = None;
-                s.tools.tab = Tab::Columns;
-            },
-        ))
-        .child(sidebar_item(
-            "manage-categories",
-            "Manage categories",
-            s.tools.tab == Tab::Categories,
-            p,
-            ready,
-            |s, _| s.tools.tab = Tab::Categories,
-        ))
         .child(sidebar_item(
             "bulk-edit",
             "Bulk metadata edit",
@@ -387,6 +360,14 @@ pub fn view(s: &State, p: Palette) -> El {
                 s.tools.bulk.confirm = None;
                 s.tools.tab = Tab::Bulk;
             },
+        ))
+        .child(sidebar_item(
+            "manage-categories",
+            "Manage categories",
+            s.tools.tab == Tab::Categories,
+            p,
+            ready,
+            |s, _| s.tools.tab = Tab::Categories,
         ))
         .child(sidebar_item(
             "virtual-libraries",
@@ -409,6 +390,27 @@ pub fn view(s: &State, p: Palette) -> El {
                 s.tools.tab = Tab::Searches;
                 s.tools.search_query = TextEdit::new(&s.query.text);
             },
+        ))
+        .child(sidebar_item(
+            "custom-columns",
+            "Custom columns",
+            s.tools.tab == Tab::Columns,
+            p,
+            ready,
+            |s, _| {
+                s.tools.confirm_delete_column = None;
+                s.tools.tab = Tab::Columns;
+            },
+        ))
+        .child(row().py(6.).child(subtle_divider(p)))
+        .child(row().px(8.).pb(4.).child(section("Maintenance", p)))
+        .child(sidebar_item(
+            "library-settings",
+            "Maintenance & integrity",
+            matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
+            p,
+            ready,
+            |s, _| s.tools.tab = Tab::Library,
         ))
         .child(row().py(6.).child(subtle_divider(p)))
         .child(row().px(8.).pb(4.).child(section("Preferences", p)))

@@ -125,7 +125,7 @@ impl Column {
             "colnum":self.id,"display":self.display,"is_custom":true,"is_category":self.normalized,"search_terms":[self.key],
             "link_column":"value","category_sort":"value","is_csp":false,"is_editable":self.stored_editable,"#value#":value,"#extra#":index})
     }
-    fn parse(&self, db: &Connection, v: &str) -> Result<Sql> {
+    fn parse(&self, v: &str) -> Result<Sql> {
         Ok(match self.kind.as_str() {
             "int" => Sql::Integer(v.parse()?),
             "float" => {
@@ -147,14 +147,7 @@ impl Column {
                 "false" | "no" | "0" => 0,
                 _ => return Err("Enter true or false".into()),
             }),
-            "datetime" => {
-                let valid: bool =
-                    db.query_row("SELECT julianday(?) IS NOT NULL", [v], |r| r.get(0))?;
-                if !valid {
-                    return Err("Enter an ISO date or timestamp".into());
-                }
-                Sql::Text(v.into())
-            }
+            "datetime" => Sql::Text(crate::metadata::normalize_datetime(v)?),
             "enumeration" => {
                 if !self.display["enum_values"]
                     .as_array()
@@ -238,7 +231,7 @@ impl Column {
             };
             db.execute(&format!("DELETE FROM {links} WHERE book=?"), [book])?;
             for s in values.into_iter().filter(|s| !s.is_empty()) {
-                let v = self.parse(db, s)?;
+                let v = self.parse(s)?;
                 db.execute(
                     &format!("INSERT OR IGNORE INTO {table}(value) VALUES(?)"),
                     [&v],
@@ -265,7 +258,7 @@ impl Column {
             if let Some(input) = values.first().filter(|v| !v.is_empty()) {
                 db.execute(
                     &format!("INSERT INTO {table}(book,value) VALUES(?,?)"),
-                    params![book, self.parse(db, input)?],
+                    params![book, self.parse(input)?],
                 )?;
             }
         }

@@ -220,7 +220,11 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             }
             "author_sort" | "title_sort" => (),
             "pubdate" => {
-                db.execute("UPDATE books SET pubdate=? WHERE id=?", params![v, id])?;
+                let normalized = normalize_pubdate(v)?;
+                db.execute(
+                    "UPDATE books SET pubdate=? WHERE id=?",
+                    params![normalized, id],
+                )?;
             }
             k if k.starts_with('#') => crate::custom::columns(db)?
                 .into_iter()
@@ -1027,7 +1031,10 @@ impl From<bindery_formats::BookMetadata> for Import {
             ("author_sort", m.author_sort),
             ("title_sort", m.title_sort),
             ("rating", m.rating.map(|v| (v / 2.).to_string())),
-            ("pubdate", m.pubdate),
+            (
+                "pubdate",
+                m.pubdate.and_then(|pd| normalize_pubdate(&pd).ok()),
+            ),
             ("comments", m.comments),
             ("publisher", m.publisher),
             ("series_index", m.series_index.map(|i| i.to_string())),
@@ -1060,6 +1067,114 @@ impl From<bindery_formats::BookMetadata> for Import {
         mi
     }
 }
+pub const UNDEFINED_DATE: &str = "0101-01-01 00:00:00+00:00";
+
+/// Current calendar date in the user's local timezone (`YYYY-MM-DD`).
+pub fn local_today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Normalize a publication date string to Calibre's canonical SQLite UTC timestamp
+/// (`YYYY-MM-DD HH:MM:SS+00:00`), using UTC noon (`12:00:00+00:00`) for date-only
+/// and UTC-midnight inputs so no timezone from UTC-12 to UTC+12 ever shifts the day.
+/// Empty or `0101-*` inputs map to `UNDEFINED_DATE`.
+pub fn normalize_pubdate(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with("0101-") {
+        return Ok(UNDEFINED_DATE.to_owned());
+    }
+    normalize_datetime(s)
+}
+
+/// Normalize a non-empty date or ISO-8601 timestamp to Calibre's canonical SQLite
+/// UTC format (`YYYY-MM-DD HH:MM:SS+00:00`).
+pub fn normalize_datetime(raw: &str) -> Result<String> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Enter an ISO date or timestamp".into());
+    }
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let year: i32 = s.parse().map_err(|_| "Enter a valid year (YYYY)")?;
+        if (1..=9999).contains(&year) {
+            return Ok(format!("{year:04}-01-01 12:00:00+00:00"));
+        }
+    }
+    if s.len() == 7
+        && s.as_bytes()[4] == b'-'
+        && let Ok(d) = NaiveDate::parse_from_str(&format!("{s}-15"), "%Y-%m-%d")
+    {
+        return Ok(format!("{} 12:00:00+00:00", d.format("%Y-%m-%d")));
+    }
+    if s.len() == 10
+        && let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    {
+        return Ok(format!("{} 12:00:00+00:00", d.format("%Y-%m-%d")));
+    }
+    let iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
+        format!("{}T{}", &s[..10], &s[11..])
+    } else {
+        s.to_owned()
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+        let utc = dt.with_timezone(&Utc);
+        if dt.offset().local_minus_utc() == 0
+            && utc.hour() == 0
+            && utc.minute() == 0
+            && utc.second() == 0
+            && !utc.format("%Y-").to_string().starts_with("0101-")
+        {
+            return Ok(format!("{} 12:00:00+00:00", utc.format("%Y-%m-%d")));
+        }
+        return Ok(utc.format("%Y-%m-%d %H:%M:%S+00:00").to_string());
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            if ndt.hour() == 0
+                && ndt.minute() == 0
+                && ndt.second() == 0
+                && !ndt.format("%Y-").to_string().starts_with("0101-")
+            {
+                return Ok(format!("{} 12:00:00+00:00", ndt.format("%Y-%m-%d")));
+            }
+            return Ok(ndt.format("%Y-%m-%d %H:%M:%S+00:00").to_string());
+        }
+    }
+    Err("Enter a valid date (YYYY-MM-DD, YYYY-MM, YYYY, or ISO timestamp)".into())
+}
+
+/// Format a stored `pubdate` / `datetime` string for display as a calendar date (`YYYY-MM-DD`)
+/// without ever shifting a UTC-midnight date back by one day in Western timezones.
+pub fn display_date(raw: &str) -> String {
+    use chrono::{DateTime, Local, Timelike, Utc};
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with("0101-") {
+        return String::new();
+    }
+    let iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
+        format!("{}T{}", &s[..10], &s[11..])
+    } else {
+        s.to_owned()
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+        let utc = dt.with_timezone(&Utc);
+        if dt.offset().local_minus_utc() == 0
+            && utc.hour() == 0
+            && utc.minute() == 0
+            && utc.second() == 0
+        {
+            return utc.format("%Y-%m-%d").to_string();
+        }
+        return dt.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    }
+    s.chars().take(10).collect()
+}
+
 impl Import {
     pub fn into_edit(mut self) -> (BTreeMap<String, String>, Option<Vec<u8>>) {
         if !self.title.trim().is_empty() {
