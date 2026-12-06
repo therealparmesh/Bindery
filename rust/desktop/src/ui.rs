@@ -1021,23 +1021,29 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             )
             .grow(1.),
         )
-        .child(button(
-            "select-all-books",
-            if !s.matches.is_empty() && s.selected_books.len() == s.matches.len() {
-                "Clear selection"
-            } else {
-                "Select all"
-            },
-            p,
-            !s.busy && !s.matches.is_empty(),
-            |s, _| {
-                if s.selected_books.len() == s.matches.len() {
-                    s.clear_selection();
+        .child({
+            let all_visible_selected = !s.matches.is_empty()
+                && s.matches
+                    .iter()
+                    .all(|&i| s.selected_books.contains(&lib.books[i].id));
+            button(
+                "select-all-books",
+                if all_visible_selected {
+                    "Clear selection"
                 } else {
-                    s.select_all_matching();
-                }
-            },
-        ))
+                    "Select all"
+                },
+                p,
+                !s.busy && !s.matches.is_empty(),
+                move |s, _| {
+                    if all_visible_selected {
+                        s.clear_selection();
+                    } else {
+                        s.select_all_matching();
+                    }
+                },
+            )
+        })
         .child(button(
             "prev",
             "Previous",

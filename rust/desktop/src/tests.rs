@@ -247,7 +247,7 @@ fn duplicates_batch_detects_same_title_queues_review_and_summarizes() {
 }
 
 #[test]
-fn ui_view_renders_empty_loaded_tools_and_export_states_without_panicking() {
+fn ui_view_switches_between_welcome_library_tools_export_and_devices_panes() {
     let (_dir, lib_path) = make_library(2);
     let mut rt = rune::Runtime::new(
         State::default(),
@@ -259,28 +259,35 @@ fn ui_view_renders_empty_loaded_tools_and_export_states_without_panicking() {
         },
     );
     // Empty state before library open.
-    rt.frame(1. / 60.);
+    rt.frame(0.5);
+    assert!(rt.find("pane-welcome").is_some());
 
     // Loaded library state.
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.invalidate();
-    rt.frame(1. / 60.);
+    rt.frame(0.5);
+    assert!(rt.find("pane-library").is_some());
 
     // Tools panel visible.
     rt.state.open_tools();
     rt.invalidate();
-    rt.frame(1. / 60.);
+    rt.frame(0.5);
+    assert!(rt.find("pane-tools").is_some());
 
     // Export settings editor open.
     export_settings::Editor::open(&mut rt.state);
     rt.invalidate();
-    rt.frame(1. / 60.);
+    rt.frame(0.5);
+    assert!(rt.state.export_editor.is_some());
+    assert!(rt.find("pane-tools").is_none());
 
-    // Devices panel visible.
+    // Devices panel visible after closing export editor.
+    rt.state.export_editor = None;
     rt.state.tools_visible = false;
     rt.state.devices.visible = true;
     rt.invalidate();
-    rt.frame(1. / 60.);
+    rt.frame(0.5);
+    assert!(rt.find("pane-devices").is_some());
 }
 
 #[test]
