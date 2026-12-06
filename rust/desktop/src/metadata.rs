@@ -347,6 +347,9 @@ impl Editor {
         }
         if key != "tags" && key != "authors" && key != "languages" && !multi_custom {
             self.picker_field = None;
+            if self.focused_field.as_deref() == Some(key) {
+                self.focused_field = None;
+            }
         }
     }
 
@@ -1046,7 +1049,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
         )
     } else {
-        let mut tf = text_field(
+        text_field(
             &editor.fields[i],
             format!("field-{i}"),
             label,
@@ -1054,20 +1057,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             p,
             ready,
             move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
-        );
-        if field_supports_picker(key) {
-            let k_enter = key_focus.clone();
-            tf = tf.on_focus_change(move |s: &mut State, focused, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    if focused {
-                        ed.focused_field = Some(k_enter.clone());
-                    } else if ed.focused_field.as_deref() == Some(k_enter.as_str()) {
-                        ed.focused_field = None;
-                    }
-                }
-            });
-        }
-        tf
+        )
     };
 
     let mut header = row()
@@ -1185,6 +1175,18 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
         .gap(4.)
         .child(header)
         .child(input);
+    if field_supports_picker(key) {
+        let k_enter = key_focus;
+        box_col = box_col.on_focus_within_change(move |s: &mut State, within, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                if within {
+                    ed.focused_field = Some(k_enter.clone());
+                } else if ed.focused_field.as_deref() == Some(k_enter.as_str()) {
+                    ed.focused_field = None;
+                }
+            }
+        });
+    }
 
     if let Some(tray) = suggestion_tray(editor, key, p, ready) {
         box_col = box_col.child(tray);
@@ -1348,7 +1350,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             .child(section("Custom columns", p).key("custom-cols-heading"));
         for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
             let key_focus = key.clone();
-            let mut input = text_field(
+            let input = text_field(
                 draft,
                 format!("custom-{key}"),
                 name.clone(),
@@ -1357,15 +1359,6 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 ready,
                 move |s: &mut State| &mut s.editor.as_mut().unwrap().custom[i].3,
             );
-            input = input.on_focus_change(move |s: &mut State, focused, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    if focused {
-                        ed.focused_field = Some(key_focus.clone());
-                    } else if ed.focused_field.as_deref() == Some(key_focus.as_str()) {
-                        ed.focused_field = None;
-                    }
-                }
-            });
             let mut header = row()
                 .w_full()
                 .center_y()
@@ -1395,6 +1388,15 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .key(format!("custom-wrap-{key}"))
                 .w_full()
                 .gap(4.)
+                .on_focus_within_change(move |s: &mut State, within, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        if within {
+                            ed.focused_field = Some(key_focus.clone());
+                        } else if ed.focused_field.as_deref() == Some(key_focus.as_str()) {
+                            ed.focused_field = None;
+                        }
+                    }
+                })
                 .child(header)
                 .child(input);
             if let Some(tray) = suggestion_tray(editor, key, p, ready) {

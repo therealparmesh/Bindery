@@ -1530,4 +1530,37 @@ fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
         metadata(&lib2, opened2.books[0].id).unwrap()["publisher"],
         "Orbit"
     );
+
+    // Exact same-case category rename is a clean no-op
+    assert_eq!(
+        calibre_catalogue::bulk::rename_category(&lib1, "publisher", "Orbit", Some("Orbit"))
+            .unwrap(),
+        0
+    );
+
+    // Copy to library preserves data/ companion files and matching custom columns
+    custom::create(&lib1, "shelf", "Shelf", "text", false, json!({})).unwrap();
+    custom::create(&lib2, "shelf", "Shelf", "text", false, json!({})).unwrap();
+    edit(&lib1, id, &fields(&[("#shelf", "A-12")]), None).unwrap();
+    {
+        let d = data_files::BookData::open(&lib1, id).unwrap();
+        d.add("notes.txt", std::io::Cursor::new(b"reader note"), false)
+            .unwrap();
+    }
+    let copy2 = calibre_catalogue::bulk::copy_to_library(&lib1, &lib2, &[id], false).unwrap();
+    assert_eq!(copy2.copied_books, 1);
+    let copied_id = Library::open(&lib2)
+        .unwrap()
+        .books
+        .iter()
+        .map(|b| b.id)
+        .max()
+        .unwrap();
+    assert_eq!(metadata(&lib2, copied_id).unwrap()["#shelf"], "A-12");
+    let dst_files = data_files::BookData::open(&lib2, copied_id)
+        .unwrap()
+        .list()
+        .unwrap();
+    assert_eq!(dst_files.len(), 1);
+    assert_eq!(dst_files[0].name, "notes.txt");
 }

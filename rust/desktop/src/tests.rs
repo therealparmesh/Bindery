@@ -993,3 +993,94 @@ fn tools_custom_columns_delete_and_manage_categories_ui() {
     assert!(rt.find("cat-rename").is_some());
     assert!(rt.find("cat-delete").is_some());
 }
+
+#[test]
+fn live_autocomplete_click_survives_focus_within_and_min_window_size_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("FocusWithinLib");
+    actions::create(&lib).unwrap();
+    let add = |file: &str, title: &str, pub_name: &str| {
+        let p = dir.path().join(file);
+        fs::write(&p, "hello").unwrap();
+        calibre_catalogue::add(
+            &lib,
+            &p,
+            &calibre_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Ada North".into()],
+                fields: [("publisher".into(), pub_name.into())]
+                    .into_iter()
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id1 = add("1.txt", "First", "Chilton");
+    let id2 = add("2.txt", "Second", "");
+    calibre_catalogue::saved::update_virtual_library(&lib, "All", Some("title:First")).unwrap();
+    calibre_catalogue::saved::update(&lib, "Quick", Some("publisher:=Chilton")).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1240., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id2));
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Focus Publisher input directly (WITHOUT clicking Pick…) and click the live suggestion chip
+    let (fx, fy) = rt.find("field-5").expect("missing publisher input");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.5);
+    let (px, py) = rt
+        .find("pick-publisher-0")
+        .expect("live suggestion should appear on focus");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("publisher"),
+        "Chilton"
+    );
+
+    // Stress-test minimum window size (780 x 520) across active drawers and panes
+    let mut min_rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env {
+            system_dark: true,
+            scale: 1.,
+        },
+    );
+    min_rt.state.set_library(Library::open(&lib).unwrap());
+    min_rt.state.tag_browser_open = true;
+    min_rt.state.saved_searches_open = true;
+    min_rt.state.toggle_book_checked(id1);
+    min_rt.state.toggle_book_checked(id2);
+    min_rt.invalidate();
+    min_rt.frame(0.5);
+
+    min_rt.state.edit();
+    min_rt.invalidate();
+    min_rt.frame(0.5);
+
+    min_rt.state.editor = None;
+    min_rt.state.open_tools();
+    min_rt.invalidate();
+    min_rt.frame(0.5);
+
+    min_rt.state.tools_visible = false;
+    min_rt.state.show_devices();
+    min_rt.invalidate();
+    min_rt.frame(0.5);
+}

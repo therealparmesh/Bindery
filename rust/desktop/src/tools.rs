@@ -865,6 +865,19 @@ pub fn view(s: &State, p: Palette) -> El {
             }
         }
         Tab::Columns => {
+            let mut type_chips = row().w_full().gap(5.).flex_wrap();
+            for t in [
+                "text", "series", "rating", "bool", "int", "float", "datetime", "comments",
+            ] {
+                type_chips = type_chips.child(chip_button(
+                    &format!("col-type-{t}"),
+                    t,
+                    s.tools.kind.text.trim().eq_ignore_ascii_case(t),
+                    p,
+                    ready,
+                    move |s, _| s.tools.kind = TextEdit::new(t),
+                ));
+            }
             panel = panel.child(
                 card(p)
                     .padding(18.)
@@ -891,14 +904,9 @@ pub fn view(s: &State, p: Palette) -> El {
                                 )
                                 .grow(1.),
                             )
-                            .child(
-                                input("Type", &s.tools.kind, |s| &mut s.tools.kind, p).w(150.),
-                            ),
+                            .child(input("Type", &s.tools.kind, |s| &mut s.tools.kind, p).w(150.)),
                     )
-                    .child(muted(
-                        "Supported types: text, int, float, bool, datetime, comments, rating, or series.",
-                        p,
-                    ))
+                    .child(type_chips)
                     .child(
                         row()
                             .gap(8.)

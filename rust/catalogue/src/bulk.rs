@@ -502,6 +502,12 @@ pub fn merge_books(
         report.added_formats += 1;
     }
 
+    for &src_id in &sources {
+        if lib.books.iter().any(|b| b.id == src_id) {
+            copy_data_files(root, src_id, root, target_id)?;
+        }
+    }
+
     if delete_others {
         for &src_id in &sources {
             if lib.books.iter().any(|b| b.id == src_id) {
@@ -512,6 +518,28 @@ pub fn merge_books(
     }
 
     Ok(report)
+}
+
+fn copy_data_files(src_root: &Path, src_id: i64, dst_root: &Path, dst_id: i64) -> Result<()> {
+    let entries = {
+        let src_data = crate::data_files::BookData::open(src_root, src_id)?;
+        let list = src_data.list()?;
+        let mut blobs = Vec::with_capacity(list.len());
+        for entry in list {
+            let mut bytes = Vec::new();
+            src_data.get(&entry.name, &mut bytes)?;
+            blobs.push((entry.name, bytes));
+        }
+        blobs
+    };
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let dst_data = crate::data_files::BookData::open(dst_root, dst_id)?;
+    for (name, bytes) in entries {
+        let _ = dst_data.attach(&name, std::io::Cursor::new(bytes), false)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -588,6 +616,19 @@ pub fn copy_to_library(
     }
 
     let src_lib = crate::library::Library::open(&src_canon)?;
+    let dst_lib = crate::library::Library::open(&dst_canon)?;
+    let shared_custom: Vec<String> = src_lib
+        .custom_columns
+        .iter()
+        .filter(|sc| {
+            sc.kind != "composite"
+                && dst_lib
+                    .custom_columns
+                    .iter()
+                    .any(|dc| dc.key == sc.key && dc.kind == sc.kind)
+        })
+        .map(|sc| sc.key.clone())
+        .collect();
     let mut report = CopyReport::default();
 
     for &id in ids {
@@ -637,6 +678,12 @@ pub fn copy_to_library(
                 fields.insert("identifiers".into(), pairs.join(", "));
             }
         }
+        for key in &shared_custom {
+            let v = read_field_text(&meta, key);
+            if !v.trim().is_empty() {
+                fields.insert(key.clone(), v);
+            }
+        }
         let cover = book.cover(&src_canon).and_then(|p| std::fs::read(p).ok());
         let import = crate::Import {
             title: book.title.clone(),
@@ -668,6 +715,9 @@ pub fn copy_to_library(
                 attach_ok = false;
             }
         }
+        if let Err(e) = copy_data_files(&src_canon, id, &dst_canon, new_id) {
+            report.errors.push(format!("Book #{id} data: {e}"));
+        }
         report.copied_books += 1;
         if delete_after && attach_ok {
             match crate::remove(&src_canon, id) {
@@ -692,6 +742,9 @@ pub fn rename_category(
         return Err("Choose an existing category value.".into());
     }
     let replacement = new_value.map(str::trim).filter(|s| !s.is_empty());
+    if replacement == Some(old) {
+        return Ok(0);
+    }
     if !matches!(field, "authors" | "series" | "tags" | "publisher") {
         return Err(format!("Unsupported category field: {field}").into());
     }
