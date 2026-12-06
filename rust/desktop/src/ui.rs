@@ -983,9 +983,13 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                     .font(TextStyle::new(12., 700.))
                     .color(p.on_primary),
             )
-            .on_press(move |s: &mut State| {
+            .on_press_tx(move |s: &mut State, tx| {
                 if !s.busy {
-                    s.toggle_book_checked(id);
+                    if tx.mods().shift {
+                        s.select_range_checked(id);
+                    } else {
+                        s.toggle_book_checked(id);
+                    }
                 }
             });
 
@@ -1009,9 +1013,16 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             .child(series_cell)
             .child(rating_cell)
             .child(format_cell)
-            .on_press(move |s: &mut State| {
+            .on_press_tx(move |s: &mut State, tx| {
                 if !s.busy {
-                    s.select(Some(id))
+                    let mods = tx.mods();
+                    if mods.shift {
+                        s.select_range_checked(id);
+                    } else if mods.cmd || mods.ctrl {
+                        s.toggle_book_checked(id);
+                    } else {
+                        s.select(Some(id));
+                    }
                 }
             })
             .on_double_press(move |s: &mut State| {

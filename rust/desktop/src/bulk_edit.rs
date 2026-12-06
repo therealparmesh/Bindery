@@ -8,14 +8,15 @@ use crate::{
         muted, section, subtle_divider, text_field, tonal_button,
     },
 };
-use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, SearchReplace, TitleCase};
+use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
 use rune::{El, TextEdit, col, row};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum BulkTab {
     #[default]
     Basic,
+    Custom,
     SearchReplace,
 }
 
@@ -23,24 +24,35 @@ pub(crate) struct BulkState {
     pub(crate) tab: BulkTab,
     pub(crate) authors: TextEdit,
     pub(crate) author_sort: TextEdit,
+    pub(crate) auto_author_sort: bool,
+    pub(crate) auto_title_sort: bool,
     pub(crate) publisher: TextEdit,
+    pub(crate) clear_publisher: bool,
     pub(crate) series: TextEdit,
+    pub(crate) clear_series: bool,
     pub(crate) auto_number_series: bool,
+    pub(crate) series_start: TextEdit,
+    pub(crate) series_step: TextEdit,
     pub(crate) rating: Option<u8>,
     pub(crate) languages: TextEdit,
+    pub(crate) clear_languages: bool,
     pub(crate) pubdate: TextEdit,
+    pub(crate) clear_pubdate: bool,
+    pub(crate) clear_comments: bool,
     pub(crate) add_tags: TextEdit,
     pub(crate) remove_tags: TextEdit,
     pub(crate) clear_tags: bool,
     pub(crate) swap_title_author: bool,
     pub(crate) title_case: Option<TitleCase>,
     pub(crate) cover: Option<CoverAction>,
-    pub(crate) custom_field: TextEdit,
-    pub(crate) custom_value: TextEdit,
+    pub(crate) custom_values: BTreeMap<String, TextEdit>,
+    pub(crate) custom_clears: BTreeSet<String>,
     pub(crate) picker_field: Option<String>,
     pub(crate) focused_field: Option<String>,
     // Search & replace
     pub(crate) sr_field: String,
+    pub(crate) sr_dest: Option<String>,
+    pub(crate) sr_mode: ReplaceMode,
     pub(crate) sr_search: TextEdit,
     pub(crate) sr_replace: TextEdit,
     pub(crate) sr_regex: bool,
@@ -55,23 +67,34 @@ impl Default for BulkState {
             tab: BulkTab::Basic,
             authors: TextEdit::new(""),
             author_sort: TextEdit::new(""),
+            auto_author_sort: false,
+            auto_title_sort: false,
             publisher: TextEdit::new(""),
+            clear_publisher: false,
             series: TextEdit::new(""),
+            clear_series: false,
             auto_number_series: false,
+            series_start: TextEdit::new("1"),
+            series_step: TextEdit::new("1"),
             rating: None,
             languages: TextEdit::new(""),
+            clear_languages: false,
             pubdate: TextEdit::new(""),
+            clear_pubdate: false,
+            clear_comments: false,
             add_tags: TextEdit::new(""),
             remove_tags: TextEdit::new(""),
             clear_tags: false,
             swap_title_author: false,
             title_case: None,
             cover: None,
-            custom_field: TextEdit::new(""),
-            custom_value: TextEdit::new(""),
+            custom_values: BTreeMap::new(),
+            custom_clears: BTreeSet::new(),
             picker_field: None,
             focused_field: None,
             sr_field: "title".into(),
+            sr_dest: None,
+            sr_mode: ReplaceMode::Replace,
             sr_search: TextEdit::new(""),
             sr_replace: TextEdit::new(""),
             sr_regex: false,
@@ -85,6 +108,19 @@ impl Default for BulkState {
 impl BulkState {
     pub(crate) fn reset_fields(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn sync_custom_columns(
+        &mut self,
+        cols: &[bindery_catalogue::library::CustomColumnSummary],
+    ) {
+        for c in cols {
+            if c.kind != "composite" {
+                self.custom_values
+                    .entry(c.key.clone())
+                    .or_insert_with(|| TextEdit::new(""));
+            }
+        }
     }
 
     fn build_spec(&self) -> (BulkEdit, Vec<String>) {
@@ -101,14 +137,47 @@ impl BulkState {
         if let Some(v) = non_empty(&self.author_sort) {
             summary.push(format!("author sort → {v}"));
             spec.author_sort = Some(v);
+        } else if self.auto_author_sort {
+            summary.push("auto-set author sort".into());
+            spec.auto_author_sort = true;
         }
-        if let Some(v) = non_empty(&self.publisher) {
+        if self.auto_title_sort {
+            summary.push("auto-set title sort".into());
+            spec.auto_title_sort = true;
+        }
+        if self.clear_publisher {
+            summary.push("clear publisher".into());
+            spec.clear_publisher = true;
+        } else if let Some(v) = non_empty(&self.publisher) {
             summary.push(format!("publisher → {v}"));
             spec.publisher = Some(v);
         }
-        if let Some(v) = non_empty(&self.series) {
+        if self.clear_series {
+            summary.push("clear series".into());
+            spec.clear_series = true;
+        } else if let Some(v) = non_empty(&self.series) {
             if self.auto_number_series {
-                summary.push(format!("series → {v} (auto-numbered)"));
+                let start = self
+                    .series_start
+                    .text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(1.0);
+                let step = self
+                    .series_step
+                    .text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(1.0);
+                summary.push(format!(
+                    "series → {v} (auto-numbered from {start}, +{step})"
+                ));
+                spec.series_start = Some(start);
+                spec.series_step = Some(step);
             } else {
                 summary.push(format!("series → {v}"));
             }
@@ -123,13 +192,23 @@ impl BulkState {
             });
             spec.rating = Some(r.to_string());
         }
-        if let Some(v) = non_empty(&self.languages) {
+        if self.clear_languages {
+            summary.push("clear languages".into());
+            spec.clear_languages = true;
+        } else if let Some(v) = non_empty(&self.languages) {
             summary.push(format!("languages → {v}"));
             spec.languages = Some(v);
         }
-        if let Some(v) = non_empty(&self.pubdate) {
+        if self.clear_pubdate {
+            summary.push("clear pubdate".into());
+            spec.clear_pubdate = true;
+        } else if let Some(v) = non_empty(&self.pubdate) {
             summary.push(format!("pubdate → {v}"));
             spec.pubdate = Some(v);
+        }
+        if self.clear_comments {
+            summary.push("clear description".into());
+            spec.clear_comments = true;
         }
         if self.clear_tags {
             summary.push("clear existing tags".into());
@@ -169,30 +248,38 @@ impl BulkState {
             summary.push(match cover {
                 CoverAction::Remove => "remove covers".into(),
                 CoverAction::Generate => "generate covers".into(),
+                CoverAction::FromEbook => "extract covers from ebook".into(),
+                CoverAction::Trim => "trim cover borders".into(),
             });
             spec.cover = Some(cover);
         }
-        if let Some(cf) = non_empty(&self.custom_field) {
-            let key = if cf.starts_with('#') {
-                cf
-            } else {
-                format!("#{cf}")
-            };
-            let val = self.custom_value.text.clone();
-            summary.push(format!("{key} → “{val}”"));
-            spec.custom = BTreeMap::from([(key, val)]);
+        for key in &self.custom_clears {
+            summary.push(format!("clear {key}"));
+            spec.custom.insert(key.clone(), String::new());
+        }
+        for (key, te) in &self.custom_values {
+            if self.custom_clears.contains(key) {
+                continue;
+            }
+            if let Some(val) = non_empty(te) {
+                summary.push(format!("{key} → “{val}”"));
+                spec.custom.insert(key.clone(), val);
+            }
         }
         if !self.sr_search.text.is_empty() {
             let sr = SearchReplace {
                 field: self.sr_field.clone(),
+                destination: self.sr_dest.clone(),
+                mode: self.sr_mode,
                 search: self.sr_search.text.clone(),
                 replace: self.sr_replace.text.clone(),
                 regex: self.sr_regex,
                 case_sensitive: self.sr_case_sensitive,
             };
+            let target = sr.destination.as_deref().unwrap_or(&sr.field);
             summary.push(format!(
-                "replace “{}” → “{}” in {}",
-                sr.search, sr.replace, sr.field
+                "replace “{}” → “{}” ({} → {})",
+                sr.search, sr.replace, sr.field, target
             ));
             spec.search_replace = Some(sr);
         }
@@ -232,6 +319,9 @@ impl State {
         self.protected = Default::default();
         self.tools.bulk.confirm = None;
         self.tools.bulk.sr_preview.clear();
+        if let Some(lib) = &self.library {
+            self.tools.bulk.sync_custom_columns(&lib.custom_columns);
+        }
         self.tools.open_bulk_tab();
         self.message.clear();
     }
@@ -245,6 +335,8 @@ impl State {
         }
         let sr = SearchReplace {
             field: self.tools.bulk.sr_field.clone(),
+            destination: self.tools.bulk.sr_dest.clone(),
+            mode: self.tools.bulk.sr_mode,
             search: self.tools.bulk.sr_search.text.clone(),
             replace: self.tools.bulk.sr_replace.text.clone(),
             regex: self.tools.bulk.sr_regex,
@@ -474,9 +566,16 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             );
     }
 
+    let custom_count = s.library.as_ref().map_or(0, |l| {
+        l.custom_columns
+            .iter()
+            .filter(|c| c.kind != "composite")
+            .count()
+    });
     let tabs = row()
         .w_full()
         .gap(6.)
+        .flex_wrap()
         .child(chip_button(
             "bulk-tab-basic",
             "Basic metadata",
@@ -484,6 +583,20 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s, _| s.tools.bulk.tab = BulkTab::Basic,
+        ))
+        .child(chip_button(
+            "bulk-tab-custom",
+            &format!("Custom metadata ({custom_count})"),
+            bulk.tab == BulkTab::Custom,
+            p,
+            ready,
+            |s, _| {
+                if let Some(lib) = &s.library {
+                    let cols = lib.custom_columns.clone();
+                    s.tools.bulk.sync_custom_columns(&cols);
+                }
+                s.tools.bulk.tab = BulkTab::Custom;
+            },
         ))
         .child(chip_button(
             "bulk-tab-sr",
@@ -565,6 +678,8 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             for (id, label, value) in [
                 ("keep", "Keep covers", None),
                 ("generate", "Generate covers", Some(CoverAction::Generate)),
+                ("ebook", "From ebook", Some(CoverAction::FromEbook)),
+                ("trim", "Trim borders", Some(CoverAction::Trim)),
                 ("remove", "Remove covers", Some(CoverAction::Remove)),
             ] {
                 cover_row = cover_row.child(chip_button(
@@ -604,7 +719,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                             "Leave blank to keep",
                             &bulk.author_sort,
                             p,
-                            ready,
+                            ready && !bulk.auto_author_sort,
                             |s| &mut s.tools.bulk.author_sort,
                         )),
                 )
@@ -640,7 +755,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(8.)
+                        .gap(6.)
                         .flex_wrap()
                         .child(chip_button(
                             "bulk-autonumber-series",
@@ -651,10 +766,34 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                             },
                             bulk.auto_number_series,
                             p,
-                            ready,
+                            ready && !bulk.clear_series,
                             |s, _| {
                                 s.tools.bulk.auto_number_series = !s.tools.bulk.auto_number_series
                             },
+                        ))
+                        .child(chip_button(
+                            "bulk-auto-author-sort",
+                            if bulk.auto_author_sort {
+                                "Auto-set author sort: On"
+                            } else {
+                                "Auto-set author sort: Off"
+                            },
+                            bulk.auto_author_sort,
+                            p,
+                            ready,
+                            |s, _| s.tools.bulk.auto_author_sort = !s.tools.bulk.auto_author_sort,
+                        ))
+                        .child(chip_button(
+                            "bulk-auto-title-sort",
+                            if bulk.auto_title_sort {
+                                "Auto-set title sort: On"
+                            } else {
+                                "Auto-set title sort: Off"
+                            },
+                            bulk.auto_title_sort,
+                            p,
+                            ready,
+                            |s, _| s.tools.bulk.auto_title_sort = !s.tools.bulk.auto_title_sort,
                         ))
                         .child(chip_button(
                             "bulk-swap-title-author",
@@ -669,20 +808,35 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                             |s, _| {
                                 s.tools.bulk.swap_title_author = !s.tools.bulk.swap_title_author
                             },
-                        ))
-                        .child(chip_button(
-                            "bulk-clear-tags",
-                            if bulk.clear_tags {
-                                "Remove all existing tags: On"
-                            } else {
-                                "Remove all existing tags: Off"
-                            },
-                            bulk.clear_tags,
+                        )),
+                );
+            if bulk.auto_number_series && !bulk.clear_series {
+                content = content.child(
+                    row()
+                        .key("bulk-series-numbering-row")
+                        .w_full()
+                        .gap(12.)
+                        .child(labeled_input(
+                            "bulk-series-start",
+                            "Start numbering at",
+                            "1",
+                            &bulk.series_start,
                             p,
                             ready,
-                            |s, _| s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags,
+                            |s| &mut s.tools.bulk.series_start,
+                        ))
+                        .child(labeled_input(
+                            "bulk-series-step",
+                            "Increment by",
+                            "1",
+                            &bulk.series_step,
+                            p,
+                            ready,
+                            |s| &mut s.tools.bulk.series_step,
                         )),
-                )
+                );
+            }
+            content = content
                 .child(
                     row()
                         .w_full()
@@ -734,9 +888,75 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                             "YYYY-MM-DD",
                             &bulk.pubdate,
                             p,
-                            ready,
+                            ready && !bulk.clear_pubdate,
                             |s| &mut s.tools.bulk.pubdate,
                         )),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.)
+                        .child(field_label("Clear existing fields", p))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.)
+                                .flex_wrap()
+                                .child(chip_button(
+                                    "bulk-clear-series",
+                                    "Clear series",
+                                    bulk.clear_series,
+                                    p,
+                                    ready,
+                                    |s, _| s.tools.bulk.clear_series = !s.tools.bulk.clear_series,
+                                ))
+                                .child(chip_button(
+                                    "bulk-clear-publisher",
+                                    "Clear publisher",
+                                    bulk.clear_publisher,
+                                    p,
+                                    ready,
+                                    |s, _| {
+                                        s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher
+                                    },
+                                ))
+                                .child(chip_button(
+                                    "bulk-clear-tags",
+                                    "Clear tags",
+                                    bulk.clear_tags,
+                                    p,
+                                    ready,
+                                    |s, _| s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags,
+                                ))
+                                .child(chip_button(
+                                    "bulk-clear-languages",
+                                    "Clear languages",
+                                    bulk.clear_languages,
+                                    p,
+                                    ready,
+                                    |s, _| {
+                                        s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages
+                                    },
+                                ))
+                                .child(chip_button(
+                                    "bulk-clear-pubdate",
+                                    "Clear pubdate",
+                                    bulk.clear_pubdate,
+                                    p,
+                                    ready,
+                                    |s, _| s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate,
+                                ))
+                                .child(chip_button(
+                                    "bulk-clear-comments",
+                                    "Clear description",
+                                    bulk.clear_comments,
+                                    p,
+                                    ready,
+                                    |s, _| {
+                                        s.tools.bulk.clear_comments = !s.tools.bulk.clear_comments
+                                    },
+                                )),
+                        ),
                 )
                 .child(
                     col()
@@ -758,57 +978,249 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         .gap(4.)
                         .child(field_label("Covers", p))
                         .child(cover_row),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .child(labeled_input(
-                            "bulk-input-custom-field",
-                            "Custom column (e.g. #shelf)",
-                            "#lookup_name",
-                            &bulk.custom_field,
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.custom_field,
-                        ))
-                        .child(labeled_input(
-                            "bulk-input-custom-value",
-                            "Custom column value",
-                            "Value",
-                            &bulk.custom_value,
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.custom_value,
-                        )),
                 );
         }
+        BulkTab::Custom => {
+            let cols: Vec<_> = s
+                .library
+                .as_ref()
+                .map(|l| {
+                    l.custom_columns
+                        .iter()
+                        .filter(|c| c.kind != "composite")
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cols.is_empty() {
+                content = content
+                    .child(muted("This library has no editable custom columns yet.", p))
+                    .child(row().child(tonal_button(
+                        "bulk-goto-custom-cols",
+                        "Create custom column…",
+                        p,
+                        ready,
+                        |s, _| s.tools.open_columns_tab(),
+                    )));
+            } else {
+                content = content.child(muted(
+                    "Set or clear multiple custom columns at once across targeted books.",
+                    p,
+                ));
+                for col_info in cols {
+                    let key = col_info.key.clone();
+                    let clearing = bulk.custom_clears.contains(&key);
+                    let empty_te = TextEdit::new("");
+                    let te = bulk.custom_values.get(&key).unwrap_or(&empty_te);
+                    let k_clear = key.clone();
+                    let mut hdr = row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.)
+                        .child(
+                            field_label(&format!("{} ({})", col_info.name, col_info.key), p)
+                                .grow(1.),
+                        )
+                        .child(badge(
+                            &col_info.kind,
+                            p.surface_container_high,
+                            p.on_surface_variant,
+                        ))
+                        .child(chip_button(
+                            &format!("bulk-custom-clear-{key}"),
+                            if clearing { "Clearing" } else { "Clear" },
+                            clearing,
+                            p,
+                            ready,
+                            move |s, _| {
+                                if !s.tools.bulk.custom_clears.remove(&k_clear) {
+                                    s.tools.bulk.custom_clears.insert(k_clear.clone());
+                                }
+                            },
+                        ));
+                    if col_info.kind == "datetime" && !clearing {
+                        let k_today = key.clone();
+                        hdr = hdr.child(chip_button(
+                            &format!("bulk-custom-today-{key}"),
+                            "Today",
+                            false,
+                            p,
+                            ready,
+                            move |s, _| {
+                                s.tools.bulk.custom_values.insert(
+                                    k_today.clone(),
+                                    TextEdit::new(bindery_catalogue::local_today()),
+                                );
+                            },
+                        ));
+                    }
+                    let mut col_box = col()
+                        .key(format!("bulk-custom-row-{key}"))
+                        .w_full()
+                        .gap(4.)
+                        .child(hdr);
+                    if !clearing {
+                        if col_info.kind == "bool" {
+                            let cur = te.text.trim().to_ascii_lowercase();
+                            let mut bool_row = row().gap(6.);
+                            for (lbl, val) in [("Keep", ""), ("Yes", "true"), ("No", "false")] {
+                                let k_set = key.clone();
+                                bool_row = bool_row.child(chip_button(
+                                    &format!("bulk-custom-bool-{key}-{lbl}"),
+                                    lbl,
+                                    cur == val,
+                                    p,
+                                    ready,
+                                    move |s, _| {
+                                        s.tools
+                                            .bulk
+                                            .custom_values
+                                            .insert(k_set.clone(), TextEdit::new(val));
+                                    },
+                                ));
+                            }
+                            col_box = col_box.child(bool_row);
+                        } else {
+                            let k_acc = key.clone();
+                            col_box = col_box.child(text_field(
+                                te,
+                                format!("bulk-custom-input-{key}"),
+                                &col_info.name,
+                                "Leave blank to keep existing",
+                                p,
+                                ready,
+                                move |s: &mut State| {
+                                    s.tools
+                                        .bulk
+                                        .custom_values
+                                        .entry(k_acc.clone())
+                                        .or_insert_with(|| TextEdit::new(""))
+                                },
+                            ));
+                            let existing_vals = s
+                                .library
+                                .as_ref()
+                                .map(|l| l.completion_values(&key))
+                                .unwrap_or_default();
+                            if !existing_vals.is_empty() {
+                                let mut chips = row().w_full().gap(4.).flex_wrap();
+                                for (i, val) in existing_vals.into_iter().take(10).enumerate() {
+                                    let k_pick = key.clone();
+                                    let v_pick = val.clone();
+                                    let multi = col_info.multiple;
+                                    chips = chips.child(chip_button(
+                                        &format!("bulk-custom-pick-{key}-{i}"),
+                                        &val,
+                                        false,
+                                        p,
+                                        ready,
+                                        move |s, _| {
+                                            let cur = s
+                                                .tools
+                                                .bulk
+                                                .custom_values
+                                                .get(&k_pick)
+                                                .map(|t| t.text.clone())
+                                                .unwrap_or_default();
+                                            let next = apply_completion_value(
+                                                &k_pick, &cur, &v_pick, multi,
+                                            );
+                                            s.tools
+                                                .bulk
+                                                .custom_values
+                                                .insert(k_pick.clone(), TextEdit::new(next));
+                                        },
+                                    ));
+                                }
+                                col_box = col_box.child(chips);
+                            }
+                        }
+                    }
+                    content = content.child(col_box);
+                }
+            }
+        }
         BulkTab::SearchReplace => {
-            let sr_fields = [
+            let mut sr_fields: Vec<(String, String)> = [
                 ("title", "Title"),
+                ("title_sort", "Title sort"),
                 ("authors", "Authors"),
+                ("author_sort", "Author sort"),
                 ("series", "Series"),
                 ("publisher", "Publisher"),
                 ("tags", "Tags"),
+                ("identifiers", "Identifiers"),
                 ("comments", "Description"),
-            ];
+            ]
+            .into_iter()
+            .map(|(k, l)| (k.to_owned(), l.to_owned()))
+            .collect();
+            if let Some(lib) = &s.library {
+                for c in &lib.custom_columns {
+                    if c.kind != "composite" {
+                        sr_fields.push((c.key.clone(), c.name.clone()));
+                    }
+                }
+            }
             let mut field_chips = row().w_full().gap(5.).flex_wrap();
-            for (k, lbl) in sr_fields {
+            let mut dest_chips = row().w_full().gap(5.).flex_wrap().child(chip_button(
+                "bulk-sr-dest-same",
+                "Same as search",
+                bulk.sr_dest.is_none(),
+                p,
+                ready,
+                |s, _| {
+                    s.tools.bulk.sr_dest = None;
+                    s.tools.bulk.sr_preview.clear();
+                },
+            ));
+            for (k, lbl) in &sr_fields {
+                let k1 = k.clone();
+                let k2 = k.clone();
                 field_chips = field_chips.child(chip_button(
                     &format!("bulk-sr-field-{k}"),
                     lbl,
-                    bulk.sr_field == k,
+                    bulk.sr_field == *k,
                     p,
                     ready,
                     move |s, _| {
-                        s.tools.bulk.sr_field = k.to_owned();
+                        s.tools.bulk.sr_field = k1.clone();
+                        s.tools.bulk.sr_preview.clear();
+                    },
+                ));
+                dest_chips = dest_chips.child(chip_button(
+                    &format!("bulk-sr-dest-{k}"),
+                    lbl,
+                    bulk.sr_dest.as_deref() == Some(k.as_str()),
+                    p,
+                    ready,
+                    move |s, _| {
+                        s.tools.bulk.sr_dest = Some(k2.clone());
+                        s.tools.bulk.sr_preview.clear();
+                    },
+                ));
+            }
+            let mut mode_chips = row().w_full().gap(5.).flex_wrap();
+            for (id, lbl, mode) in [
+                ("replace", "Replace", ReplaceMode::Replace),
+                ("prepend", "Prepend", ReplaceMode::Prepend),
+                ("append", "Append", ReplaceMode::Append),
+            ] {
+                mode_chips = mode_chips.child(chip_button(
+                    &format!("bulk-sr-mode-{id}"),
+                    lbl,
+                    bulk.sr_mode == mode,
+                    p,
+                    ready,
+                    move |s, _| {
+                        s.tools.bulk.sr_mode = mode;
                         s.tools.bulk.sr_preview.clear();
                     },
                 ));
             }
             content = content
                 .child(muted(
-                    "Search and replace text (literal or regular expression) across the chosen field.",
+                    "Search and replace text (literal or regular expression) in place or into another destination field.",
                     p,
                 ))
                 .child(
@@ -817,6 +1229,20 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         .gap(4.)
                         .child(field_label("Search field", p))
                         .child(field_chips),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.)
+                        .child(field_label("Destination field", p))
+                        .child(dest_chips),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.)
+                        .child(field_label("Write mode", p))
+                        .child(mode_chips),
                 )
                 .child(
                     row()

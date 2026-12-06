@@ -70,6 +70,7 @@ struct State {
     library: Option<Library>,
     selected: Option<i64>,
     selected_books: BTreeSet<i64>,
+    last_checked: Option<i64>,
     confirming_removal: bool,
     confirming_bulk_removal: bool,
     confirming_merge: bool,
@@ -118,6 +119,7 @@ impl Default for State {
             library: None,
             selected: None,
             selected_books: BTreeSet::new(),
+            last_checked: None,
             confirming_removal: false,
             confirming_bulk_removal: false,
             confirming_merge: false,
@@ -199,6 +201,7 @@ impl State {
             self.export_editor = None;
             self.selected = None;
             self.selected_books.clear();
+            self.last_checked = None;
             self.confirming_bulk_removal = false;
             self.confirming_merge = false;
             self.bulk_convert_visible = false;
@@ -321,6 +324,32 @@ impl State {
         if !self.selected_books.remove(&id) {
             self.selected_books.insert(id);
         }
+        self.last_checked = Some(id);
+        self.confirming_bulk_removal = false;
+        self.confirming_merge = false;
+        self.bulk_convert_visible = false;
+    }
+
+    pub(crate) fn select_range_checked(&mut self, target_id: i64) {
+        let Some(lib) = &self.library else { return };
+        let anchor_id = self.last_checked.or(self.selected).unwrap_or(target_id);
+        let a = self
+            .matches
+            .iter()
+            .position(|&i| lib.books[i].id == anchor_id);
+        let b = self
+            .matches
+            .iter()
+            .position(|&i| lib.books[i].id == target_id);
+        if let (Some(i0), Some(i1)) = (a, b) {
+            let (lo, hi) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
+            for &idx in &self.matches[lo..=hi] {
+                self.selected_books.insert(lib.books[idx].id);
+            }
+        } else {
+            self.selected_books.insert(target_id);
+        }
+        self.last_checked = Some(target_id);
         self.confirming_bulk_removal = false;
         self.confirming_merge = false;
         self.bulk_convert_visible = false;
@@ -335,6 +364,7 @@ impl State {
 
     pub(crate) fn clear_selection(&mut self) {
         self.selected_books.clear();
+        self.last_checked = None;
         self.confirming_bulk_removal = false;
         self.confirming_merge = false;
         self.bulk_convert_visible = false;

@@ -16,11 +16,23 @@ pub enum TitleCase {
 pub enum CoverAction {
     Remove,
     Generate,
+    FromEbook,
+    Trim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplaceMode {
+    #[default]
+    Replace,
+    Prepend,
+    Append,
 }
 
 #[derive(Debug, Clone)]
 pub struct SearchReplace {
     pub field: String,
+    pub destination: Option<String>,
+    pub mode: ReplaceMode,
     pub search: String,
     pub replace: String,
     pub regex: bool,
@@ -31,12 +43,21 @@ pub struct SearchReplace {
 pub struct BulkEdit {
     pub authors: Option<String>,
     pub author_sort: Option<String>,
+    pub auto_author_sort: bool,
+    pub auto_title_sort: bool,
     pub publisher: Option<String>,
+    pub clear_publisher: bool,
     pub series: Option<String>,
+    pub clear_series: bool,
     pub auto_number_series: bool,
+    pub series_start: Option<f64>,
+    pub series_step: Option<f64>,
     pub rating: Option<String>,
     pub languages: Option<String>,
+    pub clear_languages: bool,
     pub pubdate: Option<String>,
+    pub clear_pubdate: bool,
+    pub clear_comments: bool,
     pub add_tags: Vec<String>,
     pub remove_tags: Vec<String>,
     pub clear_tags: bool,
@@ -126,9 +147,59 @@ fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(sep)
         }
+        serde_json::Value::Object(map) if field == "identifiers" => map
+            .iter()
+            .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+            .collect::<Vec<_>>()
+            .join(", "),
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+fn combine_sr_target(
+    existing: &str,
+    produced: &str,
+    mode: ReplaceMode,
+    dest_field: &str,
+) -> String {
+    match mode {
+        ReplaceMode::Replace => produced.to_owned(),
+        ReplaceMode::Prepend => {
+            if existing.is_empty() {
+                produced.to_owned()
+            } else if produced.is_empty() {
+                existing.to_owned()
+            } else if dest_field == "tags" {
+                format!("{produced}, {existing}")
+            } else if dest_field == "authors" {
+                format!("{produced} & {existing}")
+            } else {
+                format!("{produced}{existing}")
+            }
+        }
+        ReplaceMode::Append => {
+            if existing.is_empty() {
+                produced.to_owned()
+            } else if produced.is_empty() {
+                existing.to_owned()
+            } else if dest_field == "tags" {
+                format!("{existing}, {produced}")
+            } else if dest_field == "authors" {
+                format!("{existing} & {produced}")
+            } else {
+                format!("{existing}{produced}")
+            }
+        }
+    }
+}
+
+fn sr_target_field(sr: &SearchReplace) -> &str {
+    sr.destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&sr.field)
 }
 
 fn apply_sr_value(re: &Regex, current: &str, sr: &SearchReplace) -> String {
@@ -147,20 +218,82 @@ pub fn preview_search_replace(
     limit: usize,
 ) -> Result<Vec<(i64, String, String)>> {
     let re = compile_sr(sr)?;
+    let dest = sr_target_field(sr);
     let mut rows = Vec::new();
     for &id in ids.iter().take(limit) {
         let meta = metadata(root, id)?;
-        let before = read_field_text(&meta, &sr.field);
-        let after = apply_sr_value(&re, &before, sr);
-        rows.push((id, before, after));
+        let src_val = read_field_text(&meta, &sr.field);
+        let dest_before = read_field_text(&meta, dest);
+        let produced = apply_sr_value(&re, &src_val, sr);
+        let after = if dest == sr.field && sr.mode == ReplaceMode::Replace {
+            produced
+        } else if re.is_match(&src_val) {
+            combine_sr_target(&dest_before, &produced, sr.mode, dest)
+        } else {
+            dest_before.clone()
+        };
+        rows.push((id, dest_before, after));
     }
     Ok(rows)
+}
+
+fn trim_cover_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(raw)?;
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 3 || h < 3 {
+        return Ok(raw.to_vec());
+    }
+    let bg = rgb.get_pixel(0, 0).0;
+    let similar = |px: [u8; 3]| -> bool {
+        px[0].abs_diff(bg[0]) <= 18 && px[1].abs_diff(bg[1]) <= 18 && px[2].abs_diff(bg[2]) <= 18
+    };
+    let mut top = 0u32;
+    while top < h && (0..w).all(|x| similar(rgb.get_pixel(x, top).0)) {
+        top += 1;
+    }
+    if top == h {
+        return Ok(raw.to_vec());
+    }
+    let mut bottom = h - 1;
+    while bottom > top && (0..w).all(|x| similar(rgb.get_pixel(x, bottom).0)) {
+        bottom -= 1;
+    }
+    let mut left = 0u32;
+    while left < w && (top..=bottom).all(|y| similar(rgb.get_pixel(left, y).0)) {
+        left += 1;
+    }
+    let mut right = w - 1;
+    while right > left && (top..=bottom).all(|y| similar(rgb.get_pixel(right, y).0)) {
+        right -= 1;
+    }
+    let nw = right - left + 1;
+    let nh = bottom - top + 1;
+    if nw == w && nh == h {
+        return Ok(raw.to_vec());
+    }
+    let cropped = img.crop_imm(left, top, nw, nh);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    cropped.write_to(&mut buf, image::ImageFormat::Jpeg)?;
+    Ok(buf.into_inner())
 }
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
     let compiled_sr = spec.search_replace.as_ref().map(compile_sr).transpose()?;
     let mut report = BulkReport::default();
-    let mut next_series = 1.0f64;
+    let mut next_series = spec.series_start.filter(|v| v.is_finite()).unwrap_or(1.0);
+    let step = spec.series_step.filter(|v| v.is_finite()).unwrap_or(1.0);
+    let needs_library = matches!(spec.cover, Some(CoverAction::FromEbook | CoverAction::Trim));
+    let lib = if needs_library {
+        Some(crate::library::Library::open(root)?)
+    } else {
+        None
+    };
+    let input_order = if matches!(spec.cover, Some(CoverAction::FromEbook)) {
+        crate::preferences::input_format_order()
+    } else {
+        Vec::new()
+    };
 
     for &id in ids {
         let meta = match metadata(root, id) {
@@ -193,24 +326,35 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
         if let Some(author_sort) = &spec.author_sort {
             fields.insert("author_sort".into(), author_sort.clone());
         }
-        if let Some(publisher) = &spec.publisher {
+        if spec.clear_publisher {
+            fields.insert("publisher".into(), String::new());
+        } else if let Some(publisher) = &spec.publisher {
             fields.insert("publisher".into(), publisher.clone());
         }
-        if let Some(series) = &spec.series {
+        if spec.clear_series {
+            fields.insert("series".into(), String::new());
+        } else if let Some(series) = &spec.series {
             fields.insert("series".into(), series.clone());
             if spec.auto_number_series && !series.trim().is_empty() {
                 fields.insert("series_index".into(), next_series.to_string());
-                next_series += 1.0;
+                next_series += step;
             }
         }
         if let Some(rating) = &spec.rating {
             fields.insert("rating".into(), rating.clone());
         }
-        if let Some(languages) = &spec.languages {
+        if spec.clear_languages {
+            fields.insert("languages".into(), String::new());
+        } else if let Some(languages) = &spec.languages {
             fields.insert("languages".into(), languages.clone());
         }
-        if let Some(pubdate) = &spec.pubdate {
+        if spec.clear_pubdate {
+            fields.insert("pubdate".into(), String::new());
+        } else if let Some(pubdate) = &spec.pubdate {
             fields.insert("pubdate".into(), pubdate.clone());
+        }
+        if spec.clear_comments {
+            fields.insert("comments".into(), String::new());
         }
         if spec.clear_tags || !spec.add_tags.is_empty() || !spec.remove_tags.is_empty() {
             let mut tags: Vec<String> = if spec.clear_tags {
@@ -244,14 +388,53 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
             fields.insert(k.clone(), v.clone());
         }
         if let (Some(sr), Some(re)) = (&spec.search_replace, &compiled_sr) {
-            let base = fields
+            let dest = sr_target_field(sr);
+            let src_val = fields
                 .get(&sr.field)
                 .cloned()
                 .unwrap_or_else(|| read_field_text(&meta, &sr.field));
-            let replaced = apply_sr_value(re, &base, sr);
-            if replaced != base {
-                fields.insert(sr.field.clone(), replaced);
+            let dest_before = fields
+                .get(dest)
+                .cloned()
+                .unwrap_or_else(|| read_field_text(&meta, dest));
+            if re.is_match(&src_val) {
+                let produced = apply_sr_value(re, &src_val, sr);
+                let final_val = if dest == sr.field && sr.mode == ReplaceMode::Replace {
+                    produced
+                } else {
+                    combine_sr_target(&dest_before, &produced, sr.mode, dest)
+                };
+                if final_val != dest_before {
+                    fields.insert(dest.to_owned(), final_val);
+                }
             }
+        }
+        if spec.auto_title_sort {
+            let title = fields
+                .get("title")
+                .cloned()
+                .unwrap_or_else(|| read_field_text(&meta, "title"));
+            fields.insert("title_sort".into(), crate::title_sort(&title));
+        }
+        if spec.auto_author_sort && spec.author_sort.is_none() {
+            let authors_vec: Vec<String> = if let Some(raw) = fields.get("authors") {
+                raw.split('&')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                meta["authors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let computed = crate::metadata::sort_authors(root, &authors_vec)
+                .unwrap_or_else(|_| crate::default_author_sort(&authors_vec));
+            fields.insert("author_sort".into(), computed);
         }
 
         let cover_bytes = match spec.cover {
@@ -278,6 +461,46 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                         report.errors.push(format!("Book #{id}: {e}"));
                         continue;
                     }
+                }
+            }
+            Some(CoverAction::FromEbook) => {
+                let extracted = lib
+                    .as_ref()
+                    .and_then(|l| l.books.iter().find(|b| b.id == id))
+                    .and_then(|book| {
+                        let mut fmts: Vec<_> = book.formats.iter().collect();
+                        fmts.sort_by_key(|f| {
+                            input_order
+                                .iter()
+                                .position(|p| p.eq_ignore_ascii_case(&f.name))
+                                .unwrap_or(usize::MAX)
+                        });
+                        for fmt in fmts {
+                            if let Ok(path) = book.file(root, fmt)
+                                && let Ok(mi) = bindery_formats::read_metadata(&path)
+                                && let Some(bytes) = mi.cover
+                            {
+                                return Some(bytes);
+                            }
+                        }
+                        None
+                    });
+                extracted.map(Some)
+            }
+            Some(CoverAction::Trim) => {
+                let trimmed = lib
+                    .as_ref()
+                    .and_then(|l| l.books.iter().find(|b| b.id == id))
+                    .and_then(|book| book.cover(root))
+                    .and_then(|path| std::fs::read(path).ok())
+                    .map(|raw| trim_cover_bytes(&raw));
+                match trimmed {
+                    Some(Ok(bytes)) => Some(Some(bytes)),
+                    Some(Err(e)) => {
+                        report.errors.push(format!("Book #{id}: {e}"));
+                        continue;
+                    }
+                    None => None,
                 }
             }
             None => None,
@@ -844,5 +1067,95 @@ mod tests {
             format_title_case("THE SEA AND THE STARS", TitleCase::Sentence),
             "The sea and the stars"
         );
+    }
+
+    #[test]
+    fn bulk_clear_sorts_series_step_and_destination_search_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "The First Volume".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([
+                    ("publisher".into(), "Old Press".into()),
+                    ("series".into(), "Old Series".into()),
+                    ("tags".into(), "SciFi".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "A Second Volume".into(),
+                authors: vec!["Grace Hopper".into()],
+                fields: BTreeMap::from([("publisher".into(), "Old Press".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Series start/step + clear publisher + auto title/author sort + S&R destination append
+        let spec = BulkEdit {
+            clear_publisher: true,
+            series: Some("Saga".into()),
+            auto_number_series: true,
+            series_start: Some(10.0),
+            series_step: Some(0.5),
+            auto_title_sort: true,
+            auto_author_sort: true,
+            search_replace: Some(SearchReplace {
+                field: "title".into(),
+                destination: Some("tags".into()),
+                mode: ReplaceMode::Append,
+                search: r".*Volume".into(),
+                replace: "VolumeTagged".into(),
+                regex: true,
+                case_sensitive: false,
+            }),
+            ..Default::default()
+        };
+        let rep = apply(&root, &[id1, id2], &spec).unwrap();
+        assert_eq!(rep.updated, 2);
+        assert!(rep.errors.is_empty());
+
+        let m1 = metadata(&root, id1).unwrap();
+        let m2 = metadata(&root, id2).unwrap();
+        assert_eq!(m1["publisher"], "");
+        assert_eq!(m1["series"], "Saga");
+        assert_eq!(m1["series_index"], 10.0);
+        assert_eq!(m2["series_index"], 10.5);
+        assert_eq!(m1["title_sort"], "First Volume, The");
+        assert_eq!(m1["author_sort"], "Lovelace, Ada");
+        assert_eq!(m2["author_sort"], "Hopper, Grace");
+        let tags1: Vec<&str> = m1["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(tags1.contains(&"SciFi"));
+        assert!(tags1.contains(&"VolumeTagged"));
+
+        // Clear series
+        let rep2 = apply(
+            &root,
+            &[id1],
+            &BulkEdit {
+                clear_series: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.updated, 1);
+        assert_eq!(metadata(&root, id1).unwrap()["series"], "");
     }
 }

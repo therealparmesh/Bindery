@@ -1331,6 +1331,8 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
 
     let sr = bindery_catalogue::bulk::SearchReplace {
         field: "publisher".into(),
+        destination: None,
+        mode: bindery_catalogue::bulk::ReplaceMode::Replace,
         search: r"Old (\w+)".into(),
         replace: "New $1".into(),
         regex: true,

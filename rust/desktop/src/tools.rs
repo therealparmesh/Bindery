@@ -83,6 +83,10 @@ impl Tools {
     pub(crate) fn open_bulk_tab(&mut self) {
         self.tab = Tab::Bulk;
     }
+    pub(crate) fn open_columns_tab(&mut self) {
+        self.confirm_delete_column = None;
+        self.tab = Tab::Columns;
+    }
     pub(crate) fn open_virtual_libraries_tab(&mut self, current_query: &str) {
         self.tab = Tab::VirtualLibraries;
         if self.vl_query.text.is_empty() && !current_query.trim().is_empty() {
