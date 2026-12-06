@@ -40,7 +40,11 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    pub fn open(stream: TcpStream, library: &LibraryIdentity, password: &str) -> io::Result<Self> {
+    pub(super) fn open(
+        stream: TcpStream,
+        library: &LibraryIdentity,
+        password: &str,
+    ) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(45)))?;
         stream.set_write_timeout(Some(Duration::from_secs(45)))?;
@@ -231,11 +235,11 @@ impl Peer {
         self.write(code, body)?;
         self.receive()
     }
-    pub fn keepalive(&mut self) -> io::Result<()> {
+    pub(super) fn keepalive(&mut self) -> io::Result<()> {
         self.call(12, json!({}))?;
         Ok(())
     }
-    pub fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
+    pub(super) fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
         cache.select(&self.device_id, &self.library);
         let count=self.call(6,json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}))?["count"].as_u64().ok_or_else(||io::Error::other("Reader omitted book count"))?;
         if count > 1_000_000 {
@@ -335,7 +339,11 @@ impl Peer {
     }
     /// Update every copy of the same library UUID. Reader paths, byte sizes and
     /// reader-only state belong to the remote file, independent of library edits.
-    pub fn update_metadata(&mut self, book: &TransferBook, cache: &BookCache) -> io::Result<usize> {
+    pub(super) fn update_metadata(
+        &mut self,
+        book: &TransferBook,
+        cache: &BookCache,
+    ) -> io::Result<usize> {
         let Some(uuid) = book.metadata["uuid"].as_str() else {
             return Ok(0);
         };
@@ -376,7 +384,7 @@ impl Peer {
         }
         self.keepalive()
     }
-    pub fn upload(&mut self, book: TransferBook, cache: &BookCache) -> io::Result<String> {
+    pub(super) fn upload(&mut self, book: TransferBook, cache: &BookCache) -> io::Result<String> {
         let settings = folder::config_file(super::preferences::FILE)?;
         let uuid = book.metadata["uuid"].as_str();
         let mut existing = cache.books.iter().filter(|(path, m)| {
@@ -499,7 +507,7 @@ impl Peer {
         self.send_metadata(std::slice::from_ref(&metadata))?;
         Ok(metadata)
     }
-    pub fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {
+    pub(super) fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {
         let parent = output
             .parent()
             .ok_or_else(|| io::Error::other("Select a destination file"))?;
@@ -515,7 +523,7 @@ impl Peer {
         file.persist(output)?;
         Ok(())
     }
-    pub fn delete(&mut self, path: &str) -> io::Result<()> {
+    pub(super) fn delete(&mut self, path: &str) -> io::Result<()> {
         self.call(13, json!({"lpaths":[path]}))?;
         self.receive()?;
         Ok(())

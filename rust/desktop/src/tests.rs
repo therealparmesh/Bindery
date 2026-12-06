@@ -929,3 +929,67 @@ fn metadata_editor_extracts_embedded_metadata_and_sets_pubdate_today() {
     click(&mut rt, "pubdate-clear");
     assert_eq!(rt.state.editor.as_ref().unwrap().value("pubdate"), "");
 }
+
+#[test]
+fn tools_custom_columns_delete_and_manage_categories_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("ToolsParity");
+    actions::create(&lib).unwrap();
+    calibre_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+        .unwrap();
+    let p = dir.path().join("book.txt");
+    fs::write(&p, "prose").unwrap();
+    calibre_catalogue::add(
+        &lib,
+        &p,
+        &calibre_catalogue::Import {
+            title: "Solaris".into(),
+            authors: vec!["Stanislaw Lem".into()],
+            fields: [
+                ("publisher".into(), "OldPress".into()),
+                ("tags".into(), "Classic".into()),
+            ]
+            .into_iter()
+            .collect(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1240., 840.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.open_tools();
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // Custom columns tab shows existing column + delete confirmation
+    click(&mut rt, "custom-columns");
+    assert!(rt.find("del-col-#shelf").is_some());
+    click(&mut rt, "del-col-#shelf");
+    assert!(rt.find("confirm-del-col-#shelf").is_some());
+    click(&mut rt, "cancel-del-col-#shelf");
+
+    // Manage categories tab lists existing tags/publishers and populates selection
+    click(&mut rt, "manage-categories");
+    click(&mut rt, "cat-field-publisher");
+    click(&mut rt, "cat-val-0");
+    assert!(rt.find("cat-rename").is_some());
+    assert!(rt.find("cat-delete").is_some());
+}

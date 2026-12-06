@@ -455,7 +455,7 @@ fn picture(db: &mut Database, index: usize) -> Result<Option<Vec<u8>>, String> {
     }
     db.record(index, 128 << 20).map(Some)
 }
-pub fn read(path: &Path) -> Result<BookMetadata, String> {
+pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let mut db = Database::open(path)?;
     let header = Header::parse(db.record(0, 16 << 20)?)?;
     let first = |k| header.strings(k).into_iter().next();
@@ -523,7 +523,7 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
         ..Default::default()
     })
 }
-pub fn edit(
+pub(crate) fn edit(
     path: &Path,
     fields: &Fields,
     mut cover: Option<Option<&[u8]>>,

@@ -514,6 +514,269 @@ pub fn merge_books(
     Ok(report)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct EmbedReport {
+    pub updated_formats: usize,
+    pub skipped_formats: usize,
+    pub errors: Vec<String>,
+}
+
+/// Write each book's current library metadata and cover directly into its stored writable formats
+/// (matching calibre's Embed Metadata action) via crash-safe journaled replacement.
+pub fn embed_metadata(root: &Path, ids: &[i64]) -> Result<EmbedReport> {
+    let lib = crate::library::Library::open(root)?;
+    let mut report = EmbedReport::default();
+    let temp = tempfile::tempdir()?;
+
+    for &id in ids {
+        let Some(book) = lib.books.iter().find(|b| b.id == id) else {
+            continue;
+        };
+        for fmt in &book.formats {
+            let Ok(src) = book.file(root, fmt) else {
+                report.skipped_formats += 1;
+                continue;
+            };
+            if !crate::conversion::can_embed(&src) {
+                report.skipped_formats += 1;
+                continue;
+            }
+            let ext = fmt.name.to_ascii_lowercase();
+            let staged = temp.path().join(format!("embed-{id}-{ext}.{ext}"));
+            if let Err(e) = std::fs::copy(&src, &staged) {
+                report
+                    .errors
+                    .push(format!("Book #{id} ({}): {e}", fmt.name));
+                continue;
+            }
+            match crate::conversion::embed(root, id, &staged)
+                .and_then(|()| crate::attach_format(root, id, &staged, true))
+            {
+                Ok(()) => report.updated_formats += 1,
+                Err(e) => report
+                    .errors
+                    .push(format!("Book #{id} ({}): {e}", fmt.name)),
+            }
+            let _ = std::fs::remove_file(&staged);
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CopyReport {
+    pub copied_books: usize,
+    pub deleted_books: usize,
+    pub errors: Vec<String>,
+}
+
+/// Copy (or move when `delete_after` is true) books with all formats, metadata, and cover art
+/// from `src_root` into another existing calibre library at `dst_root`.
+pub fn copy_to_library(
+    src_root: &Path,
+    dst_root: &Path,
+    ids: &[i64],
+    delete_after: bool,
+) -> Result<CopyReport> {
+    let src_canon = src_root.canonicalize()?;
+    let dst_canon = dst_root.canonicalize()?;
+    if src_canon == dst_canon {
+        return Err("Choose a different calibre library folder as the destination.".into());
+    }
+    if !dst_canon.join("metadata.db").is_file() {
+        return Err("Destination folder is not a calibre library (missing metadata.db).".into());
+    }
+
+    let src_lib = crate::library::Library::open(&src_canon)?;
+    let mut report = CopyReport::default();
+
+    for &id in ids {
+        let Some(book) = src_lib.books.iter().find(|b| b.id == id) else {
+            continue;
+        };
+        let meta = match metadata(&src_canon, id) {
+            Ok(m) => m,
+            Err(e) => {
+                report.errors.push(format!("Book #{id}: {e}"));
+                continue;
+            }
+        };
+        let mut fields = BTreeMap::<String, String>::new();
+        for key in [
+            "publisher",
+            "series",
+            "series_index",
+            "comments",
+            "title_sort",
+            "author_sort",
+        ] {
+            let v = read_field_text(&meta, key);
+            if !v.trim().is_empty() {
+                fields.insert(key.into(), v);
+            }
+        }
+        let pd = read_field_text(&meta, "pubdate");
+        if !pd.trim().is_empty() && !pd.starts_with("0101-") {
+            fields.insert("pubdate".into(), pd);
+        }
+        for key in ["tags", "languages"] {
+            let v = read_field_text(&meta, key);
+            if !v.trim().is_empty() {
+                fields.insert(key.into(), v);
+            }
+        }
+        if let Some(r) = meta["rating"].as_f64().filter(|&v| v > 0.0) {
+            fields.insert("rating".into(), r.to_string());
+        }
+        if let Some(obj) = meta["identifiers"].as_object() {
+            let pairs: Vec<String> = obj
+                .iter()
+                .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?.trim())))
+                .collect();
+            if !pairs.is_empty() {
+                fields.insert("identifiers".into(), pairs.join(", "));
+            }
+        }
+        let cover = book.cover(&src_canon).and_then(|p| std::fs::read(p).ok());
+        let import = crate::Import {
+            title: book.title.clone(),
+            authors: book.authors.clone(),
+            fields,
+            cover,
+        };
+        let format_paths: Vec<std::path::PathBuf> = book
+            .formats
+            .iter()
+            .filter_map(|f| book.file(&src_canon, f).ok())
+            .collect();
+        let first_file = format_paths.first().map(std::path::PathBuf::as_path);
+        let new_id = match crate::add_checked(&dst_canon, first_file, &import, true) {
+            Ok(Some(nid)) => nid,
+            Ok(None) => {
+                report.errors.push(format!("Book #{id}: skipped duplicate"));
+                continue;
+            }
+            Err(e) => {
+                report.errors.push(format!("Book #{id}: {e}"));
+                continue;
+            }
+        };
+        let mut attach_ok = true;
+        for extra_file in format_paths.iter().skip(1) {
+            if let Err(e) = crate::attach_format(&dst_canon, new_id, extra_file, false) {
+                report.errors.push(format!("Book #{id}: {e}"));
+                attach_ok = false;
+            }
+        }
+        report.copied_books += 1;
+        if delete_after && attach_ok {
+            match crate::remove(&src_canon, id) {
+                Ok(()) => report.deleted_books += 1,
+                Err(e) => report.errors.push(format!("Book #{id} remove: {e}")),
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Globally rename (or delete when `new_value` is `None` or blank) a category value across
+/// every matching book in the library (`authors`, `series`, `tags`, or `publisher`).
+pub fn rename_category(
+    root: &Path,
+    field: &str,
+    old_value: &str,
+    new_value: Option<&str>,
+) -> Result<usize> {
+    let old = old_value.trim();
+    if old.is_empty() {
+        return Err("Choose an existing category value.".into());
+    }
+    let replacement = new_value.map(str::trim).filter(|s| !s.is_empty());
+    if !matches!(field, "authors" | "series" | "tags" | "publisher") {
+        return Err(format!("Unsupported category field: {field}").into());
+    }
+    let lib = crate::library::Library::open(root)?;
+    let mut updated = 0usize;
+
+    for book in &lib.books {
+        let mut fields = BTreeMap::<String, String>::new();
+        match field {
+            "authors" => {
+                if !book.authors.iter().any(|a| a.eq_ignore_ascii_case(old)) {
+                    continue;
+                }
+                let mut next = Vec::new();
+                for a in &book.authors {
+                    if a.eq_ignore_ascii_case(old) {
+                        if let Some(rep) = replacement
+                            && !next.iter().any(|e: &String| e.eq_ignore_ascii_case(rep))
+                        {
+                            next.push(rep.to_owned());
+                        }
+                    } else if !next.iter().any(|e| e.eq_ignore_ascii_case(a)) {
+                        next.push(a.clone());
+                    }
+                }
+                if next.is_empty() {
+                    next.push("Unknown".into());
+                }
+                let joined = next
+                    .into_iter()
+                    .map(|a| a.replace('&', "&&"))
+                    .collect::<Vec<_>>()
+                    .join(" & ");
+                fields.insert("authors".into(), joined);
+            }
+            "tags" => {
+                if !book.tags.iter().any(|t| t.eq_ignore_ascii_case(old)) {
+                    continue;
+                }
+                let mut next = Vec::new();
+                for t in &book.tags {
+                    if t.eq_ignore_ascii_case(old) {
+                        if let Some(rep) = replacement
+                            && !next.iter().any(|e: &String| e.eq_ignore_ascii_case(rep))
+                        {
+                            next.push(rep.to_owned());
+                        }
+                    } else if !next.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                        next.push(t.clone());
+                    }
+                }
+                fields.insert("tags".into(), next.join(", "));
+            }
+            "series" => {
+                if !book
+                    .series
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(old))
+                {
+                    continue;
+                }
+                fields.insert("series".into(), replacement.unwrap_or_default().to_owned());
+            }
+            "publisher" => {
+                let has_pub = book
+                    .extra
+                    .get("publisher")
+                    .and_then(|v| v.first())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(old));
+                if !has_pub {
+                    continue;
+                }
+                fields.insert(
+                    "publisher".into(),
+                    replacement.unwrap_or_default().to_owned(),
+                );
+            }
+            _ => unreachable!(),
+        }
+        edit(root, book.id, &fields, None)?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

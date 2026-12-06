@@ -94,7 +94,7 @@ fn hhc(bytes: &str, root: &str) -> Vec<(String, String)> {
     entries
 }
 
-pub fn open(path: &Path, title: &str) -> Result<Book, String> {
+pub(crate) fn open(path: &Path, title: &str) -> Result<Book, String> {
     let mut file = ChmFile::open(path).map_err(|e| e.to_string())?;
     let system = file.read_path("/#SYSTEM").unwrap_or_default();
     let sys = settings(&system);

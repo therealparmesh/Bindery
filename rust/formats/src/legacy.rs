@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-pub fn plain_text(book: &Book) -> Result<String, String> {
+pub(crate) fn plain_text(book: &Book) -> Result<String, String> {
     let bytes = book.export_txt_bytes().map_err(|e| e.to_string())?;
     let mut text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     let metadata = book.metadata();
@@ -28,7 +28,7 @@ pub fn plain_text(book: &Book) -> Result<String, String> {
     Ok(text)
 }
 
-pub fn write_pdb(book: &Book) -> Result<Vec<u8>, String> {
+pub(crate) fn write_pdb(book: &Book) -> Result<Vec<u8>, String> {
     let text = plain_text(book)?
         .replace("\r\n", "\n")
         .replace('\n', "\r\n");
@@ -85,7 +85,7 @@ pub fn write_pdb(book: &Book) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-pub fn read_pdb(bytes: &[u8]) -> Result<Book, String> {
+pub(crate) fn read_pdb(bytes: &[u8]) -> Result<Book, String> {
     let read16 = |p| {
         bytes
             .get(p..p + 2)
@@ -141,7 +141,7 @@ pub fn read_pdb(bytes: &[u8]) -> Result<Book, String> {
     ebook_rs::TxtBook::parse(text.as_bytes(), &title, false).map_err(|e| e.to_string())
 }
 
-pub fn rocket_book(book: &mut Book) -> Result<Vec<u8>, String> {
+pub(crate) fn rocket_book(book: &mut Book) -> Result<Vec<u8>, String> {
     // RocketBook readers decode body HTML as Windows-1252. Use numeric HTML
     // entities so a reader can display every character in Unicode HTML input.
     book.hydrate_all_sections();
@@ -159,7 +159,7 @@ pub fn rocket_book(book: &mut Book) -> Result<Vec<u8>, String> {
     book.export_rb_bytes().map_err(|e| e.to_string())
 }
 
-pub fn pmlz(book: &Book) -> Result<Vec<u8>, String> {
+pub(crate) fn pmlz(book: &Book) -> Result<Vec<u8>, String> {
     // Palm markup's Unicode command is case sensitive; lowercase u enables
     // underlining. Preserve quoted backslashes and the encoder's image records.
     let data = book.export_pmlz_bytes().map_err(|e| e.to_string())?;
@@ -201,7 +201,7 @@ pub fn pmlz(book: &Book) -> Result<Vec<u8>, String> {
 
 /// Palm Markup Language stores text in Windows-1252, with Unicode escapes,
 /// and companion PNG artwork next to the document in a bookname_img folder.
-pub fn open_pml(path: &std::path::Path, name: &str) -> Result<Book, String> {
+pub(crate) fn open_pml(path: &std::path::Path, name: &str) -> Result<Book, String> {
     use std::fs;
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let source = encoding_rs::WINDOWS_1252.decode(&bytes).0;

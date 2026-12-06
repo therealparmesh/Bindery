@@ -193,7 +193,7 @@ fn properties<'a>(doc: &'a Document<'a>, ns: &str, key: &str) -> Option<&'a str>
         .filter(|v| !v.is_empty())
 }
 
-pub fn read(path: &Path) -> Result<BookMetadata> {
+pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let rels = metadata::xml(&mut z, RELS)?;
@@ -241,7 +241,7 @@ pub fn read(path: &Path) -> Result<BookMetadata> {
     Ok(m)
 }
 
-pub fn edit(
+pub(crate) fn edit(
     path: &Path,
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,

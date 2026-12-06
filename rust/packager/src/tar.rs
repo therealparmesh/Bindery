@@ -59,7 +59,7 @@ fn split_ustar(name: &str) -> Option<(&str, &str)> {
     None
 }
 
-pub fn write_tar_gz(
+pub(crate) fn write_tar_gz(
     archive: &Path,
     folder_name: &str,
     entries: &[(&Path, &str, u32)],

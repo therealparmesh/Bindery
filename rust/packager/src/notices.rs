@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn host_target() -> Result<String, String> {
+pub(crate) fn host_target() -> Result<String, String> {
     let out = Command::new("rustc")
         .arg("-vV")
         .output()
@@ -86,7 +86,7 @@ fn collect_asset_licenses(dir: &Path, out: &mut BTreeMap<PathBuf, ()>) {
     }
 }
 
-pub fn write_notices(
+pub(crate) fn write_notices(
     rust_dir: &Path,
     destination: &Path,
     target: Option<&str>,

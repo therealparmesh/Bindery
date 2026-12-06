@@ -43,7 +43,7 @@ fn chunks(mut data: &[u8], depth: u8, text: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-pub fn open(path: &Path, name: &str) -> Result<Book, String> {
+pub(crate) fn open(path: &Path, name: &str) -> Result<Book, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let data = bytes
         .strip_prefix(b"AT&T")

@@ -9,13 +9,13 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Default)]
-pub struct IdentifyPreferences {
+pub(crate) struct IdentifyPreferences {
     pub global: Value,
     pub sources: HashMap<String, Value>,
     pub ui_language: String,
 }
 
-pub struct Candidate {
+pub(crate) struct Candidate {
     pub book: BookMetadata,
     pub cached_cover: bool,
 }
@@ -266,7 +266,7 @@ fn key(b: &BookMetadata, lower: bool) -> (String, Vec<String>) {
     )
 }
 
-pub fn identify_editions(
+pub(crate) fn identify_editions(
     q: &Lookup,
     results: Vec<(String, Vec<Candidate>)>,
     prefs: &IdentifyPreferences,

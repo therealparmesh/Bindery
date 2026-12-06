@@ -22,7 +22,7 @@ pub(super) struct Sync {
     pub event: Option<Event>,
 }
 impl Sync {
-    pub fn configure(&mut self, library: &LibraryIdentity, handshake: &Value) {
+    pub(super) fn configure(&mut self, library: &LibraryIdentity, handshake: &Value) {
         self.root = library.root.clone();
         self.library = library.uuid.clone();
         self.options = json!({
@@ -30,13 +30,13 @@ impl Sync {
             "willAskForUpdateBooks":handshake["willAskForUpdateBooks"], "setTempMarkWhenReadInfoSynced":handshake["setTempMarkWhenReadInfoSynced"]
         });
     }
-    pub fn read(&self) -> bool {
+    pub(super) fn read(&self) -> bool {
         self.root.is_some()
             && ["isReadSyncCol", "isReadDateSyncCol"]
                 .iter()
                 .any(|key| self.options[key].as_str().is_some_and(|v| !v.is_empty()))
     }
-    pub fn formats(&self) -> bool {
+    pub(super) fn formats(&self) -> bool {
         self.root.is_some() && self.options["willAskForUpdateBooks"] == true
     }
 }

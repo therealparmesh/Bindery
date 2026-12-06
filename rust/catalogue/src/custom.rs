@@ -343,6 +343,37 @@ pub fn create(
     tx.commit()?;
     Ok(id)
 }
+
+pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
+    let clean = label.trim().trim_start_matches('#');
+    if clean.is_empty() {
+        return Err("Provide a custom column lookup name.".into());
+    }
+    crate::journal::recover(root)?;
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut db = crate::connect(root)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let row: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT id, normalized FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
+            [clean],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, normalized)) = row else {
+        return Err(format!("Custom column #{clean} was not found.").into());
+    };
+    if normalized {
+        tx.execute_batch(&format!(
+            "DROP TABLE IF EXISTS books_custom_column_{id}_link;"
+        ))?;
+    }
+    tx.execute_batch(&format!("DROP TABLE IF EXISTS custom_column_{id};"))?;
+    tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn descriptions(root: &std::path::Path) -> Result<Vec<Value>> {
     let db = crate::connect_read(root)?;
     Ok(columns(&db)?.into_iter().map(|c|json!({"label":c.key,"name":c.name,"datatype":c.kind,"is_multiple":c.multiple,"editable":c.editable})).collect())

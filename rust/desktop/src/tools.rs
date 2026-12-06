@@ -20,6 +20,10 @@ pub struct Tools {
     name: TextEdit,
     kind: TextEdit,
     multiple: bool,
+    confirm_delete_column: Option<String>,
+    cat_field: String,
+    cat_old: TextEdit,
+    cat_new: TextEdit,
     pub(crate) bulk: crate::bulk_edit::BulkState,
     tab: Tab,
     removed: Vec<i64>,
@@ -35,6 +39,7 @@ pub struct Tools {
 enum Tab {
     Library,
     Columns,
+    Categories,
     Searches,
     VirtualLibraries,
     Repair,
@@ -52,6 +57,10 @@ impl Default for Tools {
             name: TextEdit::new(""),
             kind: TextEdit::new("text"),
             multiple: false,
+            confirm_delete_column: None,
+            cat_field: "tags".into(),
+            cat_old: TextEdit::new(""),
+            cat_new: TextEdit::new(""),
             bulk: Default::default(),
             tab: Tab::Library,
             removed: vec![],
@@ -194,6 +203,44 @@ impl State {
             ))
         });
     }
+    fn delete_column(&mut self, key: String) {
+        let Some(root) = self.root() else { return };
+        self.tools.confirm_delete_column = None;
+        self.run("Removing custom column…", move || {
+            calibre_catalogue::custom::delete(&root, &key).map_err(|e| e.to_string())?;
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                format!("Removed custom column {key}."),
+            ))
+        });
+    }
+    fn apply_category_change(&mut self, delete: bool) {
+        let Some(root) = self.root() else { return };
+        let field = self.tools.cat_field.clone();
+        let old = self.tools.cat_old.text.trim().to_owned();
+        let new_val = (!delete)
+            .then(|| self.tools.cat_new.text.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if old.is_empty() {
+            self.message = "Choose an existing category value first.".into();
+            return;
+        }
+        if !delete && new_val.is_none() {
+            self.message = "Enter a new name, or choose Delete to remove it.".into();
+            return;
+        }
+        self.run("Updating category across library…", move || {
+            let count =
+                calibre_catalogue::bulk::rename_category(&root, &field, &old, new_val.as_deref())
+                    .map_err(|e| e.to_string())?;
+            let msg = if let Some(rep) = &new_val {
+                format!("Renamed “{old}” to “{rep}” across {count} book(s).")
+            } else {
+                format!("Removed “{old}” from {count} book(s).")
+            };
+            Ok(Update::Catalogue(crate::Library::open(&root)?, msg))
+        });
+    }
 }
 fn input(label: &str, edit: &TextEdit, field: fn(&mut State) -> &mut TextEdit, p: Palette) -> El {
     col()
@@ -317,7 +364,18 @@ pub fn view(s: &State, p: Palette) -> El {
             s.tools.tab == Tab::Columns,
             p,
             ready,
-            |s, _| s.tools.tab = Tab::Columns,
+            |s, _| {
+                s.tools.confirm_delete_column = None;
+                s.tools.tab = Tab::Columns;
+            },
+        ))
+        .child(sidebar_item(
+            "manage-categories",
+            "Manage categories",
+            s.tools.tab == Tab::Categories,
+            p,
+            ready,
+            |s, _| s.tools.tab = Tab::Categories,
         ))
         .child(sidebar_item(
             "bulk-edit",
@@ -868,6 +926,175 @@ pub fn view(s: &State, p: Palette) -> El {
                             )),
                     ),
             );
+            if let Some(lib) = &s.library
+                && !lib.custom_columns.is_empty()
+            {
+                let mut existing = card(p)
+                    .key("existing-custom-columns")
+                    .padding(18.)
+                    .gap(10.)
+                    .child(section("Existing custom columns", p));
+                for col_info in &lib.custom_columns {
+                    let key_del = col_info.key.clone();
+                    let confirming =
+                        s.tools.confirm_delete_column.as_deref() == Some(col_info.key.as_str());
+                    let mut line = row()
+                        .key(format!("col-row-{}", col_info.key))
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(badge(
+                            &col_info.key,
+                            p.secondary_container,
+                            p.on_secondary_container,
+                        ))
+                        .child(
+                            muted(
+                                format!(
+                                    "{} · {}{}",
+                                    col_info.name,
+                                    col_info.kind,
+                                    if col_info.multiple { " (multi)" } else { "" }
+                                ),
+                                p,
+                            )
+                            .grow(1.),
+                        );
+                    if confirming {
+                        let k = key_del.clone();
+                        line = line
+                            .child(danger_button(
+                                &format!("confirm-del-col-{}", col_info.key),
+                                "Confirm delete",
+                                p,
+                                ready,
+                                true,
+                                move |s, _| s.delete_column(k.clone()),
+                            ))
+                            .child(button(
+                                &format!("cancel-del-col-{}", col_info.key),
+                                "Cancel",
+                                p,
+                                ready,
+                                |s, _| s.tools.confirm_delete_column = None,
+                            ));
+                    } else {
+                        line = line.child(danger_button(
+                            &format!("del-col-{}", col_info.key),
+                            "Delete…",
+                            p,
+                            ready,
+                            false,
+                            move |s, _| s.tools.confirm_delete_column = Some(key_del.clone()),
+                        ));
+                    }
+                    existing = existing.child(line);
+                }
+                panel = panel.child(existing);
+            }
+        }
+        Tab::Categories => {
+            let fields = [
+                ("tags", "Tags"),
+                ("authors", "Authors"),
+                ("series", "Series"),
+                ("publisher", "Publishers"),
+            ];
+            let mut field_bar = row().w_full().gap(6.).flex_wrap();
+            for (k, lbl) in fields {
+                field_bar = field_bar.child(chip_button(
+                    &format!("cat-field-{k}"),
+                    lbl,
+                    s.tools.cat_field == k,
+                    p,
+                    ready,
+                    move |s, _| {
+                        s.tools.cat_field = k.to_owned();
+                        s.tools.cat_old = TextEdit::new("");
+                        s.tools.cat_new = TextEdit::new("");
+                    },
+                ));
+            }
+            let form = card(p)
+                .key("manage-categories-form")
+                .padding(18.)
+                .gap(12.)
+                .child(heading("Manage categories", 17., p))
+                .child(muted(
+                    "Rename or remove an author, series, tag, or publisher globally across your library.",
+                    p,
+                ))
+                .child(field_bar)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.)
+                        .child(
+                            input("Existing value", &s.tools.cat_old, |s| &mut s.tools.cat_old, p)
+                                .grow(1.),
+                        )
+                        .child(
+                            input("New name (to rename)", &s.tools.cat_new, |s| &mut s.tools.cat_new, p)
+                                .grow(1.),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(8.)
+                        .child(filled_button(
+                            "cat-rename",
+                            "Rename across library",
+                            p,
+                            ready
+                                && !s.tools.cat_old.text.trim().is_empty()
+                                && !s.tools.cat_new.text.trim().is_empty(),
+                            |s, _| s.apply_category_change(false),
+                        ))
+                        .child(danger_button(
+                            "cat-delete",
+                            "Delete from library",
+                            p,
+                            ready && !s.tools.cat_old.text.trim().is_empty(),
+                            false,
+                            |s, _| s.apply_category_change(true),
+                        )),
+                );
+            panel = panel.child(form);
+            if let Some(lib) = &s.library {
+                let all: Vec<usize> = (0..lib.books.len()).collect();
+                let cats = lib.categories(&all);
+                let items = match s.tools.cat_field.as_str() {
+                    "authors" => &cats.authors,
+                    "series" => &cats.series,
+                    "publisher" => &cats.publishers,
+                    _ => &cats.tags,
+                };
+                if !items.is_empty() {
+                    let mut chips = row().w_full().gap(6.).flex_wrap();
+                    for (i, (val, count)) in items.iter().take(60).enumerate() {
+                        let picked = val.clone();
+                        let active = s.tools.cat_old.text.trim().eq_ignore_ascii_case(val);
+                        chips = chips.child(chip_button(
+                            &format!("cat-val-{i}"),
+                            &format!("{val} ({count})"),
+                            active,
+                            p,
+                            ready,
+                            move |s, _| {
+                                s.tools.cat_old = TextEdit::new(&picked);
+                            },
+                        ));
+                    }
+                    panel = panel.child(
+                        card(p)
+                            .key("manage-categories-list")
+                            .padding(18.)
+                            .gap(8.)
+                            .child(section("Existing values (click to select)", p))
+                            .child(chips),
+                    );
+                }
+            }
         }
         Tab::VirtualLibraries => {
             let mut form = card(p)

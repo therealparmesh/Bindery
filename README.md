@@ -2,8 +2,8 @@
 
 A standalone, 100% native Rust desktop application for managing calibre ebook libraries — built with [Rune](https://github.com/anomalyco/rune), with zero Python, Qt, or external calibre runtime dependencies.
 
-- **Library-compatible:** Reads and writes standard calibre `metadata.db` folders, OPF backups, custom columns, saved searches, and GPM templates.
-- **Self-contained:** Native ebook conversion (45 inputs, 18 reflowable outputs), full-text search, embedded metadata editing (14 formats), online metadata/cover lookups, Ebook Metadata Repair, purchased-book import, and reader transports (Wireless SmartDevice, USB Mass Storage, USB MTP, Kobo, Kindle, Sony PRS, XTEINK).
+- **Library-compatible:** Reads and writes standard calibre `metadata.db` folders, OPF backups, virtual libraries, custom columns, saved searches, and GPM templates.
+- **Complete desktop workflow:** Tag Browser, live metadata autocomplete & pickers, multi-select bulk editing (with regex search & replace), merge records, embed metadata, copy to library, full-text search, native conversion (45 inputs, 18 reflowable outputs), online metadata/cover lookups, Ebook Metadata Repair, purchased-book import, and reader transports (Wireless SmartDevice, USB Mass Storage, USB MTP, Kobo, Kindle, Sony PRS, XTEINK).
 
 ## Quick Start
 

@@ -64,7 +64,7 @@ pub(super) struct Renderer<'m, 'a> {
     style: Style,
 }
 impl<'m, 'a> Renderer<'m, 'a> {
-    pub fn new(
+    pub(super) fn new(
         model: &'m Model<'a>,
         notes: &'m Notes<'a>,
         mode: DocxNotes,
@@ -120,7 +120,7 @@ impl<'m, 'a> Renderer<'m, 'a> {
             style: Style::default(),
         })
     }
-    pub fn flush(&mut self) {
+    pub(super) fn flush(&mut self) {
         self.close_link();
         if !self.content && !self.runs.is_empty() && !self.runs.contains("<w:r>") {
             self.pstyle.clear();
@@ -276,7 +276,7 @@ impl<'m, 'a> Renderer<'m, 'a> {
             self.text(alt);
         }
     }
-    pub fn note(&mut self, n: HtmlNode<'a>) {
+    pub(super) fn note(&mut self, n: HtmlNode<'a>) {
         if self.current_note.is_none() {
             self.rel_ids.clear();
         }
@@ -301,7 +301,7 @@ impl<'m, 'a> Renderer<'m, 'a> {
         }
         self.blocks.insert_str(pos,&format!(r#"<w:r><w:rPr><w:rStyle w:val="{}"/></w:rPr><w:{}Ref/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>"#,self.mode.style(),self.mode.kind()));
     }
-    pub fn render(&mut self, n: HtmlNode<'a>) {
+    pub(super) fn render(&mut self, n: HtmlNode<'a>) {
         if self.notes.skip.contains(&n) && self.current_note != Some(n) {
             return;
         }

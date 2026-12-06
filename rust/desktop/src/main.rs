@@ -415,6 +415,87 @@ impl State {
         }
     }
 
+    pub(crate) fn embed_metadata_for(&mut self, ids: Vec<i64>) {
+        let Some(root) = self.root() else { return };
+        if ids.is_empty() {
+            return;
+        }
+        self.run(
+            "Embedding metadata and cover into book files…",
+            move || {
+                let rep = calibre_catalogue::bulk::embed_metadata(&root, &ids)
+                    .map_err(|e| e.to_string())?;
+                let msg = if rep.errors.is_empty() {
+                    format!(
+                        "Embedded metadata into {} format(s) ({} skipped).",
+                        rep.updated_formats, rep.skipped_formats
+                    )
+                } else {
+                    format!(
+                        "Embedded {} format(s) with {} error(s): {}",
+                        rep.updated_formats,
+                        rep.errors.len(),
+                        rep.errors.join("; ")
+                    )
+                };
+                Ok(Update::Catalogue(Library::open(&root)?, msg))
+            },
+        );
+    }
+
+    pub(crate) fn copy_books_to_library(&mut self, tx: &mut Tx, ids: Vec<i64>, delete_after: bool) {
+        let Some(src_root) = self.root() else { return };
+        if ids.is_empty() {
+            return;
+        }
+        let title = if delete_after {
+            "Choose destination calibre library (move books)"
+        } else {
+            "Choose destination calibre library (copy books)"
+        };
+        tx.open_folder(dialog(title), move |s: &mut State, answer, _| {
+            if let Some(dst_root) = s.picked(answer) {
+                let src = src_root.clone();
+                let ids = ids.clone();
+                s.run(
+                    if delete_after {
+                        "Moving books to destination library…"
+                    } else {
+                        "Copying books to destination library…"
+                    },
+                    move || {
+                        let rep = calibre_catalogue::bulk::copy_to_library(
+                            &src,
+                            &dst_root,
+                            &ids,
+                            delete_after,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let msg = if delete_after {
+                            format!(
+                                "Moved {} book(s) to {} ({} moved to trash).",
+                                rep.copied_books,
+                                dst_root.display(),
+                                rep.deleted_books
+                            )
+                        } else {
+                            format!(
+                                "Copied {} book(s) to {}.",
+                                rep.copied_books,
+                                dst_root.display()
+                            )
+                        };
+                        if delete_after {
+                            Ok(Update::Catalogue(Library::open(&src)?, msg))
+                        } else {
+                            Ok(Update::Notice(msg))
+                        }
+                    },
+                );
+            }
+        });
+    }
+
     pub(crate) fn sort_by(&mut self, column: usize) {
         if self.order == column {
             self.sort_desc = !self.sort_desc;

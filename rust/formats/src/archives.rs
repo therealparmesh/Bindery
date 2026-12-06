@@ -6,8 +6,8 @@ use std::{
     io::{self, Cursor, Read},
     path::Path,
 };
-pub type Files = BTreeMap<String, Vec<u8>>;
-pub const BUDGET: u64 = 512 * 1024 * 1024;
+pub(crate) type Files = BTreeMap<String, Vec<u8>>;
+pub(crate) const BUDGET: u64 = 512 * 1024 * 1024;
 
 fn safe(s: &str) -> Option<String> {
     let path = s.replace('\\', "/");
@@ -26,7 +26,7 @@ fn safe(s: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
-pub fn seven(data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
+pub(crate) fn seven(data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
     let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
         Cursor::new(data),
         sevenz_rust2::Password::empty(),
@@ -60,7 +60,7 @@ pub fn seven(data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
         .map_err(|e| e.to_string())?;
     Ok(files)
 }
-pub fn rar(data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
+pub(crate) fn rar(data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
     let mut options = rars::ArchiveReadOptions::default();
     options.max_header_count = Some(100_000);
     options.max_header_bytes = Some(32 * 1024 * 1024);
@@ -96,7 +96,7 @@ pub fn rar(data: Vec<u8>, budget: &mut u64) -> Result<Files, String> {
     }
     Ok(files)
 }
-pub fn rar_book(path: &Path, title: &str) -> Result<Book, String> {
+pub(crate) fn rar_book(path: &Path, title: &str) -> Result<Book, String> {
     let mut budget = BUDGET;
     let files = rar(fs::read(path).map_err(|e| e.to_string())?, &mut budget)?;
     let books: Vec<_> = files

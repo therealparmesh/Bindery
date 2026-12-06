@@ -1174,6 +1174,26 @@ fn catalogue(s: &State, p: Palette) -> El {
                 },
             ))
             .child(button(
+                "bulk-embed-metadata",
+                "Embed metadata",
+                p,
+                !s.busy,
+                |s, _| {
+                    let ids: Vec<i64> = s.selected_books.iter().copied().collect();
+                    s.embed_metadata_for(ids);
+                },
+            ))
+            .child(button(
+                "bulk-copy-library",
+                "Copy to library…",
+                p,
+                !s.busy,
+                |s, tx| {
+                    let ids: Vec<i64> = s.selected_books.iter().copied().collect();
+                    s.copy_books_to_library(tx, ids, false);
+                },
+            ))
+            .child(button(
                 "bulk-save-selected",
                 "Save to disk…",
                 p,
@@ -1644,6 +1664,34 @@ fn details(s: &State, p: Palette) -> El {
         );
     }
     panel = panel.child(export_row);
+
+    let book_id = book.id;
+    let has_embeddable = !book.formats.is_empty();
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(6.)
+            .child(
+                button(
+                    "embed-metadata",
+                    "Embed metadata",
+                    p,
+                    !s.busy && has_embeddable,
+                    move |s, _| s.embed_metadata_for(vec![book_id]),
+                )
+                .grow(1.),
+            )
+            .child(
+                button(
+                    "copy-to-library",
+                    "Copy to library…",
+                    p,
+                    !s.busy,
+                    move |s, tx| s.copy_books_to_library(tx, vec![book_id], false),
+                )
+                .grow(1.),
+            ),
+    );
 
     // Format attachment / removal row
     if let Some(change) = &s.format_change {

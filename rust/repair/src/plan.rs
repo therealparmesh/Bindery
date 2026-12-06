@@ -10,9 +10,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub const STORES: [&str; 3] = ["Google Books", "Amazon Kindle", "Barnes & Noble"];
-pub type Fields = BTreeMap<String, String>;
-pub fn strings(v: &Value) -> Vec<String> {
+pub(crate) const STORES: [&str; 3] = ["Google Books", "Amazon Kindle", "Barnes & Noble"];
+pub(crate) type Fields = BTreeMap<String, String>;
+pub(crate) fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .into_iter()
         .flatten()
@@ -20,7 +20,7 @@ pub fn strings(v: &Value) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-pub fn previous(v: &Value, key: &str) -> String {
+pub(crate) fn previous(v: &Value, key: &str) -> String {
     match key {
         "authors" => strings(&v[key])
             .iter()
@@ -39,7 +39,12 @@ pub fn previous(v: &Value, key: &str) -> String {
         _ => v[key].as_str().unwrap_or("").into(),
     }
 }
-pub fn identity(title: &str, authors: &[String], local: &str, local_authors: &[String]) -> bool {
+pub(crate) fn identity(
+    title: &str,
+    authors: &[String],
+    local: &str,
+    local_authors: &[String],
+) -> bool {
     if known(title) && known(local) && norm(title) != norm(local) {
         static SEP: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r":|\s[–—]\s").unwrap());
@@ -283,7 +288,7 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
     notes.push("Ebook publication day unresolved".into());
     None
 }
-pub fn fields<S: Sources>(
+pub(crate) fn fields<S: Sources>(
     original: &Value,
     e: &Evidence,
     wipe: bool,

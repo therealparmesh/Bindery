@@ -2,15 +2,15 @@
 use ebook_rs::{Book, DomNode, EbookDomTree};
 use std::collections::HashMap;
 
-pub enum Item {
+pub(crate) enum Item {
     Text(String),
     Image(usize),
 }
-pub struct Chapter {
+pub(crate) struct Chapter {
     pub title: String,
     pub items: Vec<Item>,
 }
-pub struct Content {
+pub(crate) struct Content {
     pub chapters: Vec<Chapter>,
     pub images: Vec<Vec<u8>>,
     pub cover: Option<usize>,
@@ -103,7 +103,7 @@ impl ChapterBuilder<'_> {
 }
 
 impl Content {
-    pub fn from_book(book: &Book) -> Result<Self, String> {
+    pub(crate) fn from_book(book: &Book) -> Result<Self, String> {
         let mut result = Self {
             chapters: vec![],
             images: vec![],

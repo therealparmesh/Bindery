@@ -1463,3 +1463,71 @@ fn add_empty_book_and_merge_books_combines_formats_metadata_cover_and_trashes_so
     // Source book is recoverable in trash
     assert!(calibre_catalogue::removed(&lib).unwrap().contains(&src_id));
 }
+
+#[test]
+fn embed_metadata_copy_to_library_delete_custom_column_and_rename_category() {
+    let (dir, lib1) = new_library();
+    let lib2 = dir.path().join("SecondLib");
+    create(&lib2).unwrap();
+
+    // Custom column create & delete
+    custom::create(&lib1, "tempcol", "Temp Col", "text", false, json!({})).unwrap();
+    assert_eq!(Library::open(&lib1).unwrap().custom_columns.len(), 1);
+    custom::delete(&lib1, "#tempcol").unwrap();
+    assert!(Library::open(&lib1).unwrap().custom_columns.is_empty());
+
+    // Add real EPUB fixture and update library metadata, then embed metadata into stored EPUB
+    let epub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/tests/fixtures/harbour.epub");
+    let (id, _) = calibre_catalogue::import_file(&lib1, &epub).unwrap();
+    edit(
+        &lib1,
+        id,
+        &fields(&[
+            ("title", "Embedded Title"),
+            ("publisher", "OldPub"),
+            ("tags", "DraftTag, Sci-Fi"),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    let embed_rep = calibre_catalogue::bulk::embed_metadata(&lib1, &[id]).unwrap();
+    assert_eq!(embed_rep.updated_formats, 1);
+    assert!(embed_rep.errors.is_empty());
+    let opened1 = Library::open(&lib1).unwrap();
+    let stored_epub = opened1.books[0]
+        .file(&lib1, &opened1.books[0].formats[0])
+        .unwrap();
+    assert_eq!(
+        calibre_formats::read_metadata(&stored_epub).unwrap().title,
+        "Embedded Title"
+    );
+
+    // Rename & delete categories globally
+    assert_eq!(
+        calibre_catalogue::bulk::rename_category(&lib1, "publisher", "OldPub", Some("Orbit"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        calibre_catalogue::bulk::rename_category(&lib1, "tags", "DraftTag", None).unwrap(),
+        1
+    );
+    let m = metadata(&lib1, id).unwrap();
+    assert_eq!(m["publisher"], "Orbit");
+    assert_eq!(m["tags"], json!(["Sci-Fi"]));
+
+    // Copy to second library preserves metadata & EPUB format; same-library copy is rejected
+    assert!(calibre_catalogue::bulk::copy_to_library(&lib1, &lib1, &[id], false).is_err());
+    let copy_rep = calibre_catalogue::bulk::copy_to_library(&lib1, &lib2, &[id], false).unwrap();
+    assert_eq!(copy_rep.copied_books, 1);
+    assert!(copy_rep.errors.is_empty());
+    let opened2 = Library::open(&lib2).unwrap();
+    assert_eq!(opened2.books.len(), 1);
+    assert_eq!(opened2.books[0].title, "Embedded Title");
+    assert_eq!(opened2.books[0].formats.len(), 1);
+    assert_eq!(
+        metadata(&lib2, opened2.books[0].id).unwrap()["publisher"],
+        "Orbit"
+    );
+}

@@ -57,7 +57,7 @@ fn number_key(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-pub fn open(path: &Path, title: &str) -> Result<Book, String> {
+pub(crate) fn open(path: &Path, title: &str) -> Result<Book, String> {
     let mut collection =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let index = read(&mut collection, "comics.txt", &mut (4 * 1024 * 1024))?;
@@ -116,7 +116,7 @@ fn volume(name: &str, data: Vec<u8>, budget: &mut u64) -> Result<Files, String> 
         _ => Err(format!("Unsupported comic member: {name}")),
     }
 }
-pub fn single(path: &Path, title: &str) -> Result<Book, String> {
+pub(crate) fn single(path: &Path, title: &str) -> Result<Book, String> {
     let mut budget = BUDGET;
     let name = path
         .file_name()
@@ -129,7 +129,7 @@ pub fn single(path: &Path, title: &str) -> Result<Book, String> {
     )?;
     from_volumes(title, vec![(title.to_owned(), files)])
 }
-pub fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result<Book, String> {
+pub(crate) fn from_volumes(title: &str, volumes: Vec<(String, Files)>) -> Result<Book, String> {
     let mut archive = EpubArchive::empty();
     let (mut manifest, mut spine) = (String::new(), String::new());
     let mut toc = Vec::new();

@@ -12,7 +12,7 @@ pub(super) struct Decoder {
     cached: usize,
 }
 impl Decoder {
-    pub fn read(db: &mut Database, start: usize, n: usize) -> Result<Self, String> {
+    pub(super) fn read(db: &mut Database, start: usize, n: usize) -> Result<Self, String> {
         let end = start
             .checked_add(n)
             .filter(|&e| n >= 2 && e < db.offsets.len())
@@ -81,7 +81,7 @@ impl Decoder {
             cached: total,
         })
     }
-    pub fn expand(&mut self, data: &[u8], depth: usize) -> Result<Vec<u8>, String> {
+    pub(super) fn expand(&mut self, data: &[u8], depth: usize) -> Result<Vec<u8>, String> {
         if depth > 32 {
             return Err("CDIC phrase recursion limit".into());
         }

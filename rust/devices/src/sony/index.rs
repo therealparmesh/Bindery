@@ -85,7 +85,7 @@ pub(super) struct Xml<'a> {
     pub next: &'a mut u64,
 }
 impl Xml<'_> {
-    pub fn reconcile(
+    pub(super) fn reconcile(
         &mut self,
         plan: &Plan,
         new_book: Option<(&str, &str)>,

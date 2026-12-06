@@ -15,7 +15,7 @@ pub(crate) struct Plan {
     pub(super) db: Option<Connection>,
 }
 impl Plan {
-    pub fn commit(&self) -> io::Result<()> {
+    pub(crate) fn commit(&self) -> io::Result<()> {
         if let Some(db) = &self.db {
             db.execute_batch("COMMIT").map_err(io::Error::other)?;
         }

@@ -34,7 +34,7 @@ fn inflate(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
     Ok(dst)
 }
 
-pub fn encode(book: &Book) -> Result<Vec<u8>, String> {
+pub(crate) fn encode(book: &Book) -> Result<Vec<u8>, String> {
     let mut files = BTreeMap::new();
     let content = Content::from_book(book)?;
     let mut image_names = Vec::new();
@@ -230,7 +230,7 @@ fn unpack(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     Ok(files)
 }
 
-pub fn decode(data: &[u8]) -> Result<Book, String> {
+pub(crate) fn decode(data: &[u8]) -> Result<Book, String> {
     let files = unpack(data)?;
     let text = |name: &str| {
         std::str::from_utf8(files.get(name).ok_or_else(|| format!("Missing {name}"))?)

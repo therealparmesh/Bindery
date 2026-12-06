@@ -29,7 +29,7 @@ fn directory() -> Option<PathBuf> {
 }
 
 impl BookCache {
-    pub fn select(&mut self, device: &str, library: &str) {
+    pub(super) fn select(&mut self, device: &str, library: &str) {
         let key = format!(
             "{:x}",
             Sha1::digest(serde_json::to_vec(&(device, library)).unwrap_or_default())
@@ -55,7 +55,7 @@ impl BookCache {
             self.books = books;
         }
     }
-    pub fn persist(&self) -> io::Result<()> {
+    pub(super) fn persist(&self) -> io::Result<()> {
         let Some(file) = self.file.as_ref() else {
             return Ok(());
         };

@@ -59,7 +59,7 @@ fn duplicate(src: &Path, dst: &Path) -> Result<()> {
 
 pub(crate) struct LibraryLock(fs::File);
 impl LibraryLock {
-    pub fn take(root: &Path) -> Result<Self> {
+    pub(crate) fn take(root: &Path) -> Result<Self> {
         let path = path_inside(root, Path::new(".calibre-rune.lock"))?;
         let f = fs::OpenOptions::new()
             .create(true)
@@ -160,7 +160,7 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn recover(root: &Path) -> Result<()> {
+pub(crate) fn recover(root: &Path) -> Result<()> {
     if root.join(PENDING).exists() {
         let _lock = LibraryLock::take(root)?;
         restore(root, &connect(root)?)?;

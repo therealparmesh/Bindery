@@ -19,7 +19,7 @@ fn punctuation(s: &str) -> String {
     out
 }
 
-pub fn read(bytes: &[u8]) -> Result<Book, String> {
+pub(crate) fn read(bytes: &[u8]) -> Result<Book, String> {
     let unicode = match bytes.get(60..68) {
         Some(b"BOOKMTIT") => false,
         Some(b"BOOKMTIU") => true,

@@ -133,7 +133,7 @@ pub(super) struct Copy {
     pub kepub: bool,
 }
 impl Copy {
-    pub fn file(&self) -> PathBuf {
+    pub(crate) fn file(&self) -> PathBuf {
         self.dir.path().join(if self.kepub {
             "send.kepub"
         } else {
