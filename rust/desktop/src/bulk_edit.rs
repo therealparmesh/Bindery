@@ -308,8 +308,15 @@ fn labeled_input(
 ) -> El {
     col()
         .w_full()
+        .min_w(0.)
         .gap(4.)
-        .child(field_label(label, p))
+        .child(
+            row()
+                .w_full()
+                .min_h(32.)
+                .center_y()
+                .child(field_label(label, p)),
+        )
         .child(text_field(
             edit,
             key,
@@ -348,6 +355,7 @@ fn bulk_field_with_picker(
 
     let mut hdr = row()
         .w_full()
+        .min_h(32.)
         .center_y()
         .gap(6.)
         .child(field_label(label, p).grow(1.));

@@ -634,6 +634,11 @@ fn strip_html_description(raw: &str) -> String {
 }
 
 fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
+    let (series_w, rating_w, format_w) = if s.tag_browser_open {
+        (106., 68., 58.)
+    } else {
+        (148., 68., 78.)
+    };
     let mut list_inner = col().w_full().shrink_by(0.);
 
     let page_items: Vec<usize> = s
@@ -690,7 +695,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         let checked = s.selected_books.contains(&id);
         let series_label = format_series_label(book);
         let series_text = series_label.as_deref().unwrap_or("—");
-        let series_cell = row().w(148.).min_w(0.).center_y().child(
+        let series_cell = row().w(series_w).min_w(0.).center_y().child(
             text(series_text)
                 .font(TextStyle::new(12.5, 450.))
                 .color(if series_label.is_some() {
@@ -702,7 +707,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         );
 
         let rating_stars = format_rating_stars(book);
-        let rating_cell = row().w(68.).min_w(0.).center_y().child(
+        let rating_cell = row().w(rating_w).min_w(0.).center_y().child(
             text(rating_stars.as_deref().unwrap_or("—"))
                 .font(TextStyle::new(12., 540.))
                 .color(if rating_stars.is_some() {
@@ -717,7 +722,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .truncate(),
         );
 
-        let mut format_cell = row().w(78.).center_y().child(el().grow(1.));
+        let mut format_cell = row().w(format_w).center_y().child(el().grow(1.));
         if let Some(first_fmt) = book.formats.first() {
             let label = if book.formats.len() > 1 {
                 format!("{} +{}", first_fmt.name, book.formats.len() - 1)
@@ -897,6 +902,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         .key("catalogue-filter-bar")
         .w_full()
         .center_y()
+        .flex_wrap()
         .px(14.)
         .py(10.)
         .gap(8.)
@@ -920,7 +926,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 |s: &mut State| &mut s.query,
             )
             .grow(1.)
-            .min_w(0.)
+            .min_w(200.)
             .on_focus_change(|s: &mut State, focused, _| s.search_focused = focused)
             .on_input_change(|s: &mut State, _| s.filter()),
         );
@@ -971,6 +977,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         .child(
             row()
                 .grow(1.)
+                .min_w(0.)
                 .gap(8.)
                 .center_y()
                 .child(sort_header("sort-col-title", "TITLE", 0, s, p))
@@ -981,21 +988,23 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         )
         .child(
             row()
-                .w(148.)
+                .w(series_w)
+                .min_w(0.)
                 .child(sort_header("sort-col-series", "SERIES", 2, s, p)),
         )
         .child(
             row()
-                .w(68.)
+                .w(rating_w)
+                .min_w(0.)
                 .child(sort_header("sort-col-rating", "RATING", 4, s, p)),
         )
-        .child(row().w(78.).child(el().grow(1.)).child(sort_header(
-            "sort-col-format",
-            "FORMAT",
-            5,
-            s,
-            p,
-        )));
+        .child(
+            row()
+                .w(format_w)
+                .min_w(0.)
+                .child(el().grow(1.))
+                .child(sort_header("sort-col-format", "FORMAT", 5, s, p)),
+        );
 
     let footer = row()
         .key("catalogue-footer")

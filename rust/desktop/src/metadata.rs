@@ -1091,6 +1091,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
 
     let mut header = row()
         .w_full()
+        .min_h(32.)
         .center_y()
         .gap(6.)
         .child(field_label(label, p).grow(1.));
@@ -1363,13 +1364,18 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 5, p, ready).grow(2.))
-                .child(labeled_field(editor, 10, p, ready).w(160.))
-                .child(labeled_field(editor, 7, p, ready).w(180.)),
+                .child(labeled_field(editor, 5, p, ready).grow(3.))
+                .child(labeled_field(editor, 10, p, ready).grow(2.)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(labeled_field(editor, 7, p, ready).grow(2.))
+                .child(labeled_field(editor, 6, p, ready).grow(3.)),
         )
         .child(labeled_field(editor, 4, p, ready))
         .child(rating_picker(editor, p, ready))
-        .child(labeled_field(editor, 6, p, ready))
         .child(subtle_divider(p))
         .child(labeled_field(editor, 9, p, ready));
 
