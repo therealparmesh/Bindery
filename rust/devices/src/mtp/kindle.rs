@@ -321,7 +321,7 @@ async fn extras(
         && opts[0].as_bool().unwrap_or(true)
         && m.length > 0
     {
-        Some(m.apnx(book, opts, true)?)
+        Some(m.apnx(book, opts)?)
     } else {
         None
     };

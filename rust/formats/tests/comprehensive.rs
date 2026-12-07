@@ -1,7 +1,7 @@
 use bindery_formats::{
     ConvertOptions, INPUT_FORMATS, MetadataTarget, OUTPUT_FORMATS, WRITABLE_METADATA,
     apply_search_replace, convert, convert_with_options, cover, decode_xml_text, edit_epub,
-    edit_library_metadata, edit_metadata, kepubify_epub, kobo_css_overrides, languages,
+    edit_library_metadata, edit_metadata, kepubify_epub, languages,
     read_metadata, read_opf_metadata, searchable_text, split_authors, split_identifier_pairs,
 };
 use std::{
@@ -528,14 +528,6 @@ fn split_authors_identifiers_and_language_normalization_behave_like_calibre() {
     assert_eq!(languages::canonical("en"), Some("eng"));
     assert_eq!(languages::canonical("fr-CA"), Some("fra"));
     assert_eq!(languages::canonical("deu"), Some("deu"));
-    assert!(
-        kobo_css_overrides(
-            "@page { margin: 4pt; } p { widows: 2; }",
-            "@page { margin: 0; } p { widows: 1; }",
-        )
-        .trim()
-        .starts_with("p")
-    );
 }
 
 #[test]

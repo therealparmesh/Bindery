@@ -9,8 +9,6 @@ use std::{
 };
 #[path = "kindle_locales.rs"]
 mod locales;
-#[path = "mobi_page_text.rs"]
-pub(crate) mod page_text;
 
 fn locale(language: &str) -> u32 {
     let mut parts = language.split('-');

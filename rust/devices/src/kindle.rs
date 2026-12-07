@@ -211,8 +211,8 @@ impl Mobi {
         Ok(Some(book))
     }
 
-    pub(crate) fn apnx(&self, book: &TransferBook, opts: &Value, mtp: bool) -> io::Result<Vec<u8>> {
-        let pages = pages::offsets(book, opts, self.length, mtp)?;
+    pub(crate) fn apnx(&self, book: &TransferBook, opts: &Value) -> io::Result<Vec<u8>> {
+        let pages = pages::offsets(book, opts, self.length)?;
         let count = u16::try_from(pages.len())
             .map_err(|_| io::Error::other("Kindle page count exceeds APNX capacity"))?;
         let guid = uuid::Uuid::new_v4().simple().to_string();
@@ -316,7 +316,7 @@ pub(crate) fn upload(
             .join(stem)
             .with_added_extension("apnx");
         if opts[4].as_bool().unwrap_or(true) || !dest.exists() {
-            write_at(&dest, &mobi.apnx(book, opts, false)?)?;
+            write_at(&dest, &mobi.apnx(book, opts)?)?;
         }
     }
     Ok(())

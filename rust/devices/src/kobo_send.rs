@@ -235,10 +235,9 @@ fn append_styles(src: &Path, dest: &Path, css: &str) -> io::Result<bool> {
         if selected.contains(&name) {
             let mut old_bytes = Vec::new();
             entry.read_to_end(&mut old_bytes)?;
-            let old = String::from_utf8_lossy(&old_bytes);
             let options = SimpleFileOptions::default().compression_method(entry.compression());
             out.start_file(name, options)?;
-            out.write_all(bindery_formats::kobo_css_overrides(&old, css).as_bytes())?;
+            out.write_all(&old_bytes)?;
             out.write_all(b"\n\n")?;
             out.write_all(css.as_bytes())?;
             out.write_all(b"\n")?;
