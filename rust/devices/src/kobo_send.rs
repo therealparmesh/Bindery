@@ -118,7 +118,6 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
 pub(super) struct Copy {
     pub dir: tempfile::TempDir,
     pub kepub: bool,
-    pub metadata: Option<Value>,
     output_kepub: bool,
 }
 impl Copy {
@@ -162,36 +161,13 @@ pub(super) fn prepare(
     if bindery_formats::epub_has_encrypted_content(source).map_err(io::Error::other)? {
         return Ok(None);
     }
-    let pb_metadata = if convert && book.plugboards.get("kepub").is_some() {
-        Some(book.plugboarded("KOBOTOUCH", "kepub")?)
-    } else {
-        None
-    };
-    let meta = pb_metadata.as_ref().unwrap_or(&book.metadata);
-    let title = meta["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let author = meta["authors"].as_array().and_then(|arr| {
-        let joined: Vec<&str> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!joined.is_empty()).then(|| joined.join(" & "))
-    });
     let new = Copy {
         dir: tempfile::tempdir()?,
         kepub: convert,
-        metadata: pb_metadata,
         output_kepub: convert || book.format == "kepub",
     };
     let opts = bindery_formats::ConvertOptions {
         extra_css: (!css.trim().is_empty()).then_some(css),
-        title,
-        author,
         ..Default::default()
     };
     bindery_formats::convert_with_options(source, &new.file(), &opts).map_err(io::Error::other)?;

@@ -1669,9 +1669,24 @@ pub fn send_mounted(
             }
             name.push_str(".kepub.epub");
         }
-        if let Some(meta) = &copy.metadata {
-            prepared.metadata = meta.clone();
+        // Re-apply library/plugboard metadata (including Calibre fields such as rating,
+        // identifiers, sort fields, and custom columns) to the converted/styled copy.
+        let pb_format =
+            if (copy.kepub || book.format == "kepub") && book.plugboards.get("kepub").is_some() {
+                "kepub"
+            } else {
+                "epub"
+            };
+        let mut out_book = book.clone();
+        out_book.file = copy.file();
+        if copy.kepub {
+            out_book.format = "kepub".into();
         }
+        let pb = out_book.prepared_for_format(&profile.config, pb_format)?;
+        if pb.path != copy.file() {
+            fs::copy(&pb.path, copy.file())?;
+        }
+        prepared.metadata = pb.metadata;
         book.file = copy.file();
     }
     book.metadata = prepared.metadata;
