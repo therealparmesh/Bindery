@@ -3,8 +3,8 @@ use crate::{
     Library, State, Update,
     theme::Palette,
     ui::{
-        badge, button, card, chip_button, elevated_card, filled_button, heading, headline, muted,
-        status_banner, tonal_button, top_bar,
+        BadgeTone, badge, button, card, chip_button, elevated_card, filled_button, heading,
+        headline, muted, status_banner, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
@@ -184,11 +184,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .center_y()
         .gap(10.)
         .child(headline("Duplicate title detected", p).grow(1.))
-        .child(badge(
-            count_badge,
-            p.tertiary_container,
-            p.on_tertiary_container,
-        ));
+        .child(badge(count_badge, BadgeTone::Tertiary, p));
 
     let mut content = col().w(880.).gap(16.).child(
         elevated_card(p)

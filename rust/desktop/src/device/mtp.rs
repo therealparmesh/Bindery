@@ -2,7 +2,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        badge, button, card, danger_button, filled_button, heading, muted, text_field, tonal_button,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted, text_field,
+        tonal_button,
     },
 };
 use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
@@ -367,7 +368,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .chain(browser.path.iter().map(|(_, s)| s.as_str()))
         .collect::<Vec<_>>()
         .join(" / ");
-    section_ui = section_ui.child(badge(path, p.secondary_container, p.on_secondary_container));
+    section_ui = section_ui.child(badge(path, BadgeTone::Neutral, p));
     if let Some(name) = browser.device.storage_name(volume.id) {
         section_ui = section_ui.child(muted(format!("Storage name · {name}"), p));
         if let Some(edit) = &panel.rename {

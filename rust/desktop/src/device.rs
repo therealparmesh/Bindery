@@ -6,8 +6,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        badge, button, card, chip_button, danger_button, elevated_card, field_label, filled_button,
-        heading, headline, muted, text_field, tonal_button,
+        BadgeTone, badge, button, card, chip_button, danger_button, elevated_card, field_label,
+        filled_button, heading, headline, muted, text_field, tonal_button,
     },
 };
 use bindery_devices::{
@@ -921,12 +921,19 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             .child(headline("Devices & e-readers", p).grow(1.))
             .child(badge(
                 format!("{} built-in drivers", d.drivers.len()),
-                p.secondary_container,
-                p.on_secondary_container,
+                BadgeTone::Neutral,
+                p,
             )),
     );
 
     // Wireless Reader card
+    let (wireless_status, wireless_tone) = if d.reader.is_some() {
+        ("Connected", BadgeTone::Success)
+    } else if d.wireless.is_some() {
+        ("Listening", BadgeTone::Primary)
+    } else {
+        ("Offline", BadgeTone::Subtle)
+    };
     let mut wireless_card = card(p)
         .child(
             row()
@@ -934,29 +941,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 .center_y()
                 .gap(8.)
                 .child(heading("Wireless reader", 17., p).grow(1.))
-                .child(badge(
-                    if d.reader.is_some() {
-                        "Connected"
-                    } else if d.wireless.is_some() {
-                        "Listening"
-                    } else {
-                        "Offline"
-                    },
-                    if d.reader.is_some() {
-                        p.success_container
-                    } else if d.wireless.is_some() {
-                        p.primary_container
-                    } else {
-                        p.surface_container_high
-                    },
-                    if d.reader.is_some() {
-                        p.on_success_container
-                    } else if d.wireless.is_some() {
-                        p.on_primary_container
-                    } else {
-                        p.on_surface_variant
-                    },
-                )),
+                .child(badge(wireless_status, wireless_tone, p)),
         )
         .child(
             row()
@@ -1268,8 +1253,8 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 folder.display(),
                 d.books.len()
             ),
-            p.secondary_container,
-            p.on_secondary_container,
+            BadgeTone::Neutral,
+            p,
         ));
         if d.model.as_ref().is_some_and(|m| m.profile.kobo()) {
             folder_card = folder_card.child(muted(

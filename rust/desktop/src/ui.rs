@@ -5,9 +5,10 @@ use crate::{
 use rune::{Color, Cx, El, ScrollSpec, col, el, row, text, tok::TextStyle};
 
 pub(crate) use crate::theme::{
-    badge, button, card, chip_button, danger_button, display, divider, elevated_card, field_label,
-    filled_button, heading, headline, multiline_field, muted, nav_button, section, status_banner,
-    subtle_divider, surface_card, text_field, title_sm, tonal_button, top_bar, v_divider,
+    BadgeTone, badge, button, card, chip_button, danger_button, display, divider, elevated_card,
+    field_label, filled_button, heading, headline, multiline_field, muted, nav_button, section,
+    segmented_control, status_banner, subtle_divider, surface_card, text_field, text_input_control,
+    title_sm, tonal_button, top_bar, v_divider,
 };
 
 fn mount_overlays(
@@ -158,11 +159,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(p.on_surface)
                         .truncate(),
                 )
-                .child(badge(
-                    count_label,
-                    p.secondary_container,
-                    p.on_secondary_container,
-                ))
+                .child(badge(count_label, BadgeTone::Neutral, p))
                 .child(button("open", "Switch", p, ready, |s, tx| {
                     let recent = bindery_catalogue::preferences::recent_libraries();
                     if recent.is_empty() {
@@ -687,41 +684,21 @@ fn tag_browser_section(
     }
     let expanded = !needle.is_empty() || s.tag_browser_expanded.contains(field);
     let field_toggle = field.to_owned();
-    let mut group = col().key(format!("tb-sec-{field}")).w_full().gap(3.).child(
-        row()
-            .key(format!("tb-hdr-{field}"))
-            .role("button")
-            .label(format!("{title} ({})", filtered.len()))
-            .focusable(true)
-            .focus_highlight(p.primary)
-            .w_full()
-            .center_y()
-            .px(8.)
-            .py(5.)
-            .radius(8.)
-            .hover(p.surface_container_high)
-            .child(
-                text(if expanded {
-                    format!("▾ {title}")
-                } else {
-                    format!("▸ {title}")
-                })
-                .font(TextStyle::new(12., 650.))
-                .color(p.on_surface)
-                .grow(1.),
-            )
-            .child(muted(format!("{}", filtered.len()), p))
-            .on_press(move |s: &mut State| {
-                if !s.tag_browser_expanded.remove(&field_toggle) {
-                    s.tag_browser_expanded.insert(field_toggle.clone());
-                }
-            }),
-    );
+    let kit = theme::kit_ref(p);
+    let mut section_ctrl = rune_kit::Collapsible::new(title, expanded)
+        .arrow_always()
+        .trailing(muted(format!("{}", filtered.len()), p))
+        .on_toggle(move |s: &mut State| {
+            if !s.tag_browser_expanded.remove(&field_toggle) {
+                s.tag_browser_expanded.insert(field_toggle.clone());
+            }
+        });
 
     if expanded {
         let show_all = !needle.is_empty() || s.tag_browser_show_all.contains(field);
         let limit = if show_all { filtered.len() } else { 40 };
         let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
+        let mut items_col = col().w_full().gap(3.);
         for (idx, (val, count)) in filtered.iter().take(limit).enumerate() {
             let state = s.tag_filters.get(&(field.to_owned(), val.clone())).copied();
             let display = if field == "rating" {
@@ -740,7 +717,7 @@ fn tag_browser_section(
             let v_owned = val.clone();
             let f_ctx = field.to_owned();
             let v_ctx = val.clone();
-            group = group.child(
+            items_col = items_col.child(
                 row()
                     .key(format!("tb-item-{field}-{idx}"))
                     .role("button")
@@ -826,7 +803,7 @@ fn tag_browser_section(
             } else {
                 format!("Show all ({})", filtered.len())
             };
-            group = group.child(row().px(8.).pt(2.).child(chip_button(
+            items_col = items_col.child(row().px(8.).pt(2.).child(chip_button(
                 &format!("tb-more-{field}"),
                 &more_label,
                 false,
@@ -839,8 +816,9 @@ fn tag_browser_section(
                 },
             )));
         }
+        section_ctrl = section_ctrl.child(items_col);
     }
-    Some(group)
+    Some(section_ctrl.build(kit).key(format!("tb-sec-{field}")))
 }
 
 fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
@@ -898,15 +876,18 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
             },
         ));
 
-    let filter_box = text_field(
+    let kit = theme::kit_ref(p);
+    let filter_box = text_input_control(
         &s.tag_browser_filter,
-        "tb-filter",
         "Filter categories",
         "Filter categories…",
         p,
         !s.busy,
         |s: &mut State| &mut s.tag_browser_filter,
-    );
+    )
+    .leading_icon(kit.glyph.search)
+    .build(kit)
+    .key("tb-filter");
 
     let mut inner = col().w_full().gap(6.).shrink_by(0.);
 
@@ -1260,11 +1241,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                         .truncate(),
                 );
             if on_dev {
-                card_item = card_item.child(badge(
-                    "On device",
-                    p.success_container,
-                    p.on_success_container,
-                ));
+                card_item = card_item.child(badge("On device", BadgeTone::Success, p));
             }
             card_item = card_item
                 .on_press_tx(move |s: &mut State, tx| {
@@ -1333,18 +1310,10 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             if s.devices.sync_marks.contains(&id) || on_dev {
                 let mut badges = row().pt(2.).gap(4.).flex_wrap();
                 if on_dev {
-                    badges = badges.child(badge(
-                        "On device",
-                        p.success_container,
-                        p.on_success_container,
-                    ));
+                    badges = badges.child(badge("On device", BadgeTone::Success, p));
                 }
                 if s.devices.sync_marks.contains(&id) {
-                    badges = badges.child(badge(
-                        "Reading status updated",
-                        p.tertiary_container,
-                        p.on_tertiary_container,
-                    ));
+                    badges = badges.child(badge("Reading status updated", BadgeTone::Tertiary, p));
                 }
                 title_block = title_block.child(badges);
             }
@@ -1444,15 +1413,11 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                     format_cell = format_cell.child(badge(
                         label,
                         if chosen {
-                            p.primary.alpha(0.18)
+                            BadgeTone::Primary
                         } else {
-                            p.surface_container_high
+                            BadgeTone::Subtle
                         },
-                        if chosen {
-                            p.on_primary_container
-                        } else {
-                            p.on_surface_variant
-                        },
+                        p,
                     ));
                 }
                 book_btn = book_btn.child(format_cell);
@@ -1598,19 +1563,21 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             |s, _| s.tag_browser_open = !s.tag_browser_open,
         ))
         .child(
-            text_field(
+            text_input_control(
                 &s.query,
-                "search",
                 "Filter books",
                 "Search title, author, tag, series, or format…",
                 p,
                 true,
                 |s: &mut State| &mut s.query,
             )
-            .grow(1.)
-            .min_w(200.)
+            .leading_icon(theme::kit_ref(p).glyph.search)
             .on_focus_change(|s: &mut State, focused, _| s.search_focused = focused)
-            .on_input_change(|s: &mut State, _| s.filter()),
+            .on_change(|s: &mut State, _| s.filter())
+            .build(theme::kit_ref(p))
+            .key("search")
+            .grow(1.)
+            .min_w(200.),
         );
     if !s.query.text.is_empty() {
         filter_bar = filter_bar
@@ -1935,7 +1902,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
             .center_y()
             .gap(8.)
             .flex_wrap()
-            .child(badge(format!("{n} selected"), p.primary, p.on_primary))
+            .child(badge(format!("{n} selected"), BadgeTone::Accent, p))
             .child(tonal_button(
                 "bulk-edit-selected",
                 "Bulk edit…",

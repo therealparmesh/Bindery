@@ -1,10 +1,10 @@
 //! Desktop book-body search, separate from catalogue metadata filtering.
 use crate::{
     State, Update,
-    theme::Palette,
+    theme::{self, Palette},
     ui::{
-        badge, button, card, chip_button, filled_button, headline, muted, status_banner,
-        text_field, title_sm, top_bar,
+        BadgeTone, badge, button, card, chip_button, filled_button, headline, muted, status_banner,
+        text_input_control, title_sm, top_bar,
     },
 };
 use bindery_catalogue::full_text::Results;
@@ -74,9 +74,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .center_y()
                 .gap(8.)
                 .child(
-                    text_field(
+                    text_input_control(
                         &pane.query,
-                        "book-text-query",
                         "Words or phrase",
                         "Search inside all books (use quotes for an exact phrase)…",
                         p,
@@ -89,9 +88,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             }
                         },
                     )
+                    .leading_icon(theme::kit_ref(p).glyph.search)
+                    .on_submit(|s: &mut State, _| s.find_book_text())
+                    .build(theme::kit_ref(p))
+                    .key("book-text-query")
                     .grow(1.)
-                    .min_w(0.)
-                    .on_submit(|s: &mut State, _| s.find_book_text()),
+                    .min_w(0.),
                 )
                 .child(chip_button(
                     "book-text-stem",
@@ -132,8 +134,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         };
         content = content.child(row().center_y().gap(8.).child(badge(
             status,
-            p.secondary_container,
-            p.on_secondary_container,
+            BadgeTone::Neutral,
+            p,
         )));
         let mut list_inner = col().w_full().gap(8.).shrink_by(0.);
         for hit in results.hits.iter().skip(25 * pane.page).take(25) {
@@ -166,11 +168,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                                     s.filter();
                                 },
                             ))
-                            .child(badge(
-                                &hit.format,
-                                p.surface_container_high,
-                                p.on_surface_variant,
-                            )),
+                            .child(badge(&hit.format, BadgeTone::Subtle, p)),
                     )
                     .child(muted(snippet, p)),
             );

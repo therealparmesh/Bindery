@@ -4,8 +4,8 @@ use crate::{
     State, Update,
     theme::Palette,
     ui::{
-        card, chip_button, field_label, filled_button, heading, muted, section, subtle_divider,
-        text_field, tonal_button,
+        card, chip_button, field_label, filled_button, heading, muted, section, segmented_control,
+        subtle_divider, text_field, tonal_button,
     },
 };
 use bindery_catalogue::preferences as cat_prefs;
@@ -79,29 +79,24 @@ impl PrefsState {
 pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     let ready = !s.busy;
     let st = &s.tools.prefs;
-    let mut mode_row = row().w_full().gap(6.).flex_wrap();
-    for (key, label, value) in [
-        ("pref-automerge-ignore", "Keep existing format", "ignore"),
-        (
-            "pref-automerge-overwrite",
-            "Overwrite existing",
-            "overwrite",
-        ),
-        (
-            "pref-automerge-new",
-            "Create new record for duplicate",
-            "new record",
-        ),
-    ] {
-        mode_row = mode_row.child(chip_button(
-            key,
-            label,
-            st.adding.automerge == value,
-            p,
-            ready && st.adding.add_formats_to_existing,
-            move |s, _| s.tools.prefs.adding.automerge = value.to_owned(),
-        ));
-    }
+    let automerge_values = ["ignore", "overwrite", "new record"];
+    let automerge_selected = automerge_values
+        .iter()
+        .position(|&v| v == st.adding.automerge)
+        .unwrap_or(0);
+    let mode_row = row().child(segmented_control(
+        "pref-automerge-mode",
+        "When auto-merging an existing format",
+        &["Keep existing", "Overwrite", "New record"],
+        automerge_selected,
+        p,
+        ready && st.adding.add_formats_to_existing,
+        move |s, idx, _| {
+            if let Some(&val) = automerge_values.get(idx) {
+                s.tools.prefs.adding.automerge = val.to_owned();
+            }
+        },
+    ));
 
     let card_el = card(p)
         .key("prefs-adding-card")

@@ -5,9 +5,9 @@ use crate::{
     cover, dialog,
     theme::Palette,
     ui::{
-        badge, button, card, chip_button, danger_button, divider, field_label, filled_button,
-        heading, headline, multiline_field, muted, section, status_banner, subtle_divider,
-        text_field, tonal_button, top_bar,
+        BadgeTone, badge, button, card, chip_button, danger_button, divider, field_label,
+        filled_button, heading, headline, multiline_field, muted, section, status_banner,
+        subtle_divider, text_field, tonal_button, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -1055,11 +1055,8 @@ impl State {
                 return;
             }
         };
-        if let Err(err) = std::fs::create_dir(&dir) {
-            self.message = err.to_string();
-            return;
-        }
         self.run("Looking up the selected edition’s cover…", move || {
+            std::fs::create_dir(&dir).map_err(|err| err.to_string())?;
             let providers = bindery_providers::Providers::new()?;
             let book = providers.finish_edition(&provider_query(&query), book, true)?;
             let mut result = stage_download(book, &dir)?;
@@ -1092,11 +1089,8 @@ impl State {
                 return;
             }
         };
-        if let Err(err) = std::fs::create_dir(&dir) {
-            self.message = err.to_string();
-            return;
-        }
         self.run("Looking up metadata and cover…", move || {
+            std::fs::create_dir(&dir).map_err(|err| err.to_string())?;
             let result = lookup(&query, dir)?;
             Ok(Update::Lookup(book_id, query, result))
         });
@@ -1790,8 +1784,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     if editor.drop_hover_cover {
         art = art.border(2., p.primary).child(badge(
             "Drop image to set as cover",
-            p.primary_container,
-            p.on_primary_container,
+            BadgeTone::Primary,
+            p,
         ));
     }
     if let Some(img) = &editor.preview {
@@ -2131,8 +2125,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
     if !title_preview.is_empty() {
         bar = bar.child(row().key("metadata-title-badge").child(badge(
             title_preview,
-            p.secondary_container,
-            p.on_secondary_container,
+            BadgeTone::Neutral,
+            p,
         )));
     }
     bar = bar.child(el().key("metadata-bar-spacer").grow(1.));

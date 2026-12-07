@@ -453,7 +453,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .key("xteink-connected")
             .w_full()
             .gap(10.)
-            .child(badge(title, p.success_container, p.on_success_container))
+            .child(badge(title, BadgeTone::Success, p))
             .child(
                 row()
                     .gap(6.)
@@ -571,11 +571,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             })
                         },
                     ))
-                    .child(badge(
-                        &st.dir,
-                        p.surface_container_high,
-                        p.on_surface_variant,
-                    )),
+                    .child(badge(&st.dir, BadgeTone::Subtle, p)),
             );
             for (i, e) in st.entries.iter().enumerate() {
                 let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);

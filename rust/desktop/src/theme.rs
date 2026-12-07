@@ -3,13 +3,13 @@
 
 use crate::State;
 use rune::{
-    Color, El, ScrollSpec, TextEdit, Tx, col, row, text, text_input,
+    Color, El, ScrollSpec, TextEdit, Tx, col, row, text,
     tok::{TextStyle, type_},
 };
 use rune_kit::{
-    Button, ButtonMetrics, ButtonSkin, ButtonVariant, BySize, Checkbox, CheckboxColors,
-    ControlSize, Divider, Keybind, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar, StateColors,
-    Switch,
+    Badge, BadgeVariant, Button, ButtonMetrics, ButtonVariant, BySize, Checkbox, CheckboxColors,
+    ControlSize, Divider, FieldMetrics, Keybind, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar,
+    SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput,
 };
 use std::sync::OnceLock;
 
@@ -132,6 +132,20 @@ struct CachedKits {
     base: Kit,
     tonal: Kit,
     selected: Kit,
+    danger_tonal: Kit,
+    danger_solid: Kit,
+    badge_neutral: Kit,
+    badge_primary: Kit,
+    badge_success: Kit,
+    badge_error: Kit,
+    badge_tertiary: Kit,
+}
+
+fn with_accent_pair(base: &Kit, bg: Color, fg: Color) -> Kit {
+    let mut k = base.clone();
+    k.c.bg_accent = bg;
+    k.c.text_contrast = fg;
+    k
 }
 
 fn build_kits(dark: bool) -> CachedKits {
@@ -158,9 +172,11 @@ fn build_kits(dark: bool) -> CachedKits {
     base.c.bg_button_neutral = p.secondary_container;
     base.c.text_base = p.on_surface;
     base.c.text_muted = p.on_surface_variant;
+    base.c.text_faint = p.on_surface_variant;
     base.c.text_accent = p.primary;
     base.c.icon_base = p.on_surface;
     base.c.icon_muted = p.on_surface_variant;
+    base.c.icon_weaker = p.on_surface_variant;
     base.c.icon_accent = p.primary;
     base.c.border_base = p.outline_variant;
     base.c.border_muted = p.outline_variant;
@@ -187,6 +203,12 @@ fn build_kits(dark: bool) -> CachedKits {
         icon: p.on_success_container,
     };
     base.c.scrim = Color::BLACK.alpha(if p.dark { 0.62 } else { 0.48 });
+    base.elevation = base.elevation.with_input(vec![rune::Shadow {
+        spread: 1.0,
+        color: p.outline,
+        inset: true,
+        ..Default::default()
+    }]);
 
     base.metrics.checkbox = Some(CheckboxColors {
         fill: p.primary,
@@ -206,6 +228,27 @@ fn build_kits(dark: bool) -> CachedKits {
         large: bm(34.0, 12.0, 10.0, 16.0),
         extra_large: bm(36.0, 16.0, 18.0, 16.0),
     });
+    base.metrics.field = Some(FieldMetrics {
+        height: 38.0,
+        large_height: 38.0,
+        padding_x: 12.0,
+        radius: 10.0,
+        focus_width: 1.5,
+        focus_offset: -1.5,
+    });
+    base.metrics.text_area = Some(TextAreaMetrics {
+        style: type_::BODY,
+        padding: 10.0,
+    });
+    base.metrics.text_area_min_height = Some(76.0);
+    base.metrics.segmented = Some(SegmentedMetrics {
+        height: 34.0,
+        padding_x: 12.0,
+        radius: 10.0,
+        inset: 3.0,
+        gap: 2.0,
+    });
+    base.metrics.disclosure_header_height = Some(30.0);
 
     let mut tonal = base.clone();
     tonal.c.text_base = p.on_secondary_container;
@@ -214,10 +257,32 @@ fn build_kits(dark: bool) -> CachedKits {
     selected.c.bg_button_neutral = p.primary_container;
     selected.c.text_base = p.on_primary_container;
 
+    let mut danger_tonal = base.clone();
+    danger_tonal.c.bg_button_neutral = p.error_container;
+    danger_tonal.c.danger.fg = p.on_error_container;
+
+    let mut danger_solid = base.clone();
+    danger_solid.c.bg_contrast = p.error;
+    danger_solid.c.text_contrast = p.on_error;
+    danger_solid.c.icon_contrast = p.on_error;
+
+    let badge_neutral = with_accent_pair(&base, p.secondary_container, p.on_secondary_container);
+    let badge_primary = with_accent_pair(&base, p.primary_container, p.on_primary_container);
+    let badge_success = with_accent_pair(&base, p.success_container, p.on_success_container);
+    let badge_error = with_accent_pair(&base, p.error_container, p.on_error_container);
+    let badge_tertiary = with_accent_pair(&base, p.tertiary_container, p.on_tertiary_container);
+
     CachedKits {
         base,
         tonal,
         selected,
+        danger_tonal,
+        danger_solid,
+        badge_neutral,
+        badge_primary,
+        badge_success,
+        badge_error,
+        badge_tertiary,
     }
 }
 
@@ -317,22 +382,31 @@ pub fn surface_card(p: Palette) -> El {
         .border(1., p.outline_variant)
 }
 
-pub fn badge(label: impl Into<String>, fill: Color, fg: Color) -> El {
-    let label = label.into();
-    row()
-        .role("status")
-        .label(label.clone())
-        .px(8.)
-        .py(2.)
-        .radius(6.)
-        .fill(fill)
-        .center()
-        .child(
-            text(label)
-                .font(TextStyle::new(11.5, 620.))
-                .color(fg)
-                .a11y_hidden(),
-        )
+/// Semantic badge tones backed directly by [`rune_kit::Badge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeTone {
+    Neutral,
+    Subtle,
+    Accent,
+    Primary,
+    Success,
+    Error,
+    Tertiary,
+}
+
+/// Status pill backed directly by [`rune_kit::Badge`].
+pub fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
+    let kits = cached_kits(p.dark);
+    let (kit, variant) = match tone {
+        BadgeTone::Neutral => (&kits.badge_neutral, BadgeVariant::Accent),
+        BadgeTone::Subtle => (&kits.base, BadgeVariant::Subtle),
+        BadgeTone::Accent => (&kits.base, BadgeVariant::Accent),
+        BadgeTone::Primary => (&kits.badge_primary, BadgeVariant::Accent),
+        BadgeTone::Success => (&kits.badge_success, BadgeVariant::Accent),
+        BadgeTone::Error => (&kits.badge_error, BadgeVariant::Accent),
+        BadgeTone::Tertiary => (&kits.badge_tertiary, BadgeVariant::Accent),
+    };
+    Badge::new(label).standard().variant(variant).build(kit)
 }
 
 pub fn card(p: Palette) -> El {
@@ -406,7 +480,7 @@ pub fn button(
         .key(key.to_owned())
 }
 
-/// Destructive / Error Button painted via [`rune_kit::ButtonSkin`].
+/// Destructive / Error Button backed directly by [`rune_kit::Button`].
 /// `solid = true` uses solid `error` for final irreversible confirmation;
 /// `solid = false` uses tonal `error_container` for initial destructive actions.
 pub fn danger_button(
@@ -417,61 +491,27 @@ pub fn danger_button(
     solid: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let k = kit_ref(p);
-    let skin = if solid {
-        ButtonSkin {
-            fill: p.error,
-            sheen: None,
-            shadows: k.elevation.button_contrast.clone(),
-            ring: None,
-            hover: k.on(k.c.contrast_hover, p.error),
-            pressed: k.on(k.c.contrast_pressed, p.error),
-            ink: p.on_error,
-            icon: p.on_error,
-            disabled_opacity: 0.42,
-        }
+    let kits = cached_kits(p.dark);
+    let (k, variant, size) = if solid {
+        (
+            &kits.danger_solid,
+            ButtonVariant::Contrast,
+            ControlSize::ExtraLarge,
+        )
     } else {
-        ButtonSkin {
-            fill: p.error_container,
-            sheen: None,
-            shadows: Vec::new(),
-            ring: Some((1.0, p.error.alpha(0.35))),
-            hover: k.c.hover,
-            pressed: k.c.pressed,
-            ink: p.on_error_container,
-            icon: p.on_error_container,
-            disabled_opacity: 0.42,
-        }
+        (
+            &kits.danger_tonal,
+            ButtonVariant::Danger,
+            ControlSize::Large,
+        )
     };
-    let state = if enabled {
-        rune_kit::State::Rest
-    } else {
-        rune_kit::State::Disabled
-    };
-    let base = row()
+    Button::new(label)
+        .variant(variant)
+        .control_size(size)
+        .disabled(!enabled)
+        .on_press_tx(action)
+        .build(k)
         .key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .h(34.)
-        .px(if solid { 14. } else { 12. })
-        .center()
-        .radius(if solid { 18. } else { 10. })
-        .child(
-            text(label.to_owned())
-                .font(k.ty.ui_medium)
-                .color(skin.ink)
-                .a11y_hidden(),
-        );
-    let painted = k.disabled_dim_alpha(
-        skin.paint(k, base, state, true),
-        !enabled,
-        skin.disabled_opacity,
-    );
-    if enabled {
-        painted.on_press_tx(action)
-    } else {
-        painted.disabled(true)
-    }
 }
 
 /// Navigation Pill for top bar and section tabs backed by [`rune_kit::Button`].
@@ -569,7 +609,55 @@ pub fn with_scroll_bar(viewport: El, p: Palette) -> El {
     viewport.scroll_bar(kit_ref(p))
 }
 
-/// Single-line Outlined Text Field with Rune Kit tokens and accessible caret/focus ring.
+/// Exclusive segmented choice control backed directly by [`rune_kit::SegmentedControl`].
+pub fn segmented_control(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    options: &[&str],
+    selected: usize,
+    p: Palette,
+    enabled: bool,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    let mut ctrl = SegmentedControl::new(options, Some(selected))
+        .fit()
+        .label(label)
+        .on_pick(on_pick);
+    if !enabled {
+        for i in 0..options.len() {
+            ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
+        }
+    }
+    ctrl.build(kit_ref(p)).key(key.into())
+}
+
+/// Pre-configured [`rune_kit::TextInput`] builder for single-line fields that need extra input
+/// hooks (leading icons, `on_change`, `on_submit`, `on_focus_change`, etc.).
+pub fn text_input_control(
+    edit: &TextEdit,
+    label: impl Into<String>,
+    placeholder: &str,
+    p: Palette,
+    enabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+) -> TextInput {
+    let mut input = TextInput::new(edit)
+        .width(None)
+        .text_style(type_::BODY)
+        .caret_color(p.primary)
+        .label(label)
+        .disabled(!enabled)
+        .on_edit(on_edit);
+    if !placeholder.is_empty() {
+        input = input.placeholder(placeholder);
+    }
+    if edit.is_secure() {
+        input = input.secure();
+    }
+    input
+}
+
+/// Single-line Outlined Text Field backed directly by [`rune_kit::TextInput`].
 pub fn text_field(
     edit: &TextEdit,
     key: impl Into<String>,
@@ -579,30 +667,12 @@ pub fn text_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    let k = kit_ref(p);
-    let mut field = text_input(edit, type_::BODY)
+    text_input_control(edit, label, placeholder, p, enabled, on_edit)
+        .build(kit_ref(p))
         .key(key.into())
-        .label(label.into())
-        .disabled(!enabled)
-        .single_line()
-        .h(38.)
-        .color(p.on_surface)
-        .caret(p.primary, k.selection())
-        .fill(p.surface_container_lowest)
-        .border(1., p.outline)
-        .focus_border(k.c.border_focus)
-        .radius(10.)
-        .px(12.)
-        .py(7.)
-        .w_full()
-        .on_edit(on_edit);
-    if !placeholder.is_empty() {
-        field = field.placeholder(placeholder, p.on_surface_variant);
-    }
-    field
 }
 
-/// Multi-line Outlined Text Area.
+/// Multi-line Outlined Text Area backed directly by [`rune_kit::TextArea`].
 pub fn multiline_field(
     edit: &TextEdit,
     key: impl Into<String>,
@@ -611,22 +681,17 @@ pub fn multiline_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    let k = kit_ref(p);
-    text_input(edit, type_::BODY)
-        .key(key.into())
-        .label(label.into())
+    let mut area = TextArea::new(edit)
+        .width(None)
+        .rows(3)
+        .caret_color(p.primary)
+        .label(label)
         .disabled(!enabled)
-        .min_h(76.)
-        .color(p.on_surface)
-        .caret(p.primary, k.selection())
-        .fill(p.surface_container_lowest)
-        .border(1., p.outline)
-        .focus_border(k.c.border_focus)
-        .radius(10.)
-        .px(12.)
-        .py(8.)
-        .w_full()
-        .on_edit(on_edit)
+        .on_edit(on_edit);
+    if edit.is_secure() {
+        area = area.secure();
+    }
+    area.build(kit_ref(p)).key(key.into())
 }
 
 /// Classify status text for semantic banner styling and screen-reader priority.

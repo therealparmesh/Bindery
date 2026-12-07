@@ -1253,6 +1253,12 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     let before = rt.state.tools.prefs.adding.add_formats_to_existing;
     click(&mut rt, "pref-automerge-toggle");
     assert_eq!(rt.state.tools.prefs.adding.add_formats_to_existing, !before);
+    if !rt.state.tools.prefs.adding.add_formats_to_existing {
+        click(&mut rt, "pref-automerge-toggle");
+    }
+    assert!(rt.find("pref-automerge-mode").is_some());
+    click(&mut rt, "pref-automerge-mode/segment1");
+    assert_eq!(rt.state.tools.prefs.adding.automerge, "overwrite");
 
     // 2. Conversion preferences tab exposes preferred output format, input order, and active settings
     click(&mut rt, "prefs-conversion");
@@ -1376,13 +1382,35 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     click(&mut rt, "close-shortcuts");
     assert!(rt.find("shortcuts-overlay").is_none());
 
-    // 3. Tag Browser filter, sort-by-count, and match-any mode
+    // 3. Tag Browser filter, sort-by-count, match-any mode, and rune_kit::Collapsible toggle
     click(&mut rt, "toggle-tag-browser");
     assert!(rt.find("tb-filter").is_some());
     click(&mut rt, "tb-sort-toggle");
     assert!(rt.state.tag_browser_sort_count);
     click(&mut rt, "tb-match-mode");
     assert!(rt.state.tag_browser_match_any);
+    let was_expanded = rt.state.tag_browser_expanded.contains("authors");
+    click(&mut rt, "tb-sec-authors/header/trigger");
+    assert_eq!(
+        rt.state.tag_browser_expanded.contains("authors"),
+        !was_expanded
+    );
+
+    // Search shortcut `/` focuses rune_kit::TextInput and live-filters via on_change
+    rt.key(rune::Key::Text("/".into()).into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.search_focused,
+        "`/` must focus the search TextInput"
+    );
+    rt.key(rune::Key::Text("title:01".into()).into());
+    rt.frame(0.5);
+    assert_eq!(rt.state.query.text, "title:01");
+    assert_eq!(rt.state.matches.len(), 1);
+    rt.state.query = TextEdit::new("");
+    rt.state.filter();
+    rt.invalidate();
+    rt.frame(0.5);
 
     // 4. Bulk Edit: Custom metadata tab & S&R destination controls
     rt.state.open_bulk_editor();

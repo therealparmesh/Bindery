@@ -3,8 +3,8 @@ use crate::{
     State, Update,
     theme::{self, Palette},
     ui::{
-        badge, button, card, chip_button, danger_button, elevated_card, field_label, filled_button,
-        heading, headline, muted, section, text_field, tonal_button,
+        BadgeTone, badge, button, card, chip_button, danger_button, elevated_card, field_label,
+        filled_button, heading, headline, muted, section, text_field, tonal_button,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
@@ -523,8 +523,8 @@ pub fn view(s: &State, p: Palette) -> El {
                             .child(heading("Generate catalogue", 18., p).grow(1.))
                             .child(badge(
                                 format!("{} books in current search", s.matches.len()),
-                                p.secondary_container,
-                                p.on_secondary_container,
+                                BadgeTone::Neutral,
+                                p,
                             )),
                     )
                     .child(
@@ -705,8 +705,8 @@ pub fn view(s: &State, p: Palette) -> El {
                 if groups.is_empty() {
                     dup_box = dup_box.child(row().child(badge(
                         "No duplicate books found in this library.",
-                        p.success_container,
-                        p.on_success_container,
+                        BadgeTone::Success,
+                        p,
                     )));
                 } else {
                     dup_box = dup_box.child(section(
@@ -769,8 +769,8 @@ pub fn view(s: &State, p: Palette) -> El {
                 if total == 0 {
                     report_box = report_box.child(row().child(badge(
                         "No problems found in library files.",
-                        p.success_container,
-                        p.on_success_container,
+                        BadgeTone::Success,
+                        p,
                     )));
                 } else {
                     report_box = report_box.child(section("Library check report", p));
@@ -1220,11 +1220,7 @@ pub fn view(s: &State, p: Palette) -> El {
                         .w_full()
                         .center_y()
                         .gap(8.)
-                        .child(badge(
-                            &col_info.key,
-                            p.secondary_container,
-                            p.on_secondary_container,
-                        ))
+                        .child(badge(&col_info.key, BadgeTone::Neutral, p))
                         .child(
                             muted(
                                 format!(

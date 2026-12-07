@@ -2,8 +2,8 @@ use super::{State, Tab, Update};
 use crate::{
     theme::Palette,
     ui::{
-        badge, button, card, chip_button, danger_button, filled_button, heading, muted, section,
-        tonal_button,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted, section,
+        segmented_control, tonal_button,
     },
 };
 use bindery_repair::{Mode, Preview};
@@ -280,59 +280,57 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             "Wipe clears personal notes, ratings, tags, and unrelated identifiers on verified books, and can clear unconfirmed bibliographic fields."
         };
-        let mut selection = row().gap(6.).flex_wrap().child(chip_button(
-            "repair-selected",
-            "Selected book",
-            effective_scope == RepairScope::Selected,
+        let checked_label = format!("Checked books ({checked_count})");
+        let (scope_options, scope_selected): (Vec<&str>, usize) = if checked_count > 0 {
+            let idx = match effective_scope {
+                RepairScope::Selected => 0,
+                RepairScope::Checked => 1,
+                RepairScope::Matching => 2,
+            };
+            (
+                vec!["Selected book", checked_label.as_str(), "Matching books"],
+                idx,
+            )
+        } else {
+            let idx = match effective_scope {
+                RepairScope::Matching => 1,
+                _ => 0,
+            };
+            (vec!["Selected book", "Matching books"], idx)
+        };
+        let has_checked_seg = checked_count > 0;
+        let selection = row().child(segmented_control(
+            "repair-scope",
+            "Repair scope",
+            &scope_options,
+            scope_selected,
             p,
             ready,
-            |s, _| s.tools.repair.scope = RepairScope::Selected,
+            move |s, idx, _| {
+                s.tools.repair.scope = match (has_checked_seg, idx) {
+                    (_, 0) => RepairScope::Selected,
+                    (true, 1) => RepairScope::Checked,
+                    _ => RepairScope::Matching,
+                };
+            },
         ));
-        if checked_count > 0 {
-            selection = selection.child(chip_button(
-                "repair-checked",
-                &format!("Checked books ({checked_count})"),
-                effective_scope == RepairScope::Checked,
-                p,
-                ready,
-                |s, _| s.tools.repair.scope = RepairScope::Checked,
-            ));
-        }
-        selection = selection.child(chip_button(
-            "repair-matches",
-            "Matching books",
-            effective_scope == RepairScope::Matching,
+        let mode_selected = if pane.mode == Mode::Merge { 0 } else { 1 };
+        let mode = row().child(segmented_control(
+            "repair-mode",
+            "Repair mode",
+            &["Merge", "Wipe and rebuild"],
+            mode_selected,
             p,
             ready,
-            |s, _| s.tools.repair.scope = RepairScope::Matching,
+            |s, idx, _| {
+                s.tools.repair.mode = if idx == 0 { Mode::Merge } else { Mode::Wipe };
+            },
         ));
-        let mode = row()
-            .gap(6.)
-            .child(chip_button(
-                "repair-merge",
-                "Merge",
-                pane.mode == Mode::Merge,
-                p,
-                ready,
-                |s, _| s.tools.repair.mode = Mode::Merge,
-            ))
-            .child(chip_button(
-                "repair-wipe",
-                "Wipe and rebuild",
-                pane.mode == Mode::Wipe,
-                p,
-                ready,
-                |s, _| s.tools.repair.mode = Mode::Wipe,
-            ));
         let mut setup = col()
             .key("repair-setup")
             .w_full()
             .gap(10.)
-            .child(badge(
-                scope,
-                p.secondary_container,
-                p.on_secondary_container,
-            ))
+            .child(badge(scope, BadgeTone::Neutral, p))
             .child(section("Scope", p))
             .child(selection)
             .child(section("Mode", p))
@@ -399,11 +397,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         )
                         .grow(1.),
                     )
-                    .child(badge(
-                        format!("{count} actionable"),
-                        p.primary_container,
-                        p.on_primary_container,
-                    )),
+                    .child(badge(format!("{count} actionable"), BadgeTone::Primary, p)),
             )
             .child(
                 row()
@@ -442,17 +436,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     )),
             );
         if let Some(reason) = &preview.skipped {
-            results = results.child(badge(
-                format!("Skipped: {reason}"),
-                p.error_container,
-                p.on_error_container,
-            ));
+            results = results.child(badge(format!("Skipped: {reason}"), BadgeTone::Error, p));
         } else if !preview.actionable() {
-            results = results.child(badge(
-                "Up to date",
-                p.success_container,
-                p.on_success_container,
-            ));
+            results = results.child(badge("Up to date", BadgeTone::Success, p));
         }
         for description in preview.descriptions() {
             results = results.child(muted(description, p));
@@ -595,9 +581,10 @@ mod tests {
         );
         click(&mut rt, "all-tools");
         click(&mut rt, "edition-repair");
-        click(&mut rt, "repair-wipe");
+        click(&mut rt, "repair-mode/segment1");
         assert_eq!(rt.state.tools.repair.mode, Mode::Wipe);
-        click(&mut rt, "repair-merge");
+        click(&mut rt, "repair-mode/segment0");
+        assert_eq!(rt.state.tools.repair.mode, Mode::Merge);
         let image = image::RgbImage::from_fn(300, 450, |x, y| {
             image::Rgb([x as u8, y as u8, (x + y) as u8])
         });

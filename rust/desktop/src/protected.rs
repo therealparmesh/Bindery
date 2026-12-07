@@ -1,7 +1,10 @@
 use crate::{
     State, Update, dialog,
     theme::Palette,
-    ui::{badge, button, card, chip_button, filled_button, heading, headline, muted, tonal_button},
+    ui::{
+        BadgeTone, badge, button, card, chip_button, filled_button, heading, headline, muted,
+        tonal_button,
+    },
 };
 use bindery_catalogue::protected::{
     self, Duplicates,
@@ -276,8 +279,8 @@ pub fn view(s: &State, p: Palette) -> El {
             ))
             .child(badge(
                 format!("{} titles", pane.books.len()),
-                p.secondary_container,
-                p.on_secondary_container,
+                BadgeTone::Neutral,
+                p,
             )),
     );
 

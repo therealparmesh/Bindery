@@ -4,8 +4,8 @@ use crate::{
     metadata::{apply_completion_value, completion_suggestions},
     theme::Palette,
     ui::{
-        badge, button, card, chip_button, elevated_card, field_label, filled_button, heading,
-        muted, section, subtle_divider, text_field, tonal_button,
+        BadgeTone, badge, button, card, chip_button, elevated_card, field_label, filled_button,
+        heading, muted, section, subtle_divider, text_field, tonal_button,
     },
 };
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
@@ -617,11 +617,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 .center_y()
                 .gap(8.)
                 .child(heading("Bulk metadata edit", 17., p).grow(1.))
-                .child(badge(
-                    scope_label,
-                    p.secondary_container,
-                    p.on_secondary_container,
-                )),
+                .child(badge(scope_label, BadgeTone::Neutral, p)),
         )
         .child(tabs)
         .child(subtle_divider(p));
@@ -1030,11 +1026,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                             field_label(&format!("{} ({})", col_info.name, col_info.key), p)
                                 .grow(1.),
                         )
-                        .child(badge(
-                            &col_info.kind,
-                            p.surface_container_high,
-                            p.on_surface_variant,
-                        ))
+                        .child(badge(&col_info.kind, BadgeTone::Subtle, p))
                         .child(chip_button(
                             &format!("bulk-custom-clear-{key}"),
                             if clearing { "Clearing" } else { "Clear" },
