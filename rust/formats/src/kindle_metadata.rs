@@ -11,7 +11,7 @@ use std::{
 mod locales;
 
 fn locale(language: &str) -> u32 {
-    let mut parts = language.split('-');
+    let mut parts = language.split(['-', '_']);
     let raw = parts.next().unwrap_or_default();
     let prefix = isolang::Language::from_639_3(raw)
         .and_then(|l| l.to_639_1())
@@ -245,7 +245,7 @@ impl Header {
                 p = end;
             }
         }
-        if title.start < exth_end {
+        if !title.is_empty() && title.start < exth_end {
             return Err("Overlapping Kindle title and metadata".into());
         }
         Ok(Self {
@@ -623,7 +623,9 @@ pub(crate) fn edit(
                     .record(image_base - 1, 1 << 20)
                     .is_ok_and(|r| r.starts_with(b"FCIS") || r.starts_with(b"FLIS"));
             if terminal_jacket {
-                put32(&mut headers[0].1.raw, 108, db.offsets.len() - 1)?;
+                for (_, h) in &mut headers {
+                    put32(&mut h.raw, 108, db.offsets.len() - 1)?;
+                }
             } else if picture(&mut db, image_base)?.is_some() {
                 return Err("Kindle readers use the first image as the cover when no cover is designated. Removing it would also remove book artwork.".into());
             }

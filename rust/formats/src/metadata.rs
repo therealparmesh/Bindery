@@ -436,8 +436,9 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 }
                 "creator"
                     if !epub3
-                        && attr(n, "role").is_none_or(|r| r == "aut")
-                        && refined(node, n, "role").is_none_or(|r| r == "aut") =>
+                        && attr(n, "role").is_none_or(|r| r.eq_ignore_ascii_case("aut"))
+                        && refined(node, n, "role")
+                            .is_none_or(|r| r.eq_ignore_ascii_case("aut")) =>
                 {
                     if m.author_sort.is_none() {
                         m.author_sort = attr(n, "file-as")

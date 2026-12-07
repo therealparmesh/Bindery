@@ -131,16 +131,19 @@ impl TransferBook {
             "rating",
         ] {
             if let Some(v) = metadata.get(key) {
-                fields.insert(
-                    key.into(),
-                    if v.is_null() {
-                        String::new()
-                    } else {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| v.to_string())
-                    },
-                );
+                let raw = if v.is_null() {
+                    String::new()
+                } else {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                };
+                let val = if key == "pubdate" && (raw == "None" || raw.starts_with("0101-01-01")) {
+                    String::new()
+                } else {
+                    raw
+                };
+                fields.insert(key.into(), val);
             }
         }
         for (key, delimiter) in [("authors", " & "), ("tags", ","), ("languages", ",")] {
@@ -169,6 +172,12 @@ impl TransferBook {
                     .collect::<Vec<_>>()
                     .join(","),
             );
+        }
+        if let Some(user_meta) = metadata["user_metadata"].as_object()
+            && !user_meta.is_empty()
+            && let Ok(encoded) = serde_json::to_string(user_meta)
+        {
+            fields.insert("user_metadata".into(), encoded);
         }
         // Stock DOCX writes document properties only. For other formats the
         // absence of library artwork leaves the artwork in the ebook intact.
@@ -833,6 +842,10 @@ impl Profile {
             return Ok(name.replace(['#', '%'], "_"));
         }
         if self.config == "NOOK_COLOR" {
+            let clean = name.replace(['#', '%'], "_");
+            if self.usb_product >= 0x0d {
+                return Ok(clean);
+            }
             let section = if book.metadata["tags"]
                 .as_array()
                 .is_some_and(|tags| tags.iter().any(|t| t == "News"))
@@ -841,7 +854,7 @@ impl Profile {
             } else {
                 "Books"
             };
-            return Ok(format!("{section}/{}", name.replace(['#', '%'], "_")));
+            return Ok(format!("{section}/{clean}"));
         }
         Ok(name)
     }
@@ -912,6 +925,7 @@ pub fn mounted_books(
     let root = check_root(root)?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
+    let allowed = profile.formats_from(&settings);
     let cached: BTreeMap<_, _> = metadata_cache(&root, &profile.cache)?
         .iter()
         .map(DeviceBook::from_metadata)
@@ -984,10 +998,7 @@ pub fn mounted_books(
                 || !path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
                     (crate::kindle::newer(&profile.config)
                         && (s.eq_ignore_ascii_case("azw3") || s.eq_ignore_ascii_case("kfx")))
-                        || profile
-                            .formats
-                            .iter()
-                            .any(|ext| ext.eq_ignore_ascii_case(s))
+                        || allowed.iter().any(|ext| ext.eq_ignore_ascii_case(s))
                 })
             {
                 continue;
@@ -1397,7 +1408,7 @@ pub fn update_mounted_metadata(
             )
             .map_err(io::Error::other)?
             .into_owned();
-            if !custom.is_empty() {
+            if !custom.is_empty() && !fresh["user_metadata"].is_object() {
                 fresh["user_metadata"] = Value::Object(custom.clone());
             }
             if let (Some(dst), Some(src)) = (rec.as_object_mut(), fresh.as_object()) {
@@ -1693,7 +1704,7 @@ pub fn send_mounted(
     if converted.is_some() {
         book.metadata["size"] = json!(book.file.metadata()?.len());
     }
-    if !book.template_fields.is_empty() {
+    if !book.template_fields.is_empty() && !book.metadata["user_metadata"].is_object() {
         book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     }
     let choices = profile.dirs(storage);

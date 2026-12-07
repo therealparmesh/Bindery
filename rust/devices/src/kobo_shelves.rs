@@ -86,7 +86,10 @@ fn shelves_for_book(
             };
             for value in values {
                 let v = value.trim();
-                if !v.is_empty() && !exclude.contains(v) && !protected(v) {
+                if !v.is_empty()
+                    && !exclude.iter().any(|e| e.eq_ignore_ascii_case(v))
+                    && !protected(v)
+                {
                     selected.insert(v.to_owned());
                 }
             }
@@ -98,7 +101,10 @@ fn shelves_for_book(
             let rendered = kobo_metadata::render_template(template, book_meta, stored)?;
             for value in rendered.split(',') {
                 let v = value.trim();
-                if !v.is_empty() && !exclude.contains(v) && !protected(v) {
+                if !v.is_empty()
+                    && !exclude.iter().any(|e| e.eq_ignore_ascii_case(v))
+                    && !protected(v)
+                {
                     selected.insert(v.to_owned());
                 }
             }
@@ -594,6 +600,9 @@ pub(crate) fn sync_all_for_product(
     let mut changes = 0usize;
 
     for book in books {
+        if book.kobo.as_ref().is_some_and(|k| !k.allows_shelves) {
+            continue;
+        }
         let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? else {
             continue;
         };

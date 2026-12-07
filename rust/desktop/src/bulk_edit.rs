@@ -1,7 +1,7 @@
 //! Bulk metadata editor (Basic metadata tab + Search & replace tab with live preview).
 use crate::{
     State, Update,
-    metadata::{apply_completion_value, completion_suggestions},
+    metadata::{apply_completion_value, apply_completion_value_with_sep, completion_suggestions},
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, elevated_card, field_label, filled_button, heading, muted,
@@ -1084,7 +1084,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .map(|l| {
                     l.custom_columns
                         .iter()
-                        .filter(|c| c.kind != "composite")
+                        .filter(|c| c.editable)
                         .cloned()
                         .collect()
                 })
@@ -1209,6 +1209,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                     let k_pick = key.clone();
                                     let v_pick = val.clone();
                                     let multi = col_info.multiple;
+                                    let is_names = col_info.separator == " & ";
                                     chips = chips.child(
                                         rune_kit::Button::new(&val)
                                             .variant(rune_kit::ButtonVariant::Outline)
@@ -1222,8 +1223,8 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                                     .get(&k_pick)
                                                     .map(|t| t.text.clone())
                                                     .unwrap_or_default();
-                                                let next = apply_completion_value(
-                                                    &k_pick, &cur, &v_pick, multi,
+                                                let next = apply_completion_value_with_sep(
+                                                    &k_pick, &cur, &v_pick, multi, is_names,
                                                 );
                                                 s.tools
                                                     .bulk

@@ -64,7 +64,30 @@ pub fn apply_with_stored<'a>(
         };
         let escape_authors = field == "authors";
         let lookup = |key: &str| -> Result<String> {
-            let key = key.to_lowercase();
+            let key = match key.to_lowercase().as_str() {
+                "date" => "timestamp".to_owned(),
+                other => other.to_owned(),
+            };
+            let custom_def = if key.starts_with('#') {
+                Some(&book["user_metadata"][&key])
+            } else {
+                None
+            };
+            if let Some(base) = key.strip_suffix("_index")
+                && base.starts_with('#')
+                && book.get(&key).is_none()
+                && let Some(meta) = book["user_metadata"].get(base)
+                && meta["datatype"] == "series"
+            {
+                if meta["#value#"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return Ok(String::new());
+                }
+                return Ok(match &meta["#extra#"] {
+                    Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
+                    Value::String(s) => s.clone(),
+                    _ => String::new(),
+                });
+            }
             let v = book
                 .get(&key)
                 .unwrap_or(&book["user_metadata"][&key]["#value#"]);
@@ -97,6 +120,13 @@ pub fn apply_with_stored<'a>(
                     v.sort_by_cached_key(|s| deunicode::deunicode(s).to_lowercase());
                     v.join(", ")
                 }
+                "identifiers" => book["identifiers"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 "id" => book["id"]
                     .as_i64()
                     .or_else(|| book["application_id"].as_i64())
@@ -106,14 +136,31 @@ pub fn apply_with_stored<'a>(
                     .as_str()
                     .unwrap_or_default()
                     .into(),
+                _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => {
+                    match v
+                        .as_str()
+                        .or_else(|| v.get("__value__").and_then(Value::as_str))
+                    {
+                        Some(s) if !s.is_empty() && s != "None" && !s.starts_with("0101-01-01") => {
+                            s.to_owned()
+                        }
+                        _ => String::new(),
+                    }
+                }
                 _ => match v {
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
-                    Value::Array(xs) => xs
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    Value::Array(xs) => {
+                        let sep = if custom_def.is_some_and(|d| d["display"]["is_names"] == true) {
+                            " & "
+                        } else {
+                            ", "
+                        };
+                        xs.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(sep)
+                    }
                     Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
                     _ => String::new(),
                 },

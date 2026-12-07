@@ -642,3 +642,41 @@ fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
         "expected sideloaded book to be visible on DB 65: {books:?}"
     );
 }
+
+#[test]
+fn device_audit_nook_color_path_and_unset_pubdate_not_embedded() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let txt = dir.path().join("voyage.txt");
+    let epub = dir.path().join("voyage.epub");
+    fs::write(&txt, "Voyage prose for NOOK device transfer.").unwrap();
+    bindery_formats::convert(&txt, &epub).unwrap();
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Sea Voyage".into(),
+            authors: vec!["Ana Garcia".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut nook = driver_by_config("NOOK_COLOR").profile.clone().unwrap();
+    nook.apply_usb_revision(0x000e, 0x0100);
+    let device = dir.path().join("Nook");
+    fs::create_dir_all(device.join("NOOK/Books")).unwrap();
+
+    let sent = folder::send_mounted(&device, &lib, id, &nook, folder::Storage::Main).unwrap();
+    assert!(
+        sent.path.starts_with("NOOK/Books/") && !sent.path.starts_with("NOOK/Books/Books/"),
+        "unexpected doubled Books/ prefix: {}",
+        sent.path
+    );
+    let meta = bindery_formats::read_metadata(&device.join(&sent.path)).unwrap();
+    assert_ne!(
+        meta.pubdate.as_deref(),
+        Some("None"),
+        "unset pubdate must not embed literal 'None'"
+    );
+}

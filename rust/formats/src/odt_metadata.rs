@@ -43,12 +43,18 @@ fn empty_meta(version: Option<&str>) -> String {
 
 fn iso639_1(lang: &str) -> Option<String> {
     let code = lang.trim().to_ascii_lowercase();
-    if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Some(code);
+    let primary = code.split(['-', '_']).next().unwrap_or(&code);
+    if primary.is_empty() {
+        return None;
     }
-    isolang::Language::from_639_3(&code)
-        .and_then(|l| l.to_639_1())
-        .map(str::to_owned)
+    if primary.len() == 2 && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(primary.to_owned());
+    }
+    if let Some(l) = isolang::Language::from_639_3(primary) {
+        return Some(l.to_639_1().unwrap_or_else(|| l.to_639_3()).to_owned());
+    }
+    (primary.len() == 3 && primary.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| primary.to_owned())
 }
 
 fn iso639_3(lang: &str) -> String {
@@ -71,10 +77,12 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
     let raw = match zip.by_name("meta.xml") {
-        Ok(mut entry) => {
-            let mut s = String::new();
-            entry.read_to_string(&mut s).map_err(|e| e.to_string())?;
-            s
+        Ok(entry) => {
+            let mut bytes = Vec::new();
+            std::io::Read::take(entry, 16 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            crate::decode_xml_text(&bytes, "meta.xml")?
         }
         Err(_) => return Ok(BookMetadata::default()),
     };
@@ -618,6 +626,9 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
 }
 
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(format!("ODT cannot write {k}"));
+    }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
     let names: Vec<String> = zip
@@ -627,12 +638,14 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         .map_err(|e| e.to_string())?;
     let mut manifest_replacement = None;
     let raw_meta = if names.iter().any(|n| n == "meta.xml") {
-        let mut s = String::new();
-        zip.by_name("meta.xml")
-            .map_err(|e| e.to_string())?
-            .read_to_string(&mut s)
-            .map_err(|e| e.to_string())?;
-        s
+        let mut bytes = Vec::new();
+        std::io::Read::take(
+            zip.by_name("meta.xml").map_err(|e| e.to_string())?,
+            16 * 1024 * 1024,
+        )
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+        crate::decode_xml_text(&bytes, "meta.xml")?
     } else {
         let mut version = None;
         if names.iter().any(|n| n == "META-INF/manifest.xml") {

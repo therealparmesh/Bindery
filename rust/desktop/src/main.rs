@@ -4,6 +4,7 @@
 )]
 #![forbid(unsafe_code)]
 mod actions;
+mod annotations;
 mod attachments;
 mod bulk_edit;
 mod conversion_settings;
@@ -32,6 +33,10 @@ use std::{
 const PAGE_SIZE: usize = 40;
 enum Update {
     FullText(bindery_catalogue::full_text::Results),
+    Annotations(
+        Vec<bindery_catalogue::annotations::Annotation>,
+        Option<String>,
+    ),
     Attachments(PathBuf, i64, Vec<bindery_catalogue::data_files::Entry>),
     Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<bindery_catalogue::protected::kobo::Book>),
@@ -74,6 +79,7 @@ enum Update {
 
 struct State {
     full_text: Option<full_text::Pane>,
+    annotations: Option<annotations::Pane>,
     attachments: Option<attachments::Pane>,
     format_change: Option<attachments::FormatChange>,
     duplicate_review: Option<duplicates::Batch>,
@@ -149,6 +155,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             full_text: None,
+            annotations: None,
             attachments: None,
             format_change: None,
             duplicate_review: None,
@@ -270,6 +277,7 @@ impl State {
     fn set_library(&mut self, lib: Library) {
         if self.root().as_deref() != Some(&lib.root) {
             self.full_text = None;
+            self.annotations = None;
             self.devices.disconnect();
             self.duplicate_review = None;
             self.protected = Default::default();
@@ -561,6 +569,7 @@ impl State {
                 self.message = msg;
             }
             Ok(Update::FullText(results)) => self.text_results(results),
+            Ok(Update::Annotations(items, notice)) => self.annotations_loaded(items, notice),
             Ok(Update::Lookup(book_id, query, result)) => {
                 self.received_lookup(book_id, query, result)
             }
@@ -624,6 +633,7 @@ impl State {
 
     pub(crate) fn leave_transient_screens(&mut self) {
         self.full_text = None;
+        self.annotations = None;
         self.export_editor = None;
         self.duplicate_review = None;
         self.protected = Default::default();
@@ -1074,8 +1084,41 @@ impl State {
         let mut include_queries = Vec::new();
         let mut exclude_queries = Vec::new();
         for ((field, value), &include) in &self.tag_filters {
+            let custom_kind = if field.starts_with('#') {
+                lib.custom_columns
+                    .iter()
+                    .find(|c| c.key == *field)
+                    .map(|c| c.kind.as_str())
+            } else {
+                None
+            };
             let expr = if field == "rating" {
                 format!("rating:={value}")
+            } else if custom_kind == Some("bool") {
+                match value.as_str() {
+                    "1" | "true" | "True" => format!("{field}:yes"),
+                    "0" | "false" | "False" => format!("{field}:no"),
+                    _ => format!("{field}:blank"),
+                }
+            } else if custom_kind == Some("rating") {
+                match value.parse::<f64>() {
+                    Ok(n) if n.is_finite() => {
+                        let stars = n / 2.0;
+                        if stars.fract() == 0.0 {
+                            format!("{field}:={}", stars as i64)
+                        } else {
+                            format!("{field}:={stars}")
+                        }
+                    }
+                    _ => format!("{field}:={value}"),
+                }
+            } else if custom_kind == Some("datetime") {
+                let date = bindery_catalogue::display_date(value);
+                if date.is_empty() {
+                    format!("{field}:false")
+                } else {
+                    format!("{field}:={date}")
+                }
             } else {
                 let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
                 format!("{field}:\"={escaped}\"")
@@ -1115,15 +1158,28 @@ impl State {
                     .map(|s| s.to_lowercase())
                     .unwrap_or_else(|| lib.books[i].title.to_lowercase())
             }),
-            1 => self
-                .matches
-                .sort_by_cached_key(|&i| lib.books[i].authors.join(" & ").to_lowercase()),
+            1 => self.matches.sort_by_cached_key(|&i| {
+                lib.books[i]
+                    .extra
+                    .get("author_sort")
+                    .and_then(|v| v.first())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_else(|| lib.books[i].authors.join(" & ").to_lowercase())
+            }),
             2 => self.matches.sort_by(|&a, &b| {
                 let (ba, bb) = (&lib.books[a], &lib.books[b]);
+                let series_key = |book: &Book, name: &str| {
+                    book.extra
+                        .get("series_sort")
+                        .and_then(|v| v.first())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_lowercase())
+                        .unwrap_or_else(|| name.to_lowercase())
+                };
                 match (&ba.series, &bb.series) {
-                    (Some(sa), Some(sb)) => sa
-                        .to_lowercase()
-                        .cmp(&sb.to_lowercase())
+                    (Some(sa), Some(sb)) => series_key(ba, sa)
+                        .cmp(&series_key(bb, sb))
                         .then_with(|| {
                             let idx = |book: &Book| {
                                 book.extra

@@ -31,6 +31,30 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
+        let gio = Command::new("gio").args(["mount", "-u"]).arg(root).output();
+        if let Ok(out) = &gio
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        let udisks = Command::new("findmnt")
+            .args(["-n", "-o", "SOURCE", "--target"])
+            .arg(root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|dev| {
+                Command::new("udisksctl")
+                    .args(["unmount", "-b", &dev])
+                    .output()
+            });
+        if let Some(Ok(out)) = &udisks
+            && out.status.success()
+        {
+            return Ok(());
+        }
         let umount = Command::new("umount").arg(root).output();
         if let Ok(out) = &umount
             && out.status.success()
@@ -47,6 +71,17 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                udisks
+                    .and_then(Result::ok)
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                gio.ok()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| {
                 eject
                     .ok()

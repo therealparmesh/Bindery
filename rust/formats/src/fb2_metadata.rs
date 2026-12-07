@@ -325,7 +325,15 @@ pub(crate) fn edit(
                 let short = isolang::Language::from_639_3(&code)
                     .and_then(|l| l.to_639_1())
                     .unwrap_or(&code);
-                ("lang", member("lang", short, ns), false)
+                (
+                    "lang",
+                    if short.is_empty() {
+                        String::new()
+                    } else {
+                        member("lang", short, ns)
+                    },
+                    false,
+                )
             }
             "publisher" => ("publisher", member("publisher", val, ns), true),
             "pubdate" => {
@@ -348,7 +356,15 @@ pub(crate) fn edit(
                     .filter(|v| !v.is_empty())
                     .map(|v| member("p", v, ns))
                     .collect::<String>();
-                ("annotation", tag("annotation", &paras, ns), false)
+                (
+                    "annotation",
+                    if paras.is_empty() {
+                        String::new()
+                    } else {
+                        tag("annotation", &paras, ns)
+                    },
+                    false,
+                )
             }
             "series" | "series_index" if key == "series" || !fields.contains_key("series") => {
                 let name = series.as_deref().unwrap_or_default();

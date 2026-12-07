@@ -43,7 +43,7 @@ pub(super) fn storage_key(info: &StorageInfo) -> Cow<'_, str> {
 
 // The Windows driver sorts writable storage by its native object ID, then makes
 // the first fixed storage the main one if a removable medium sorted ahead of it.
-fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInfo) {
+pub(super) fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInfo) {
     if !rows.iter().all(|r| info(r).wpd_object_id.is_some()) {
         return;
     }

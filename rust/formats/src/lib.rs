@@ -1,6 +1,7 @@
 //! Native conversion and metadata APIs powered by `ebook-rs`.
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod cover;
 pub mod kfx_metadata;
 pub mod languages;
@@ -42,9 +43,9 @@ pub fn decode_xml_text(bytes: &[u8], name: &str) -> Result<String, String> {
     metadata::decode_xml(bytes, name).map(|(text, _)| text)
 }
 
-/// All input formats supported natively by `ebook-rs`.
+/// All input formats supported natively by `ebook-rs` (plus zipped FictionBook `fbz`).
 pub const INPUT_FORMATS: &[&str] = &[
-    "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docx", "epub", "fb2", "htm", "html",
+    "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docx", "epub", "fb2", "fbz", "htm", "html",
     "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb", "oebzip",
     "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx", "prc", "rb", "rst", "rtf", "tcr", "tex",
     "txt", "txtz", "typ", "typst", "xhtml", "zip",
@@ -64,6 +65,7 @@ pub fn canonical_output_format(ext: &str) -> Option<&'static str> {
     let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let mapped = match lower.as_str() {
         "epub3" => "epub",
+        "kepub.epub" => "kepub",
         "htm" | "xhtml" => "html",
         "markdown" => "md",
         "asciidoc" => "adoc",
@@ -141,13 +143,54 @@ fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn remove_existing_path(destination: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(m) if m.file_type().is_dir() => {
+            fs::remove_dir_all(destination).map_err(|e| e.to_string())
+        }
+        Ok(_) => fs::remove_file(destination).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
+    if ext == "fbz" {
+        let mut archive = zip::ZipArchive::new(
+            fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?,
+        )
+        .map_err(|e| format!("Invalid FBZ archive {}: {e}", path.display()))?;
+        let mut fb2_bytes = None;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if entry
+                .name()
+                .map_err(|e| e.to_string())?
+                .to_ascii_lowercase()
+                .ends_with(".fb2")
+            {
+                let mut buf = Vec::new();
+                io::Read::read_to_end(&mut entry, &mut buf).map_err(|e| e.to_string())?;
+                fb2_bytes = Some(buf);
+                break;
+            }
+        }
+        let bytes =
+            fb2_bytes.ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let tmp_fb2 = dir.path().join("book.fb2");
+        fs::write(&tmp_fb2, bytes).map_err(|e| e.to_string())?;
+        return Book::from_file(&tmp_fb2)
+            .map_err(|e| format!("Could not open {}: {e}", path.display()));
+    }
+    Book::from_file(path).map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
 fn export_oeb_atomic(book: &Book, destination: &Path) -> Result<(), String> {
     let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
     let staged = dir.path().join("book");
     book.export_oeb_dir(&staged).map_err(|e| e.to_string())?;
-    if destination.exists() {
-        fs::remove_dir_all(destination).map_err(|e| e.to_string())?;
-    }
+    remove_existing_path(destination)?;
     fs::rename(staged, destination).map_err(|e| format!("Could not save OEB directory: {e}"))?;
     Ok(())
 }
@@ -173,9 +216,7 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
             io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
         }
     }
-    if destination.exists() {
-        fs::remove_dir_all(destination).map_err(|e| e.to_string())?;
-    }
+    remove_existing_path(destination)?;
     fs::rename(staged, destination).map_err(|e| format!("Could not save OEB directory: {e}"))?;
     Ok(())
 }
@@ -268,8 +309,7 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         tmp.persist(destination).map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let book =
-        Book::from_file(source).map_err(|e| format!("Could not open {}: {e}", source.display()))?;
+    let book = open_ebook_rs(source, &input)?;
     if output == "oeb" {
         return export_oeb_atomic(&book, destination);
     }
@@ -290,8 +330,7 @@ pub fn convert_with_options(
     if matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
     }
-    let book =
-        Book::from_file(source).map_err(|e| format!("Could not open {}: {e}", source.display()))?;
+    let book = open_ebook_rs(source, &input)?;
     let mut pipeline = TransformPipeline::new();
     if opts.smarten_punctuation {
         pipeline.add(SmartTypographyTransform);
@@ -412,9 +451,27 @@ pub fn edit_library_metadata(
         if for_device {
             return docx_metadata::edit(path, &fields, None);
         }
-    }
-    if for_device {
-        fields.remove("uuid");
+    } else if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz") {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "title"
+                    | "authors"
+                    | "publisher"
+                    | "comments"
+                    | "tags"
+                    | "languages"
+                    | "identifiers"
+                    | "isbn"
+                    | "pubdate"
+                    | "series"
+                    | "series_index"
+                    | "rating"
+                    | "title_sort"
+                    | "author_sort"
+                    | "user_metadata"
+            )
+        });
     }
     edit_metadata(path, &fields, cover)
 }

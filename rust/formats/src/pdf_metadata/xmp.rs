@@ -162,9 +162,12 @@ pub(super) fn update(
     before: Option<&[u8]>,
     fields: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
-    let source = match before {
-        Some(data) => crate::metadata::decode_xml(data, "PDF XMP")?.0,
-        None => BLANK.into(),
+    let (source, encoding) = match before {
+        Some(data) => {
+            let (s, e) = crate::metadata::decode_xml(data, "PDF XMP")?;
+            (s, Some(e))
+        }
+        None => (BLANK.to_owned(), None),
     };
     let doc = Document::parse(&source).map_err(|e| format!("Invalid existing PDF XMP: {e}"))?;
     let rdf = children(doc.root(), RDF, "RDF")
@@ -235,8 +238,7 @@ pub(super) fn update(
             "languages" => sequence(tag, "Bag", crate::languages::for_opf(std::iter::empty(), v)),
             "pubdate" => sequence(tag, "Seq", [v.into()]),
             "identifiers" => {
-                let items = crate::edit::split_identifier_pairs(v)
-                    .unwrap_or_default()
+                let items = crate::edit::split_identifier_pairs(v)?
                     .into_iter()
                     .filter(|(k, val)| !k.is_empty() && !val.is_empty())
                     .map(|(k, val)| {
@@ -356,5 +358,8 @@ pub(super) fn update(
         out.insert_str(p, &appended);
     }
     Document::parse(&out).map_err(|e| e.to_string())?;
-    Ok(out.into_bytes())
+    Ok(match encoding {
+        Some(e) => e.encode(&out),
+        None => out.into_bytes(),
+    })
 }

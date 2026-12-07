@@ -293,6 +293,10 @@ impl State {
             self.send_wireless(false);
         } else if self.devices.folder.is_some() {
             self.send_folder();
+        } else if self.devices.mtp.is_connected() {
+            self.send_mtp_default();
+        } else if self.devices.xteink.is_connected() {
+            self.xteink_send();
         }
     }
     pub fn show_devices(&mut self) {

@@ -255,20 +255,26 @@ impl Mobi {
     }
 }
 
-fn has_sidecars(root: &Path) -> io::Result<bool> {
+fn has_sidecars(root: &Path) -> bool {
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 if entry.path().extension().is_some_and(|ext| ext == "sdr") {
-                    return Ok(true);
+                    return true;
                 }
                 dirs.push(entry.path());
             }
         }
     }
-    Ok(false)
+    false
 }
 
 pub(crate) fn upload(
@@ -306,7 +312,7 @@ pub(crate) fn upload(
         let stem = rel
             .file_stem()
             .ok_or_else(|| io::Error::other("Invalid Kindle filename"))?;
-        if (product == 0 || product > 3) && has_sidecars(root)? {
+        if (product == 0 || product > 3) && has_sidecars(root) {
             let mut name = stem.to_os_string();
             name.push(".sdr");
             dir.push(name);

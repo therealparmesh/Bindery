@@ -198,11 +198,12 @@ pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: 
             "authors" | "tags" | "series" | "publisher" | "rating" | "languages"
         )
     });
-    let (sort, modified): (Option<String>, Option<String>) = db.query_row(
-        "SELECT author_sort,last_modified FROM books WHERE id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (title_sort, sort, modified): (Option<String>, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT sort,author_sort,last_modified FROM books WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
     metadata::apply(db, id, &book.fields)?;
     for col in custom::columns(db)? {
         if col.normalized
@@ -212,8 +213,8 @@ pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: 
         }
     }
     db.execute(
-        "UPDATE books SET author_sort=?,last_modified=? WHERE id=?",
-        params![sort, modified, id],
+        "UPDATE books SET sort=?,author_sort=?,last_modified=? WHERE id=?",
+        params![title_sort, sort, modified, id],
     )?;
     Ok(())
 }

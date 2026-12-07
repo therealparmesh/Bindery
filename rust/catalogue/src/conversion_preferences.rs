@@ -78,6 +78,29 @@ impl SearchAndReplace {
         save_output("search_and_replace", self)
     }
 
+    pub fn rules(&self) -> Result<Vec<(String, String)>> {
+        parse_search_replace_rules(self)
+    }
+
+    pub fn set_rules(&mut self, rules: Vec<(String, String)>) -> Result<()> {
+        let filtered: Vec<(String, String)> = rules
+            .into_iter()
+            .filter(|(pat, _)| !pat.is_empty())
+            .collect();
+        self.search_replace = if filtered.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&filtered)?)
+        };
+        self.sr1_search = None;
+        self.sr1_replace = None;
+        self.sr2_search = None;
+        self.sr2_replace = None;
+        self.sr3_search = None;
+        self.sr3_replace = None;
+        Ok(())
+    }
+
     fn semantically_eq(&self, other: &Self) -> bool {
         fn norm(v: &Option<String>) -> &str {
             v.as_deref().unwrap_or("")

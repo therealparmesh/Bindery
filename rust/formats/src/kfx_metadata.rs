@@ -153,7 +153,6 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
         }
         let n = size - skip;
         if kind == 417 {
-            image_seen = true;
             if n > IMAGE_LIMIT {
                 continue;
             }
@@ -176,6 +175,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 .is_some()
             {
                 result.image = Some(data);
+                image_seen = true;
             }
             continue;
         }
@@ -285,6 +285,7 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
                     .first("publisher")
                     .filter(|p| *p != "Unknown")
                     .map(str::to_owned),
+                comments: r.first("description").map(str::to_owned),
                 pubdate: r.first("issue_date").and_then(date),
                 ..Default::default()
             };
@@ -302,13 +303,19 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
             if let Some(asin) = r.first("ASIN").or_else(|| r.first("content_id")) {
                 m.identifiers.insert("mobi-asin".into(), asin.into());
             }
-            m.languages = r
+            for lang_val in r
                 .values
                 .get("languages")
                 .into_iter()
                 .flatten()
-                .filter_map(|v| language(v))
-                .collect();
+                .chain(r.values.get("language").into_iter().flatten())
+            {
+                if let Some(code) = language(lang_val)
+                    && !m.languages.contains(&code)
+                {
+                    m.languages.push(code);
+                }
+            }
             m.cover = r.image;
             m
         }

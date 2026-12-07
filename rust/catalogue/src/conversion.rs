@@ -145,7 +145,21 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         opts.cover_image = Some((bytes.clone(), "jpg".into()));
     }
 
-    bindery_formats::convert_with_options(source, dest, &opts)?;
+    let _staged_dir;
+    let convert_source = if !can_embed(dest) && can_embed(source) {
+        let tmp = tempfile::tempdir()?;
+        let name = source.file_name().ok_or("Missing source filename")?;
+        let staged = tmp.path().join(name);
+        fs::copy(source, &staged)?;
+        edit_metadata(&m, &staged, cover.as_deref())?;
+        _staged_dir = Some(tmp);
+        staged
+    } else {
+        _staged_dir = None;
+        source.to_path_buf()
+    };
+
+    bindery_formats::convert_with_options(&convert_source, dest, &opts)?;
     if can_embed(dest) {
         edit_metadata(&m, dest, cover.as_deref())?;
     }

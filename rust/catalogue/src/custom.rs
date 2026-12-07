@@ -56,10 +56,18 @@ impl Column {
         }
     }
     pub fn text(&self, value: &Value) -> String {
+        let is_names = self.display["is_names"] == true;
         match value {
             Value::Array(v) => v
                 .iter()
                 .filter_map(Value::as_str)
+                .map(|s| {
+                    if is_names {
+                        s.replace('&', "&&")
+                    } else {
+                        s.to_owned()
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(self.separator()),
             Value::String(s) => s.clone(),

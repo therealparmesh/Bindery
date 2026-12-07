@@ -41,7 +41,18 @@ fn shorten(parts: &mut [String], limit: usize, extension: bool) -> io::Result<()
                 let delta = (part.len() * extra).div_ceil(original);
                 if delta > part.len() {
                     return if i == last {
-                        part.chars().take(1).collect()
+                        let first: String = part.chars().take(1).collect();
+                        if protect_ext
+                            && let Some(ext) = part
+                                .rfind('.')
+                                .filter(|&idx| idx > 0)
+                                .map(|idx| &part[idx..])
+                                .filter(|ext| *ext != ".")
+                        {
+                            format!("{first}{ext}")
+                        } else {
+                            first
+                        }
                     } else {
                         String::new()
                     };

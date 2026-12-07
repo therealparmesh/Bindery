@@ -300,11 +300,20 @@ pub(crate) fn edit(
     }
     if let Some(cover) = cover {
         let name = if let Some(bytes) = cover {
-            let (mime, ext) = match image::guess_format(bytes).map_err(|e| e.to_string())? {
-                image::ImageFormat::Png => ("image/png", "png"),
-                image::ImageFormat::Jpeg => ("image/jpeg", "jpg"),
-                _ => return Err("Choose a JPEG or PNG document thumbnail".into()),
-            };
+            let (mime, ext, payload) =
+                match image::guess_format(bytes).map_err(|e| e.to_string())? {
+                    image::ImageFormat::Png => ("image/png", "png", bytes.to_vec()),
+                    image::ImageFormat::Jpeg => ("image/jpeg", "jpg", bytes.to_vec()),
+                    image::ImageFormat::Gif | image::ImageFormat::WebP => {
+                        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+                        let mut out = std::io::Cursor::new(Vec::new());
+                        image::DynamicImage::ImageRgb8(img.to_rgb8())
+                            .write_to(&mut out, image::ImageFormat::Jpeg)
+                            .map_err(|e| e.to_string())?;
+                        ("image/jpeg", "jpg", out.into_inner())
+                    }
+                    _ => return Err("Choose a JPEG, PNG, GIF, or WebP document thumbnail".into()),
+                };
             let current = part(&rels, THUMB)?;
             let p = (0..)
                 .map(|i| {
@@ -317,7 +326,7 @@ pub(crate) fn edit(
                 .find(|n| z.index_for_name(n).is_none() || current.as_ref() == Some(n))
                 .unwrap();
             content_type(&mut types, &p, mime)?;
-            changes.insert(p.clone(), bytes.to_vec());
+            changes.insert(p.clone(), payload);
             Some(p)
         } else {
             None

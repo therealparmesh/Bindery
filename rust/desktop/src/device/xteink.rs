@@ -266,7 +266,7 @@ impl State {
             }
         }
     }
-    fn xteink_send(&mut self) {
+    pub(super) fn xteink_send(&mut self) {
         let (Some(root), Some(id), Some(st)) = (
             self.root(),
             self.selected,

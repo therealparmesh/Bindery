@@ -528,6 +528,9 @@ fn conversion_settings_toggles_smarten_and_remove_spacing() {
     assert!(rt.find("conv-pdf-preset/segment1").is_some());
     assert!(rt.find("conv-pdf-width").is_some());
     assert!(rt.find("conv-pdf-font").is_some());
+    click(&mut rt, "conv-sr-add");
+    assert!(rt.find("conv-sr-pat-0").is_some());
+    assert!(rt.find("conv-sr-rep-0").is_some());
 }
 
 #[test]
@@ -1534,4 +1537,187 @@ fn rune_kit_panes_clipboard_drag_out_and_native_menus() {
         Some(lib.as_path())
     );
     assert_eq!(rt.state.last_color_scheme, rune::ColorScheme::Light);
+}
+
+#[test]
+fn annotations_pane_renders_for_any_format_and_displays_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("AnnUiLib");
+    actions::create(&lib).unwrap();
+    let src = dir.path().join("sample.fb2");
+    fs::write(&src, b"<FictionBook/>").unwrap();
+    let id = bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Annotated Book".into(),
+            authors: vec!["Author One".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    bindery_catalogue::annotations::add(
+        &lib,
+        &bindery_catalogue::annotations::NewAnnotation {
+            book_id: id,
+            format: "FB2".into(),
+            annot_type: "highlight".into(),
+            highlighted_text: "Memorable passage".into(),
+            notes: "Important motif".into(),
+            color: "yellow".into(),
+            location: "ch2".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.selected = Some(id);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("detail-annotations").is_some());
+    assert!(rt.find("open-annotations").is_some());
+
+    let items = bindery_catalogue::annotations::list(&lib, Some(id), None, None).unwrap();
+    assert_eq!(items.len(), 1);
+    let mut pane = crate::annotations::Pane::new(Some(id));
+    pane.items = items;
+    rt.state.annotations = Some(pane);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("annotations-pane").is_some());
+    assert!(rt.find("ann-search").is_some());
+    assert!(rt.find("ann-add-card").is_some());
+    assert!(rt.find("ann-new-format").is_some());
+    assert!(rt.find("ann-export-w3c").is_some());
+    let ann_id = rt.state.annotations.as_ref().unwrap().items[0].id;
+    assert!(rt.find(&format!("ann-item-{ann_id}")).is_some());
+}
+
+#[test]
+fn tag_browser_custom_bool_rating_datetime_filters_and_author_sort() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(&lib, "read", "Read", "bool", false, serde_json::json!({}))
+        .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "score",
+        "Score",
+        "rating",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "finished",
+        "Finished",
+        "datetime",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+
+    let f1 = tmp.path().join("a.txt");
+    let f2 = tmp.path().join("b.txt");
+    std::fs::write(&f1, "a").unwrap();
+    std::fs::write(&f2, "b").unwrap();
+
+    let id1 = bindery_catalogue::add(
+        &lib,
+        &f1,
+        &bindery_catalogue::Import {
+            title: "First".into(),
+            authors: vec!["Zara Alpha".into()],
+            fields: [
+                ("#read".into(), "true".into()),
+                ("#score".into(), "8".into()),
+                ("#finished".into(), "2025-05-10".into()),
+            ]
+            .into_iter()
+            .collect(),
+            cover: None,
+        },
+    )
+    .unwrap();
+    let id2 = bindery_catalogue::add(
+        &lib,
+        &f2,
+        &bindery_catalogue::Import {
+            title: "Second".into(),
+            authors: vec!["Aaron Zulu".into()],
+            fields: [
+                ("#read".into(), "false".into()),
+                ("#score".into(), "4".into()),
+                ("#finished".into(), "2024-01-15".into()),
+            ]
+            .into_iter()
+            .collect(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib).unwrap());
+
+    // Author sort uses author_sort ("Alpha, Zara" before "Zulu, Aaron")
+    state.order = 1;
+    state.sort_desc = false;
+    state.filter();
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id1
+    );
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[1]].id,
+        id2
+    );
+
+    // Tag Browser custom bool filter (#read = "1")
+    state.toggle_tag_filter("#read", "1");
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id1
+    );
+    state.tag_filters.clear();
+
+    // Tag Browser custom rating filter (#score = "8" -> 4 stars)
+    state.toggle_tag_filter("#score", "8");
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id1
+    );
+    state.tag_filters.clear();
+
+    // Tag Browser custom datetime filter (#finished = stored timestamp)
+    let raw_dt = state
+        .library
+        .as_ref()
+        .unwrap()
+        .books
+        .iter()
+        .find(|b| b.id == id2)
+        .unwrap()
+        .extra["#finished"][0]
+        .clone();
+    state.toggle_tag_filter("#finished", &raw_dt);
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id2
+    );
 }

@@ -17,6 +17,7 @@ pub struct Editor {
     pdf_height: TextEdit,
     pdf_margin: TextEdit,
     pdf_font: TextEdit,
+    sr_rules: Vec<(TextEdit, TextEdit)>,
 }
 
 fn fmt_opt_pt(v: Option<f32>) -> String {
@@ -45,6 +46,13 @@ impl Editor {
         let pdf_height = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_page_height));
         let pdf_margin = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_margin));
         let pdf_font = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_font_size));
+        let sr_rules = prefs
+            .search_replace
+            .rules()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(pat, rep)| (TextEdit::new(pat), TextEdit::new(rep)))
+            .collect();
         Ok(Self {
             prefs,
             extra_css,
@@ -52,6 +60,7 @@ impl Editor {
             pdf_height,
             pdf_margin,
             pdf_font,
+            sr_rules,
         })
     }
 
@@ -62,6 +71,16 @@ impl Editor {
         prefs.pdf_output.pdf_page_height = parse_opt_pt(&self.pdf_height.text, "PDF page height")?;
         prefs.pdf_output.pdf_margin = parse_opt_pt(&self.pdf_margin.text, "PDF margin")?;
         prefs.pdf_output.pdf_font_size = parse_opt_pt(&self.pdf_font.text, "PDF font size")?;
+        let rules: Vec<(String, String)> = self
+            .sr_rules
+            .iter()
+            .map(|(p, r)| (p.text.clone(), r.text.clone()))
+            .filter(|(p, _)| !p.is_empty())
+            .collect();
+        prefs
+            .search_replace
+            .set_rules(rules)
+            .map_err(|e| e.to_string())?;
         prefs.validate().map_err(|e| e.to_string())?;
         Ok(prefs)
     }
@@ -310,4 +329,81 @@ pub fn view(s: &State, p: Palette) -> El {
                         )),
                 ),
         )
+        .child({
+            let mut sr_box = col().key("conv-sr-box").w_full().gap(6.).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(field_label("Search & replace regex rules", p).grow(1.))
+                    .child(button("conv-sr-add", "+ Add rule", p, ready, |s, _| {
+                        if let Some(ed) = s.conversion_editor.as_mut() {
+                            ed.sr_rules.push((TextEdit::new(""), TextEdit::new("")));
+                        }
+                    })),
+            );
+            for (idx, (pat, rep)) in edit.sr_rules.iter().enumerate() {
+                sr_box = sr_box.child(
+                    row()
+                        .key(format!("conv-sr-row-{idx}"))
+                        .w_full()
+                        .center_y()
+                        .gap(6.)
+                        .child(
+                            text_field(
+                                pat,
+                                format!("conv-sr-pat-{idx}"),
+                                "Search regex",
+                                "Search regex…",
+                                p,
+                                ready,
+                                move |s: &mut State| {
+                                    if let Some(ed) = s.conversion_editor.as_mut()
+                                        && let Some((p_edit, _)) = ed.sr_rules.get_mut(idx)
+                                    {
+                                        p_edit
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
+                            )
+                            .grow(1.),
+                        )
+                        .child(
+                            text_field(
+                                rep,
+                                format!("conv-sr-rep-{idx}"),
+                                "Replacement",
+                                "Replacement (\\1 supported)…",
+                                p,
+                                ready,
+                                move |s: &mut State| {
+                                    if let Some(ed) = s.conversion_editor.as_mut()
+                                        && let Some((_, r_edit)) = ed.sr_rules.get_mut(idx)
+                                    {
+                                        r_edit
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
+                            )
+                            .grow(1.),
+                        )
+                        .child(button(
+                            &format!("conv-sr-del-{idx}"),
+                            "Remove",
+                            p,
+                            ready,
+                            move |s, _| {
+                                if let Some(ed) = s.conversion_editor.as_mut()
+                                    && idx < ed.sr_rules.len()
+                                {
+                                    ed.sr_rules.remove(idx);
+                                }
+                            },
+                        )),
+                );
+            }
+            sr_box
+        })
 }

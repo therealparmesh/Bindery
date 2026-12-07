@@ -104,6 +104,15 @@ fn template_field(metadata: &Value, key: &str) -> String {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        "identifiers" => metadata["identifiers"]
+            .as_object()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
         "series_index" => {
             if metadata["series"]
                 .as_str()
@@ -117,13 +126,39 @@ fn template_field(metadata: &Value, key: &str) -> String {
             }
         }
         k if k.starts_with('#') => {
+            if let Some(base) = k.strip_suffix("_index")
+                && let Some(meta) = metadata["user_metadata"].get(base)
+                && meta["datatype"] == "series"
+            {
+                if meta["#value#"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return String::new();
+                }
+                return match meta["#extra#"].as_f64() {
+                    Some(n) => format_series_index(n),
+                    None => formatted(&meta["#extra#"], ", "),
+                };
+            }
             let meta = &metadata["user_metadata"][k];
-            let sep = if meta["display"]["is_names"] == true {
-                " & "
-            } else {
-                ", "
-            };
-            formatted(&meta["#value#"], sep)
+            match meta["datatype"].as_str() {
+                Some("rating") => match meta["#value#"].as_f64() {
+                    Some(n) if n.is_finite() && n > 0.0 => format_series_index(n / 2.0),
+                    _ => String::new(),
+                },
+                Some("datetime") => match meta["#value#"].as_str() {
+                    Some(s) if !s.is_empty() && s != "None" && !s.starts_with("0101-01-01") => {
+                        s.to_owned()
+                    }
+                    _ => String::new(),
+                },
+                _ => {
+                    let sep = if meta["display"]["is_names"] == true {
+                        " & "
+                    } else {
+                        ", "
+                    };
+                    formatted(&meta["#value#"], sep)
+                }
+            }
         }
         k => formatted(&metadata[k], ", "),
     }

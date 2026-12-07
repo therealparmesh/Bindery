@@ -1,5 +1,6 @@
 //! A consistent read-only snapshot of a calibre library.
 
+use rusqlite::OptionalExtension;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -351,6 +352,20 @@ impl Library {
             ("author_sort".into(),"SELECT id,author_sort FROM books WHERE author_sort IS NOT NULL".into()),
             ("cover".into(),"SELECT id,'yes' FROM books WHERE has_cover=1".into()),
         ];
+        if tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some()
+        {
+            extra.push((
+                "annotations".into(),
+                "SELECT book, searchable_text FROM annotations WHERE searchable_text <> ''".into(),
+            ));
+        }
         let columns = crate::custom::columns(&tx)?;
         let search_fields = crate::search::Fields::load(&tx, &columns)?;
         for c in &columns {

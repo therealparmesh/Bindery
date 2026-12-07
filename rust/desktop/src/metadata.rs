@@ -47,6 +47,7 @@ pub(crate) struct CompletionCatalog {
     languages: Vec<String>,
     custom: BTreeMap<String, Vec<String>>,
     custom_multiple: BTreeMap<String, bool>,
+    custom_is_names: BTreeMap<String, bool>,
 }
 
 impl CompletionCatalog {
@@ -69,6 +70,11 @@ impl CompletionCatalog {
             .iter()
             .map(|c| (c.key.clone(), c.multiple))
             .collect();
+        let custom_is_names = lib
+            .custom_columns
+            .iter()
+            .map(|c| (c.key.clone(), c.separator == " & "))
+            .collect();
         Self {
             authors: cats.authors.into_iter().map(|(v, _)| v).collect(),
             series: cats.series.into_iter().map(|(v, _)| v).collect(),
@@ -77,6 +83,7 @@ impl CompletionCatalog {
             languages,
             custom,
             custom_multiple,
+            custom_is_names,
         }
     }
 
@@ -232,8 +239,13 @@ fn split_authors_raw(text: &str) -> Vec<String> {
     parts
 }
 
-fn active_token(key: &str, text: &str, multi_comma: bool) -> (Vec<String>, String) {
-    if key == "authors" {
+fn active_token_with_sep(
+    key: &str,
+    text: &str,
+    multi_comma: bool,
+    is_names: bool,
+) -> (Vec<String>, String) {
+    if key == "authors" || (multi_comma && is_names) {
         let mut parts = split_authors_raw(text);
         let tail = parts.pop().unwrap_or_default();
         let existing: Vec<String> = parts.into_iter().filter(|s| !s.is_empty()).collect();
@@ -246,6 +258,10 @@ fn active_token(key: &str, text: &str, multi_comma: bool) -> (Vec<String>, Strin
     } else {
         (Vec::new(), text.trim().to_owned())
     }
+}
+
+fn active_token(key: &str, text: &str, multi_comma: bool) -> (Vec<String>, String) {
+    active_token_with_sep(key, text, multi_comma, false)
 }
 
 pub(crate) fn rank_completions(
@@ -307,8 +323,18 @@ pub(crate) fn apply_completion_value(
     chosen: &str,
     multi_comma: bool,
 ) -> String {
-    if key == "authors" {
-        let (mut existing, _) = active_token(key, current, false);
+    apply_completion_value_with_sep(key, current, chosen, multi_comma, false)
+}
+
+pub(crate) fn apply_completion_value_with_sep(
+    key: &str,
+    current: &str,
+    chosen: &str,
+    multi_comma: bool,
+    is_names: bool,
+) -> String {
+    if key == "authors" || (multi_comma && is_names) {
+        let (mut existing, _) = active_token_with_sep(key, current, multi_comma, is_names);
         if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
             existing.push(chosen.to_owned());
         }
@@ -369,22 +395,30 @@ impl Editor {
             .unwrap_or(false)
     }
 
+    fn is_names_custom(&self, key: &str) -> bool {
+        self.catalog
+            .custom_is_names
+            .get(key)
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub(crate) fn suggestions_for(&self, key: &str, limit: usize) -> Vec<String> {
         let candidates = self.catalog.values_for(key);
-        completion_suggestions(
-            key,
-            self.field_text(key),
-            &candidates,
-            self.is_multi_custom(key),
-            false,
-            limit,
-        )
+        let multi = self.is_multi_custom(key);
+        if multi && self.is_names_custom(key) {
+            let (existing, tail) = active_token_with_sep(key, self.field_text(key), true, true);
+            return rank_completions(&candidates, &existing, &tail, limit);
+        }
+        completion_suggestions(key, self.field_text(key), &candidates, multi, false, limit)
     }
 
     pub(crate) fn apply_suggestion(&mut self, key: &str, chosen: &str, next_series: Option<f64>) {
         let current = self.field_text(key).to_owned();
         let multi_custom = self.is_multi_custom(key);
-        let next_value = apply_completion_value(key, &current, chosen, multi_custom);
+        let is_names = self.is_names_custom(key);
+        let next_value =
+            apply_completion_value_with_sep(key, &current, chosen, multi_custom, is_names);
         self.set_field_text(key, next_value);
         if key == "series"
             && let Some(idx) = next_series
@@ -429,22 +463,35 @@ impl Editor {
         let title = self.value("title").to_owned();
         let authors = self.value("authors").to_owned();
         if !authors.trim().is_empty() {
-            self.set_field_text("title", authors);
-            self.set_field_text("authors", title);
+            let unescaped_authors = split_authors_raw(&authors)
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" & ");
+            self.set_field_text("title", unescaped_authors);
+            self.set_field_text("authors", title.replace('&', "&&"));
         }
     }
 
     pub(crate) fn compute_title_sort(&mut self) {
-        let sort = bindery_catalogue::title_sort(self.value("title"));
+        let lang = self
+            .value("languages")
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sort = bindery_catalogue::title_sort_for_language(self.value("title"), lang.as_deref());
         self.set_field_text("title_sort", sort);
     }
 
-    pub(crate) fn compute_author_sort(&mut self) {
+    pub(crate) fn compute_author_sort_in(&mut self, root: Option<&Path>) {
         let authors: Vec<String> = split_authors_raw(self.value("authors"))
             .into_iter()
             .filter(|a| !a.is_empty())
             .collect();
-        let sort = bindery_catalogue::default_author_sort(&authors);
+        let sort = root
+            .and_then(|r| bindery_catalogue::sort_authors(r, &authors).ok())
+            .unwrap_or_else(|| bindery_catalogue::default_author_sort(&authors));
         self.set_field_text("author_sort", sort);
     }
 
@@ -472,31 +519,48 @@ impl Editor {
             .iter()
             .filter_map(|f| Some((f.name.clone(), book.file(root, f).ok()?)))
             .collect();
-        let custom = lib
-            .custom_columns
-            .iter()
-            .filter(|c| c.editable)
-            .map(|c| {
-                let value = match book.extra.get(&c.key) {
-                    Some(vals) if c.multiple => vals.join(&c.separator),
-                    Some(vals) => {
-                        let raw = vals.first().map(String::as_str).unwrap_or_default();
-                        if c.kind == "bool" {
-                            match raw {
-                                "1" | "true" => "true".to_owned(),
-                                "0" | "false" => "false".to_owned(),
-                                other => other.to_owned(),
-                            }
+        let mut custom = Vec::new();
+        for c in lib.custom_columns.iter().filter(|c| c.editable) {
+            let value = match book.extra.get(&c.key) {
+                Some(vals) if c.multiple => vals
+                    .iter()
+                    .map(|v| {
+                        if c.separator == " & " {
+                            v.replace('&', "&&")
                         } else {
-                            raw.to_owned()
+                            v.clone()
                         }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&c.separator),
+                Some(vals) => {
+                    let raw = vals.first().map(String::as_str).unwrap_or_default();
+                    if c.kind == "bool" {
+                        match raw {
+                            "1" | "true" => "true".to_owned(),
+                            "0" | "false" => "false".to_owned(),
+                            other => other.to_owned(),
+                        }
+                    } else {
+                        raw.to_owned()
                     }
-                    None => String::new(),
-                };
-                let draft = TextEdit::new(&value);
-                (c.key.clone(), c.name.clone(), value, draft)
-            })
-            .collect();
+                }
+                None => String::new(),
+            };
+            let draft = TextEdit::new(&value);
+            custom.push((c.key.clone(), c.name.clone(), value, draft));
+            if c.kind == "series" {
+                let idx_key = format!("{}_index", c.key);
+                let idx_val = book
+                    .extra
+                    .get(&idx_key)
+                    .and_then(|v| v.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let idx_draft = TextEdit::new(&idx_val);
+                custom.push((idx_key, format!("{} number", c.name), idx_val, idx_draft));
+            }
+        }
         let pubdate_field = rune_kit::DateFieldState::new(
             fields
                 .get(10)
@@ -612,16 +676,7 @@ impl Editor {
                 "series_index" if !field.text.parse::<f64>().is_ok_and(f64::is_finite) => {
                     return Err("Enter a numeric series number.".into());
                 }
-                "identifiers"
-                    if field
-                        .text
-                        .split(',')
-                        .filter(|s| !s.trim().is_empty())
-                        .any(|s| {
-                            !s.split_once(':')
-                                .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
-                        }) =>
-                {
+                "identifiers" if bindery_formats::split_identifier_pairs(&field.text).is_err() => {
                     return Err("Enter identifiers as key:value pairs.".into());
                 }
                 _ => {}
@@ -645,11 +700,10 @@ impl Editor {
 }
 
 fn provider_query(query: &LookupQuery) -> bindery_providers::Lookup {
-    let identifiers = query
-        .identifiers
-        .split(',')
-        .filter_map(|s| s.trim().split_once(':'))
-        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
+    let identifiers = bindery_formats::split_identifier_pairs(&query.identifiers)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k.to_lowercase(), v))
         .collect();
     bindery_providers::Lookup {
         title: query.title.clone(),
@@ -1145,13 +1199,12 @@ impl State {
                 let before = field.text.clone();
                 if *key == "identifiers" {
                     let mut ids = BTreeMap::new();
-                    for pair in field.text.split(',').chain(value.split(',')) {
-                        if let Some((k, v)) = pair.trim().split_once(':') {
-                            let (k, v) = (k.trim(), v.trim());
-                            if !k.is_empty() && !v.is_empty() {
-                                ids.insert(k.to_lowercase(), v.to_owned());
-                            }
-                        }
+                    for (k, v) in bindery_formats::split_identifier_pairs(&field.text)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .chain(bindery_formats::split_identifier_pairs(value).unwrap_or_default())
+                    {
+                        ids.insert(k.to_lowercase(), v);
                     }
                     *field = TextEdit::new(
                         ids.into_iter()
@@ -1188,6 +1241,10 @@ impl State {
                     ));
                 } else {
                     *field = TextEdit::new(value);
+                }
+                if *key == "pubdate" {
+                    e.pubdate_field
+                        .set_value(theme::parse_date_value(&field.text));
                 }
                 if field.text != before {
                     e.lookup_diff.push((
@@ -1437,8 +1494,9 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
             p,
             ready,
             |s, _| {
+                let root = s.root();
                 if let Some(ed) = s.editor.as_mut() {
-                    ed.compute_author_sort();
+                    ed.compute_author_sort_in(root.as_deref());
                 }
             },
         ));

@@ -71,6 +71,7 @@ fn detect_automatic_mount(
         .as_ref()
         .filter(|p| p.standalone() || p.reader_catalogue())?;
     let info = std::fs::read(path.join("driveinfo.calibre"))
+        .or_else(|_| std::fs::read(path.join(".driveinfo.calibre")))
         .ok()
         .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok());
     let store = match info.as_ref().and_then(|v| v["location_code"].as_str()) {
@@ -147,6 +148,38 @@ impl State {
                 self.message.clear();
             }
         }
+    }
+    pub(super) fn send_mtp_default(&mut self) {
+        let (Some(browser), Some(root), Some(id)) =
+            (self.devices.mtp.live.clone(), self.root(), self.selected)
+        else {
+            return;
+        };
+        let Some(volume_id) = browser
+            .volume
+            .as_ref()
+            .filter(|v| v.writable)
+            .or_else(|| browser.volumes.iter().find(|v| v.writable))
+            .map(|v| v.id)
+        else {
+            return;
+        };
+        self.device_send(
+            browser.device.formats(),
+            false,
+            "Sending MTP book…",
+            move || {
+                let book = browser
+                    .device
+                    .library_book(&root, id)
+                    .map_err(|e| e.to_string())?;
+                browser
+                    .device
+                    .send_default(volume_id, &book)
+                    .map_err(|e| e.to_string())?;
+                browser.reload()
+            },
+        );
     }
     fn open_mtp(&mut self, location: u64) {
         let library = self.root();
@@ -491,32 +524,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             },
             p,
             !s.busy,
-            |s, _| {
-                let (Some(browser), Some(root), Some(id)) =
-                    (s.devices.mtp.live.clone(), s.root(), s.selected)
-                else {
-                    return;
-                };
-                let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
-                    return;
-                };
-                s.device_send(
-                    browser.device.formats(),
-                    false,
-                    "Sending MTP book…",
-                    move || {
-                        let book = browser
-                            .device
-                            .library_book(&root, id)
-                            .map_err(|e| e.to_string())?;
-                        browser
-                            .device
-                            .send_default(volume_id, &book)
-                            .map_err(|e| e.to_string())?;
-                        browser.reload()
-                    },
-                );
-            },
+            |s, _| s.send_mtp_default(),
         ));
     }
     if volume.writable

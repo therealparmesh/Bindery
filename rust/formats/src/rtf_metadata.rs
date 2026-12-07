@@ -11,7 +11,7 @@ fn get_document_info(src: &[u8]) -> Option<(usize, usize)> {
         if i + 6 > src.len() {
             return None;
         }
-        if &src[i..i + 6] == br"{\info" {
+        if &src[i..i + 6] == br"{\info" && src.get(i + 6).is_none_or(|b| !b.is_ascii_alphabetic()) {
             break i;
         }
         if src[i..].starts_with(br"\sect") {
@@ -379,7 +379,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         }
     }
     if let Some(c) = extract_tag_bytes(info, b"subject") {
-        meta.comments = Some(decode_tag(c, codec));
+        let decoded = decode_tag(c, codec);
+        if !decoded.trim().is_empty() {
+            meta.comments = Some(decoded);
+        }
     }
     if let Some(tags) = extract_tag_bytes(info, b"category") {
         meta.tags = decode_tag(tags, codec)
@@ -389,7 +392,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             .collect();
     }
     if let Some(p) = extract_tag_bytes(info, b"manager") {
-        meta.publisher = Some(decode_tag(p, codec));
+        let decoded = decode_tag(p, codec);
+        if !decoded.trim().is_empty() {
+            meta.publisher = Some(decoded);
+        }
     }
     Ok(meta)
 }

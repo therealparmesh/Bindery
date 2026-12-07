@@ -173,10 +173,24 @@ fn write_epub3_authors(
     added: &mut String,
 ) {
     use crate::metadata::{epub3_author_role, epub3_creator_has_role, opf_metadata};
-    let names = fields
-        .get("authors")
-        .map(|s| split_authors(s))
-        .unwrap_or_else(|| opf_metadata(metadata).authors);
+    for n in metadata.children().filter(|n| {
+        n.tag_name().name() == "meta"
+            && n.attribute("name")
+                .is_some_and(|v| v.eq_ignore_ascii_case("calibre:author_sort"))
+    }) {
+        remove(edits, n, metadata);
+    }
+    let names = match fields.get("authors") {
+        Some(s) => split_authors(s),
+        None => {
+            let has_creators = metadata.children().any(|n| n.has_tag_name((DC, "creator")));
+            if has_creators {
+                opf_metadata(metadata).authors
+            } else {
+                Vec::new()
+            }
+        }
+    };
     let sorts = fields
         .get("author_sort")
         .map(|s| split_authors(s))
@@ -329,9 +343,12 @@ fn write_epub2_authors(
                 edits.push((first.range().start..last.range().end, xml_escape(val)));
                 if i == 0
                     && let Some(sv) = author_sort
-                    && !sv.is_empty()
                 {
-                    apply_file_as(edits, src, metadata, *n, sv);
+                    if sv.is_empty() {
+                        clear_file_as(edits, metadata, *n);
+                    } else {
+                        apply_file_as(edits, src, metadata, *n, sv);
+                    }
                     sort_applied = true;
                 }
             } else {
@@ -357,10 +374,36 @@ fn write_epub2_authors(
             added.push_str(&write_dc("creator", val, &extra));
         }
     } else if let Some(sv) = author_sort
-        && !sv.is_empty()
         && let Some(first) = nodes.drain(..).next()
     {
-        apply_file_as(edits, src, metadata, first, sv);
+        if sv.is_empty() {
+            clear_file_as(edits, metadata, first);
+        } else {
+            apply_file_as(edits, src, metadata, first, sv);
+        }
+    }
+    if author_sort.is_some() {
+        for n in metadata.children().filter(|n| {
+            n.tag_name().name() == "meta"
+                && n.attribute("name")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("calibre:author_sort"))
+        }) {
+            remove(edits, n, metadata);
+        }
+    }
+}
+
+fn clear_file_as(edits: &mut Edits, metadata: Node<'_, '_>, n: Node<'_, '_>) {
+    if let Some(a) = n.attributes().find(|a| a.name() == "file-as") {
+        edits.push((a.range(), String::new()));
+    }
+    if let Some(id) = n.attribute("id") {
+        for item in metadata.children().filter(|m| {
+            m.attribute("property") == Some("file-as")
+                && m.attribute("refines").and_then(|r| r.strip_prefix('#')) == Some(id)
+        }) {
+            edits.push((item.range(), String::new()));
+        }
     }
 }
 
@@ -758,6 +801,9 @@ fn modify_fields(
                 && !replaced_title_node
                 && let Some(title_node) = select_main_title(metadata, true)
             {
+                if let Some(a) = title_node.attributes().find(|a| a.name() == "file-as") {
+                    edits.push((a.range(), String::new()));
+                }
                 let id = if let Some(existing_id) = title_node.attribute("id") {
                     for item in metadata.children().filter(|m| {
                         m.attribute("property") == Some("file-as")
@@ -871,7 +917,9 @@ fn modify_fields(
                 }
                 if key == "identifiers" {
                     for (kind, val) in split_identifier_pairs(value)? {
-                        values.insert(kind, val);
+                        if !val.trim().is_empty() {
+                            values.insert(kind, val);
+                        }
                     }
                     if let Some(isbn_raw) = fields.get("isbn") {
                         let isbn_val = isbn_raw.trim();
@@ -928,8 +976,9 @@ fn modify_fields(
                     } else {
                         None
                     };
-                    let scheme = opf_scheme
-                        .or_else(|| urn.map(|(s, _)| s))
+                    let scheme = urn
+                        .map(|(s, _)| s)
+                        .or(opf_scheme)
                         .or_else(|| bare.map(|(s, _)| s))
                         .unwrap_or("uri")
                         .to_lowercase();

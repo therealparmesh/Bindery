@@ -46,10 +46,61 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
     let key = match key {
         "author" => "authors",
         "tag" => "tags",
+        "date" => "timestamp",
         other => other,
     };
-    let v = m.get(key).unwrap_or(&m["user_metadata"][key]["#value#"]);
+    let custom_def = if key.starts_with('#') {
+        Some(&m["user_metadata"][key])
+    } else {
+        None
+    };
+    let v = m
+        .get(key)
+        .or_else(|| {
+            let base = key.strip_suffix("_index")?;
+            let meta = m["user_metadata"].get(base)?;
+            (meta["datatype"] == "series").then_some(&meta["#extra#"])
+        })
+        .unwrap_or(&m["user_metadata"][key]["#value#"]);
     let text = v.as_str().unwrap_or_default();
+    let format_dt = |raw: &str, is_utc_field: bool, is_pubdate: bool| -> Result<String> {
+        if chrono::format::StrftimeItems::new(timefmt)
+            .any(|item| matches!(item, chrono::format::Item::Error))
+        {
+            return Err(format!("Invalid date format: {timefmt}").into());
+        }
+        if raw.is_empty() || raw == "None" || raw.starts_with("0101-01-01") {
+            return Ok(String::new());
+        }
+        let t = raw.replace(' ', "T");
+        let date = DateTime::parse_from_rfc3339(&t)
+            .ok()
+            .map(|d| d.to_utc())
+            .or_else(|| {
+                NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%S%.f")
+                    .ok()
+                    .map(|d| d.and_utc())
+            })
+            .or_else(|| {
+                NaiveDate::parse_from_str(&t, "%Y-%m-%d")
+                    .ok()?
+                    .and_hms_opt(12, 0, 0)
+                    .map(|d| d.and_utc())
+            });
+        Ok(date
+            .filter(|d: &DateTime<Utc>| d.year() > 101)
+            .map(|d| {
+                use chrono::Timelike;
+                if is_utc_field
+                    || (is_pubdate && d.hour() == 0 && d.minute() == 0 && d.second() == 0)
+                {
+                    d.format(timefmt).to_string()
+                } else {
+                    d.with_timezone(&chrono::Local).format(timefmt).to_string()
+                }
+            })
+            .unwrap_or_default())
+    };
     let value = match key {
         "title" => {
             if crate::preferences::read_tweaks()
@@ -129,39 +180,27 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
             .unwrap_or_default()
             .to_owned(),
         "timestamp" | "pubdate" | "last_modified" => {
-            if chrono::format::StrftimeItems::new(timefmt)
-                .any(|item| matches!(item, chrono::format::Item::Error))
-            {
-                return Err(format!("Invalid date format: {timefmt}").into());
-            }
-            let t = text.replace(' ', "T");
-            let date = DateTime::parse_from_rfc3339(&t)
-                .ok()
-                .map(|d| d.to_utc())
-                .or_else(|| {
-                    NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%S%.f")
-                        .ok()
-                        .map(|d| d.and_utc())
-                })
-                .or_else(|| {
-                    NaiveDate::parse_from_str(&t, "%Y-%m-%d")
-                        .ok()?
-                        .and_hms_opt(12, 0, 0)
-                        .map(|d| d.and_utc())
-                });
-            date.filter(|d: &DateTime<Utc>| d.year() > 101)
-                .map(|d| {
-                    use chrono::Timelike;
-                    if key == "last_modified"
-                        || (key == "pubdate" && d.hour() == 0 && d.minute() == 0 && d.second() == 0)
-                    {
-                        d.format(timefmt).to_string()
-                    } else {
-                        d.with_timezone(&chrono::Local).format(timefmt).to_string()
-                    }
-                })
-                .unwrap_or_default()
+            format_dt(text, key == "last_modified", key == "pubdate")?
         }
+        _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => {
+            let raw = v
+                .as_str()
+                .or_else(|| v.get("__value__").and_then(Value::as_str))
+                .unwrap_or_default();
+            format_dt(raw, false, false)?
+        }
+        _ if custom_def.is_some_and(|d| d["datatype"] == "rating") => v
+            .as_f64()
+            .filter(|n| *n > 0.)
+            .map(|n| {
+                let stars = n / 2.0;
+                if stars.fract() == 0. {
+                    format!("{stars:.1}")
+                } else {
+                    stars.to_string()
+                }
+            })
+            .unwrap_or_default(),
         _ => match v {
             Value::Array(items) => items
                 .iter()
@@ -170,6 +209,8 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
                 .join(match key {
                     "authors" => " & ",
                     "tags" => ", ",
+                    _ if custom_def.is_some_and(|d| d["display"]["is_names"] == true) => " & ",
+                    _ if key.starts_with('#') => ", ",
                     _ => ",",
                 }),
             Value::Number(n) => n.as_f64().map(|v| v.to_string()).unwrap_or_default(),

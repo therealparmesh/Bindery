@@ -38,6 +38,9 @@ fn sanitize_pdb_title(title: &str) -> [u8; 32] {
 }
 
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(format!("PDB cannot write {k}"));
+    }
     let mut raw = fs::read(path).map_err(|e| e.to_string())?;
     if raw.len() < 78 {
         return Err("Not a valid PDB file".into());

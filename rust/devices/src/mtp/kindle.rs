@@ -225,18 +225,24 @@ pub(super) async fn default_path(
     {
         prefix = Some(components(path)?)
     }
+    let send_to = list(&settings["send_to"])
+        .unwrap_or_else(|| ["documents", "kindle", "books"].map(str::to_owned).into());
     if prefix.is_none() {
-        for path in list(&settings["send_to"])
-            .unwrap_or_else(|| ["documents", "kindle", "books"].map(str::to_owned).into())
-        {
-            let parts = components(&path)?;
+        for path in &send_to {
+            let parts = components(path)?;
             if directory(storage, &parts, false).await?.is_some() {
                 prefix = Some(parts);
                 break;
             }
         }
     }
-    let mut prefix = prefix.unwrap_or_else(|| vec!["Books".into()]);
+    let mut prefix = match prefix {
+        Some(parts) => parts,
+        None => match send_to.first() {
+            Some(first) => components(first)?,
+            None => vec!["Books".into()],
+        },
+    };
     let prefix_len: usize = prefix.iter().map(|p| p.chars().count()).sum::<usize>() + prefix.len();
     let budget = 250usize.saturating_sub(prefix_len).max(32);
     let template = settings["send_template"]

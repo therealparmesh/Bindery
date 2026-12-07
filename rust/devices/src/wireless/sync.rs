@@ -136,21 +136,36 @@ impl Peer {
                             "authors",
                             "author_sort",
                             "title_sort",
-                            "series",
-                            "series_index",
-                            "publisher",
-                            "comments",
                             "identifiers",
                             "tags",
                             "languages",
-                            "last_modified",
-                            "pubdate",
-                            "timestamp",
-                            "rating",
                             "uuid",
                         ] {
                             m[key] = library[key].clone();
                         }
+                        for key in ["series", "publisher", "comments"] {
+                            m[key] = match library[key].as_str().map(str::trim) {
+                                Some(s) if !s.is_empty() => json!(library[key].as_str().unwrap()),
+                                _ => Value::Null,
+                            };
+                        }
+                        m["series_index"] = if m["series"].is_null() {
+                            Value::Null
+                        } else {
+                            library["series_index"].clone()
+                        };
+                        for key in ["last_modified", "pubdate", "timestamp"] {
+                            m[key] = match library[key].as_str() {
+                                Some(s) if !s.is_empty() && !s.starts_with("0101-01-01") => {
+                                    json!(s.replace(' ', "T"))
+                                }
+                                _ => json!("None"),
+                            };
+                        }
+                        m["rating"] = match library["rating"].as_f64() {
+                            Some(r) if r.is_finite() && r > 0.0 => json!(r * 2.0),
+                            _ => Value::Null,
+                        };
                         if let Ok(db) = crate::folder::open_sqlite(
                             &root.join("metadata.db"),
                             OpenFlags::SQLITE_OPEN_READ_ONLY,

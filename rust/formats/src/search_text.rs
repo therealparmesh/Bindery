@@ -6,8 +6,10 @@ pub fn searchable_text(path: &Path) -> Result<String, String> {
     if ext == "cbz" {
         return Ok(String::new());
     }
-    let book = ebook_rs::Book::from_file(path)
-        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    if matches!(ext.as_str(), "epub" | "kepub") {
+        super::metadata::check_epub_content(path)?;
+    }
+    let book = super::open_ebook_rs(path, &ext)?;
     let pages: Vec<String> = book
         .get_all_sections_hydrated()
         .into_iter()

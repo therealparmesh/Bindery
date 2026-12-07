@@ -904,6 +904,7 @@ pub fn merge_books(
     for &src_id in &sources {
         if lib.books.iter().any(|b| b.id == src_id) {
             copy_data_files(root, src_id, root, target_id)?;
+            crate::annotations::copy_annotations(root, src_id, root, target_id)?;
         }
     }
 
@@ -1133,6 +1134,41 @@ pub fn copy_to_library(
         }
         if let Err(e) = copy_data_files(&src_canon, id, &dst_canon, new_id) {
             report.errors.push(format!("Book #{id} data: {e}"));
+        }
+        if let Err(e) = crate::annotations::copy_annotations(&src_canon, id, &dst_canon, new_id) {
+            report.errors.push(format!("Book #{id} annotations: {e}"));
+        }
+        if let Ok(dst_db) = crate::connect(&dst_canon) {
+            let ts = read_field_text(&meta, "timestamp");
+            if !ts.trim().is_empty() && !ts.starts_with("0101-") {
+                let _ = dst_db.execute(
+                    "UPDATE books SET timestamp=? WHERE id=?",
+                    rusqlite::params![ts, new_id],
+                );
+            }
+            if let Ok(src_db) = crate::connect_read(&src_canon)
+                && let Ok((pages, algorithm, format, format_size, needs_scan)) = src_db.query_row(
+                    "SELECT pages, algorithm, format, format_size, needs_scan FROM books_pages_link WHERE book=?",
+                    [id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+            {
+                let _ = dst_db.execute(
+                    "INSERT INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(book) DO UPDATE SET pages=excluded.pages, algorithm=excluded.algorithm,
+                         format=excluded.format, format_size=excluded.format_size, needs_scan=excluded.needs_scan",
+                    rusqlite::params![new_id, pages, algorithm, format, format_size, needs_scan],
+                );
+            }
         }
         report.copied_books += 1;
         if delete_after && attach_ok {

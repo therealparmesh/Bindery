@@ -1,0 +1,413 @@
+//! Extract annotations (highlights, notes, bookmarks) from mounted e-readers
+//! (Kobo `KoboReader.sqlite`, Kindle `My Clippings.txt`, and KOReader `.sdr` sidecars)
+//! and import them into Bindery's Calibre-compatible `annotations` table.
+
+use bindery_catalogue::annotations::{NewAnnotation, add as add_annotation};
+use bindery_formats::annotations::{
+    AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
+};
+use rusqlite::OpenFlags;
+use std::{fs, io, path::Path};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAnnotation {
+    pub book_title: String,
+    pub book_author: Option<String>,
+    pub format: String,
+    pub source_user: String,
+    pub kind: AnnotationKind,
+    pub text: String,
+    pub note: String,
+    pub color: Option<String>,
+    pub location: String,
+    pub annot_id: Option<String>,
+}
+
+fn format_from_volume_id(volume_id: &str) -> String {
+    let lower = volume_id.to_ascii_lowercase();
+    if lower.ends_with(".kepub.epub") || lower.ends_with(".kepub") {
+        "KEPUB".to_owned()
+    } else if let Some((_, ext)) = lower.rsplit_once('.')
+        && ext.len() <= 6
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        ext.to_ascii_uppercase()
+    } else {
+        "EPUB".to_owned()
+    }
+}
+
+fn kobo_color_name(code: Option<i64>) -> Option<String> {
+    match code {
+        Some(0) => Some("yellow".to_owned()),
+        Some(1) => Some("pink".to_owned()),
+        Some(2) => Some("blue".to_owned()),
+        Some(3) => Some("green".to_owned()),
+        _ => None,
+    }
+}
+
+/// Read highlights, notes, and bookmarks from a mounted Kobo reader's `.kobo/KoboReader.sqlite`.
+pub fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+    let db_path = device_root.join(".kobo").join("KoboReader.sqlite");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let db = crate::folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    let has_color = db
+        .prepare("PRAGMA table_info(Bookmark)")
+        .and_then(|mut s| {
+            let mut rows = s.query([])?;
+            let mut found = false;
+            while let Some(r) = rows.next()? {
+                let col: String = r.get(1)?;
+                if col.eq_ignore_ascii_case("Color") {
+                    found = true;
+                }
+            }
+            Ok(found)
+        })
+        .unwrap_or(false);
+    let sql = if has_color {
+        "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
+                COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), COALESCE(b.Type, ''),
+                COALESCE(b.StartContainerPath, ''), b.Color
+         FROM Bookmark b
+         LEFT JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = 6
+         WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
+    } else {
+        "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
+                COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), COALESCE(b.Type, ''),
+                COALESCE(b.StartContainerPath, ''), NULL
+         FROM Bookmark b
+         LEFT JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = 6
+         WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
+    };
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return Ok(Vec::new());
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            let bookmark_id: String = r.get(0)?;
+            let volume_id: String = r.get(1)?;
+            let title: String = r.get(2)?;
+            let author: Option<String> = r.get(3)?;
+            let text: String = r.get(4)?;
+            let note: String = r.get(5)?;
+            let kind_str: String = r.get(6)?;
+            let loc: String = r.get(7)?;
+            let color: Option<i64> = r.get(8)?;
+            Ok((
+                bookmark_id,
+                volume_id,
+                title,
+                author,
+                text,
+                note,
+                kind_str,
+                loc,
+                color,
+            ))
+        })
+        .map_err(io::Error::other)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bookmark_id, volume_id, title, author, text, note, kind_str, loc, color) =
+            row.map_err(io::Error::other)?;
+        let mut text = text.trim().to_owned();
+        let note = note.trim().to_owned();
+        let kind = match kind_str.to_ascii_lowercase().as_str() {
+            "note" => AnnotationKind::Note,
+            "dogear" | "bookmark" => AnnotationKind::Bookmark,
+            _ => AnnotationKind::Highlight,
+        };
+        if text.is_empty() && note.is_empty() {
+            if kind == AnnotationKind::Bookmark {
+                text = if loc.trim().is_empty() {
+                    "Bookmark".to_owned()
+                } else {
+                    loc.trim().to_owned()
+                };
+            } else {
+                continue;
+            }
+        }
+        let resolved_title = if title.trim().is_empty() {
+            Path::new(&volume_id)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&volume_id)
+                .to_owned()
+        } else {
+            title.trim().to_owned()
+        };
+        out.push(DeviceAnnotation {
+            book_title: resolved_title,
+            book_author: author.filter(|a| !a.trim().is_empty()),
+            format: format_from_volume_id(&volume_id),
+            source_user: "kobo".to_owned(),
+            kind,
+            text,
+            note,
+            color: kobo_color_name(color),
+            location: loc,
+            annot_id: Some(format!("kobo:{bookmark_id}")),
+        });
+    }
+    Ok(out)
+}
+
+/// Read highlights, notes, and bookmarks from a mounted Kindle's `documents/My Clippings.txt`.
+pub fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+    let candidates = [
+        device_root.join("documents").join("My Clippings.txt"),
+        device_root.join("My Clippings.txt"),
+    ];
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(Vec::new());
+    };
+    let raw = fs::read_to_string(path)?;
+    let items: Vec<ExtractedAnnotation> = parse_kindle_clippings(&raw);
+    Ok(items
+        .into_iter()
+        .filter_map(|item| {
+            let title = item.book_title?;
+            let id = format!(
+                "kindle:{}:{}:{}",
+                title,
+                item.location,
+                item.text.chars().take(48).collect::<String>()
+            );
+            Some(DeviceAnnotation {
+                book_title: title,
+                book_author: item.book_author,
+                format: "AZW3".to_owned(),
+                source_user: "kindle".to_owned(),
+                kind: item.kind,
+                text: item.text,
+                note: item.note,
+                color: item.color,
+                location: item.location,
+                annot_id: Some(id),
+            })
+        })
+        .collect())
+}
+
+/// Scan KOReader `.sdr/metadata.*.lua` sidecars on a mounted reader (bounded depth).
+pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(device_root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push((path, depth + 1));
+            } else if ft.is_file()
+                && dir
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("sdr"))
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with("metadata.")
+                && name.ends_with(".lua")
+                && let Ok(raw) = fs::read_to_string(&path)
+            {
+                let fmt = name
+                    .strip_prefix("metadata.")
+                    .and_then(|s| s.strip_suffix(".lua"))
+                    .unwrap_or("epub")
+                    .to_ascii_uppercase();
+                let stem = dir
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                for item in parse_koreader_lua(&raw) {
+                    let id = format!(
+                        "koreader:{}:{}:{}",
+                        stem,
+                        item.location,
+                        item.text.chars().take(48).collect::<String>()
+                    );
+                    out.push(DeviceAnnotation {
+                        book_title: stem.clone(),
+                        book_author: None,
+                        format: fmt.clone(),
+                        source_user: "koreader".to_owned(),
+                        kind: item.kind,
+                        text: item.text,
+                        note: item.note,
+                        color: item.color,
+                        location: item.location,
+                        annot_id: Some(id),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_match(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Import annotations from a mounted reader (Kobo, Kindle, or KOReader) into Bindery's library,
+/// matching each entry to a library book by normalized title (and author when ambiguous).
+pub fn import_from_mounted(
+    device_root: &Path,
+    library_root: &Path,
+) -> bindery_catalogue::Result<(usize, usize)> {
+    let mut all = read_kobo(device_root)?;
+    all.extend(read_kindle_clippings(device_root)?);
+    all.extend(read_koreader_sidecars(device_root)?);
+    if all.is_empty() {
+        return Ok((0, 0));
+    }
+    let lib = bindery_catalogue::library::Library::open(library_root)?;
+    let mut imported = 0usize;
+    let mut unmatched = 0usize;
+    for ann in all {
+        let needle = normalize_match(&ann.book_title);
+        if needle.is_empty() {
+            unmatched += 1;
+            continue;
+        }
+        let author_needle = ann.book_author.as_deref().map(normalize_match);
+        let author_matches = |b: &bindery_catalogue::library::Book| {
+            if let Some(ref an) = author_needle
+                && !an.is_empty()
+                && !b.authors.is_empty()
+            {
+                return b
+                    .authors
+                    .iter()
+                    .any(|a| normalize_match(a).contains(an) || an.contains(&normalize_match(a)));
+            }
+            true
+        };
+        let matched = lib
+            .books
+            .iter()
+            .find(|b| normalize_match(&b.title) == needle && author_matches(b))
+            .or_else(|| {
+                lib.books.iter().find(|b| {
+                    let bt = normalize_match(&b.title);
+                    bt.len() >= 4 && needle.contains(&bt) && author_matches(b)
+                })
+            });
+        let Some(book) = matched else {
+            unmatched += 1;
+            continue;
+        };
+        let format = book
+            .formats
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&ann.format))
+            .map(|f| f.name.to_ascii_uppercase())
+            .or_else(|| book.formats.first().map(|f| f.name.to_ascii_uppercase()))
+            .unwrap_or_else(|| ann.format.clone());
+        let (title, text) = if ann.kind == AnnotationKind::Bookmark {
+            (ann.text.clone(), String::new())
+        } else {
+            (String::new(), ann.text.clone())
+        };
+        add_annotation(
+            library_root,
+            &NewAnnotation {
+                book_id: book.id,
+                format,
+                annot_type: ann.kind.as_label().to_owned(),
+                highlighted_text: text,
+                notes: ann.note,
+                title,
+                color: ann.color.unwrap_or_else(|| "yellow".to_owned()),
+                location: ann.location,
+                annot_id: ann.annot_id,
+                user: Some(ann.source_user),
+                ..Default::default()
+            },
+        )?;
+        imported += 1;
+    }
+    Ok((imported, unmatched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_kobo_sqlite_and_kindle_clippings_into_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("dune.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Reader");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        let db = rusqlite::Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Title TEXT, Attribution TEXT);
+             CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, Type TEXT, StartContainerPath TEXT, Hidden INTEGER, Color INTEGER);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.kepub.epub', 6, 'Dune', 'Frank Herbert');
+             INSERT INTO Bookmark VALUES ('bm-1', 'file:///mnt/onboard/Dune.kepub.epub', 'The spice must flow.', 'Classic line', 'highlight', 'span#kobo.1.1', 0, 3);
+             INSERT INTO Bookmark VALUES ('bm-hidden', 'file:///mnt/onboard/Dune.kepub.epub', 'Deleted highlight', '', 'highlight', 'span#kobo.1.2', 1, 0);
+             INSERT INTO Bookmark VALUES ('bm-dogear', 'file:///mnt/onboard/Dune.kepub.epub', '', '', 'dogear', 'span#kobo.4.2', 0, NULL);",
+        )
+        .unwrap();
+        drop(db);
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            "Dune (Frank Herbert)\n- Your Highlight on Location 12 | Added on Monday, April 1, 2026\n\nFear is the mind-killer.\n==========\n",
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 3);
+        assert_eq!(unmatched, 0);
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 3);
+        assert!(
+            stored
+                .iter()
+                .any(|a| a.annot_type == "bookmark" && a.title == "span#kobo.4.2")
+        );
+        assert!(
+            !stored
+                .iter()
+                .any(|a| a.highlighted_text.contains("Deleted"))
+        );
+        assert!(stored.iter().any(|a| a.highlighted_text.contains("spice")));
+        assert!(stored.iter().any(|a| a.highlighted_text.contains("Fear")));
+    }
+}

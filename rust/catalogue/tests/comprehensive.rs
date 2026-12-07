@@ -2352,11 +2352,90 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
         }
     }
 
-    // Source format and library metadata must remain completely untouched.
+    // Non-writable outputs (kfx, md, html) also receive Bindery's edited library metadata
+    // when converting from a writable source format (like EPUB) without touching that source.
+    let epub_src = dir.path().join("out.epub");
+    let epub_src_before = fs::read(&epub_src).unwrap();
+    let mut updated_fields = BTreeMap::new();
+    updated_fields.insert("publisher".into(), "Updated Press".into());
+    updated_fields.insert(
+        "comments".into(),
+        "Updated description from Bindery.".into(),
+    );
+    updated_fields.insert("languages".into(), "fra".into());
+    bindery_catalogue::edit(&lib, id, &updated_fields, None).unwrap();
+    for ext in ["kfx", "md", "html"] {
+        let dest = dir.path().join(format!("from_epub.{ext}"));
+        bindery_catalogue::conversion::convert(&lib, id, &epub_src, &dest)
+            .unwrap_or_else(|e| panic!("convert epub->{ext} failed: {e}"));
+        let parsed = bindery_formats::read_metadata(&dest)
+            .unwrap_or_else(|e| panic!("read_metadata({ext}) failed: {e}"));
+        assert_eq!(parsed.title, "Edited Library Title", "{ext}");
+        assert!(
+            parsed.authors.iter().any(|a| a.contains("Ada Lovelace")),
+            "{ext}: {:?}",
+            parsed.authors
+        );
+        if ext == "kfx" {
+            assert_eq!(parsed.publisher.as_deref(), Some("Updated Press"), "kfx");
+            assert!(
+                parsed
+                    .comments
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Updated description")),
+                "kfx comments: {:?}",
+                parsed.comments
+            );
+            assert!(
+                parsed.languages.iter().any(|l| l == "fra"),
+                "kfx languages: {:?}",
+                parsed.languages
+            );
+        }
+    }
+    assert_eq!(fs::read(&epub_src).unwrap(), epub_src_before);
+
+    // Source format and original title/authors/series/custom columns must remain untouched.
     assert_eq!(fs::read(&src).unwrap(), src_bytes_before);
     let meta_after = bindery_catalogue::metadata_with_definitions(&lib, id, true).unwrap();
     assert_eq!(meta_after["title"], meta_before["title"]);
     assert_eq!(meta_after["authors"], meta_before["authors"]);
     assert_eq!(meta_after["series"], meta_before["series"]);
     assert_eq!(meta_after["user_metadata"], meta_before["user_metadata"]);
+}
+
+#[test]
+fn metadata_field_audit_restore_title_sort_search_timestamp_and_series_sort() {
+    let (dir, lib) = new_library();
+    let txt = dir.path().join("book.txt");
+    fs::write(&txt, "body").unwrap();
+    let id = add(
+        &lib,
+        &txt,
+        &Import {
+            title: "The Voyage".into(),
+            authors: vec!["Ana Garcia".into()],
+            fields: fields(&[
+                ("title_sort", "Custom Sort Order"),
+                ("series", "The Great Cycle"),
+                ("series_index", "2"),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    // metadata() populates series_sort for composite/template consumers
+    let m = metadata(&lib, id).unwrap();
+    assert_eq!(m["series_sort"], "Great Cycle, The");
+
+    // timestamp: is an alias for date: in search
+    let opened = Library::open(&lib).unwrap();
+    assert!(opened.search("timestamp:true").matches(&opened.books[0]));
+
+    // Trash remove + restore preserves custom title_sort
+    remove(&lib, id).unwrap();
+    restore_book(&lib, id).unwrap();
+    let restored = metadata(&lib, id).unwrap();
+    assert_eq!(restored["title_sort"], "Custom Sort Order");
 }

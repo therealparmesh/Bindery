@@ -101,6 +101,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let value = |k: &[u8]| {
         info(&doc)
             .and_then(|i| i.get(k).ok())
+            .and_then(|s| doc.dereference(s).ok().map(|(_, o)| o).or(Some(s)))
             .and_then(|s| lopdf::decode_text_string(s).ok())
             .filter(|s| !s.trim().is_empty())
     };

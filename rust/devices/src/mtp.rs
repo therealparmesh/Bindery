@@ -222,8 +222,9 @@ impl Reader {
         Ok(())
     }
     pub fn volumes(&self) -> io::Result<Vec<Volume>> {
-        Ok(block_on(self.device.storages())
-            .map_err(io::Error::other)?
+        let mut storages = block_on(self.device.storages()).map_err(io::Error::other)?;
+        catalogue::order_storages(&mut storages, |s| s.info());
+        Ok(storages
             .iter()
             .map(|s| Volume {
                 id: s.id().0,

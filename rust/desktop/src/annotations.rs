@@ -1,0 +1,787 @@
+//! Desktop annotations browser, editor, importer, and exporter across all formats.
+
+use crate::{
+    State, Update, dialog,
+    theme::{self, Palette},
+    ui::{
+        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading,
+        headline, multiline_field, muted, segmented_control, status_banner, text_field,
+        text_input_control, title_sm, tonal_button, top_bar,
+    },
+};
+use bindery_catalogue::annotations::{Annotation, NewAnnotation};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row};
+use std::path::PathBuf;
+
+pub struct Pane {
+    pub book_id: Option<i64>,
+    pub scope_all: bool,
+    pub query: TextEdit,
+    pub stemming: bool,
+    pub type_filter: usize,
+    pub items: Vec<Annotation>,
+    pub new_type: usize,
+    pub new_color: usize,
+    pub new_format_idx: usize,
+    pub new_text: TextEdit,
+    pub new_location: TextEdit,
+    pub new_note: TextEdit,
+    pub editing: Option<(i64, TextEdit)>,
+}
+
+const TYPE_FILTERS: [&str; 4] = ["All", "Highlights", "Bookmarks", "Notes"];
+const TYPE_FILTER_KEYS: [Option<&str>; 4] =
+    [None, Some("highlight"), Some("bookmark"), Some("note")];
+const NEW_TYPES: [&str; 3] = ["Highlight", "Bookmark", "Note"];
+const NEW_TYPE_KEYS: [&str; 3] = ["highlight", "bookmark", "note"];
+const COLORS: [&str; 4] = ["Yellow", "Green", "Blue", "Pink"];
+const COLOR_KEYS: [&str; 4] = ["yellow", "green", "blue", "pink"];
+
+impl Pane {
+    pub fn new(book_id: Option<i64>) -> Self {
+        Self {
+            book_id,
+            scope_all: book_id.is_none(),
+            query: TextEdit::new(""),
+            stemming: true,
+            type_filter: 0,
+            items: Vec::new(),
+            new_type: 0,
+            new_color: 0,
+            new_format_idx: 0,
+            new_text: TextEdit::new(""),
+            new_location: TextEdit::new(""),
+            new_note: TextEdit::new(""),
+            editing: None,
+        }
+    }
+}
+
+impl State {
+    pub fn open_annotations(&mut self, book_id: Option<i64>) {
+        self.annotations = Some(Pane::new(book_id));
+        self.message.clear();
+        self.refresh_annotations();
+    }
+
+    pub fn refresh_annotations(&mut self) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let book_id = if pane.scope_all { None } else { pane.book_id };
+        let query = pane.query.text.trim().to_owned();
+        let stemming = pane.stemming;
+        let type_filter = TYPE_FILTER_KEYS[pane.type_filter].map(str::to_owned);
+        self.run("Loading annotations…", move || {
+            let mut items = if query.is_empty() {
+                bindery_catalogue::annotations::list(&root, book_id, None, type_filter.as_deref())
+                    .map_err(|e| e.to_string())?
+            } else {
+                let mut found =
+                    bindery_catalogue::annotations::search(&root, &query, stemming, book_id)
+                        .map_err(|e| e.to_string())?;
+                if let Some(tf) = type_filter.as_deref() {
+                    found.retain(|a| a.annot_type.eq_ignore_ascii_case(tf));
+                }
+                found
+            };
+            items.truncate(500);
+            Ok(Update::Annotations(items, None))
+        });
+    }
+
+    pub fn annotations_loaded(&mut self, items: Vec<Annotation>, notice: Option<String>) {
+        if let Some(pane) = self.annotations.as_mut() {
+            pane.items = items;
+            pane.editing = None;
+        }
+        if let Some(msg) = notice {
+            self.message = msg;
+        }
+    }
+
+    fn add_annotation_entry(&mut self) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let Some(book_id) = pane.book_id.or(self.selected) else {
+            self.message = "Select a book in the library to add an annotation.".into();
+            return;
+        };
+        let format = self
+            .library
+            .as_ref()
+            .and_then(|lib| lib.books.iter().find(|b| b.id == book_id))
+            .and_then(|b| {
+                b.formats
+                    .get(pane.new_format_idx)
+                    .or_else(|| b.formats.first())
+            })
+            .map(|f| f.name.to_ascii_uppercase())
+            .unwrap_or_else(|| "ALL".to_owned());
+        let annot_type = NEW_TYPE_KEYS[pane.new_type].to_owned();
+        let color = COLOR_KEYS[pane.new_color].to_owned();
+        let raw_text = pane.new_text.text.trim().to_owned();
+        let notes = pane.new_note.text.trim().to_owned();
+        let location = pane.new_location.text.trim().to_owned();
+        let (title, highlighted_text) = if annot_type == "bookmark" {
+            (raw_text, String::new())
+        } else {
+            (String::new(), raw_text)
+        };
+        let scope_book = if pane.scope_all { None } else { Some(book_id) };
+        let req = NewAnnotation {
+            book_id,
+            format,
+            annot_type,
+            highlighted_text,
+            notes,
+            title,
+            color,
+            location,
+            ..Default::default()
+        };
+        if let Some(p) = self.annotations.as_mut() {
+            p.new_text = TextEdit::new("");
+            p.new_location = TextEdit::new("");
+            p.new_note = TextEdit::new("");
+        }
+        self.run("Saving annotation…", move || {
+            bindery_catalogue::annotations::add(&root, &req).map_err(|e| e.to_string())?;
+            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::Annotations(items, Some("Saved annotation.".into())))
+        });
+    }
+
+    fn save_annotation_edit(&mut self, id: i64) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let Some((edit_id, ref te)) = pane.editing else {
+            return;
+        };
+        if edit_id != id {
+            return;
+        }
+        let notes = te.text.clone();
+        let scope_book = if pane.scope_all { None } else { pane.book_id };
+        self.run("Updating annotation note…", move || {
+            bindery_catalogue::annotations::update_note(&root, id, &notes, None)
+                .map_err(|e| e.to_string())?;
+            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::Annotations(
+                items,
+                Some("Updated annotation note.".into()),
+            ))
+        });
+    }
+
+    fn delete_annotation_entry(&mut self, id: i64) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let scope_book = if pane.scope_all { None } else { pane.book_id };
+        self.run("Deleting annotation…", move || {
+            bindery_catalogue::annotations::delete(&root, id).map_err(|e| e.to_string())?;
+            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::Annotations(
+                items,
+                Some("Deleted annotation.".into()),
+            ))
+        });
+    }
+
+    fn import_annotations_file(&mut self, tx: &mut Tx) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let Some(book_id) = pane.book_id.or(self.selected) else {
+            self.message = "Select a book first to import annotations onto it.".into();
+            return;
+        };
+        let default_fmt = self
+            .library
+            .as_ref()
+            .and_then(|lib| lib.books.iter().find(|b| b.id == book_id))
+            .and_then(|b| b.formats.first())
+            .map(|f| f.name.to_ascii_uppercase())
+            .unwrap_or_else(|| "EPUB".to_owned());
+        let scope_book = if pane.scope_all { None } else { Some(book_id) };
+        let opts = dialog("Import annotations (PDF, Kindle Clippings, KOReader Lua, Calibre JSON)")
+            .filter(
+                "Annotations",
+                &["pdf", "txt", "lua", "json", "calibre-annotations"],
+            );
+        tx.open_file(opts, move |s: &mut State, answer, _| {
+            let Some(path) = s.picked(answer) else {
+                return;
+            };
+            let root = root.clone();
+            let default_fmt = default_fmt.clone();
+            s.run("Importing annotations…", move || {
+                let n = bindery_catalogue::annotations::import_from_file(
+                    &root,
+                    book_id,
+                    &default_fmt,
+                    &path,
+                )
+                .map_err(|e| e.to_string())?;
+                let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
+                    .map_err(|e| e.to_string())?;
+                Ok(Update::Annotations(
+                    items,
+                    Some(format!("Imported {n} annotation(s).")),
+                ))
+            });
+        });
+    }
+
+    fn import_annotations_from_reader(&mut self, device_root: PathBuf) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let scope_book = if pane.scope_all { None } else { pane.book_id };
+        self.run("Importing annotations from reader…", move || {
+            let (imported, unmatched) =
+                bindery_devices::annotations::import_from_mounted(&device_root, &root)
+                    .map_err(|e| e.to_string())?;
+            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
+                .map_err(|e| e.to_string())?;
+            let msg = if unmatched > 0 {
+                format!(
+                    "Imported {imported} annotation(s) from reader ({unmatched} unmatched title(s))."
+                )
+            } else {
+                format!("Imported {imported} annotation(s) from reader.")
+            };
+            Ok(Update::Annotations(items, Some(msg)))
+        });
+    }
+
+    fn export_annotations_as(&mut self, kind: &'static str, tx: &mut Tx) {
+        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+            return;
+        };
+        let book_id = if pane.scope_all { None } else { pane.book_id };
+        let (title, default_name, ext) = match kind {
+            "md" => ("Export annotations as Markdown", "annotations.md", "md"),
+            "w3c" => (
+                "Export annotations as W3C Web Annotation JSON-LD",
+                "annotations.jsonld",
+                "jsonld",
+            ),
+            _ => (
+                "Export annotations as Calibre JSON",
+                "annotations.calibre-annotations",
+                "calibre-annotations",
+            ),
+        };
+        let mut opts = dialog(title).filter("Annotations", &[ext]);
+        opts.file_name = Some(default_name.to_owned());
+        tx.save_file(opts, move |s: &mut State, answer, _| {
+            let Some(dest) = s.picked(answer) else {
+                return;
+            };
+            let root = root.clone();
+            s.run("Exporting annotations…", move || {
+                let text = match kind {
+                    "md" => bindery_catalogue::annotations::export_markdown(&root, book_id)
+                        .map_err(|e| e.to_string())?,
+                    "w3c" => {
+                        let bid = book_id.ok_or("Select a specific book for W3C export.")?;
+                        bindery_catalogue::annotations::export_w3c_json(&root, bid)
+                            .map_err(|e| e.to_string())?
+                    }
+                    _ => bindery_catalogue::annotations::export_calibre_json(&root, book_id)
+                        .map_err(|e| e.to_string())?,
+                };
+                std::fs::write(&dest, text).map_err(|e| e.to_string())?;
+                Ok(Update::Notice(format!(
+                    "Exported annotations to {}",
+                    dest.display()
+                )))
+            });
+        });
+    }
+}
+
+pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+    let ready = !s.busy;
+    let active_book = pane.book_id.or(s.selected).and_then(|id| {
+        s.library
+            .as_ref()
+            .and_then(|lib| lib.books.iter().find(|b| b.id == id))
+    });
+    let page_title = if !pane.scope_all
+        && let Some(b) = active_book
+    {
+        format!("Annotations — {}", b.title)
+    } else {
+        "Annotations".to_owned()
+    };
+
+    let bar = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(headline(page_title, p).grow(1.))
+        .child(button(
+            "annotations-close",
+            "Back to library",
+            p,
+            ready,
+            |s, _| {
+                s.annotations = None;
+                if let Some(root) = s.root()
+                    && let Ok(lib) = bindery_catalogue::library::Library::open(&root)
+                {
+                    s.set_library(lib);
+                }
+            },
+        ));
+
+    let mut controls = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .child(
+            text_input_control(
+                &pane.query,
+                "Search annotations",
+                "Search highlights, notes, and bookmarks…",
+                p,
+                ready,
+                |s: &mut State| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        &mut a.query
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
+            )
+            .leading_icon(theme::kit_ref(p).glyph.search)
+            .on_submit(|s: &mut State, _| s.refresh_annotations())
+            .build(theme::kit_ref(p))
+            .key("ann-search")
+            .grow(1.)
+            .min_w(220.),
+        )
+        .child(theme::switch_control(
+            "ann-stem",
+            "Word forms",
+            pane.stemming,
+            p,
+            ready,
+            |s| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.stemming = !a.stemming;
+                }
+                s.refresh_annotations();
+            },
+        ))
+        .child(filled_button("ann-go", "Search", p, ready, |s, _| {
+            s.refresh_annotations()
+        }));
+
+    if pane.book_id.is_some() {
+        controls = controls.child(segmented_control(
+            "ann-scope",
+            "Scope",
+            &["This book", "All books"],
+            usize::from(pane.scope_all),
+            p,
+            ready,
+            |s, idx, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.scope_all = idx == 1;
+                }
+                s.refresh_annotations();
+            },
+        ));
+    }
+
+    let mut io_row = row()
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .flex_wrap()
+        .child(segmented_control(
+            "ann-type-filter",
+            "Filter by type",
+            &TYPE_FILTERS,
+            pane.type_filter,
+            p,
+            ready,
+            |s, idx, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.type_filter = idx;
+                }
+                s.refresh_annotations();
+            },
+        ))
+        .child(button(
+            "ann-import-file",
+            "Import file…",
+            p,
+            ready && active_book.is_some(),
+            |s, tx| s.import_annotations_file(tx),
+        ));
+
+    if let Some(b) = active_book
+        && b.formats.iter().any(|f| f.name.eq_ignore_ascii_case("pdf"))
+    {
+        let bid = b.id;
+        io_row = io_row.child(button(
+            "ann-scan-pdf",
+            "Scan attached PDF",
+            p,
+            ready,
+            move |s, _| {
+                let Some(root) = s.root() else { return };
+                let scope_book = s
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| (!a.scope_all).then_some(bid));
+                s.run("Extracting PDF annotations…", move || {
+                    let n = bindery_catalogue::annotations::import_book_embedded(&root, bid)
+                        .map_err(|e| e.to_string())?;
+                    let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Update::Annotations(
+                        items,
+                        Some(format!("Imported {n} PDF annotation(s).")),
+                    ))
+                });
+            },
+        ));
+    }
+
+    if let Some(folder) = s.devices.folder.clone() {
+        io_row = io_row.child(tonal_button(
+            "ann-import-reader",
+            "Import from connected reader",
+            p,
+            ready,
+            move |s, _| s.import_annotations_from_reader(folder.clone()),
+        ));
+    }
+
+    io_row = io_row
+        .child(button(
+            "ann-export-md",
+            "Export Markdown…",
+            p,
+            ready && !pane.items.is_empty(),
+            |s, tx| s.export_annotations_as("md", tx),
+        ))
+        .child(button(
+            "ann-export-json",
+            "Export Calibre JSON…",
+            p,
+            ready && !pane.items.is_empty(),
+            |s, tx| s.export_annotations_as("calibre", tx),
+        ))
+        .child(button(
+            "ann-export-w3c",
+            "Export W3C JSON-LD…",
+            p,
+            ready && !pane.items.is_empty() && !pane.scope_all && pane.book_id.is_some(),
+            |s, tx| s.export_annotations_as("w3c", tx),
+        ));
+
+    let mut content = col()
+        .w(960.)
+        .h_full()
+        .min_h(0.)
+        .gap(12.)
+        .child(card(p).padding(16.).gap(10.).child(controls).child(io_row));
+
+    if !s.message.is_empty() {
+        content = content.child(status_banner(&s.message, false, p));
+    }
+
+    // Add new annotation card for the active book (works for ANY attached format)
+    if let Some(book) = active_book {
+        let mut add_card = card(p)
+            .key("ann-add-card")
+            .padding(16.)
+            .gap(8.)
+            .child(heading(
+                format!("Add annotation to “{}”", book.title),
+                15.,
+                p,
+            ));
+        let mut meta_row = row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .flex_wrap()
+            .child(segmented_control(
+                "ann-new-type",
+                "Annotation type",
+                &NEW_TYPES,
+                pane.new_type,
+                p,
+                ready,
+                |s, idx, _| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        a.new_type = idx;
+                    }
+                },
+            ))
+            .child(segmented_control(
+                "ann-new-color",
+                "Highlight color",
+                &COLORS,
+                pane.new_color,
+                p,
+                ready,
+                |s, idx, _| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        a.new_color = idx;
+                    }
+                },
+            ));
+        if !book.formats.is_empty() {
+            let fmt_labels: Vec<&str> = book.formats.iter().map(|f| f.name.as_str()).collect();
+            let sel_idx = pane.new_format_idx.min(fmt_labels.len().saturating_sub(1));
+            meta_row = meta_row.child(segmented_control(
+                "ann-new-format",
+                "Format",
+                &fmt_labels,
+                sel_idx,
+                p,
+                ready,
+                |s, idx, _| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        a.new_format_idx = idx;
+                    }
+                },
+            ));
+        }
+        add_card = add_card
+            .child(meta_row)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.)
+                    .child(
+                        text_field(
+                            &pane.new_text,
+                            "ann-new-text",
+                            if pane.new_type == 1 {
+                                "Bookmark title"
+                            } else {
+                                "Highlighted passage"
+                            },
+                            if pane.new_type == 1 {
+                                "Bookmark title…"
+                            } else {
+                                "Highlighted passage or quote…"
+                            },
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(a) = s.annotations.as_mut() {
+                                    &mut a.new_text
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )
+                        .grow(2.),
+                    )
+                    .child(
+                        text_field(
+                            &pane.new_location,
+                            "ann-new-location",
+                            "Location / chapter / page",
+                            "Page, chapter, or location…",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(a) = s.annotations.as_mut() {
+                                    &mut a.new_location
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )
+                        .grow(1.),
+                    ),
+            )
+            .child(field_label("Note", p))
+            .child(multiline_field(
+                &pane.new_note,
+                "ann-new-note",
+                "Annotation note",
+                p,
+                ready,
+                |s: &mut State| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        &mut a.new_note
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
+            ))
+            .child(row().child(filled_button(
+                "ann-add-submit",
+                "Save annotation",
+                p,
+                ready
+                    && (!pane.new_text.text.trim().is_empty()
+                        || !pane.new_note.text.trim().is_empty()),
+                |s, _| s.add_annotation_entry(),
+            )));
+        content = content.child(add_card);
+    }
+
+    let mut list = col().w_full().gap(8.).shrink_by(0.);
+    if pane.items.is_empty() {
+        list = list.child(card(p).padding(20.).child(muted(
+            "No annotations match yet. Add a highlight, bookmark, or note above, or import from a PDF, Kindle My Clippings.txt, Kobo reader, KOReader sidecar, or Calibre JSON.",
+            p,
+        )));
+    } else {
+        for ann in &pane.items {
+            let id = ann.id;
+            let mut item_card = card(p).key(format!("ann-item-{id}")).padding(14.).gap(6.);
+            let mut hdr = row()
+                .w_full()
+                .center_y()
+                .gap(6.)
+                .child(title_sm(ann.book_title.clone(), p).grow(1.))
+                .child(badge(&ann.format, BadgeTone::Primary, p))
+                .child(badge(&ann.annot_type, BadgeTone::Neutral, p));
+            if !ann.location.is_empty() {
+                hdr = hdr.child(badge(&ann.location, BadgeTone::Subtle, p));
+            }
+            item_card = item_card.child(hdr);
+
+            let quote = if !ann.highlighted_text.is_empty() {
+                &ann.highlighted_text
+            } else {
+                &ann.title
+            };
+            if !quote.is_empty() {
+                item_card = item_card.child(
+                    col()
+                        .w_full()
+                        .px(10.)
+                        .py(6.)
+                        .radius(6.)
+                        .fill(p.surface_container_high)
+                        .child(muted(format!("“{quote}”"), p)),
+                );
+            }
+
+            if let Some((edit_id, ref edit_te)) = pane.editing
+                && edit_id == id
+            {
+                item_card = item_card
+                    .child(multiline_field(
+                        edit_te,
+                        format!("ann-edit-note-{id}"),
+                        "Edit note",
+                        p,
+                        ready,
+                        |s: &mut State| {
+                            if let Some(a) = s.annotations.as_mut()
+                                && let Some((_, te)) = a.editing.as_mut()
+                            {
+                                te
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
+                    ))
+                    .child(
+                        row()
+                            .gap(6.)
+                            .child(filled_button(
+                                &format!("ann-edit-save-{id}"),
+                                "Save note",
+                                p,
+                                ready,
+                                move |s, _| s.save_annotation_edit(id),
+                            ))
+                            .child(button(
+                                &format!("ann-edit-cancel-{id}"),
+                                "Cancel",
+                                p,
+                                ready,
+                                |s, _| {
+                                    if let Some(a) = s.annotations.as_mut() {
+                                        a.editing = None;
+                                    }
+                                },
+                            )),
+                    );
+            } else {
+                if !ann.notes.is_empty() {
+                    item_card = item_card.child(muted(&ann.notes, p));
+                }
+                let existing_note = ann.notes.clone();
+                item_card = item_card.child(
+                    row()
+                        .gap(6.)
+                        .child(button(
+                            &format!("ann-edit-{id}"),
+                            "Edit note",
+                            p,
+                            ready,
+                            move |s, _| {
+                                if let Some(a) = s.annotations.as_mut() {
+                                    a.editing = Some((id, TextEdit::new(&existing_note)));
+                                }
+                            },
+                        ))
+                        .child(danger_button(
+                            &format!("ann-del-{id}"),
+                            "Delete",
+                            p,
+                            ready,
+                            false,
+                            move |s, _| s.delete_annotation_entry(id),
+                        )),
+                );
+            }
+            list = list.child(item_card);
+        }
+    }
+
+    let scroll = theme::with_scroll_bar(
+        col()
+            .key("ann-scroll")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list),
+        p,
+    );
+
+    col()
+        .key("annotations-pane")
+        .w_full()
+        .h_full()
+        .fill(p.surface)
+        .child(top_bar(bar, p))
+        .child(
+            row()
+                .w_full()
+                .min_h(0.)
+                .grow(1.)
+                .padding(20.)
+                .child(rune::el().grow(1.))
+                .child(content.child(scroll))
+                .child(rune::el().grow(1.)),
+        )
+}

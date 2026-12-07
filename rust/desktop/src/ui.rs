@@ -57,6 +57,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             overlays,
         );
     }
+    if let Some(pane) = &s.annotations {
+        return mount_overlays(
+            s,
+            cx,
+            p,
+            false,
+            crate::annotations::view(s, pane, p),
+            overlays,
+        );
+    }
     if let Some(edit) = &s.export_editor {
         return mount_overlays(
             s,
@@ -715,6 +725,13 @@ fn tag_browser_section(
                 val.parse::<usize>()
                     .map(|n| "★".repeat(n))
                     .unwrap_or_else(|_| val.clone())
+            } else if field.starts_with('#')
+                && let Some(col_info) = s
+                    .library
+                    .as_ref()
+                    .and_then(|l| l.custom_columns.iter().find(|c| c.key == field))
+            {
+                format_custom_display_value(col_info, std::slice::from_ref(val), None)
             } else {
                 val.clone()
             };
@@ -1000,7 +1017,61 @@ pub(crate) fn strip_html_description(raw: &str) -> String {
         .join("\n")
 }
 
-fn book_column_text(book: &crate::Book, col_key: &str) -> String {
+fn format_custom_display_value(
+    col: &bindery_catalogue::library::CustomColumnSummary,
+    vals: &[String],
+    extra: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+) -> String {
+    match col.kind.as_str() {
+        "bool" => match vals.first().map(String::as_str) {
+            Some("1" | "true" | "True") => "Yes".to_owned(),
+            Some("0" | "false" | "False") => "No".to_owned(),
+            Some(other) => other.to_owned(),
+            None => String::new(),
+        },
+        "rating" => match vals.first().and_then(|s| s.parse::<f64>().ok()) {
+            Some(n) if n > 0.0 => {
+                let half_stars = n.round().clamp(0.0, 10.0) as usize;
+                let full = half_stars / 2;
+                let half = half_stars % 2;
+                format!("{}{}", "★".repeat(full), if half == 1 { "½" } else { "" })
+            }
+            _ => String::new(),
+        },
+        "datetime" => vals
+            .first()
+            .map(|s| bindery_catalogue::display_date(s))
+            .unwrap_or_default(),
+        "comments" => vals
+            .first()
+            .map(|s| strip_html_description(s))
+            .unwrap_or_default(),
+        "series" => {
+            let name = vals.first().map(String::as_str).unwrap_or_default();
+            if name.is_empty() {
+                return String::new();
+            }
+            let idx = extra
+                .and_then(|e| e.get(&format!("{}_index", col.key)))
+                .and_then(|v| v.first())
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|n| {
+                    if n.fract() == 0.0 {
+                        format!("{n:.0}")
+                    } else {
+                        format!("{n}")
+                    }
+                });
+            match idx {
+                Some(i) => format!("{name} [{i}]"),
+                None => name.to_owned(),
+            }
+        }
+        _ => vals.join(&col.separator),
+    }
+}
+
+fn book_column_text(lib: &crate::Library, book: &crate::Book, col_key: &str) -> String {
     match col_key {
         "pubdate" => book
             .extra
@@ -1032,7 +1103,13 @@ fn book_column_text(book: &crate::Book, col_key: &str) -> String {
         custom if custom.starts_with('#') => book
             .extra
             .get(custom)
-            .map(|v| v.join(", "))
+            .map(|v| {
+                if let Some(col_info) = lib.custom_columns.iter().find(|c| c.key == custom) {
+                    format_custom_display_value(col_info, v, Some(&book.extra))
+                } else {
+                    v.join(", ")
+                }
+            })
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -1478,7 +1555,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                         }
                     }
                     other => {
-                        let val = book_column_text(book, other);
+                        let val = book_column_text(lib, book, other);
                         if val.is_empty() {
                             rune_kit::Cell::text("—").color(sub_color.alpha(0.4))
                         } else if other == "size" {
@@ -1726,6 +1803,13 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                 s.full_text = Some(Default::default());
                 s.message.clear();
             },
+        ))
+        .child(button(
+            "open-annotations",
+            "Annotations",
+            p,
+            !s.busy,
+            |s, _| s.open_annotations(None),
         ))
         .child(
             rune_kit::Button::new("Details")
@@ -2374,7 +2458,10 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     }
     for c in &lib.custom_columns {
         if let Some(vals) = book.extra.get(&c.key).filter(|v| !v.is_empty()) {
-            info_rows.push((c.name.clone(), vals.join(", ")));
+            let formatted = format_custom_display_value(c, vals, Some(&book.extra));
+            if !formatted.is_empty() {
+                info_rows.push((c.name.clone(), formatted));
+            }
         }
     }
     let desc = book
@@ -2715,6 +2802,20 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
                 })
                 .grow(1.),
             ),
+    );
+    let ann_count = book.extra.get("annotations").map_or(0, Vec::len);
+    let ann_label = if ann_count > 0 {
+        format!("Annotations ({ann_count})")
+    } else {
+        "Annotations".to_owned()
+    };
+    panel = panel.child(
+        row().w_full().child(
+            button("detail-annotations", &ann_label, p, !s.busy, move |s, _| {
+                s.open_annotations(Some(book_id))
+            })
+            .grow(1.),
+        ),
     );
 
     panel = panel.child(subtle_divider(p));

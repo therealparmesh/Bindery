@@ -1,5 +1,6 @@
 //! Catalogue writes use the calibre on-disk schema and a recoverable book-directory swap.
 #![forbid(unsafe_code)]
+pub mod annotations;
 mod author_order;
 pub mod automerge;
 pub mod bulk;
@@ -40,6 +41,9 @@ use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub fn title_sort(title: &str) -> String {
     title_order::TitleOrder::load().sort(title)
+}
+pub fn title_sort_for_language(title: &str, language: Option<&str>) -> String {
+    title_order::TitleOrder::for_language(language).sort(title)
 }
 pub fn default_author_sort(authors: &[String]) -> String {
     let rules = author_order::AuthorOrder::load();
@@ -171,6 +175,20 @@ pub(crate) fn read_metadata_fields(
             |r| r.get::<_, Option<i64>>(0),
         )?
         .into();
+    let series_name = data["series"].as_str().unwrap_or_default().to_owned();
+    data["series_sort"] = if series_name.is_empty() {
+        serde_json::Value::String(String::new())
+    } else {
+        serde_json::Value::String(title_sort(&series_name))
+    };
+    if let Ok(pages) = db.query_row(
+        "SELECT pages FROM books_pages_link WHERE book=?",
+        [id],
+        |r| r.get::<_, i64>(0),
+    ) && pages > 0
+    {
+        data["pages"] = pages.into();
+    }
     for (key, sql) in [
         (
             "authors",

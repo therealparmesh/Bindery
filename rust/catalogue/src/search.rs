@@ -45,7 +45,7 @@ impl Default for Fields {
             ),
             (
                 Kind::Multiple,
-                &["authors", "tags", "formats", "languages"][..],
+                &["authors", "tags", "formats", "languages", "annotations"][..],
             ),
             (
                 Kind::Number(NumberKind::Integer),
@@ -365,6 +365,7 @@ fn canonical(field: &str) -> &str {
         "language" => "languages",
         "identifier" | "isbn" => "identifiers",
         "comment" => "comments",
+        "timestamp" => "date",
         v => v,
     }
 }

@@ -20,6 +20,7 @@ pub struct Tools {
     label: TextEdit,
     name: TextEdit,
     kind: TextEdit,
+    col_extra: TextEdit,
     kind_select_open: bool,
     multiple: bool,
     confirm_delete_column: Option<String>,
@@ -64,6 +65,7 @@ impl Default for Tools {
             label: TextEdit::new(""),
             name: TextEdit::new(""),
             kind: TextEdit::new("text"),
+            col_extra: TextEdit::new(""),
             kind_select_open: false,
             multiple: false,
             confirm_delete_column: None,
@@ -217,22 +219,29 @@ impl State {
         let Some(root) = self.root() else {
             return;
         };
-        let (label, name, kind, multiple) = (
+        let (label, name, kind, multiple, extra) = (
             self.tools.label.text.clone(),
             self.tools.name.text.clone(),
             self.tools.kind.text.clone(),
             self.tools.multiple,
+            self.tools.col_extra.text.clone(),
         );
+        let display = match kind.trim() {
+            "enumeration" => {
+                let vals: Vec<String> = extra
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                serde_json::json!({ "enum_values": vals })
+            }
+            "composite" => serde_json::json!({ "composite_template": extra.trim() }),
+            _ => serde_json::json!({}),
+        };
         self.run("Adding custom column…", move || {
-            bindery_catalogue::custom::create(
-                &root,
-                &label,
-                &name,
-                &kind,
-                multiple,
-                serde_json::json!({}),
-            )
-            .map_err(|e| e.to_string())?;
+            bindery_catalogue::custom::create(&root, &label, &name, &kind, multiple, display)
+                .map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("Added {name}. Open a book’s metadata to edit it."),
@@ -1138,7 +1147,16 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         Tab::Columns => {
             let kit = theme::kit_ref(p);
             let col_types = [
-                "text", "series", "rating", "bool", "int", "float", "datetime", "comments",
+                "text",
+                "series",
+                "rating",
+                "bool",
+                "int",
+                "float",
+                "datetime",
+                "comments",
+                "enumeration",
+                "composite",
             ];
             let current_kind = s.tools.kind.text.trim();
             let type_select = rune_kit::Select::new("col-type", &col_types)
@@ -1159,61 +1177,75 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     s.tools.kind = TextEdit::new(picked);
                 })
                 .build(kit, overlays);
+            let mut create_card = card(p)
+                .padding(18.)
+                .gap(12.)
+                .child(heading("Create a custom metadata column", 17., p))
+                .child(muted(
+                    "Add your own structured field to every book in this library.",
+                    p,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.)
+                        .child(
+                            input("Column title", &s.tools.name, |s| &mut s.tools.name, p).grow(1.),
+                        )
+                        .child(
+                            input(
+                                "Lookup name (lowercase)",
+                                &s.tools.label,
+                                |s| &mut s.tools.label,
+                                p,
+                            )
+                            .grow(1.),
+                        )
+                        .child(
+                            col()
+                                .gap(4.)
+                                .child(field_label("Type", p))
+                                .child(type_select),
+                        ),
+                );
+            if current_kind == "enumeration" {
+                create_card = create_card.child(input(
+                    "Allowed values (comma-separated)",
+                    &s.tools.col_extra,
+                    |s| &mut s.tools.col_extra,
+                    p,
+                ));
+            } else if current_kind == "composite" {
+                create_card = create_card.child(input(
+                    "Template (e.g. {series} {series_index})",
+                    &s.tools.col_extra,
+                    |s| &mut s.tools.col_extra,
+                    p,
+                ));
+            }
             panel = panel.child(
-                card(p)
-                    .padding(18.)
-                    .gap(12.)
-                    .child(heading("Create a custom metadata column", 17., p))
-                    .child(muted(
-                        "Add your own structured field to every book in this library.",
-                        p,
-                    ))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(12.)
-                            .child(
-                                input("Column title", &s.tools.name, |s| &mut s.tools.name, p)
-                                    .grow(1.),
-                            )
-                            .child(
-                                input(
-                                    "Lookup name (lowercase)",
-                                    &s.tools.label,
-                                    |s| &mut s.tools.label,
-                                    p,
-                                )
-                                .grow(1.),
-                            )
-                            .child(
-                                col()
-                                    .gap(4.)
-                                    .child(field_label("Type", p))
-                                    .child(type_select),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(14.)
-                            .center_y()
-                            .child(theme::switch_control(
-                                "multiple-values",
-                                "Multiple text values",
-                                s.tools.multiple,
-                                p,
-                                ready,
-                                |s| s.tools.multiple = !s.tools.multiple,
-                            ))
-                            .child(filled_button(
-                                "save-column",
-                                "Create column",
-                                p,
-                                ready
-                                    && !s.tools.name.text.is_empty()
-                                    && !s.tools.label.text.is_empty(),
-                                |s, _| s.create_column(),
-                            )),
-                    ),
+                create_card.child(
+                    row()
+                        .gap(14.)
+                        .center_y()
+                        .child(theme::switch_control(
+                            "multiple-values",
+                            "Multiple text values",
+                            s.tools.multiple,
+                            p,
+                            ready,
+                            |s| s.tools.multiple = !s.tools.multiple,
+                        ))
+                        .child(filled_button(
+                            "save-column",
+                            "Create column",
+                            p,
+                            ready
+                                && !s.tools.name.text.is_empty()
+                                && !s.tools.label.text.is_empty(),
+                            |s, _| s.create_column(),
+                        )),
+                ),
             );
             if let Some(lib) = &s.library
                 && !lib.custom_columns.is_empty()
