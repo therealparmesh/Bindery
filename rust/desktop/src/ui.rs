@@ -49,7 +49,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         return mount_overlays(s, cx, p, false, crate::full_text::view(s, pane, p));
     }
     if let Some(edit) = &s.export_editor {
-        return mount_overlays(s, cx, p, false, crate::export_settings::view(edit, p));
+        return mount_overlays(
+            s,
+            cx,
+            p,
+            false,
+            crate::export_settings::view(edit, s.busy, p),
+        );
     }
     if let Some(batch) = &s.duplicate_review {
         return mount_overlays(s, cx, p, false, crate::duplicates::view(s, batch, p));

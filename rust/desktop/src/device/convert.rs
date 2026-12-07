@@ -50,7 +50,7 @@ impl State {
                     },
                 };
                 if self.devices.auto_convert {
-                    self.convert_then_send(prompt)
+                    self.convert_then_send(prompt, false)
                 } else {
                     self.devices.conversion = Some(prompt)
                 }
@@ -102,12 +102,12 @@ impl State {
             },
         };
         if self.devices.auto_convert {
-            self.convert_then_send(prompt)
+            self.convert_then_send(prompt, false)
         } else {
             self.devices.conversion = Some(prompt)
         }
     }
-    pub(super) fn convert_then_send(&mut self, prompt: Prompt) {
+    pub(super) fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
         if self.root().as_ref() != Some(&prompt.root)
             || prompt
                 .single_selected
@@ -123,13 +123,17 @@ impl State {
             "Converting selected books for the reader…"
         };
         self.run(label, move || {
+            if persist_always {
+                bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
+            }
             let mut failures = Vec::new();
             let total = prompt.offers.len();
             if total == 1 {
-                let item = prompt.offers.into_iter().next().unwrap();
-                item.offer
-                    .attach(&prompt.root, item.id)
-                    .map_err(|e| e.to_string())?;
+                if let Some(item) = prompt.offers.into_iter().next() {
+                    item.offer
+                        .attach(&prompt.root, item.id)
+                        .map_err(|e| e.to_string())?;
+                }
             } else {
                 for item in prompt.offers {
                     if let Err(e) = item.offer.attach(&prompt.root, item.id) {
@@ -217,7 +221,7 @@ pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
                         true,
                         |s, _| {
                             if let Some(pr) = s.devices.conversion.take() {
-                                s.convert_then_send(pr)
+                                s.convert_then_send(pr, false)
                             }
                         },
                     ))
@@ -227,13 +231,10 @@ pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
                         p,
                         true,
                         |s, _| {
-                            if let Err(e) = bindery_devices::conversion::set_auto_confirm(true) {
-                                s.message = e.to_string();
-                                return;
-                            }
                             s.devices.auto_convert = true;
+                            s.tools.prefs.auto_convert = true;
                             if let Some(pr) = s.devices.conversion.take() {
-                                s.convert_then_send(pr)
+                                s.convert_then_send(pr, true)
                             }
                         },
                     ))
@@ -312,7 +313,7 @@ mod tests {
         assert_eq!(Library::open(&lib).unwrap().books[0].formats.len(), 1);
         s.send_folder();
         let prompt = s.devices.conversion.take().unwrap();
-        s.convert_then_send(prompt);
+        s.convert_then_send(prompt, false);
         let Update::DeviceConverted(library, after, warning) = result(&mut s) else {
             panic!("Conversion result missing")
         };

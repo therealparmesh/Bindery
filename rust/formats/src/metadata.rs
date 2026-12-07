@@ -705,7 +705,7 @@ pub(crate) fn extz_art(doc: &Document<'_>, package: &str) -> Option<String> {
 pub(crate) fn epub(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let extz = matches!(super::format(path)?.as_str(), "txtz" | "htmlz");
+    let extz = matches!(super::format(path)?.as_str(), "txtz" | "htmlz" | "oebzip");
     let path = archive_package(&mut archive, extz)?;
     let package = xml(&mut archive, &path)?;
     let doc = parse_xml_dtd(&package).map_err(|e| e.to_string())?;
@@ -846,7 +846,7 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if ext == "opf" {
         return read_opf_metadata(path);
     }
-    if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz")
+    if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz" | "oebzip")
         && let Ok(data) = epub(path)
     {
         return Ok(data);

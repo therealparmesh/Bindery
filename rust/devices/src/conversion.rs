@@ -71,24 +71,15 @@ impl Offer {
         }
         let output = accepted
             .iter()
-            .map(|f| f.to_ascii_lowercase())
-            .find(|f| bindery_formats::OUTPUT_FORMATS.contains(&f.as_str()))
+            .filter_map(|f| bindery_formats::canonical_output_format(f))
+            .find(|&f| f != "oeb")
+            .map(str::to_owned)
             .ok_or_else(|| {
                 io::Error::other(
                     "No book format accepted by this reader and no supported conversion output",
                 )
             })?;
-        let settings = folder::config_file("global.py.json")?;
-        let stored: Vec<String> =
-            serde_json::from_value(settings["input_format_order"].clone()).unwrap_or_default();
-        let order: Vec<String> = if stored.is_empty() {
-            bindery_catalogue::preferences::DEFAULT_INPUT_FORMAT_ORDER
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect()
-        } else {
-            stored
-        };
+        let order = bindery_catalogue::preferences::input_format_order();
         let last = last_input(root, book.id)?;
         let input = book
             .formats
@@ -233,5 +224,33 @@ mod tests {
         );
         set_auto_confirm(false).unwrap();
         assert!(!auto_confirm().unwrap());
+    }
+
+    #[test]
+    fn offer_for_book_skips_directory_oeb_and_normalizes_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let txt = dir.path().join("note.txt");
+        std::fs::write(&txt, b"Hello device").unwrap();
+        bindery_catalogue::import_file(&lib, &txt).unwrap();
+        let opened = bindery_catalogue::library::Library::open(&lib).unwrap();
+        let book = &opened.books[0];
+
+        // "oeb" (directory format) must be skipped in favor of a single-file output.
+        let offer = Offer::for_book(&lib, book, &["oeb".into(), "epub".into()])
+            .unwrap()
+            .expect("should offer epub conversion");
+        assert_eq!(offer.input, "txt");
+        assert_eq!(offer.output, "epub");
+
+        // Extension aliases like "typst" normalize to canonical "typ".
+        let alias = Offer::for_book(&lib, book, &["oeb".into(), "typst".into()])
+            .unwrap()
+            .expect("should offer typ conversion");
+        assert_eq!(alias.output, "typ");
+
+        // Only "oeb" accepted has no single-file conversion target.
+        assert!(Offer::for_book(&lib, book, &["oeb".into()]).is_err());
     }
 }

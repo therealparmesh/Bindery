@@ -51,6 +51,8 @@ enum Update {
     LibraryCheck(bindery_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
     ConversionSettingsSaved,
+    ExportPrefsSaved,
+    PlugboardsSaved(Vec<(String, String, usize)>),
     AddingPrefsSaved(bool),
     OutputFormatSaved(String),
     InputOrderSaved(String),
@@ -428,6 +430,18 @@ impl State {
                 self.conversion_editor = None;
                 self.message = "Saved conversion settings.".into();
             }
+            Ok(Update::ExportPrefsSaved) => {
+                if let Some(ed) = self.export_editor.as_mut() {
+                    ed.on_prefs_saved();
+                }
+                self.message = "Saved export settings.".into();
+            }
+            Ok(Update::PlugboardsSaved(existing)) => {
+                if let Some(ed) = self.export_editor.as_mut() {
+                    ed.on_plugboards_saved(existing);
+                }
+                self.message = "Saved metadata rules.".into();
+            }
             Ok(Update::AddingPrefsSaved(auto_convert)) => {
                 self.devices.auto_convert = auto_convert;
                 self.message = "Saved adding books & device preferences.".into();
@@ -530,7 +544,13 @@ impl State {
             Ok(Update::Attachments(root, id, entries)) => {
                 self.attachment_result(&root, id, entries)
             }
-            Ok(Update::Notice(m)) | Err(m) => self.message = m,
+            Ok(Update::Notice(m)) => self.message = m,
+            Err(m) => {
+                if let Some(ed) = self.export_editor.as_mut() {
+                    ed.set_message(m.clone());
+                }
+                self.message = m;
+            }
         }
         true
     }

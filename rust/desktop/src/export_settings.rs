@@ -1,5 +1,5 @@
 use crate::{
-    State,
+    State, Update,
     theme::Palette,
     ui::{
         button, card, chip_button, danger_button, field_label, filled_button, heading, headline,
@@ -73,19 +73,16 @@ impl Editor {
         self.message.clear();
         Ok(())
     }
-    fn save_rules(&mut self) -> bindery_catalogue::Result<()> {
-        if let Some(r) = &self.rules {
-            let rows = r
-                .rows
-                .iter()
-                .map(|(a, b)| (a.text.to_string(), b.text.trim().to_lowercase()))
-                .collect();
-            plugboard::save(&self.root, &r.format, &r.device, &r.expected, rows)?;
-            self.rules = None;
-            self.existing = existing_plugboards(&self.root);
-            self.message = "Saved the metadata rules for this library.".into();
-        }
-        Ok(())
+    pub(crate) fn on_prefs_saved(&mut self) {
+        self.message = "Saved export settings.".into();
+    }
+    pub(crate) fn on_plugboards_saved(&mut self, existing: Vec<(String, String, usize)>) {
+        self.rules = None;
+        self.existing = existing;
+        self.message = "Saved the metadata rules for this library.".into();
+    }
+    pub(crate) fn set_message(&mut self, msg: String) {
+        self.message = msg;
     }
 }
 
@@ -119,7 +116,7 @@ fn input(
     text_field(edit, id, label, "", p, true, field)
 }
 
-pub fn view(e: &Editor, p: Palette) -> El {
+pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
     let bar = row()
         .w_full()
         .center_y()
@@ -242,13 +239,26 @@ pub fn view(e: &Editor, p: Palette) -> El {
                     "save-rules",
                     "Save rules",
                     p,
-                    true,
+                    !busy,
                     |s, _| {
-                        if let Some(ed) = s.export_editor.as_mut()
-                            && let Err(err) = ed.save_rules()
-                        {
-                            ed.message = err.to_string();
-                        }
+                        let Some(ed) = s.export_editor.as_ref() else {
+                            return;
+                        };
+                        let Some(r) = &ed.rules else { return };
+                        let root = ed.root.clone();
+                        let format = r.format.clone();
+                        let device = r.device.clone();
+                        let expected = r.expected.clone();
+                        let rows: Vec<(String, String)> = r
+                            .rows
+                            .iter()
+                            .map(|(a, b)| (a.text.to_string(), b.text.trim().to_lowercase()))
+                            .collect();
+                        s.run("Saving metadata rules…", move || {
+                            plugboard::save(&root, &format, &device, &expected, rows)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::PlugboardsSaved(existing_plugboards(&root)))
+                        });
                     },
                 ))
                 .child(button("cancel-rules", "Cancel", p, true, |s, _| {
@@ -339,16 +349,18 @@ pub fn view(e: &Editor, p: Palette) -> El {
                 "save-export-prefs",
                 "Save export settings",
                 p,
-                true,
+                !busy,
                 |s, _| {
-                    if let Some(ed) = s.export_editor.as_mut() {
-                        ed.prefs.template = ed.fields[0].text.to_string();
-                        ed.prefs.formats = ed.fields[1].text.to_string();
-                        match ed.prefs.save_desktop() {
-                            Ok(()) => ed.message = "Saved export settings.".into(),
-                            Err(err) => ed.message = err.to_string(),
-                        }
-                    }
+                    let Some(ed) = s.export_editor.as_mut() else {
+                        return;
+                    };
+                    ed.prefs.template = ed.fields[0].text.to_string();
+                    ed.prefs.formats = ed.fields[1].text.to_string();
+                    let prefs = ed.prefs.clone();
+                    s.run("Saving export settings…", move || {
+                        prefs.save_desktop().map_err(|e| e.to_string())?;
+                        Ok(Update::ExportPrefsSaved)
+                    });
                 },
             )));
 

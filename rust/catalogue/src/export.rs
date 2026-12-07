@@ -10,6 +10,7 @@ use std::{
 
 pub const DEFAULT_TEMPLATE: &str = "{author_sort}/{title}/{title} - {authors}";
 
+#[derive(Clone)]
 pub struct Options {
     pub template: String,
     pub formats: String,
