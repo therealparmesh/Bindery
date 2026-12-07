@@ -367,25 +367,22 @@ pub fn output_format() -> String {
     let global = read_json("global.py.json");
     global["output_format"]
         .as_str()
-        .map(str::trim)
-        .filter(|s| {
-            let lower = s.to_ascii_lowercase();
-            lower != "oeb" && bindery_formats::OUTPUT_FORMATS.contains(&lower.as_str())
-        })
+        .and_then(bindery_formats::canonical_output_format)
+        .filter(|&fmt| fmt != "oeb")
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| DEFAULT_OUTPUT_FORMAT.to_owned())
 }
 
 pub fn set_output_format(fmt: &str) -> io::Result<()> {
-    let lower = fmt.trim().to_ascii_lowercase();
-    if lower == "oeb" || !bindery_formats::OUTPUT_FORMATS.contains(&lower.as_str()) {
+    let Some(canonical) = bindery_formats::canonical_output_format(fmt).filter(|&f| f != "oeb")
+    else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Unsupported output format: {}", fmt.trim()),
         ));
-    }
+    };
     let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
-    let upper = lower.to_ascii_uppercase();
+    let upper = canonical.to_ascii_uppercase();
     edit_config(&dir, "global.py.json", ".bindery-global.lock", |prefs| {
         prefs.insert("output_format".into(), serde_json::json!(upper));
         Ok(())

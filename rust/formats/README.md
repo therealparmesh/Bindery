@@ -6,18 +6,18 @@
 
 ## Supported Formats
 
-### Output Formats (28 Formats)
+### Output Formats (29 Canonical Formats + Extension Aliases)
 
 | Family | Output extensions |
 | --- | --- |
-| **EPUB, Kobo & Kindle** | `epub`, `kepub`, `azw3`, `mobi`, `kfx` |
-| **Documents & Markup** | `adoc`, `docx`, `fb2`, `html`, `htmlz`, `md`, `odt`, `oeb` (directory), `org`, `pdf`, `pptx`, `rst`, `rtf`, `tex`, `typst`, `zip` |
+| **EPUB, Kobo & Kindle** | `epub` (`epub3`), `kepub`, `azw3`, `mobi`, `kfx` |
+| **Documents & Markup** | `adoc` (`asciidoc`), `docx`, `fb2`, `html` (`htm`, `xhtml`), `htmlz`, `md` (`markdown`), `odt`, `oeb` (directory), `oebzip`, `org`, `pdf`, `pptx`, `rst`, `rtf`, `tex` (`latex`), `typ` (`typst`), `zip` |
 | **Classic E-Readers** | `lit`, `pdb` (PalmDOC), `pmlz`, `rb` (RocketBook), `tcr` |
 | **Plain Text** | `txt`, `txtz` |
 
-### Input Formats (39 Extensions)
+### Input Formats (41 Extensions)
 
-`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docx`, `epub`, `fb2`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `opf`, `org`, `pdb`, `pdf`, `pmlz`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `tcr`, `tex`, `txt`, `txtz`, `typ`, `typst`, `xhtml`, `zip`.
+`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docx`, `epub`, `fb2`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `oebzip`, `opf`, `org`, `pdb`, `pdf`, `pmlz`, `pobi`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `tcr`, `tex`, `txt`, `txtz`, `typ`, `typst`, `xhtml`, `zip`.
 
 Excluded from conversion: legacy Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipes.
 

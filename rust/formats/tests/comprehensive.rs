@@ -108,7 +108,7 @@ fn registries_exclude_legacy_lrf_topaz_and_include_pdf_and_are_sorted() {
     assert!(WRITABLE_METADATA.contains(&"pdf"));
     for required in [
         "epub", "kepub", "azw3", "mobi", "kfx", "pdf", "docx", "odt", "fb2", "rtf", "htmlz",
-        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "zip",
+        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "oebzip", "typ", "zip",
     ] {
         assert!(
             OUTPUT_FORMATS.contains(&required),
@@ -121,6 +121,27 @@ fn registries_exclude_legacy_lrf_topaz_and_include_pdf_and_are_sorted() {
     }
     assert!(INPUT_FORMATS.contains(&"cbz"));
     assert!(INPUT_FORMATS.contains(&"opf"));
+    assert!(INPUT_FORMATS.contains(&"pobi"));
+    assert_eq!(
+        bindery_formats::canonical_output_format("typst"),
+        Some("typ")
+    );
+    assert_eq!(
+        bindery_formats::canonical_output_format("markdown"),
+        Some("md")
+    );
+    assert_eq!(
+        bindery_formats::canonical_output_format("latex"),
+        Some("tex")
+    );
+    assert_eq!(
+        bindery_formats::canonical_output_format("xhtml"),
+        Some("html")
+    );
+    assert_eq!(
+        bindery_formats::canonical_output_format("epub3"),
+        Some("epub")
+    );
 }
 
 #[test]
@@ -162,7 +183,8 @@ fn convert_roundtrips_all_major_ebook_formats_back_to_text() {
     sample_epub(&src);
     for ext in [
         "epub", "kepub", "azw3", "mobi", "kfx", "pdf", "docx", "odt", "fb2", "rtf", "htmlz",
-        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb",
+        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "oebzip", "typ", "typst",
+        "markdown", "latex", "xhtml", "asciidoc",
     ] {
         let mid = dir.path().join(format!("mid.{ext}"));
         let back = dir.path().join(format!("back_{ext}.txt"));

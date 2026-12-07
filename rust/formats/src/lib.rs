@@ -48,17 +48,34 @@ pub fn decode_xml_text(bytes: &[u8], name: &str) -> Result<String, String> {
 /// All input formats supported natively by `ebook-rs`.
 pub const INPUT_FORMATS: &[&str] = &[
     "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docx", "epub", "fb2", "htm", "html",
-    "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb", "opf", "org",
-    "pdb", "pdf", "pmlz", "pptx", "prc", "rb", "rst", "rtf", "tcr", "tex", "txt", "txtz", "typ",
-    "typst", "xhtml", "zip",
+    "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb", "oebzip",
+    "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx", "prc", "rb", "rst", "rtf", "tcr", "tex",
+    "txt", "txtz", "typ", "typst", "xhtml", "zip",
 ];
 
-/// All output formats supported natively by `ebook-rs`.
+/// All canonical output formats supported natively by `ebook-rs`.
 pub const OUTPUT_FORMATS: &[&str] = &[
     "adoc", "azw3", "docx", "epub", "fb2", "html", "htmlz", "kepub", "kfx", "lit", "md", "mobi",
-    "odt", "oeb", "org", "pdb", "pdf", "pmlz", "pptx", "rb", "rst", "rtf", "tcr", "tex", "txt",
-    "txtz", "typst", "zip",
+    "odt", "oeb", "oebzip", "org", "pdb", "pdf", "pmlz", "pptx", "rb", "rst", "rtf", "tcr", "tex",
+    "txt", "txtz", "typ", "zip",
 ];
+
+/// Normalize an output format or file extension (including `ebook-rs` aliases such as
+/// `typst`, `markdown`, `asciidoc`, `latex`, `htm`, `xhtml`, `epub3`) to its canonical
+/// entry in [`OUTPUT_FORMATS`].
+pub fn canonical_output_format(ext: &str) -> Option<&'static str> {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "epub3" => "epub",
+        "htm" | "xhtml" => "html",
+        "markdown" => "md",
+        "asciidoc" => "adoc",
+        "latex" => "tex",
+        "typst" => "typ",
+        other => other,
+    };
+    OUTPUT_FORMATS.iter().copied().find(|&f| f == mapped)
+}
 
 /// Options passed directly to `ebook-rs`'s `TransformPipeline` and `ConversionOptions`.
 #[derive(Clone, Debug, Default)]
@@ -92,16 +109,19 @@ pub(crate) fn format(path: &Path) -> Result<String, String> {
 fn validate_conversion_formats(
     source: &Path,
     destination: &Path,
-) -> Result<(String, String), String> {
+) -> Result<(String, &'static str), String> {
     let input = format(source)?;
-    let output = format(destination)?;
-    if !OUTPUT_FORMATS.contains(&output.as_str()) {
-        return Err(format!("Unsupported output format: {output}"));
-    }
+    let output_raw = format(destination)?;
+    let output = canonical_output_format(&output_raw)
+        .ok_or_else(|| format!("Unsupported output format: {output_raw}"))?;
     if !INPUT_FORMATS.contains(&input.as_str()) {
         return Err(format!("Unsupported input format: {input}"));
     }
     Ok((input, output))
+}
+
+fn ebook_rs_export_format(output: &str) -> &str {
+    if output == "oebzip" { "oeb" } else { output }
 }
 
 fn destination_parent(destination: &Path) -> &Path {
@@ -241,7 +261,7 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         return export_oeb_atomic(&book, destination);
     }
     let bytes = book
-        .export_format_bytes(&output)
+        .export_format_bytes(ebook_rs_export_format(output))
         .map_err(|e| e.to_string())?;
     write_atomic(destination, &bytes)
 }
@@ -302,7 +322,7 @@ pub fn convert_with_options(
         return export_oeb_atomic(&book, destination);
     }
     let bytes = book
-        .export_format_bytes_with_options(&output, &conv_opts)
+        .export_format_bytes_with_options(ebook_rs_export_format(output), &conv_opts)
         .map_err(|e| e.to_string())?;
     write_atomic(destination, &bytes)
 }
