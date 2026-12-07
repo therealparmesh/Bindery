@@ -140,9 +140,7 @@ impl State {
                 pane.new_note = TextEdit::new("");
             }
         }
-        if let Some(msg) = notice {
-            self.message = msg;
-        }
+        self.message = notice.unwrap_or_default();
     }
 
     fn add_annotation_entry(&mut self) {
@@ -548,7 +546,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .child(card(p).padding(16.).gap(10.).child(controls).child(io_row));
 
     if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, false, p));
+        content = content.child(status_banner(&s.message, s.busy, p));
     }
 
     // Add new annotation card for the active book (works for ANY attached format)

@@ -647,57 +647,7 @@ pub fn copy_annotations(
         }
         let db_type = normalize_db_type(&annot_type);
         let normalized_data = if let Some(Value::Object(mut map)) = parsed_opt {
-            let legacy_note = annot_type.trim().eq_ignore_ascii_case("note")
-                || map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("note"));
-            let legacy_underline = annot_type.trim().eq_ignore_ascii_case("underline")
-                || map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("underline"));
-            let mut changed = false;
-            if map
-                .get("type")
-                .and_then(Value::as_str)
-                .is_none_or(|t| t != db_type)
-            {
-                map.insert("type".into(), Value::String(db_type.to_owned()));
-                changed = true;
-            }
-            if db_type == "highlight" {
-                if legacy_note
-                    && !map
-                        .get("bindery_kind")
-                        .and_then(Value::as_str)
-                        .is_some_and(|k| k.eq_ignore_ascii_case("note"))
-                {
-                    map.insert("bindery_kind".into(), Value::String("note".into()));
-                    changed = true;
-                } else if legacy_underline {
-                    let has_decoration_style = map
-                        .get("style")
-                        .and_then(|s| s.get("kind"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|k| k.eq_ignore_ascii_case("decoration"));
-                    if !has_decoration_style {
-                        let which = map
-                            .get("style")
-                            .and_then(|s| s.get("which"))
-                            .and_then(Value::as_str)
-                            .map(str::to_ascii_lowercase)
-                            .filter(|w| matches!(w.as_str(), "underline" | "wavy" | "strikeout"))
-                            .unwrap_or_else(|| "underline".to_owned());
-                        map.insert(
-                            "style".into(),
-                            json!({ "kind": "decoration", "which": which }),
-                        );
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
+            if normalize_stock_annot_map(&annot_type, db_type, &mut map) {
                 serde_json::to_string(&map)?
             } else {
                 annot_data
@@ -732,6 +682,64 @@ pub fn copy_annotations(
     Ok(copied)
 }
 
+fn normalize_stock_annot_map(
+    annot_type: &str,
+    db_type: &str,
+    map: &mut serde_json::Map<String, Value>,
+) -> bool {
+    let legacy_note = annot_type.trim().eq_ignore_ascii_case("note")
+        || map
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("note"));
+    let legacy_underline = annot_type.trim().eq_ignore_ascii_case("underline")
+        || map
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("underline"));
+    let mut changed = false;
+    if map
+        .get("type")
+        .and_then(Value::as_str)
+        .is_none_or(|t| t != db_type)
+    {
+        map.insert("type".into(), Value::String(db_type.to_owned()));
+        changed = true;
+    }
+    if db_type == "highlight" {
+        if legacy_note
+            && !map
+                .get("bindery_kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("note"))
+        {
+            map.insert("bindery_kind".into(), Value::String("note".into()));
+            changed = true;
+        } else if legacy_underline {
+            let has_decoration_style = map
+                .get("style")
+                .and_then(|s| s.get("kind"))
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("decoration"));
+            if !has_decoration_style {
+                let which = map
+                    .get("style")
+                    .and_then(|s| s.get("which"))
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .filter(|w| matches!(w.as_str(), "underline" | "wavy" | "strikeout"))
+                    .unwrap_or_else(|| "underline".to_owned());
+                map.insert(
+                    "style".into(),
+                    json!({ "kind": "decoration", "which": which }),
+                );
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Export annotations in Calibre's `calibre_annotation_collection` JSON format.
 pub fn export_calibre_json(root: &Path, book_id: Option<i64>) -> Result<String> {
     let items = list(root, book_id, None, None)?;
@@ -741,7 +749,7 @@ pub fn export_calibre_json(root: &Path, book_id: Option<i64>) -> Result<String> 
             let mut obj = a.raw_data;
             let stock_type = normalize_db_type(&a.annot_type);
             if let Some(map) = obj.as_object_mut() {
-                map.insert("type".to_owned(), Value::String(stock_type.to_owned()));
+                normalize_stock_annot_map(&a.annot_type, stock_type, map);
                 map.insert("format".into(), Value::String(a.format));
                 map.insert("book_title".into(), Value::String(a.book_title));
             }

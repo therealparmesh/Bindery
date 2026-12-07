@@ -413,14 +413,15 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
     }
     if let Some(v) = fields.get("pubdate") {
         remove_um.push("opf.pubdate");
-        if !v.trim().is_empty() {
-            let day = v
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let day = trimmed
                 .split('T')
                 .next()
-                .unwrap_or(v)
+                .unwrap_or(trimmed)
                 .split(' ')
                 .next()
-                .unwrap_or(v);
+                .unwrap_or(trimmed);
             add_um(&mut added, &mut remove_um, "opf.pubdate", day, "date");
         }
     }

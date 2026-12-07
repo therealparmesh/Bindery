@@ -290,13 +290,14 @@ pub(super) fn update(
             "series" | "series_index" => {
                 let name = fields
                     .get("series")
-                    .map(String::as_str)
-                    .or(old.series.as_deref())
+                    .map(|s| s.trim())
+                    .or(old.series.as_deref().map(str::trim))
                     .unwrap_or_default();
                 let index = fields
                     .get("series_index")
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .or(old.series_index)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .or(old.series_index.filter(|v| v.is_finite()))
                     .unwrap_or(1.);
                 if name.is_empty() {
                     String::new()

@@ -486,7 +486,11 @@ impl Peer {
                         "_last_read_date_",
                         "_format_mtime_",
                     ] {
-                        book[key] = index[key].clone();
+                        if let Some(val) = index.get(key) {
+                            book[key] = val.clone();
+                        } else if let Some(obj) = book.as_object_mut() {
+                            obj.remove(key);
+                        }
                     }
                     metadata.push(book);
                 } else {
@@ -541,6 +545,7 @@ impl Peer {
                 base64::engine::general_purpose::STANDARD.encode(&cover.jpeg)
             ]);
         }
+        self.sync.apply_read_state(&mut metadata);
         metadata
     }
     /// Update every copy of the same library UUID. Reader paths, byte sizes and

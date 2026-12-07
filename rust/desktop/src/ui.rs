@@ -489,7 +489,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => {
                     if s.book().is_some_and(|b| !b.formats.is_empty()) {
-                        if !s.details_visible {
+                        let had_attachments = s.attachments.take().is_some();
+                        if !s.details_visible || had_attachments {
                             s.details_visible = true;
                             s.conversion_visible = true;
                         } else {
@@ -523,6 +524,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         return true;
                     }
                     if s.selected.is_some() {
+                        s.attachments = None;
                         s.details_visible = true;
                         s.confirming_removal = true;
                         return true;

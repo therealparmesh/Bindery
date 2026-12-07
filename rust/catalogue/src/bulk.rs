@@ -1020,7 +1020,7 @@ pub fn copy_to_library(
                 && dst_lib
                     .custom_columns
                     .iter()
-                    .any(|dc| dc.key == sc.key && dc.kind == sc.kind)
+                    .any(|dc| dc.key == sc.key && dc.kind == sc.kind && dc.editable)
         })
         .map(|sc| {
             let sep = src_custom_cols

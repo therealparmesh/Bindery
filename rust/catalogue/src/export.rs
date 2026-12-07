@@ -63,44 +63,54 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
         })
         .unwrap_or(&m["user_metadata"][key]["#value#"]);
     let text = v.as_str().unwrap_or_default();
-    let format_dt = |raw: &str, is_utc_field: bool, is_pubdate: bool| -> Result<String> {
-        if chrono::format::StrftimeItems::new(timefmt)
-            .any(|item| matches!(item, chrono::format::Item::Error))
-        {
-            return Err(format!("Invalid date format: {timefmt}").into());
-        }
-        if raw.is_empty() || raw == "None" || raw.starts_with("0101-01-01") {
-            return Ok(String::new());
-        }
-        let t = raw.replace(' ', "T");
-        let date = DateTime::parse_from_rfc3339(&t)
-            .ok()
-            .map(|d| d.to_utc())
-            .or_else(|| {
-                NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%S%.f")
-                    .ok()
-                    .map(|d| d.and_utc())
-            })
-            .or_else(|| {
-                NaiveDate::parse_from_str(&t, "%Y-%m-%d")
-                    .ok()?
-                    .and_hms_opt(12, 0, 0)
-                    .map(|d| d.and_utc())
-            });
-        Ok(date
-            .filter(|d: &DateTime<Utc>| d.year() > 101)
-            .map(|d| {
-                use chrono::Timelike;
-                if is_utc_field
-                    || (is_pubdate && d.hour() == 0 && d.minute() == 0 && d.second() == 0)
-                {
-                    d.format(timefmt).to_string()
-                } else {
-                    d.with_timezone(&chrono::Local).format(timefmt).to_string()
-                }
-            })
-            .unwrap_or_default())
-    };
+    let format_dt =
+        |raw: &str, is_utc_field: bool, preserve_utc_midnight: bool| -> Result<String> {
+            if chrono::format::StrftimeItems::new(timefmt)
+                .any(|item| matches!(item, chrono::format::Item::Error))
+            {
+                return Err(format!("Invalid date format: {timefmt}").into());
+            }
+            if raw.is_empty() || raw == "None" || raw.starts_with("0101-01-01") {
+                return Ok(String::new());
+            }
+            let t = raw.replace(' ', "T");
+            use chrono::Timelike;
+            let parsed: Option<(DateTime<Utc>, bool)> = DateTime::parse_from_rfc3339(&t)
+                .ok()
+                .map(|dt| {
+                    let utc = dt.to_utc();
+                    let utc_midnight = dt.offset().local_minus_utc() == 0
+                        && utc.hour() == 0
+                        && utc.minute() == 0
+                        && utc.second() == 0;
+                    (utc, utc_midnight)
+                })
+                .or_else(|| {
+                    NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%S%.f")
+                        .ok()
+                        .map(|dt| {
+                            let utc_midnight =
+                                dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0;
+                            (dt.and_utc(), utc_midnight)
+                        })
+                })
+                .or_else(|| {
+                    NaiveDate::parse_from_str(&t, "%Y-%m-%d")
+                        .ok()?
+                        .and_hms_opt(12, 0, 0)
+                        .map(|dt| (dt.and_utc(), true))
+                });
+            Ok(parsed
+                .filter(|(d, _)| d.year() > 101)
+                .map(|(d, utc_midnight)| {
+                    if is_utc_field || (preserve_utc_midnight && utc_midnight) {
+                        d.format(timefmt).to_string()
+                    } else {
+                        d.with_timezone(&chrono::Local).format(timefmt).to_string()
+                    }
+                })
+                .unwrap_or_default())
+        };
     let value = match key {
         "title" => {
             if crate::preferences::read_tweaks()
@@ -187,7 +197,7 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
                 .as_str()
                 .or_else(|| v.get("__value__").and_then(Value::as_str))
                 .unwrap_or_default();
-            format_dt(raw, false, false)?
+            format_dt(raw, false, true)?
         }
         _ if custom_def.is_some_and(|d| d["datatype"] == "rating") => v
             .as_f64()

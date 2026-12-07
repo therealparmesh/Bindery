@@ -149,7 +149,12 @@ impl State {
             .cancel
             .take()
             .is_none_or(|t| t.load(Ordering::Relaxed));
-        if cancelled || self.root() != Some(path) || !self.tools_visible {
+        if cancelled {
+            self.message = "Lookup cancelled.".into();
+            return;
+        }
+        if self.root() != Some(path) || !self.tools_visible {
+            self.message.clear();
             return;
         }
         match result {

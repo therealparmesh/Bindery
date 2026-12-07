@@ -219,6 +219,7 @@ impl State {
             let _ = m.commands.send(Command::Probe);
         }
         x.status = "Searching for the X4…".into();
+        self.message.clear();
         if endpoint_changed {
             self.sync_on_device_filter();
         }

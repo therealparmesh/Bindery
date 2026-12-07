@@ -609,6 +609,13 @@ fn modify_fields(
             .into_iter()
             .filter(|n| named(*n, "calibre:series"))
             .collect();
+        let legacy_series_index: Option<String> = metadata_items(metadata)
+            .into_iter()
+            .find(|n| named(*n, "calibre:series_index"))
+            .and_then(|n| n.attribute("content"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if fields.contains_key("series") {
             for n in &legacy_series_nodes {
                 remove(edits, *n, metadata);
@@ -663,6 +670,21 @@ fn modify_fields(
                             idx_val,
                         ));
                     }
+                } else if let Some(idx_val) = legacy_series_index.as_deref()
+                    && !metadata_items(metadata).into_iter().any(|p| {
+                        p.attribute("property") == Some("group-position")
+                            && p.attribute("refines").and_then(|s| s.strip_prefix('#'))
+                                == Some(id.as_str())
+                    })
+                {
+                    added.push_meta(&meta_prop(
+                        opf_el_prefix,
+                        &format!(
+                            " refines=\"#{}\" property=\"group-position\"",
+                            xml_escape(&id)
+                        ),
+                        idx_val,
+                    ));
                 }
             } else {
                 let id = unique_id(doc, "id-series");
@@ -682,11 +704,12 @@ fn modify_fields(
                     ),
                     "series",
                 ));
-                if let Some(idx_val) = fields
+                let idx_val = fields
                     .get("series_index")
                     .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
+                    .or(legacy_series_index.as_deref())
+                    .filter(|s| !s.is_empty());
+                if let Some(idx_val) = idx_val {
                     added.push_meta(&meta_prop(
                         opf_el_prefix,
                         &format!(

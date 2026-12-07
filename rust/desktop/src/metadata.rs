@@ -1073,6 +1073,7 @@ impl State {
         if self.editor.as_ref().is_none_or(|e| e.book_id != book_id) {
             return;
         }
+        self.message.clear();
         self.set_cover_draft(Some(path));
         if !message.is_empty() {
             self.message = message;

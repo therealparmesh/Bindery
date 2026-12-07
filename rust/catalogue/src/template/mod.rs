@@ -566,6 +566,7 @@ fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
         return (spec, "", "");
     }
     let mut quote: Option<char> = None;
+    let mut inner_double_quote = false;
     let mut parens = 0usize;
     let mut first_bar: Option<usize> = None;
     let mut chars = spec.char_indices().peekable();
@@ -573,6 +574,12 @@ fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
         if let Some(q) = quote {
             if c == '\\' {
                 chars.next();
+            } else if q == '\'' && inner_double_quote {
+                if c == '"' {
+                    inner_double_quote = false;
+                }
+            } else if q == '\'' && c == '"' {
+                inner_double_quote = true;
             } else if c == q {
                 quote = None;
             }
@@ -605,10 +612,17 @@ fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
 }
 
 fn find_matching_single_quote(s: &str) -> Option<usize> {
+    let mut in_double = false;
     let mut chars = s.char_indices();
     while let Some((i, c)) = chars.next() {
         if c == '\\' {
             chars.next();
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            }
+        } else if c == '"' {
+            in_double = true;
         } else if c == '\'' {
             return Some(i);
         }
@@ -658,12 +672,12 @@ fn find_closing_brace(s: &str) -> Option<usize> {
     let mut brace_depth = 0usize;
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            chars.next();
-            prev_was_colon = false;
-            continue;
-        }
         if !in_prefix_suffix {
+            if c == '\\' {
+                chars.next();
+                prev_was_colon = false;
+                continue;
+            }
             if prev_was_colon
                 && c == '\''
                 && !chars.peek().is_some_and(|(_, next)| is_align(*next))
@@ -890,5 +904,22 @@ mod tests {
         );
         // Simple function mode with `|` inside parens followed by prefix/suffix works.
         assert_eq!(ctx.render("{series:re(Voy|age,X)| (|)}").unwrap(), "(XXs)");
+        // Trailing backslash in literal suffix must not swallow the closing brace.
+        assert_eq!(ctx.render("{series:||\\}").unwrap(), "Voyages\\");
+        assert_eq!(
+            ctx.render("{series:||\\}{title}").unwrap(),
+            "Voyages\\Harbor"
+        );
+        // Double-quoted strings containing apostrophes inside inline TPM '{field:'...'}' work.
+        assert_eq!(
+            ctx.render("{title:'if $title == \"it's\" then \"ok\" else \"no\" fi'| (|)}")
+                .unwrap(),
+            "(no)"
+        );
+        assert_eq!(
+            ctx.render("{title:'if $title == \"O'Brien\" then \"}\" else \"ok\" fi'}")
+                .unwrap(),
+            "ok"
+        );
     }
 }

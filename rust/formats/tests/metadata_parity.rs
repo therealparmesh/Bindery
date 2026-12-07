@@ -2429,3 +2429,91 @@ fn language_normalization_bibliographic_codes_case_and_regions() {
         );
     }
 }
+
+#[test]
+fn round3_epub3_series_only_odt_pubdate_trim_and_pdf_xmp_series_validation() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. EPUB 3 series-only edit carries over legacy calibre:series_index.
+    let epub = dir.path().join("legacy_idx.epub");
+    let opf = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier>
+    <dc:title>Book</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>
+    <meta name="calibre:series" content="Old Saga"/>
+    <meta name="calibre:series_index" content="3"/>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+    write_zip(
+        &epub,
+        &[
+            ("mimetype", b"application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            ("content.opf", opf.as_bytes()),
+            ("c1.xhtml", b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body/></html>"),
+        ],
+    );
+    edit_metadata(
+        &epub,
+        &BTreeMap::from([("series".into(), "New Saga".into())]),
+        None,
+    )
+    .unwrap();
+    let m = read_metadata(&epub).unwrap();
+    assert_eq!(m.series.as_deref(), Some("New Saga"));
+    assert_eq!(m.series_index, Some(3.0));
+
+    // 2. ODT pubdate with leading space is trimmed instead of erased.
+    let odt = dir.path().join("space_pubdate.odt");
+    let txt = dir.path().join("src.txt");
+    fs::write(&txt, "Body").unwrap();
+    convert(&txt, &odt).unwrap();
+    edit_metadata(
+        &odt,
+        &BTreeMap::from([("pubdate".into(), " 2024-05-01T00:00:00Z ".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&odt).unwrap().pubdate.as_deref(),
+        Some("2024-05-01")
+    );
+
+    // 3. PDF XMP trims series & series_index and ignores non-finite values.
+    let pdf = dir.path().join("xmp_trim.pdf");
+    convert(&txt, &pdf).unwrap();
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([
+            ("series".into(), "  Cycle  ".into()),
+            ("series_index".into(), " 3.5 ".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let pm = read_metadata(&pdf).unwrap();
+    assert_eq!(pm.series.as_deref(), Some("Cycle"));
+    assert_eq!(pm.series_index, Some(3.5));
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([("series_index".into(), "NaN".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&pdf).unwrap().series_index, Some(3.5));
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([("series".into(), "   ".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&pdf).unwrap().series, None);
+}

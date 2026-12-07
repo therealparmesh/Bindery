@@ -705,6 +705,7 @@ impl State {
     pub(crate) fn leave_transient_screens(&mut self) {
         self.full_text = None;
         self.annotations = None;
+        self.attachments = None;
         self.export_editor = None;
         self.duplicate_review = None;
         self.protected = Default::default();
