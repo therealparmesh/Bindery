@@ -565,28 +565,28 @@ fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
     if spec.trim_start().starts_with("program:") {
         return (spec, "", "");
     }
-    let mut quote: Option<char> = None;
+    let mut in_single_quote = false;
     let mut inner_double_quote = false;
     let mut parens = 0usize;
     let mut first_bar: Option<usize> = None;
     let mut chars = spec.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if let Some(q) = quote {
+        if in_single_quote {
             if c == '\\' {
                 chars.next();
-            } else if q == '\'' && inner_double_quote {
+            } else if inner_double_quote {
                 if c == '"' {
                     inner_double_quote = false;
                 }
-            } else if q == '\'' && c == '"' {
+            } else if c == '"' {
                 inner_double_quote = true;
-            } else if c == q {
-                quote = None;
+            } else if c == '\'' {
+                in_single_quote = false;
             }
         } else {
             let is_fill = i == 0 && chars.peek().is_some_and(|(_, next)| is_align(*next));
             match c {
-                '\'' | '"' if !is_fill => quote = Some(c),
+                '\'' if !is_fill && parens == 0 => in_single_quote = true,
                 '(' if !is_fill => parens += 1,
                 ')' => parens = parens.saturating_sub(1),
                 '|' if parens == 0 => {
@@ -921,5 +921,15 @@ mod tests {
                 .unwrap(),
             "ok"
         );
+        // SFM arguments containing quotes (paired or unpaired) must not swallow |prefix|suffix.
+        let quote_meta = json!({"title": "x'a\"b'y", "series": "O'Brien"});
+        let quote_lookup = |k: &str| Ok(quote_meta[k].as_str().unwrap_or_default().to_owned());
+        let qctx = Context {
+            metadata: &quote_meta,
+            field: &quote_lookup,
+            stored: None,
+        };
+        assert_eq!(qctx.render("{title:re('a\"b',_)| [|]}").unwrap(), "[x_y]");
+        assert_eq!(qctx.render("{series:re(',_)| (|)}").unwrap(), "(O_Brien)");
     }
 }

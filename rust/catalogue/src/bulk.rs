@@ -1009,26 +1009,18 @@ pub fn copy_to_library(
 
     let src_lib = crate::library::Library::open(&src_canon)?;
     let dst_lib = crate::library::Library::open(&dst_canon)?;
-    let src_custom_cols = crate::connect_read(&src_canon)
-        .and_then(|db| crate::custom::columns(&db))
-        .unwrap_or_default();
     let shared_custom: Vec<(String, String, bool)> = src_lib
         .custom_columns
         .iter()
-        .filter(|sc| {
-            sc.kind != "composite"
-                && dst_lib
-                    .custom_columns
-                    .iter()
-                    .any(|dc| dc.key == sc.key && dc.kind == sc.kind && dc.editable)
-        })
-        .map(|sc| {
-            let sep = src_custom_cols
+        .filter_map(|sc| {
+            if sc.kind == "composite" {
+                return None;
+            }
+            let dc = dst_lib
+                .custom_columns
                 .iter()
-                .find(|c| c.key == sc.key)
-                .map(|c| c.separator().to_owned())
-                .unwrap_or_else(|| ", ".to_owned());
-            (sc.key.clone(), sep, sc.kind == "series")
+                .find(|dc| dc.key == sc.key && dc.kind == sc.kind && dc.editable)?;
+            Some((sc.key.clone(), dc.separator.clone(), sc.kind == "series"))
         })
         .collect();
     let mut report = CopyReport::default();

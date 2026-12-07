@@ -42,12 +42,15 @@ impl Sync {
         self.root.is_some() && self.options["willAskForUpdateBooks"] == true
     }
     pub(super) fn apply_read_state(&self, metadata: &mut Value) {
-        for (setting, attr) in [
-            ("isReadSyncCol", "_is_read_"),
-            ("isReadDateSyncCol", "_last_read_date_"),
+        for (setting, attr, expected_kind) in [
+            ("isReadSyncCol", "_is_read_", "bool"),
+            ("isReadDateSyncCol", "_last_read_date_", "datetime"),
         ] {
-            if let Some(key) = self.options[setting].as_str().filter(|s| !s.is_empty()) {
-                let value = &metadata["user_metadata"][key]["#value#"];
+            if let Some(key) = self.options[setting].as_str().filter(|s| !s.is_empty())
+                && let Some(col) = metadata["user_metadata"].get(key)
+                && col["datatype"].as_str() == Some(expected_kind)
+            {
+                let value = &col["#value#"];
                 metadata[attr] = if value == "None" {
                     Value::Null
                 } else {
