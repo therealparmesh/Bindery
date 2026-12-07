@@ -610,6 +610,7 @@ pub fn migrate_calibre_preferences(
         "gui.json",
         "save_to_disk.py.json",
         "customize.py.json",
+        "mtp_devices.json",
     ] {
         if merge_json_object_file(&source_calibre_dir.join(name), &dest_bindery_dir.join(name))? {
             files_migrated.push(name.to_owned());
@@ -698,13 +699,17 @@ pub fn migrate_calibre_preferences(
         }
     }
 
-    // 6. Ebook Metadata Repair plugin settings, if present.
-    let repair_rel = "plugins/ebook-metadata-repair.json";
-    let src_repair = source_calibre_dir.join(repair_rel);
-    if src_repair.is_file()
-        && merge_json_object_file(&src_repair, &dest_bindery_dir.join(repair_rel))?
-    {
-        files_migrated.push(repair_rel.into());
+    // 6. Supported plugin settings, if present.
+    for plugin_rel in [
+        "plugins/ebook_metadata_repair.json",
+        "plugins/xteink_wifi.json",
+    ] {
+        let src_plugin = source_calibre_dir.join(plugin_rel);
+        if src_plugin.is_file()
+            && merge_json_object_file(&src_plugin, &dest_bindery_dir.join(plugin_rel))?
+        {
+            files_migrated.push(plugin_rel.into());
+        }
     }
 
     Ok(MigrationReport {
@@ -1042,8 +1047,18 @@ save_template_title_series_sorting = "strictly_alphabetic"
         )
         .unwrap();
         fs::write(
-            src.join("plugins/ebook-metadata-repair.json"),
-            r#"{"enabled": true}"#,
+            src.join("mtp_devices.json"),
+            r#"{"format_map": ["epub", "pdf"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/ebook_metadata_repair.json"),
+            r#"{"google_key": "test-key"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/xteink_wifi.json"),
+            r#"{"endpoint": "http://192.168.1.50"}"#,
         )
         .unwrap();
 
@@ -1087,10 +1102,16 @@ save_template_title_series_sorting = "strictly_alphabetic"
                 .files_migrated
                 .contains(&"metadata_sources/Amazon.com.json".into())
         );
+        assert!(report.files_migrated.contains(&"mtp_devices.json".into()));
         assert!(
             report
                 .files_migrated
-                .contains(&"plugins/ebook-metadata-repair.json".into())
+                .contains(&"plugins/ebook_metadata_repair.json".into())
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"plugins/xteink_wifi.json".into())
         );
         assert_eq!(report.libraries_found, vec![lib_a, lib_b]);
 

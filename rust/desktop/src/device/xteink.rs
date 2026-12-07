@@ -190,31 +190,32 @@ impl State {
         change
     }
     fn save_xteink(&mut self) {
-        let x = &mut self.devices.xteink;
-        match (Settings {
+        let x = &self.devices.xteink;
+        let next = Settings {
             endpoint: x.address.text.clone(),
             directory: x.directory.text.clone(),
-        })
-        .save()
-        {
-            Ok(settings) => {
-                let endpoint_changed = x.saved.endpoint != settings.endpoint;
-                x.saved = settings;
-                x.directory = TextEdit::new(&x.saved.directory);
-                if endpoint_changed {
-                    x.state = None;
-                    x.selection = None;
-                    x.confirm = None;
-                    if let Some(wake) = self.devices.waker.clone() {
-                        x.monitor = Some(Monitor::start(x.saved.endpoint.clone(), wake));
-                    }
-                } else if let Some(m) = &x.monitor {
-                    let _ = m.commands.send(Command::Probe);
-                }
-                x.status = "Searching for the X4…".into();
+        };
+        self.run("Saving X4 settings…", move || {
+            let settings = next.save().map_err(|e| e.to_string())?;
+            Ok(Update::XteinkSaved(settings))
+        });
+    }
+    pub(crate) fn apply_xteink_saved(&mut self, settings: Settings) {
+        let x = &mut self.devices.xteink;
+        let endpoint_changed = x.saved.endpoint != settings.endpoint;
+        x.saved = settings;
+        x.directory = TextEdit::new(&x.saved.directory);
+        if endpoint_changed {
+            x.state = None;
+            x.selection = None;
+            x.confirm = None;
+            if let Some(wake) = self.devices.waker.clone() {
+                x.monitor = Some(Monitor::start(x.saved.endpoint.clone(), wake));
             }
-            Err(e) => x.status = e.to_string(),
+        } else if let Some(m) = &x.monitor {
+            let _ = m.commands.send(Command::Probe);
         }
+        x.status = "Searching for the X4…".into();
     }
     fn xteink_work(
         &mut self,

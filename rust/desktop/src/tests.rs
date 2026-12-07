@@ -1,5 +1,5 @@
 use crate::{
-    PAGE_SIZE, State, actions, duplicates, export_settings, library::Library, parse_library_arg, ui,
+    Library, PAGE_SIZE, State, actions, duplicates, export_settings, parse_library_arg, ui,
 };
 use rune::TextEdit;
 use std::{ffi::OsString, fs, path::PathBuf};

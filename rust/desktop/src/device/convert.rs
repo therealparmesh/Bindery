@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Result, library::Library};
+use crate::{Library, Result};
 use bindery_devices::conversion::Offer;
 
 type SendJob = Box<dyn FnOnce() -> Result<Update> + Send>;

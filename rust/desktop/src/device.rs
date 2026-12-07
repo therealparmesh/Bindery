@@ -1669,7 +1669,7 @@ mod wireless_storage_tests {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
-    use crate::library::Library;
+    use crate::Library;
     use std::{
         collections::BTreeMap,
         fs,

@@ -1,7 +1,6 @@
 //! Review same-title imports before changing an existing edition.
 use crate::{
-    State, Update,
-    library::Library,
+    Library, State, Update,
     theme::Palette,
     ui::{
         badge, button, card, chip_button, elevated_card, filled_button, heading, headline, muted,

@@ -12,7 +12,6 @@ mod device;
 mod duplicates;
 mod export_settings;
 mod full_text;
-mod library;
 mod metadata;
 mod prefs_ui;
 mod protected;
@@ -23,7 +22,7 @@ mod tools;
 mod ui;
 
 use actions::Result;
-use library::{Book, Library};
+use bindery_catalogue::library::{Book, Library};
 use rune::{AppSpec, FileDialogOptions, Latest, TextEdit, Tx};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,7 +36,9 @@ enum Update {
     Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<bindery_catalogue::protected::kobo::Book>),
     Repair(PathBuf, Result<Vec<bindery_repair::Preview>>),
+    RepairKeySaved(bool),
     Xteink(device::xteink::Response),
+    XteinkSaved(bindery_devices::xteink::Settings),
     Mtp(device::mtp::Response),
     Folder(
         PathBuf,
@@ -522,6 +523,7 @@ impl State {
                 }
             }
             Ok(Update::Xteink(response)) => self.apply_xteink(response),
+            Ok(Update::XteinkSaved(settings)) => self.apply_xteink_saved(settings),
             Ok(Update::Kobo(path, books)) => self.set_kobo_source(path, books),
             Ok(Update::Mtp(response)) => self.apply_mtp(response),
             Ok(Update::Folder(dir, books, model, msg)) => {
@@ -541,6 +543,7 @@ impl State {
                 self.received_lookup(book_id, query, result)
             }
             Ok(Update::Repair(path, result)) => self.received_repair(path, result),
+            Ok(Update::RepairKeySaved(cleared)) => self.on_repair_key_saved(cleared),
             Ok(Update::Attachments(root, id, entries)) => {
                 self.attachment_result(&root, id, entries)
             }

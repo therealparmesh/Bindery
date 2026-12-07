@@ -110,7 +110,8 @@ impl Providers {
 
     pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
         let cache = env::var_os("BINDERY_CACHE_DIRECTORY")
-            .or_else(|| env::var_os("CALIBRE_CACHE_DIRECTORY"))
+            .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("CALIBRE_CACHE_DIRECTORY").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .or_else(|| dirs::cache_dir().map(|p| p.join("bindery")))
             .ok_or("No local cache directory")?;

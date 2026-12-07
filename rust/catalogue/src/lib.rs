@@ -151,20 +151,6 @@ pub fn metadata_with_definitions(
     tx.commit()?;
     Ok(result)
 }
-pub fn metadata_for_books(
-    root: &Path,
-    ids: impl IntoIterator<Item = i64>,
-) -> Result<Vec<serde_json::Value>> {
-    journal::recover(root)?;
-    let mut db = crate::connect_read(root)?;
-    let tx = db.transaction()?;
-    let result = ids
-        .into_iter()
-        .map(|id| read_metadata(&tx, id))
-        .collect::<Result<_>>()?;
-    tx.commit()?;
-    Ok(result)
-}
 pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Value> {
     read_metadata_fields(db, id, false)
 }

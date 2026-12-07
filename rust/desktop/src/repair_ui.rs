@@ -77,22 +77,32 @@ impl State {
         let Some(settings) = &self.tools.repair.settings else {
             return;
         };
-        let key = if clear { "" } else { settings.key.text.trim() };
+        let key = if clear {
+            String::new()
+        } else {
+            settings.key.text.trim().to_owned()
+        };
         if !clear && key.is_empty() {
             return;
         }
-        match bindery_providers::repair::set_google_key(key) {
-            Ok(()) => {
-                self.tools.repair.settings = None;
-                self.message = if clear {
-                    "Google Books API key cleared."
-                } else {
-                    "Google Books API key saved."
-                }
-                .into();
-            }
-            Err(error) => self.message = error,
+        let label = if clear {
+            "Clearing Google Books API key…"
+        } else {
+            "Saving Google Books API key…"
+        };
+        self.run(label, move || {
+            bindery_providers::repair::set_google_key(&key)?;
+            Ok(Update::RepairKeySaved(clear))
+        });
+    }
+    pub(crate) fn on_repair_key_saved(&mut self, cleared: bool) {
+        self.tools.repair.settings = None;
+        self.message = if cleared {
+            "Google Books API key cleared."
+        } else {
+            "Google Books API key saved."
         }
+        .into();
     }
     fn preview_repair(&mut self) {
         let (Some(path), Some(library)) = (self.root(), &self.library) else {
@@ -689,17 +699,31 @@ mod tests {
             settings.key.text.push_str(text);
             rt.invalidate();
         };
+        let wait = |rt: &mut Runtime<State>| {
+            for _ in 0..200 {
+                if rt.state.poll_job() {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("Repair key save job did not finish");
+        };
         enter(&mut rt, "example-1");
         click(&mut rt, "repair-key-save");
+        wait(&mut rt);
         assert_eq!(value(), "example-1");
         enter(&mut rt, "canceled-draft");
         click(&mut rt, "repair-key-cancel");
         assert_eq!(value(), "example-1");
         enter(&mut rt, "example-2");
         click(&mut rt, "repair-key-save");
+        wait(&mut rt);
         assert_eq!(value(), "example-2");
         enter(&mut rt, "");
         click(&mut rt, "repair-key-clear");
+        wait(&mut rt);
         assert_eq!(value(), "");
         assert!(!bindery_providers::repair::google_key_configured().unwrap());
     }

@@ -977,23 +977,6 @@ fn search_matches_unicode_and_case_insensitive_titles_and_authors() {
 }
 
 #[test]
-fn metadata_for_books_batches_multiple_records_consistently() {
-    let (dir, lib) = new_library();
-    let id1 = add_txt(&lib, dir.path(), "a.txt", "a", import("First", &["A"], &[]));
-    let id2 = add_txt(
-        &lib,
-        dir.path(),
-        "b.txt",
-        "b",
-        import("Second", &["B"], &[]),
-    );
-    let batch = bindery_catalogue::metadata_for_books(&lib, [id1, id2]).unwrap();
-    assert_eq!(batch.len(), 2);
-    assert_eq!(batch[0]["title"], "First");
-    assert_eq!(batch[1]["title"], "Second");
-}
-
-#[test]
 fn standalone_opf_writes_valid_opf2_package_with_custom_metadata() {
     let (dir, lib) = new_library();
     custom::create(&lib, "mood", "Mood", "text", false, json!({})).unwrap();

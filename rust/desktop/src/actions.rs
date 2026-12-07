@@ -1,4 +1,4 @@
-use crate::library::Library;
+use crate::Library;
 
 use std::path::Path;
 
