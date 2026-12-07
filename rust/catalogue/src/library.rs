@@ -88,6 +88,8 @@ pub struct CustomColumnSummary {
     pub name: String,
     pub kind: String,
     pub multiple: bool,
+    pub editable: bool,
+    pub separator: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -382,6 +384,8 @@ impl Library {
                 name: c.name.clone(),
                 kind: c.kind.clone(),
                 multiple: c.multiple,
+                editable: c.editable,
+                separator: c.separator().to_owned(),
             })
             .collect();
         tx.commit()?;

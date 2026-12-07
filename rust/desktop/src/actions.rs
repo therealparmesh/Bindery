@@ -73,7 +73,8 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
         .into_temp_path();
     std::fs::copy(source, &temp).map_err(|e| e.to_string())?;
     if bindery_catalogue::conversion::can_embed(source) {
-        let m = bindery_catalogue::metadata(root, id).map_err(|e| e.to_string())?;
+        let m = bindery_catalogue::metadata_with_definitions(root, id, true)
+            .map_err(|e| e.to_string())?;
         let boards = bindery_catalogue::plugboard::for_library(root).map_err(|e| e.to_string())?;
         let stored =
             bindery_catalogue::template::Stored::for_library(root).map_err(|e| e.to_string())?;
@@ -98,6 +99,26 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
             .map_err(|e| e.to_string())?;
     }
     temp.persist(destination).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_cover_copy(root: Option<&Path>, source: &Path, destination: &Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or("Invalid file path")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if let Some(lib_root) = root {
+        let canon_root = lib_root.canonicalize().map_err(|e| e.to_string())?;
+        if parent.starts_with(&canon_root) {
+            return Err("Choose a destination outside the managed library.".into());
+        }
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())
 }
 

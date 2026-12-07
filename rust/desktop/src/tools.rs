@@ -580,7 +580,7 @@ pub fn view(s: &State, p: Palette) -> El {
                                     let options = rune::FileDialogOptions {
                                         file_name: Some("Catalogue.csv".to_owned()),
                                         ..crate::dialog(
-                                            "Save catalogue as CSV, XML, BIB, EPUB, AZW3 or MOBI",
+                                            "Save catalogue as CSV, XML, BIB, EPUB, KEPUB, AZW3, MOBI or PDF",
                                         )
                                     };
                                     tx.save_file(options, move |s: &mut State, answer, _| {

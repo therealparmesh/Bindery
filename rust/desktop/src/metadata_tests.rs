@@ -2,6 +2,7 @@
 use super::*;
 use crate::{Library, ui};
 use rune::{Env, Runtime};
+use rusqlite::{Connection, OpenFlags};
 use std::{
     fs,
     sync::Arc,

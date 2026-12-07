@@ -532,9 +532,9 @@ pub fn generate(
         .to_ascii_lowercase();
     if !matches!(
         ext.as_str(),
-        "csv" | "xml" | "bib" | "epub" | "azw3" | "mobi"
+        "csv" | "xml" | "bib" | "epub" | "kepub" | "azw3" | "mobi" | "pdf"
     ) {
-        return Err("Choose CSV, XML, BIB, EPUB, AZW3 or MOBI".into());
+        return Err("Choose CSV, XML, BIB, EPUB, KEPUB, AZW3, MOBI or PDF".into());
     }
     if !matches!(
         sort,

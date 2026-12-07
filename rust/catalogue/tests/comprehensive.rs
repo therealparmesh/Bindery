@@ -633,7 +633,7 @@ fn catalog_generates_all_six_formats_and_refuses_writing_inside_library() {
 
     let out_dir = dir.path().join("catalogues");
     fs::create_dir_all(&out_dir).unwrap();
-    for ext in ["csv", "xml", "bib", "epub", "azw3", "mobi"] {
+    for ext in ["csv", "xml", "bib", "epub", "kepub", "azw3", "mobi", "pdf"] {
         let dest = out_dir.join(format!("out.{ext}"));
         catalog::generate(
             &lib,

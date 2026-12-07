@@ -11,7 +11,6 @@ use crate::{
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
-use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -112,13 +111,23 @@ pub(crate) struct Editor {
     original_cover: Option<PathBuf>,
     preview: Option<rune::Image>,
     crop_box: TextEdit,
-    scratch: TempDir,
+    scratch: Option<TempDir>,
     generation: usize,
     last_lookup: Option<(LookupQuery, std::time::Instant, Downloaded)>,
     lookup_diff: Vec<(String, String, String, String)>,
     lookup_prev_cover: Option<Option<PathBuf>>,
     pub(crate) confirm_discard: bool,
     drop_hover_cover: bool,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Some(dir) = self.scratch.take() {
+            let _ = std::thread::Builder::new()
+                .name("bindery-scratch-cleanup".into())
+                .spawn(move || drop(dir));
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LookupQuery {
@@ -138,38 +147,43 @@ pub(crate) struct Downloaded {
     kindle_editions: Vec<(String, PathBuf)>,
 }
 
-fn details(root: &Path, book: &Book) -> Result<Values> {
-    let sql = |e: rusqlite::Error| e.to_string();
-    let db =
-        Connection::open_with_flags(root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(sql)?;
-    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
-    let (index,publisher,rating,comments,title_sort,author_sort): (f64,String,f64,String,String,String) = db.query_row(
-        "SELECT b.series_index,coalesce(p.name,''),coalesce(r.rating,0)/2.0,coalesce(c.text,''),coalesce(b.sort,''),coalesce(b.author_sort,'') FROM books b
-         LEFT JOIN books_publishers_link lp ON lp.book=b.id LEFT JOIN publishers p ON p.id=lp.publisher
-         LEFT JOIN books_ratings_link lr ON lr.book=b.id LEFT JOIN ratings r ON r.id=lr.rating
-         LEFT JOIN comments c ON c.book=b.id WHERE b.id=?1", [book.id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(sql)?;
-    let joined = |query| -> Result<String> {
-        db.prepare(query)
-            .map_err(sql)?
-            .query_map([book.id], |r| r.get::<_, String>(0))
-            .map_err(sql)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map(|v| v.join(", "))
-            .map_err(sql)
+fn details(book: &Book) -> Values {
+    let first = |k: &str| {
+        book.extra
+            .get(k)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default()
     };
-    let ids = joined(
-        "SELECT type || ':' || val FROM identifiers WHERE book=?1 ORDER BY type COLLATE NOCASE",
-    )?;
-    let languages = joined(
-        "SELECT l.lang_code FROM books_languages_link bl JOIN languages l ON l.id=bl.lang_code WHERE bl.book=?1 ORDER BY bl.item_order,bl.id",
-    )?;
-    let pubdate: Option<String> = db
-        .query_row("SELECT pubdate FROM books WHERE id=?", [book.id], |r| {
-            r.get(0)
-        })
-        .map_err(sql)?;
+    let index = book
+        .extra
+        .get("series_index")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let rating = book
+        .extra
+        .get("rating")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let mut ids = book.extra.get("identifiers").cloned().unwrap_or_default();
+    ids.sort_by(|a, b| {
+        let ka = a.split_once(':').map_or(a.as_str(), |(k, _)| k);
+        let kb = b.split_once(':').map_or(b.as_str(), |(k, _)| k);
+        ka.to_lowercase().cmp(&kb.to_lowercase())
+    });
+    let languages = book
+        .extra
+        .get("languages")
+        .map(|v| v.join(", "))
+        .unwrap_or_default();
+    let pubdate = book
+        .extra
+        .get("pubdate")
+        .and_then(|v| v.first())
+        .map(|s| bindery_catalogue::display_date(s))
+        .unwrap_or_default();
     let values = [
         book.title.clone(),
         book.authors
@@ -180,23 +194,20 @@ fn details(root: &Path, book: &Book) -> Result<Values> {
         book.series.clone().unwrap_or_default(),
         index.to_string(),
         book.tags.join(", "),
-        publisher,
-        ids,
+        first("publisher"),
+        ids.join(", "),
         languages,
         rating.to_string(),
-        comments,
-        pubdate
-            .as_deref()
-            .map(bindery_catalogue::display_date)
-            .unwrap_or_default(),
-        title_sort,
-        author_sort,
+        first("comments"),
+        pubdate,
+        first("title_sort"),
+        first("author_sort"),
     ];
-    Ok(FIELDS
+    FIELDS
         .iter()
         .zip(values)
         .map(|((key, _), v)| (key.to_string(), v))
-        .collect())
+        .collect()
 }
 
 fn split_authors_raw(text: &str) -> Vec<String> {
@@ -430,9 +441,14 @@ impl Editor {
         self.set_field_text("author_sort", sort);
     }
 
-    fn new(lib: &Library, book: &Book, preview: Option<rune::Image>) -> Result<Self> {
+    fn new(
+        lib: &Library,
+        book: &Book,
+        preview: Option<rune::Image>,
+        reused_catalog: Option<CompletionCatalog>,
+    ) -> Self {
         let root = &lib.root;
-        let original = details(root, book)?;
+        let original = details(book);
         let fields = FIELDS
             .iter()
             .map(|(k, _)| TextEdit::new(&original[*k]))
@@ -449,19 +465,36 @@ impl Editor {
             .iter()
             .filter_map(|f| Some((f.name.clone(), book.file(root, f).ok()?)))
             .collect();
-        let custom = bindery_catalogue::custom::editable_fields(root, book.id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|(key, name, value)| {
+        let custom = lib
+            .custom_columns
+            .iter()
+            .filter(|c| c.editable)
+            .map(|c| {
+                let value = match book.extra.get(&c.key) {
+                    Some(vals) if c.multiple => vals.join(&c.separator),
+                    Some(vals) => {
+                        let raw = vals.first().map(String::as_str).unwrap_or_default();
+                        if c.kind == "bool" {
+                            match raw {
+                                "1" | "true" => "true".to_owned(),
+                                "0" | "false" => "false".to_owned(),
+                                other => other.to_owned(),
+                            }
+                        } else {
+                            raw.to_owned()
+                        }
+                    }
+                    None => String::new(),
+                };
                 let draft = TextEdit::new(&value);
-                (key, name, value, draft)
+                (c.key.clone(), c.name.clone(), value, draft)
             })
             .collect();
-        Ok(Self {
+        Self {
             book_id: book.id,
             custom,
             fields,
-            catalog: CompletionCatalog::from_library(lib),
+            catalog: reused_catalog.unwrap_or_else(|| CompletionCatalog::from_library(lib)),
             focused_field: None,
             picker_field: None,
             tag_manager_open: false,
@@ -481,8 +514,8 @@ impl Editor {
             lookup_prev_cover: None,
             confirm_discard: false,
             drop_hover_cover: false,
-            scratch: tempfile::tempdir().map_err(|e| e.to_string())?,
-        })
+            scratch: None,
+        }
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -527,11 +560,17 @@ impl Editor {
         self.crop_box = TextEdit::new("");
     }
 
-    fn output(&mut self) -> PathBuf {
+    fn scratch_dir(&mut self) -> Result<&Path> {
+        if self.scratch.is_none() {
+            self.scratch = Some(tempfile::tempdir().map_err(|e| e.to_string())?);
+        }
+        Ok(self.scratch.as_ref().expect("scratch initialized").path())
+    }
+
+    fn output(&mut self) -> Result<PathBuf> {
         self.generation += 1;
-        self.scratch
-            .path()
-            .join(format!("cover-{}.jpg", self.generation))
+        let gen_id = self.generation;
+        Ok(self.scratch_dir()?.join(format!("cover-{gen_id}.jpg")))
     }
 
     fn changes(&self) -> Result<Vec<OsString>> {
@@ -668,14 +707,13 @@ fn stage_download(result: bindery_providers::BookMetadata, dir: &Path) -> Result
 
 impl State {
     pub(crate) fn edit(&mut self) {
+        self.edit_with_catalog(None);
+    }
+
+    fn edit_with_catalog(&mut self, catalog: Option<CompletionCatalog>) {
         if let (Some(lib), Some(book)) = (self.library.as_ref(), self.book()) {
-            match Editor::new(lib, book, self.cover.clone()) {
-                Ok(editor) => {
-                    self.editor = Some(editor);
-                    self.message.clear();
-                }
-                Err(e) => self.message = e,
-            }
+            self.editor = Some(Editor::new(lib, book, self.cover.clone(), catalog));
+            self.message.clear();
         }
     }
 
@@ -706,8 +744,12 @@ impl State {
             return;
         };
         if changes.is_empty() {
+            let catalog = self
+                .editor
+                .take()
+                .map(|mut e| std::mem::take(&mut e.catalog));
             self.select(Some(target_id));
-            self.edit();
+            self.edit_with_catalog(catalog);
             return;
         }
         let Some(root) = self.root() else { return };
@@ -766,11 +808,12 @@ impl State {
                 s.message = "Clipboard does not contain an image.".into();
                 return;
             };
-            let Some(path) = s.editor.as_mut().map(|e| {
+            let Some(path) = s.editor.as_mut().and_then(|e| {
                 e.generation += 1;
-                e.scratch
-                    .path()
-                    .join(format!("pasted-{}.png", e.generation))
+                let gen_id = e.generation;
+                e.scratch_dir()
+                    .ok()
+                    .map(|dir| dir.join(format!("pasted-{gen_id}.png")))
             }) else {
                 return;
             };
@@ -840,6 +883,13 @@ impl State {
             };
             let Some(to) = self.editor.as_mut().map(Editor::output) else {
                 return;
+            };
+            let to = match to {
+                Ok(p) => p,
+                Err(e) => {
+                    self.message = e;
+                    return;
+                }
             };
             match image::load_from_memory(&bytes)
                 .map_err(|e| format!("Invalid embedded cover: {e}"))
@@ -912,7 +962,13 @@ impl State {
 
     fn change_cover(&mut self, operation: &str) {
         let Some(e) = &mut self.editor else { return };
-        let to = e.output();
+        let to = match e.output() {
+            Ok(p) => p,
+            Err(err) => {
+                self.message = err;
+                return;
+            }
+        };
         let res = if operation == "generate" {
             cover::generate(e.value("title"), e.value("authors"), &to)
         } else if let Some(ref from) = e.cover_path {
@@ -952,7 +1008,13 @@ impl State {
         };
         let book_id = e.book_id;
         let query = query.clone();
-        let dir = e.output().with_extension("edition");
+        let dir = match e.output() {
+            Ok(p) => p.with_extension("edition"),
+            Err(err) => {
+                self.message = err;
+                return;
+            }
+        };
         if let Err(err) = std::fs::create_dir(&dir) {
             self.message = err.to_string();
             return;
@@ -983,7 +1045,13 @@ impl State {
             self.apply_lookup(result);
             return;
         }
-        let dir = e.output().with_extension("lookup");
+        let dir = match e.output() {
+            Ok(p) => p.with_extension("lookup"),
+            Err(err) => {
+                self.message = err;
+                return;
+            }
+        };
         if let Err(err) = std::fs::create_dir(&dir) {
             self.message = err.to_string();
             return;
@@ -1861,13 +1929,14 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                                         && let Some(src) =
                                             s.editor.as_ref().and_then(|e| e.cover_path.clone())
                                     {
-                                        match std::fs::copy(&src, &dest) {
-                                            Ok(_) => {
-                                                s.message =
-                                                    format!("Saved cover to {}.", dest.display())
-                                            }
-                                            Err(e) => s.message = e.to_string(),
-                                        }
+                                        let root = s.root();
+                                        s.run("Saving cover…", move || {
+                                            actions::save_cover_copy(root.as_deref(), &src, &dest)?;
+                                            Ok(Update::Notice(format!(
+                                                "Saved cover to {}.",
+                                                dest.display()
+                                            )))
+                                        });
                                     }
                                 });
                             })

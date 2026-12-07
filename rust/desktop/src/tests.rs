@@ -129,7 +129,17 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
         },
     )
     .unwrap();
-    actions::set_fields(&lib, id, &[OsString::from("title:Exported Title")]).unwrap();
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+        .unwrap();
+    actions::set_fields(
+        &lib,
+        id,
+        &[
+            OsString::from("title:Exported Title"),
+            OsString::from("#shelf:Vault"),
+        ],
+    )
+    .unwrap();
     let opened = Library::open(&lib).unwrap();
     let src = opened.books[0]
         .file(&lib, &opened.books[0].formats[0])
@@ -143,6 +153,24 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
         bindery_formats::read_metadata(&out).unwrap().title,
         "Exported Title"
     );
+    let archive = bindery_formats::ebook_rs::EpubArchive::open(&out).unwrap();
+    let opf_name = archive
+        .list_files()
+        .into_iter()
+        .find(|n| n.ends_with(".opf"))
+        .unwrap();
+    let opf = archive.read_string(&opf_name).unwrap();
+    assert!(
+        opf.contains("calibre:user_metadata") && opf.contains("#shelf") && opf.contains("Vault"),
+        "export_copy must embed custom column metadata: {opf}"
+    );
+
+    let cover_src = dir.path().join("cover-src.jpg");
+    fs::write(&cover_src, b"jpeg-bytes").unwrap();
+    assert!(actions::save_cover_copy(Some(&lib), &cover_src, &lib.join("bad.jpg")).is_err());
+    let cover_dst = dir.path().join("cover-dst.jpg");
+    actions::save_cover_copy(Some(&lib), &cover_src, &cover_dst).unwrap();
+    assert_eq!(fs::read(&cover_dst).unwrap(), b"jpeg-bytes");
 }
 
 #[test]
