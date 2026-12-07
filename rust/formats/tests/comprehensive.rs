@@ -869,7 +869,27 @@ fn kfx_embedded_metadata_and_cover_full_roundtrip() {
     assert!(book3.cover_image().is_none());
     assert!(searchable_text(&kfx).unwrap().contains("brass lantern"));
 
-    // 4. Reject unknown field on direct edit_metadata.
+    // 4. Editing a DRM-free KFX whose comments contain DRM-like words succeeds (no false positive).
+    edit_metadata(
+        &kfx,
+        &fields(&[(
+            "comments",
+            "Discusses $DRM, DRM_V1, DRM_V2, and kfx_drm in plain prose.",
+        )]),
+        None,
+    )
+    .unwrap();
+    edit_metadata(
+        &kfx,
+        &fields(&[("title", "Still Editable After Prose")]),
+        None,
+    )
+    .unwrap();
+    let meta4 = read_metadata(&kfx).unwrap();
+    assert_eq!(meta4.title, "Still Editable After Prose");
+    assert!(meta4.comments.as_deref().unwrap_or("").contains("kfx_drm"));
+
+    // 5. Reject unknown field on direct edit_metadata.
     assert!(edit_metadata(&kfx, &fields(&[("series", "Unsupported")]), None).is_err());
 }
 
@@ -889,4 +909,29 @@ fn kfx_edit_rejects_drm_without_modifying_file() {
     fs::write(&cont_drm, &orig_cont).unwrap();
     assert!(edit_metadata(&cont_drm, &fields(&[("title", "Hack")]), None).is_err());
     assert_eq!(fs::read(&cont_drm).unwrap(), orig_cont);
+
+    // Valid CONT container whose ENTY header declares bcDRMScheme (symbol 411) = 1.
+    let mut drm_enty = Vec::new();
+    // ENTY v1, header_len = 22 (10 + 12 bytes Ion struct {410: 0, 411: 1})
+    drm_enty.extend_from_slice(b"ENTY\x01\x00\x16\x00\x00\x00");
+    drm_enty.extend_from_slice(b"\xe0\x01\x00\xea\xd7\x03\x9a\x20\x03\x9b\x21\x01");
+    drm_enty.extend_from_slice(b"opaque");
+    let mut dir_entry = Vec::new();
+    dir_entry.extend_from_slice(&348u32.to_le_bytes()); // entity_id
+    dir_entry.extend_from_slice(&490u32.to_le_bytes()); // type_id
+    dir_entry.extend_from_slice(&0u64.to_le_bytes()); // offset
+    dir_entry.extend_from_slice(&(drm_enty.len() as u64).to_le_bytes()); // length
+    let header_len = 18u32 + dir_entry.len() as u32;
+    let mut scheme_cont = Vec::new();
+    scheme_cont.extend_from_slice(b"CONT\x01\x00");
+    scheme_cont.extend_from_slice(&header_len.to_le_bytes());
+    scheme_cont.extend_from_slice(&0u32.to_le_bytes());
+    scheme_cont.extend_from_slice(&0u32.to_le_bytes());
+    scheme_cont.extend_from_slice(&dir_entry);
+    scheme_cont.extend_from_slice(&drm_enty);
+    let scheme_path = dir.path().join("drm_scheme.kfx");
+    fs::write(&scheme_path, &scheme_cont).unwrap();
+    let err = edit_metadata(&scheme_path, &fields(&[("title", "Hack")]), None).unwrap_err();
+    assert!(err.contains("DRM"), "expected DRM rejection, got: {err}");
+    assert_eq!(fs::read(&scheme_path).unwrap(), scheme_cont);
 }

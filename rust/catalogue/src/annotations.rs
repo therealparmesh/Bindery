@@ -159,6 +159,16 @@ fn build_searchable_text(text: &str, notes: &str, title: &str) -> String {
     parts.join("\n")
 }
 
+fn resolved_bookmark_title(item: &NewAnnotation) -> &str {
+    if !item.title.trim().is_empty() {
+        item.title.trim()
+    } else if !item.highlighted_text.trim().is_empty() {
+        item.highlighted_text.trim()
+    } else {
+        "Bookmark"
+    }
+}
+
 fn build_annot_data(item: &NewAnnotation, annot_id: &str, kind: &str, epoch: f64) -> Value {
     let ts_iso = iso_from_epoch(epoch);
     let color = if item.color.trim().is_empty() {
@@ -168,13 +178,7 @@ fn build_annot_data(item: &NewAnnotation, annot_id: &str, kind: &str, epoch: f64
     };
     match kind {
         "bookmark" => {
-            let title = if !item.title.trim().is_empty() {
-                item.title.trim()
-            } else if !item.highlighted_text.trim().is_empty() {
-                item.highlighted_text.trim()
-            } else {
-                "Bookmark"
-            };
+            let title = resolved_bookmark_title(item);
             let pos = item.location.trim();
             let mut obj = serde_json::Map::new();
             obj.insert("type".into(), json!("bookmark"));
@@ -471,11 +475,7 @@ pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
         .map(str::to_owned)
         .unwrap_or_else(|| {
             if db_annot_type == "bookmark" {
-                if !item.title.trim().is_empty() {
-                    item.title.trim().to_owned()
-                } else {
-                    Uuid::new_v4().to_string()
-                }
+                resolved_bookmark_title(item).to_owned()
             } else {
                 Uuid::new_v4().to_string()
             }

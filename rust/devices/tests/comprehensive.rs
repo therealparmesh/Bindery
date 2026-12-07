@@ -934,4 +934,26 @@ fn round1_audit_regressions_reserved_names_kepub_scan_covers_truncated_mobi_and_
     assert_eq!(updated_count, 1);
     let refreshed = folder::mounted_books(&kobo_pb_dev, kobo_touch, folder::Storage::Main).unwrap();
     assert_eq!(refreshed[0].title, "EPUB_PB: Azbooka Tale");
+
+    // 10. Folder Device plugboard exact-format FOLDER_DEVICE beats any-format FOLDER_DEVICE_FOR_CONFIG
+    bindery_catalogue::plugboard::save(
+        &lib,
+        "any format",
+        "FOLDER_DEVICE_FOR_CONFIG",
+        &serde_json::Value::Null,
+        vec![("ANY_CFG: {title}".into(), "title".into())],
+    )
+    .unwrap();
+    bindery_catalogue::plugboard::save(
+        &lib,
+        "epub",
+        "FOLDER_DEVICE",
+        &serde_json::Value::Null,
+        vec![("EXACT_FOLDER: {title}".into(), "title".into())],
+    )
+    .unwrap();
+    let folder_pb_dev = dir.path().join("FolderPlugboard");
+    fs::create_dir_all(&folder_pb_dev).unwrap();
+    let sent_folder = folder::send_to_folder(&folder_pb_dev, &lib, az_id).unwrap();
+    assert_eq!(sent_folder.title, "EXACT_FOLDER: Azbooka Tale");
 }

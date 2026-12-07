@@ -3856,7 +3856,35 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
             assert_eq!(bm_search, "");
         }
 
-        // backup_metadata drains annotations_dirtied and preserves existing calibre:annotation meta.
+        // Bookmark with empty title keeps annot_id == annot_data["title"].
+        let untitled_bm = annotations::add(
+            &lib,
+            &annotations::NewAnnotation {
+                book_id: id,
+                format: "EPUB".into(),
+                annot_type: "bookmark".into(),
+                highlighted_text: "Chapter One".into(),
+                location: "0.25".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(untitled_bm.annot_id, "Chapter One");
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            let raw: String = db
+                .query_row(
+                    "SELECT annot_data FROM annotations WHERE id=?1",
+                    [untitled_bm.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["title"], "Chapter One");
+        }
+
+        // backup_metadata leaves annotations_dirtied intact (since OPF doesn't rewrite annotations)
+        // and preserves existing calibre:annotation meta.
         let book_dir = lib.join(metadata(&lib, id).unwrap()["path"].as_str().unwrap());
         let opf_path = book_dir.join("metadata.opf");
         let existing_opf = fs::read_to_string(&opf_path).unwrap();
@@ -3868,12 +3896,12 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
             ),
         )
         .unwrap();
-        backup_metadata(&lib, false).unwrap();
+        backup_metadata(&lib, true).unwrap();
         let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
         let remaining_dirty: i64 = db
             .query_row("SELECT COUNT(*) FROM annotations_dirtied", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(remaining_dirty, 0);
+        assert!(remaining_dirty > 0);
         let refreshed_opf = fs::read_to_string(&opf_path).unwrap();
         assert!(refreshed_opf.contains(r#"calibre:annotation"#));
     }
@@ -4140,5 +4168,33 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
         assert_eq!(eval("mod(-1, 5)"), "4");
         assert_eq!(eval("min(5, 2, 9, -1)"), "-1");
         assert_eq!(eval("max(5, 2, 9, -1)"), "9");
+
+        // Non-ASCII Qt date format string must never panic on UTF-8 char boundaries.
+        assert_eq!(
+            eval("format_date('2025-06-15', 'yyyy年MM月dd日')"),
+            "2025年06月15日"
+        );
+
+        // Template date search matches default "dd MMM yyyy" formatted dates,
+        // and self-referential template searches terminate safely without stack overflow.
+        assert_eq!(
+            matching(r##"template:"program: field('pubdate')"#@#:d:>2020-01-01"##),
+            vec![id2]
+        );
+        saved::update(
+            &lib,
+            "loop",
+            Some(r##"template:"program: book_count('search:loop', '0')"#@#:n:>0"##),
+        )
+        .unwrap();
+        let opened_loop = Library::open(&lib).unwrap();
+        let loop_search = opened_loop.search_checked("search:loop").unwrap();
+        let loop_hits: Vec<i64> = opened_loop
+            .books
+            .iter()
+            .filter(|b| loop_search.matches(b))
+            .map(|b| b.id)
+            .collect();
+        assert!(loop_hits.is_empty());
     }
 }

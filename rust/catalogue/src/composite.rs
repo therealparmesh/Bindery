@@ -372,25 +372,22 @@ pub(crate) fn parse_calibre_datetime(
 }
 
 fn pattern_uses_ampm(pattern: &str) -> bool {
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
+    let mut chars = pattern.char_indices().peekable();
     let mut in_quote = false;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\'' {
             in_quote = !in_quote;
-            i += 1;
             continue;
         }
         if !in_quote {
-            if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
-                i += 2;
+            if ch == '%' && chars.peek().is_some_and(|(_, c)| c.is_ascii_alphabetic()) {
+                chars.next();
                 continue;
             }
             if pattern[i..].starts_with("ap") || pattern[i..].starts_with("AP") {
                 return true;
             }
         }
-        i += 1;
     }
     false
 }

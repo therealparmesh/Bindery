@@ -197,6 +197,55 @@ fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
         .ok()
         .map(|v| (v.with_timezone(&Utc).with_timezone(&Local).date_naive(), 3))
 }
+fn template_date(s: &str) -> Option<NaiveDate> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(d) = stored_date(trimmed) {
+        return (d.year() > 101).then_some(d);
+    }
+    for fmt in [
+        "%d %b %Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+    ] {
+        if let Ok(d) = NaiveDate::parse_from_str(trimmed, fmt) {
+            return (d.year() > 101).then_some(d);
+        }
+    }
+    for fmt in ["%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            let d = dt.date();
+            return (d.year() > 101).then_some(d);
+        }
+    }
+    let with_day = format!("1 {trimmed}");
+    for fmt in ["%d %b %Y", "%d %B %Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&with_day, fmt) {
+            return (d.year() > 101).then_some(d);
+        }
+    }
+    if let Some((y, m)) = trimmed.split_once('-')
+        && y.len() == 4
+        && let (Ok(y), Ok(m)) = (y.parse::<i32>(), m.parse::<u32>())
+        && y > 101
+        && let Some(d) = NaiveDate::from_ymd_opt(y, m, 1)
+    {
+        return Some(d);
+    }
+    if trimmed.len() == 4
+        && let Ok(y) = trimmed.parse::<i32>()
+        && y > 101
+        && let Some(d) = NaiveDate::from_ymd_opt(y, 1, 1)
+    {
+        return Some(d);
+    }
+    None
+}
 impl Date {
     pub(super) fn parse(s: &str) -> Result<Self, String> {
         let (op, input) = Comparison::split(s);
@@ -209,16 +258,20 @@ impl Date {
             day: (n > 2).then_some(date.day()),
         })
     }
+    fn matches_date(&self, date: NaiveDate) -> bool {
+        let actual = (
+            date.year(),
+            self.month.map(|_| date.month()),
+            self.day.map(|_| date.day()),
+        );
+        self.op
+            .test(Some(actual.cmp(&(self.year, self.month, self.day))))
+    }
     pub(super) fn test(&self, s: &str) -> bool {
-        stored_date(s).is_some_and(|date| {
-            let actual = (
-                date.year(),
-                self.month.map(|_| date.month()),
-                self.day.map(|_| date.day()),
-            );
-            self.op
-                .test(Some(actual.cmp(&(self.year, self.month, self.day))))
-        })
+        stored_date(s).is_some_and(|date| self.matches_date(date))
+    }
+    pub(super) fn test_template(&self, s: &str) -> bool {
+        template_date(s).is_some_and(|date| self.matches_date(date))
     }
 }
 

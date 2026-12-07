@@ -195,7 +195,7 @@ fn inject_css_in_place(source: &Path, dest: &Path, extra_css: &str) -> io::Resul
             if let Ok(text) = std::str::from_utf8(&data)
                 && let Some(pos) = find_ascii_case_insensitive(text, "</head>")
             {
-                let safe_css = extra_css.replace("</style", "<\\/style");
+                let safe_css = bindery_formats::sanitize_extra_css(extra_css);
                 let mut updated = String::with_capacity(text.len() + safe_css.len() + 48);
                 updated.push_str(&text[..pos]);
                 updated.push_str("\n<style type=\"text/css\">\n");

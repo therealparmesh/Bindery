@@ -3,7 +3,36 @@ mod predicate;
 use crate::library::{Book, Format};
 use predicate::{Date, Number, NumberKind, Text};
 use rusqlite::{Connection, OptionalExtension};
+use std::cell::Cell;
 use std::collections::BTreeMap;
+
+const MAX_TEMPLATE_SEARCH_DEPTH: usize = 8;
+
+thread_local! {
+    static TEMPLATE_SEARCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) struct TemplateSearchGuard;
+
+impl TemplateSearchGuard {
+    pub(crate) fn enter() -> Option<Self> {
+        TEMPLATE_SEARCH_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_TEMPLATE_SEARCH_DEPTH {
+                None
+            } else {
+                depth.set(current + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for TemplateSearchGuard {
+    fn drop(&mut self) {
+        TEMPLATE_SEARCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -291,6 +320,9 @@ impl Term {
                     })
             }
             Test::Template(t) => {
+                let Some(_guard) = TemplateSearchGuard::enter() else {
+                    return false;
+                };
                 let data = crate::composite::book_value(book, &t.columns, true);
                 let Ok(rendered) = crate::composite::render_book_template(
                     &data,
@@ -306,7 +338,7 @@ impl Term {
                     TemplateMatch::Presence(wanted) => *wanted == !trimmed.is_empty(),
                     TemplateMatch::Text(m) => m.test(trimmed),
                     TemplateMatch::Number(n) => trimmed.parse::<f64>().is_ok_and(|x| n.test(x)),
-                    TemplateMatch::Date(d) => d.test(trimmed),
+                    TemplateMatch::Date(d) => d.test_template(trimmed),
                     TemplateMatch::Bool(wanted) => {
                         let low = trimmed.to_ascii_lowercase();
                         let is_true =

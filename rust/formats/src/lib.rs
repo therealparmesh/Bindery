@@ -239,7 +239,7 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
     replace_path_atomic(&staged, destination)
 }
 
-fn sanitize_extra_css(css: &str) -> String {
+pub fn sanitize_extra_css(css: &str) -> String {
     static CLOSE_STYLE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</style").unwrap());
     let safe = CLOSE_STYLE

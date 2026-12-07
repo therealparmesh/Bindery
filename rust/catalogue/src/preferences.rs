@@ -27,7 +27,7 @@ pub fn bindery_config_dir() -> Option<PathBuf> {
 /// Bindery's dedicated state directory for Bindery-only artifacts (locks, FTS index).
 /// Always resolves to `BINDERY_CONFIG_DIRECTORY`, `<config_base>/bindery`, or a
 /// temp fallback — NEVER `<config_base>/calibre` or inside a library folder.
-pub(crate) fn bindery_state_dir() -> PathBuf {
+pub fn bindery_state_dir() -> PathBuf {
     bindery_config_dir().unwrap_or_else(|| env::temp_dir().join("bindery-state"))
 }
 

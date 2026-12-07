@@ -49,19 +49,23 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn external_lock_dir() -> PathBuf {
+    bindery_catalogue::preferences::bindery_state_dir().join("locks")
+}
+
 /// Acquire an exclusive lock for a mounted device root outside the device volume,
 /// avoiding leaving `.bindery-device.lock` files on the mounted e-reader.
 pub(crate) fn device_lock(root: &Path) -> io::Result<File> {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let hash = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
-    let lock_dir = std::env::temp_dir().join("bindery-device-locks");
+    let lock_dir = external_lock_dir();
     fs::create_dir_all(&lock_dir)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_dir.join(format!("{hash:016x}.lock")))?;
+        .open(lock_dir.join(format!("device-{hash:016x}.lock")))?;
     lock.lock()?;
     Ok(lock)
 }
@@ -987,13 +991,17 @@ impl Profile {
     fn plugboard_device(&self, boards: &Value, format: &str) -> &str {
         if self.config == "FOLDER_DEVICE_FOR_CONFIG" {
             let fmt = format.to_ascii_lowercase();
-            let has_for_config = [&fmt, "any format"].iter().any(|f| {
-                boards[*f]
-                    .get("FOLDER_DEVICE_FOR_CONFIG")
+            let non_empty = |f: &str, d: &str| {
+                boards[f]
+                    .get(d)
                     .and_then(Value::as_array)
                     .is_some_and(|v| !v.is_empty())
-            });
-            if has_for_config {
+            };
+            if non_empty(&fmt, "FOLDER_DEVICE_FOR_CONFIG") {
+                "FOLDER_DEVICE_FOR_CONFIG"
+            } else if non_empty(&fmt, "FOLDER_DEVICE") {
+                "FOLDER_DEVICE"
+            } else if non_empty("any format", "FOLDER_DEVICE_FOR_CONFIG") {
                 "FOLDER_DEVICE_FOR_CONFIG"
             } else {
                 "FOLDER_DEVICE"
@@ -2125,14 +2133,10 @@ impl DriverPreferences {
 }
 
 pub(crate) fn driver_config_lock(dir: &Path) -> io::Result<File> {
-    let lock_dir = std::env::temp_dir().join("bindery-device-locks");
+    let lock_dir = external_lock_dir();
     fs::create_dir_all(&lock_dir)?;
     let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in canon.to_string_lossy().as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+    let hash = fnv1a_64(canon.as_os_str().as_encoded_bytes());
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)

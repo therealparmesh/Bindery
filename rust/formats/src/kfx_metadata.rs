@@ -316,8 +316,12 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
     let mut ext_by_id: BTreeMap<u32, String> = BTreeMap::new();
     let mut ext_by_name: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_media: Vec<(u32, u64, u64)> = Vec::new();
+    let mut has_body_content = false;
 
     for (entity_id, kind, begin, size) in entries {
+        if matches!(kind, 259 | 260) {
+            has_body_content = true;
+        }
         if kind == 417 {
             if want_image {
                 raw_media.push((entity_id, begin, size));
@@ -479,7 +483,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                     break;
                 }
             }
-        } else if ext_by_id.is_empty() && ext_by_name.is_empty() {
+        } else if ext_by_id.is_empty() && ext_by_name.is_empty() && !has_body_content {
             for (_, begin, size) in &raw_media {
                 if let Ok(Some(data)) = read_entity_payload(&mut file, *begin, *size, IMAGE_LIMIT)
                     && is_valid_image(&data)
@@ -698,22 +702,43 @@ fn apply_filename(path: &Path, result: Option<BookMetadata>) -> BookMetadata {
     m
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+fn check_no_drm_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.starts_with(&DRMION) {
+        return Err("Cannot edit metadata in a DRM-protected KFX container".into());
+    }
+    Ok(())
 }
 
-fn check_no_drm(bytes: &[u8]) -> Result<(), String> {
-    if bytes.starts_with(&DRMION)
-        || contains_bytes(bytes, &DRMION)
-        || contains_bytes(bytes, b"$DRM")
-        || contains_bytes(bytes, b"DRM_V1")
-        || contains_bytes(bytes, b"DRM_V2")
-        || contains_bytes(bytes, b"kfx_drm")
-    {
+fn ion_has_drm_scheme(val: &IonValue) -> bool {
+    // KFX YJ_symbols symbol 411 is `bcDRMScheme` (0 = unencrypted).
+    val.get_field(411)
+        .and_then(|v| v.as_u64())
+        .is_some_and(|scheme| scheme != 0)
+}
+
+fn check_container_no_drm(
+    info_val: Option<&IonValue>,
+    entities: &[EditableEntity],
+) -> Result<(), String> {
+    if info_val.is_some_and(ion_has_drm_scheme) {
         return Err("Cannot edit metadata in a DRM-protected KFX container".into());
+    }
+    for ent in entities {
+        if ent.raw.starts_with(&DRMION) {
+            return Err("Cannot edit metadata in a DRM-protected KFX container".into());
+        }
+        if let Ok((hdr, body)) = split_enty(&ent.raw) {
+            if body.starts_with(&DRMION) {
+                return Err("Cannot edit metadata in a DRM-protected KFX container".into());
+            }
+            if hdr.len() > 10
+                && hdr[10..].starts_with(&ION_BVM)
+                && let Ok(vals) = decode_stream(&hdr[10..])
+                && vals.iter().any(ion_has_drm_scheme)
+            {
+                return Err("Cannot edit metadata in a DRM-protected KFX container".into());
+            }
+        }
     }
     Ok(())
 }
@@ -903,7 +928,7 @@ struct EditableContainer {
 
 impl EditableContainer {
     fn parse(bytes: &[u8]) -> Result<Self, String> {
-        check_no_drm(bytes)?;
+        check_no_drm_header(bytes)?;
         if bytes.len() < 18 || &bytes[..4] != b"CONT" {
             return Err("Expected readable Kindle CONT container".into());
         }
@@ -1087,6 +1112,12 @@ impl EditableContainer {
             });
         }
 
+        let info_ref = match &layout {
+            ContainerLayout::Ion { info_val, .. } => Some(info_val),
+            ContainerLayout::Legacy { .. } => None,
+        };
+        check_container_no_drm(info_ref, &entities)?;
+
         Ok(Self {
             version,
             doc_symbols,
@@ -1202,29 +1233,10 @@ impl EditableContainer {
                     let sym_list = IonValue::List(
                         self.doc_symbols.into_iter().map(IonValue::String).collect(),
                     );
-                    if let Some(mut vals) = doc_symbols_val {
-                        let target_idx = vals
-                            .iter()
-                            .position(|v| v.get_field(7).is_some())
-                            .or_else(|| (!vals.is_empty()).then_some(0));
-                        if let Some(idx) = target_idx
-                            && let Some(fields) = as_struct_mut(&mut vals[idx])
-                        {
-                            set_struct_field(fields, 7, sym_list);
-                            if fields.iter().any(|(k, _)| *k == 8) {
-                                set_struct_field(fields, 8, IonValue::Int(max_sym_id));
-                            }
-                        }
-                        Some(encode_stream(&vals))
-                    } else {
+                    let make_sym_table = |sym_list: IonValue| {
                         let import_max =
                             self.local_sym_base.saturating_sub(ION_SYSTEM_MAX_SYMBOL_ID) as i64;
-                        let import_max = if self.local_sym_base == YJ_MAX_SYMBOL_ID {
-                            YJ_MAX_SYMBOL_ID as i64
-                        } else {
-                            import_max
-                        };
-                        Some(encode_stream(&[IonValue::Annotated(
+                        IonValue::Annotated(
                             vec![3],
                             Box::new(IonValue::Struct(vec![
                                 (8, IonValue::Int(max_sym_id)),
@@ -1238,7 +1250,26 @@ impl EditableContainer {
                                 ),
                                 (7, sym_list),
                             ])),
-                        )]))
+                        )
+                    };
+                    if let Some(mut vals) = doc_symbols_val {
+                        let target_idx = vals
+                            .iter()
+                            .position(|v| v.get_field(7).is_some())
+                            .or_else(|| vals.iter().position(|v| v.as_struct().is_some()));
+                        if let Some(idx) = target_idx
+                            && let Some(fields) = as_struct_mut(&mut vals[idx])
+                        {
+                            set_struct_field(fields, 7, sym_list);
+                            if fields.iter().any(|(k, _)| *k == 8) {
+                                set_struct_field(fields, 8, IonValue::Int(max_sym_id));
+                            }
+                        } else {
+                            vals.push(make_sym_table(sym_list));
+                        }
+                        Some(encode_stream(&vals))
+                    } else {
+                        Some(encode_stream(&[make_sym_table(sym_list)]))
                     }
                 } else {
                     doc_symbols_raw
@@ -1657,7 +1688,7 @@ fn apply_fields_to_490(
     cover_action: &CoverAction,
 ) -> Result<(), String> {
     let root_fields = as_struct_mut(book_meta_val).ok_or("Invalid KFX 490 metadata struct")?;
-    if matches!(cover_action, CoverAction::Remove) {
+    if matches!(cover_action, CoverAction::Remove | CoverAction::Set(_)) {
         remove_struct_field(root_fields, 422);
     }
     if !root_fields.iter().any(|(k, _)| *k == 491) {
@@ -1906,7 +1937,7 @@ pub fn edit(
         return Err(format!("KFX cannot write {k}"));
     }
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    check_no_drm(&bytes)?;
+    check_no_drm_header(&bytes)?;
     if fields.is_empty() && cover.is_none() {
         return Ok(());
     }

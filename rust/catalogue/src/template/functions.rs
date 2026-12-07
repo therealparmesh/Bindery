@@ -247,6 +247,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             truth(ctx.metadata.get(&k).is_some() || ctx.metadata["user_metadata"].get(&k).is_some())
         }
         ("book_count", [query, _]) => {
+            let _guard = crate::search::TemplateSearchGuard::enter()
+                .ok_or("Template search recursion limit exceeded")?;
             let stored = ctx.stored.ok_or("This template requires a library")?;
             let library = stored.library("book_count")?;
             let search = library.search_checked(query)?;
@@ -258,6 +260,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                 .to_string()
         }
         ("book_values", [column, query, sep, _]) => {
+            let _guard = crate::search::TemplateSearchGuard::enter()
+                .ok_or("Template search recursion limit exceeded")?;
             let stored = ctx.stored.ok_or("This template requires a library")?;
             let library = stored.library("book_values")?;
             let search = library.search_checked(query)?;
@@ -742,7 +746,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                     serde_json::Value::String(s) => s.clone(),
                     _ => String::new(),
                 }
-            } else if let Some(stored) = ctx.stored
+            } else if let Some(_guard) = crate::search::TemplateSearchGuard::enter()
+                && let Some(stored) = ctx.stored
                 && let Ok(library) = stored.library("virtual_libraries")
                 && let Some(book_id) = ctx.metadata.get("id").and_then(|v| v.as_i64())
                 && let Some(book) = library.books.iter().find(|b| b.id == book_id)
