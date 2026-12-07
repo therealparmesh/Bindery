@@ -2069,3 +2069,364 @@ fn parse_date_value_handles_partial_dates_and_same_library_reload_prunes_stale_f
     assert!(state.tag_filters.is_empty());
     assert_eq!(state.matches.len(), 2);
 }
+
+#[test]
+fn same_library_reload_preserves_search_focus_and_library_switch_clears_it() {
+    let (_dir1, lib1) = make_library(2);
+    let (_dir2, lib2) = make_library(2);
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib1).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Focus `"search"` by clicking the search box.
+    let (sx, sy) = rt.find("search").expect("missing search input");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(
+        rt.state.focused_inputs.contains("search"),
+        "clicking search input must focus `search`"
+    );
+
+    // Same-library reload (e.g. Cmd+R refresh or wireless sync) must NOT clear focused_inputs.
+    rt.state.set_library(Library::open(&lib1).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.state.focused_inputs.contains("search"),
+        "same-library reload must keep `search` in focused_inputs"
+    );
+
+    // Typing `e` into the still-focused search box must type into query, not open Metadata Editor.
+    rt.key(rune::Key::Text("e".into()).into());
+    rt.frame(1. / 60.);
+    assert_eq!(rt.state.query.text, "e");
+    assert!(
+        rt.state.editor.is_none(),
+        "`e` in still-focused search box after same-library reload must not open editor"
+    );
+
+    // Switching to a different library DOES clear focused_inputs.
+    rt.state.set_library(Library::open(&lib2).unwrap());
+    assert!(
+        !rt.state.focused_inputs.contains("search"),
+        "switching to a different library must clear focused_inputs"
+    );
+}
+
+#[test]
+fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("DeviceSyncLib");
+    let volume = dir.path().join("Reader");
+    fs::create_dir(&volume).unwrap();
+    actions::create(&lib).unwrap();
+    let src1 = dir.path().join("One.txt");
+    let src2 = dir.path().join("Two.txt");
+    fs::write(&src1, "one").unwrap();
+    fs::write(&src2, "two").unwrap();
+    let (id1, _) = bindery_catalogue::import_file(&lib, &src1).unwrap();
+    let (id2, _) = bindery_catalogue::import_file(&lib, &src2).unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib).unwrap());
+    assert_eq!(state.matches.len(), 2);
+
+    let dev_book = |id: i64, title: &str| bindery_devices::DeviceBook {
+        title: title.into(),
+        authors: vec![],
+        path: format!("{title}.epub"),
+        uuid: None,
+        application_id: Some(id),
+        kobo: None,
+        collections: vec![],
+    };
+
+    // Connect folder with only book #1 and enable "On device" filter.
+    state.devices.folder = Some(volume.clone());
+    state.devices.books = vec![dev_book(id1, "One")];
+    state.on_device_only = true;
+    state.filter();
+    assert_eq!(state.matches.len(), 1);
+
+    // Update::Folder adding book #2 immediately refreshes filtered matches.
+    let vol_add = volume.clone();
+    let books_two = vec![dev_book(id1, "One"), dev_book(id2, "Two")];
+    state.run("folder-add", move || {
+        Ok(crate::Update::Folder(
+            vol_add,
+            books_two,
+            None,
+            "Sent".into(),
+        ))
+    });
+    while !state.poll_job() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(state.on_device_only);
+    assert_eq!(state.matches.len(), 2);
+
+    // Update::Folder removing all books immediately updates filtered matches to 0.
+    state.run("folder-clear", move || {
+        Ok(crate::Update::Folder(
+            volume,
+            vec![],
+            None,
+            "Removed".into(),
+        ))
+    });
+    while !state.poll_job() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(state.on_device_only);
+    assert_eq!(state.matches.len(), 0);
+
+    // MTP Response::Scan clearing the last connected reader disables on_device_only and restores matches.
+    state.devices.disconnect_folder();
+    // Simulate stale on_device_only left over when MTP live session is cleared by rescan.
+    state.on_device_only = true;
+    state.matches.clear();
+    state.apply_mtp(crate::device::mtp::Response::Scan(vec![], vec![], None));
+    assert!(!state.on_device_only);
+    assert_eq!(state.matches.len(), 2);
+}
+
+#[test]
+fn xteink_match_clears_all_filters_and_selects_matched_book() {
+    let (_dir, lib_path) = make_library(3);
+    bindery_catalogue::saved::update_virtual_library(&lib_path, "EvenOnly", Some("tags:\"=Even\""))
+        .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    let books = &state.library.as_ref().unwrap().books;
+    // Pick the "Odd" book (index 1, excluded by "EvenOnly" VL and "Even" tag filter).
+    let target_id = books
+        .iter()
+        .find(|b| b.tags.iter().any(|t| t == "Odd"))
+        .unwrap()
+        .id;
+    let other_id = books.iter().find(|b| b.id != target_id).unwrap().id;
+
+    // Put a conversion prompt in Devices and activate every library filter so target_id is hidden.
+    let volume = tempfile::tempdir().unwrap();
+    let mut profile = bindery_devices::folder::Profile::folder();
+    profile.config = "XTEINK_MATCH_TEST".into();
+    profile.formats = vec!["epub".into()];
+    state.devices.model = Some(crate::device::Mounted {
+        name: "Test Reader".into(),
+        profile: Box::new(profile),
+        storage: bindery_devices::folder::Storage::Main,
+    });
+    state.devices.folder = Some(volume.path().to_path_buf());
+    state.devices.books = vec![bindery_devices::DeviceBook {
+        title: "Other".into(),
+        authors: vec![],
+        path: "other.epub".into(),
+        uuid: None,
+        application_id: Some(other_id),
+        kobo: None,
+        collections: vec![],
+    }];
+    state.select(Some(other_id));
+    state.send_current_to_connected();
+    assert!(state.devices.visible);
+    assert!(state.devices.has_conversion());
+
+    state.tools_visible = true;
+    state.query = TextEdit::new("nonexistent-query");
+    state
+        .tag_filters
+        .insert(("tags".into(), "Even".into()), true);
+    state.active_virtual_library = Some("EvenOnly".into());
+    state.on_device_only = true;
+    state.filter();
+    assert!(state.matches.is_empty());
+    assert_ne!(state.selected, Some(target_id));
+
+    // Deliver Update::XteinkMatch(Some(target_id)) through poll_job().
+    state.run("xteink-match", move || {
+        Ok(crate::Update::XteinkMatch(Some(target_id)))
+    });
+    while !state.poll_job() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(!state.devices.visible);
+    assert!(!state.devices.has_conversion());
+    assert!(!state.tools_visible);
+    assert!(state.query.text.is_empty());
+    assert!(state.tag_filters.is_empty());
+    assert!(state.active_virtual_library.is_none());
+    assert!(!state.on_device_only);
+    assert_eq!(state.selected, Some(target_id));
+    assert_eq!(state.matches.len(), 3);
+}
+
+#[test]
+fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
+    let (dir, lib_path) = make_library(1);
+    let extra = dir.path().join("Extra.txt");
+    fs::write(&extra, "extra book contents").unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (fx, fy) = rt.find("field-0").expect("missing title field in editor");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text(" Edited".into()).into());
+    rt.frame(0.5);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    // Triggering menu-embed-metadata while editor is dirty prompts discard instead of embedding.
+    rt.update(|s, tx| {
+        assert!(crate::trigger_native_menu(s, "menu-embed-metadata", tx));
+    });
+    assert!(
+        !rt.state.busy,
+        "menu-embed-metadata must not start job while editor has unconfirmed edits"
+    );
+    assert!(
+        rt.state.editor.as_ref().unwrap().confirm_discard,
+        "menu-embed-metadata must set confirm_discard on dirty editor"
+    );
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    // Reset confirm_discard and test OS open_external_files while editor is dirty.
+    rt.state.editor.as_mut().unwrap().confirm_discard = false;
+    rt.state.open_external_files(std::slice::from_ref(&extra));
+    assert!(
+        !rt.state.busy,
+        "on_open_files must not import while editor has unconfirmed edits"
+    );
+    assert!(
+        rt.state.editor.as_ref().unwrap().confirm_discard,
+        "on_open_files must set confirm_discard on dirty editor"
+    );
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    // Once confirm_discard is already armed, a second open_external_files proceeds with import.
+    rt.state.open_external_files(std::slice::from_ref(&extra));
+    assert!(rt.state.busy);
+    while !rt.state.poll_job() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 2);
+}
+
+#[test]
+fn navigating_away_from_devices_clears_stale_conversion_prompt() {
+    let (dir, lib_path) = make_library(2);
+    let volume = dir.path().join("ReaderVol");
+    fs::create_dir(&volume).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let first_id = rt.state.library.as_ref().unwrap().books[0].id;
+    let mut profile = bindery_devices::folder::Profile::folder();
+    profile.config = "CONVERSION_NAV_TEST".into();
+    profile.formats = vec!["epub".into()];
+    rt.state.devices.model = Some(crate::device::Mounted {
+        name: "Test Reader".into(),
+        profile: Box::new(profile),
+        storage: bindery_devices::folder::Storage::Main,
+    });
+    rt.state.devices.folder = Some(volume);
+
+    let arm_prompt = |rt: &mut rune::Runtime<State>| {
+        rt.state.tools_visible = false;
+        rt.state.protected = Default::default();
+        rt.state.editor = None;
+        rt.state.full_text = None;
+        rt.state.select(Some(first_id));
+        rt.state.send_current_to_connected();
+        assert!(rt.state.devices.visible);
+        assert!(rt.state.devices.has_conversion());
+    };
+
+    // 1. Direct state navigation helpers: open_bulk_editor, open_protected, open_tools.
+    arm_prompt(&mut rt);
+    rt.state.open_bulk_editor();
+    assert!(!rt.state.devices.visible && !rt.state.devices.has_conversion());
+
+    arm_prompt(&mut rt);
+    rt.state.open_protected();
+    assert!(!rt.state.devices.visible && !rt.state.devices.has_conversion());
+
+    arm_prompt(&mut rt);
+    rt.state.open_tools();
+    assert!(!rt.state.devices.visible && !rt.state.devices.has_conversion());
+
+    // 2. Native menu actions that leave Devices.
+    for menu_id in [
+        "menu-toggle-tag-browser",
+        "menu-toggle-cover-grid",
+        "menu-toggle-details",
+        "menu-edit-metadata",
+        "menu-convert-add",
+        "menu-add-empty",
+    ] {
+        arm_prompt(&mut rt);
+        rt.update(|s, tx| {
+            assert!(crate::trigger_native_menu(s, menu_id, tx));
+        });
+        if rt.state.busy {
+            while !rt.state.poll_job() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            !rt.state.devices.visible && !rt.state.devices.has_conversion(),
+            "{menu_id} must clear devices.visible and devices.conversion"
+        );
+    }
+
+    // 3. Full-text search hit button closes Devices and clears conversion prompt.
+    arm_prompt(&mut rt);
+    rt.state.full_text = Some(crate::full_text::Pane::default());
+    let results = bindery_catalogue::full_text::search(&lib_path, "Book content", true).unwrap();
+    let hit_book_id = results.hits[0].book_id;
+    let hit_fmt = results.hits[0].format.clone();
+    rt.state.text_results(results);
+    rt.invalidate();
+    rt.frame(0.5);
+    let hit_key = format!("text-hit-{hit_book_id}-{hit_fmt}");
+    let (x, y) = rt
+        .find(&hit_key)
+        .unwrap_or_else(|| panic!("missing `{hit_key}`"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(!rt.state.devices.visible && !rt.state.devices.has_conversion());
+    assert_eq!(rt.state.selected, Some(hit_book_id));
+}

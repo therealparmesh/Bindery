@@ -34,7 +34,7 @@ use ebook_rs::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -168,21 +168,31 @@ fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> 
 
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     if ext == "fbz" {
+        const FBZ_LIMIT: u64 = 64 * 1024 * 1024;
         let mut archive = zip::ZipArchive::new(
             fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?,
         )
         .map_err(|e| format!("Invalid FBZ archive {}: {e}", path.display()))?;
         let mut fb2_bytes = None;
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
             if entry
                 .name()
                 .map_err(|e| e.to_string())?
                 .to_ascii_lowercase()
                 .ends_with(".fb2")
             {
+                if entry.size() > FBZ_LIMIT {
+                    return Err("FBZ entry exceeds the size limit".into());
+                }
                 let mut buf = Vec::new();
-                io::Read::read_to_end(&mut entry, &mut buf).map_err(|e| e.to_string())?;
+                entry
+                    .take(FBZ_LIMIT + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                if buf.len() as u64 > FBZ_LIMIT {
+                    return Err("FBZ entry exceeds the size limit".into());
+                }
                 fb2_bytes = Some(buf);
                 break;
             }

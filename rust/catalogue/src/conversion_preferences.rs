@@ -305,17 +305,17 @@ impl PdfOutput {
         let height = self.pdf_page_height.unwrap_or(792.0);
         let margin = self.pdf_margin.unwrap_or(54.0);
         let font = self.pdf_font_size.unwrap_or(11.0);
-        if !width.is_finite() || width < 200.0 {
-            return Err("PDF page width must be at least 200 pt.".into());
+        if !width.is_finite() || width < 72.0 {
+            return Err("PDF page width must be at least 72 pt.".into());
         }
-        if !height.is_finite() || height < 200.0 {
-            return Err("PDF page height must be at least 200 pt.".into());
+        if !height.is_finite() || height < 72.0 {
+            return Err("PDF page height must be at least 72 pt.".into());
         }
-        if !margin.is_finite() || margin < 12.0 || margin * 2.0 >= width.min(height) {
-            return Err("PDF margin must be at least 12 pt and smaller than half the page.".into());
+        if !margin.is_finite() || margin < 0.0 || margin * 2.0 >= width.min(height) {
+            return Err("PDF margin must be non-negative and smaller than half the page.".into());
         }
-        if !font.is_finite() || !(6.0..=28.0).contains(&font) {
-            return Err("PDF font size must be between 6 and 28 pt.".into());
+        if !font.is_finite() || !(1.0..=100.0).contains(&font) {
+            return Err("PDF font size must be between 1 and 100 pt.".into());
         }
         Ok(())
     }
@@ -557,7 +557,7 @@ mod tests {
         bad_pdf.pdf_output.pdf_margin = Some(250.0);
         assert!(bad_pdf.validate().is_err());
         bad_pdf.pdf_output.pdf_margin = Some(36.0);
-        bad_pdf.pdf_output.pdf_font_size = Some(100.0);
+        bad_pdf.pdf_output.pdf_font_size = Some(101.0);
         assert!(bad_pdf.validate().is_err());
     }
 
@@ -667,19 +667,21 @@ mod tests {
         assert_eq!(from_legacy.pdf_margin, Some(40.0));
         assert_eq!(from_legacy.pdf_font_size, Some(10.5));
 
-        // Validation limits align with ebook-rs (>= 200, >= 12, 6..=28)
+        // Validation limits accept stock Calibre ranges (>= 72, >= 0, 1..=100)
         let mut bad = Defaults::default();
-        bad.pdf_output.pdf_page_width = Some(199.0);
+        bad.pdf_output.pdf_page_width = Some(71.0);
         assert!(bad.validate().is_err());
-        bad.pdf_output.pdf_page_width = Some(400.0);
-        bad.pdf_output.pdf_margin = Some(8.0);
+        bad.pdf_output.pdf_page_width = Some(72.0);
+        bad.pdf_output.pdf_margin = Some(-1.0);
         assert!(bad.validate().is_err());
-        bad.pdf_output.pdf_margin = Some(12.0);
-        bad.pdf_output.pdf_font_size = Some(5.0);
+        bad.pdf_output.pdf_margin = Some(0.0);
+        bad.pdf_output.pdf_font_size = Some(0.5);
         assert!(bad.validate().is_err());
-        bad.pdf_output.pdf_font_size = Some(29.0);
+        bad.pdf_output.pdf_font_size = Some(101.0);
         assert!(bad.validate().is_err());
-        bad.pdf_output.pdf_font_size = Some(12.0);
+        bad.pdf_output.pdf_font_size = Some(32.0);
+        assert!(bad.validate().is_ok());
+        bad.pdf_output.pdf_font_size = Some(100.0);
         assert!(bad.validate().is_ok());
 
         // Save writes stock Calibre keys and preserves unknown keys in pdf_output.py

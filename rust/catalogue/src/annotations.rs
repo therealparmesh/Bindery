@@ -639,12 +639,72 @@ pub fn copy_annotations(
     for (format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text) in
         items
     {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&annot_data)
-            && is_removed(&parsed)
+        let parsed_opt = serde_json::from_str::<Value>(&annot_data).ok();
+        if let Some(ref parsed) = parsed_opt
+            && is_removed(parsed)
         {
             continue;
         }
         let db_type = normalize_db_type(&annot_type);
+        let normalized_data = if let Some(Value::Object(mut map)) = parsed_opt {
+            let legacy_note = annot_type.trim().eq_ignore_ascii_case("note")
+                || map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("note"));
+            let legacy_underline = annot_type.trim().eq_ignore_ascii_case("underline")
+                || map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("underline"));
+            let mut changed = false;
+            if map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t != db_type)
+            {
+                map.insert("type".into(), Value::String(db_type.to_owned()));
+                changed = true;
+            }
+            if db_type == "highlight" {
+                if legacy_note
+                    && !map
+                        .get("bindery_kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case("note"))
+                {
+                    map.insert("bindery_kind".into(), Value::String("note".into()));
+                    changed = true;
+                } else if legacy_underline {
+                    let has_decoration_style = map
+                        .get("style")
+                        .and_then(|s| s.get("kind"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case("decoration"));
+                    if !has_decoration_style {
+                        let which = map
+                            .get("style")
+                            .and_then(|s| s.get("which"))
+                            .and_then(Value::as_str)
+                            .map(str::to_ascii_lowercase)
+                            .filter(|w| matches!(w.as_str(), "underline" | "wavy" | "strikeout"))
+                            .unwrap_or_else(|| "underline".to_owned());
+                        map.insert(
+                            "style".into(),
+                            json!({ "kind": "decoration", "which": which }),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                serde_json::to_string(&map)?
+            } else {
+                annot_data
+            }
+        } else {
+            annot_data
+        };
         copied += tx.execute(
             "INSERT OR IGNORE INTO annotations
                 (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
@@ -657,7 +717,7 @@ pub fn copy_annotations(
                 timestamp,
                 annot_id,
                 db_type,
-                annot_data,
+                normalized_data,
                 searchable_text,
             ],
         )?;
@@ -873,11 +933,12 @@ fn import_extracted(
         if text.trim().is_empty() && item.note.trim().is_empty() && title.trim().is_empty() {
             continue;
         }
+        let id_text = if title.is_empty() { &text } else { &title };
         let stable_id = format!(
             "{}:{}:{}:{}",
             item.kind.as_label(),
             item.location,
-            text.chars().take(64).collect::<String>(),
+            id_text.chars().take(64).collect::<String>(),
             item.note.chars().take(64).collect::<String>()
         );
         add(
@@ -1078,5 +1139,145 @@ mod tests {
         let reimported = import_calibre_json(&lib, id1, "EPUB", &cal_json).unwrap();
         assert_eq!(reimported, 2);
         assert_eq!(list(&lib, Some(id1), None, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn import_extracted_bookmarks_keep_distinct_ids_and_copy_normalizes_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_lib = dir.path().join("SrcAnnLib");
+        let dst_lib = dir.path().join("DstAnnLib");
+        crate::create(&src_lib).unwrap();
+        crate::create(&dst_lib).unwrap();
+        let f1 = dir.path().join("b1.epub");
+        fs::write(&f1, b"epub").unwrap();
+        let src_id = crate::add(
+            &src_lib,
+            &f1,
+            &crate::Import {
+                title: "Source Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dst_id = crate::add(
+            &dst_lib,
+            &f1,
+            &crate::Import {
+                title: "Dest Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Two distinct bookmarks with the same/empty location must not overwrite each other.
+        let extracted = vec![
+            ExtractedAnnotation {
+                kind: AnnotationKind::Bookmark,
+                text: "Chapter 1".into(),
+                note: String::new(),
+                color: None,
+                location: String::new(),
+                author: None,
+                timestamp: None,
+                book_title: None,
+                book_author: None,
+            },
+            ExtractedAnnotation {
+                kind: AnnotationKind::Bookmark,
+                text: "Chapter 2".into(),
+                note: String::new(),
+                color: None,
+                location: String::new(),
+                author: None,
+                timestamp: None,
+                book_title: None,
+                book_author: None,
+            },
+        ];
+        assert_eq!(
+            import_extracted(&src_lib, src_id, "EPUB", &extracted, "koreader").unwrap(),
+            2
+        );
+        let bookmarks = list(&src_lib, Some(src_id), None, Some("bookmark")).unwrap();
+        assert_eq!(bookmarks.len(), 2);
+        assert_ne!(bookmarks[0].annot_id, bookmarks[1].annot_id);
+
+        // Insert legacy `"note"` and `"underline"` rows into src_db and copy to dst_db.
+        {
+            let db = crate::connect(&src_lib).unwrap();
+            db.execute(
+                "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
+                 VALUES (?1, 'EPUB', 'local', 'viewer', 100.0, 'legacy-note-1', 'note', ?2, 'Passage\nThought')",
+                params![
+                    src_id,
+                    json!({
+                        "uuid": "legacy-note-1",
+                        "type": "note",
+                        "highlighted_text": "Passage",
+                        "notes": "Thought"
+                    })
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
+                 VALUES (?1, 'EPUB', 'local', 'viewer', 101.0, 'legacy-ul-1', 'underline', ?2, 'Line')",
+                params![
+                    src_id,
+                    json!({
+                        "uuid": "legacy-ul-1",
+                        "type": "underline",
+                        "highlighted_text": "Line"
+                    })
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            copy_annotations(&src_lib, src_id, &dst_lib, dst_id).unwrap(),
+            4
+        );
+
+        // Verify raw SQL + JSON are stock-Calibre-safe AND Bindery preserves note/underline kinds.
+        let dst_db = crate::connect_read(&dst_lib).unwrap();
+        let (note_db_type, note_json): (String, String) = dst_db
+            .query_row(
+                "SELECT annot_type, annot_data FROM annotations WHERE book=?1 AND annot_id='legacy-note-1'",
+                [dst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let note_val: Value = serde_json::from_str(&note_json).unwrap();
+        assert_eq!(note_db_type, "highlight");
+        assert_eq!(note_val["type"], "highlight");
+        assert_eq!(note_val["bindery_kind"], "note");
+
+        let (ul_db_type, ul_json): (String, String) = dst_db
+            .query_row(
+                "SELECT annot_type, annot_data FROM annotations WHERE book=?1 AND annot_id='legacy-ul-1'",
+                [dst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let ul_val: Value = serde_json::from_str(&ul_json).unwrap();
+        assert_eq!(ul_db_type, "highlight");
+        assert_eq!(ul_val["type"], "highlight");
+        assert_eq!(ul_val["style"]["kind"], "decoration");
+
+        let copied_list = list(&dst_lib, Some(dst_id), None, None).unwrap();
+        assert!(
+            copied_list
+                .iter()
+                .any(|a| a.annot_id == "legacy-note-1" && a.annot_type == "note")
+        );
+        assert!(
+            copied_list
+                .iter()
+                .any(|a| a.annot_id == "legacy-ul-1" && a.annot_type == "underline")
+        );
     }
 }

@@ -57,8 +57,20 @@ fn parse_ignore_names(prefs: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn collection_columns(prefs: &Value, legacy: bool) -> &str {
+    prefs["collections_columns"]
+        .as_str()
+        .or_else(|| {
+            legacy
+                .then(|| prefs["extra_customization"][0].as_str())
+                .flatten()
+        })
+        .unwrap_or_default()
+}
+
 fn shelves_for_book(
     prefs: &Value,
+    legacy: bool,
     book_meta: &Value,
     stored: Option<&bindery_catalogue::template::Stored>,
     exclude: &BTreeSet<String>,
@@ -68,7 +80,7 @@ fn shelves_for_book(
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
     let mut selected = BTreeSet::new();
     if use_columns {
-        let columns = prefs["collections_columns"].as_str().unwrap_or_default();
+        let columns = collection_columns(prefs, legacy);
         for field in columns.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let val = if let Some(v) = book_meta.get(field) {
                 v
@@ -114,6 +126,7 @@ fn shelves_for_book(
 }
 
 fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<String>, bool)> {
+    let legacy = profile.config == "KOBO";
     let prefs = folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
@@ -121,7 +134,7 @@ fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<St
     if !manage || (!use_columns && !use_template) {
         return Err("Collection management is disabled in this device’s settings".into());
     }
-    let columns = prefs["collections_columns"].as_str().unwrap_or_default();
+    let columns = collection_columns(&prefs, legacy);
     let template = prefs["collections_template"].as_str().unwrap_or_default();
     if (!use_columns || columns.trim().is_empty()) && (!use_template || template.trim().is_empty())
     {
@@ -140,7 +153,7 @@ fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<St
         .find(|v| v["lpath"] == path)
         .ok_or("This book has no calibre metadata cache entry. Choose a shelf by name.")?;
     let exclude = parse_ignore_names(&prefs);
-    let selected = shelves_for_book(&prefs, b, None, &exclude, true)?;
+    let selected = shelves_for_book(&prefs, legacy, b, None, &exclude, true)?;
     Ok((selected, prefs["create_collections"] == true))
 }
 
@@ -520,6 +533,35 @@ pub fn edit(
     Ok(count)
 }
 
+fn is_firmware_shelf(
+    tx: &Transaction<'_>,
+    name: &str,
+    has_internal: bool,
+    has_type: bool,
+) -> Result<bool> {
+    if protected(name) {
+        return Ok(true);
+    }
+    if !has_internal && !has_type {
+        return Ok(false);
+    }
+    let sql = match (has_internal, has_type) {
+        (true, true) => "SELECT coalesce(InternalName, ''), Type FROM Shelf WHERE Name = ?",
+        (true, false) => "SELECT coalesce(InternalName, ''), NULL FROM Shelf WHERE Name = ?",
+        (false, true) => "SELECT '', Type FROM Shelf WHERE Name = ?",
+        (false, false) => unreachable!(),
+    };
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(sql, [name], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(row.is_some_and(|(internal, typ)| {
+        protected(&internal)
+            || typ
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
+    }))
+}
+
 /// Reconcile Kobo bookshelves for all matched books on a connected Kobo reader.
 pub fn sync_all(root: &Path, library: &Path, books: &[DeviceBook]) -> Result<usize> {
     sync_all_for_product(root, 0, library, books)
@@ -531,24 +573,33 @@ pub(crate) fn sync_all_for_product(
     library: &Path,
     books: &[DeviceBook],
 ) -> Result<usize> {
+    sync_all_for_device(root, usb_product, library, books, "KOBOTOUCH")
+}
+
+pub fn sync_all_for_device(
+    root: &Path,
+    usb_product: u16,
+    library: &Path,
+    books: &[DeviceBook],
+    device: &str,
+) -> Result<usize> {
     let dbpath = root.join(".kobo/KoboReader.sqlite");
     if !dbpath.is_file() {
         return Ok(0);
     }
-    let mut prefs = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
-    if prefs.is_null() {
-        prefs = folder::config_file("device_drivers_KOBO.py.json")?;
-    }
+    let legacy = device == "KOBO";
+    let config_name = if legacy {
+        "device_drivers_KOBO.py.json"
+    } else {
+        "device_drivers_KOBOTOUCH.py.json"
+    };
+    let prefs = folder::config_file(config_name)?;
     if prefs.is_null() || !prefs["manage_collections"].as_bool().unwrap_or(true) {
         return Ok(0);
     }
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
-    let columns_empty = prefs["collections_columns"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .is_empty();
+    let columns_empty = collection_columns(&prefs, legacy).trim().is_empty();
     let template_empty = prefs["collections_template"]
         .as_str()
         .unwrap_or_default()
@@ -574,13 +625,16 @@ pub(crate) fn sync_all_for_product(
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
-    if !(53..=222).contains(&ver)
+    let max = if legacy { 170 } else { 222 };
+    if !(53..=max).contains(&ver)
         || !table_exists(&tx, "content")?
         || !table_exists(&tx, "Shelf")?
         || !table_exists(&tx, "ShelfContent")?
     {
         return Ok(0);
     }
+    let has_internal = contains_column(&tx, "Shelf", "InternalName")?;
+    let has_type = contains_column(&tx, "Shelf", "Type")?;
     let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(root)) {
         (Sql::Integer(0), Sql::Integer(1))
     } else {
@@ -610,7 +664,7 @@ pub(crate) fn sync_all_for_product(
         let Some(content_id) = kobo_metadata::find_content_id(&tx, book)? else {
             continue;
         };
-        let desired = shelves_for_book(&prefs, &meta, Some(&stored), &exclude, false)?;
+        let desired = shelves_for_book(&prefs, legacy, &meta, Some(&stored), &exclude, false)?;
         let mut current: BTreeSet<String> = {
             let mut stmt = tx.prepare(
                 "SELECT ShelfName FROM ShelfContent \
@@ -622,33 +676,24 @@ pub(crate) fn sync_all_for_product(
         };
 
         for shelf in &desired {
-            if !current.contains(shelf) && apply(&tx, &content_id, shelf, add_op, &options)? {
+            if !current.contains(shelf)
+                && !shelf.chars().any(char::is_control)
+                && !is_firmware_shelf(&tx, shelf, has_internal, has_type)?
+                && apply(&tx, &content_id, shelf, add_op, &options)?
+            {
                 changes += 1;
             }
             current.remove(shelf);
         }
 
         if remove_stale {
-            let has_type = contains_column(&tx, "Shelf", "Type")?;
             for stale in current {
-                if protected(&stale)
-                    || exclude.contains(&stale)
+                if stale.trim().is_empty()
+                    || stale.chars().any(char::is_control)
                     || exclude.iter().any(|e| e.eq_ignore_ascii_case(&stale))
+                    || is_firmware_shelf(&tx, &stale, has_internal, has_type)?
                 {
                     continue;
-                }
-                if has_type {
-                    let is_system: bool = tx
-                        .query_row(
-                            "SELECT lower(coalesce(Type, '')) = 'systemtag' FROM Shelf WHERE Name = ?",
-                            [&stale],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or(false);
-                    if is_system {
-                        continue;
-                    }
                 }
                 if apply(&tx, &content_id, &stale, Action::Remove, &options)? {
                     changes += 1;

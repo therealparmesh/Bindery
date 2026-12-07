@@ -557,10 +557,17 @@ impl State<'_, '_> {
     }
 }
 
+fn is_align(c: char) -> bool {
+    matches!(c, '<' | '>' | '^')
+}
+
 fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
-    let mut bars = Vec::new();
+    if spec.trim_start().starts_with("program:") {
+        return (spec, "", "");
+    }
     let mut quote: Option<char> = None;
     let mut parens = 0usize;
+    let mut first_bar: Option<usize> = None;
     let mut chars = spec.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if let Some(q) = quote {
@@ -570,18 +577,23 @@ fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
                 quote = None;
             }
         } else {
+            let is_fill = i == 0 && chars.peek().is_some_and(|(_, next)| is_align(*next));
             match c {
-                '\'' | '"' => quote = Some(c),
-                '(' => parens += 1,
+                '\'' | '"' if !is_fill => quote = Some(c),
+                '(' if !is_fill => parens += 1,
                 ')' => parens = parens.saturating_sub(1),
-                '|' if parens == 0 => bars.push(i),
+                '|' if parens == 0 => {
+                    first_bar = Some(i);
+                    break;
+                }
                 _ => {}
             }
         }
     }
-    if bars.len() >= 2 {
-        let second = bars[bars.len() - 1];
-        let first = bars[bars.len() - 2];
+    if let Some(first) = first_bar
+        && let Some(rel) = spec[first + 1..].find('|')
+    {
+        let second = first + 1 + rel;
         (
             &spec[..first],
             &spec[first + 1..second],
@@ -592,33 +604,105 @@ fn split_prefix_suffix(spec: &str) -> (&str, &str, &str) {
     }
 }
 
+fn find_matching_single_quote(s: &str) -> Option<usize> {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == '\'' {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn find_closing_brace(s: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    let mut parens = 0usize;
+    if let Some((before_colon, after_colon)) = s.split_once(':')
+        && !before_colon.contains(['{', '}'])
+        && after_colon.trim_start().starts_with("program:")
+    {
+        let mut quote: Option<char> = None;
+        let mut parens = 0usize;
+        let mut brace_depth = 0usize;
+        let mut chars = s.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            } else {
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '(' => parens += 1,
+                    ')' => parens = parens.saturating_sub(1),
+                    '{' => brace_depth += 1,
+                    '}' => {
+                        if brace_depth > 0 {
+                            brace_depth -= 1;
+                        } else if parens == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return None;
+    }
+
+    let mut in_prefix_suffix = false;
+    let mut seen_colon = false;
+    let mut prev_was_colon = false;
     let mut brace_depth = 0usize;
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if let Some(q) = quote {
-            if c == '\\' {
-                chars.next();
-            } else if c == q {
-                quote = None;
-            }
-        } else {
-            match c {
-                '\'' | '"' => quote = Some(c),
-                '(' => parens += 1,
-                ')' => parens = parens.saturating_sub(1),
-                '{' => brace_depth += 1,
-                '}' => {
-                    if brace_depth > 0 {
-                        brace_depth -= 1;
-                    } else if parens == 0 {
-                        return Some(i);
+        if c == '\\' {
+            chars.next();
+            prev_was_colon = false;
+            continue;
+        }
+        if !in_prefix_suffix {
+            if prev_was_colon
+                && c == '\''
+                && !chars.peek().is_some_and(|(_, next)| is_align(*next))
+                && let Some(rel_end) = find_matching_single_quote(&s[i + 1..])
+                && s[i + 1 + rel_end + 1..].starts_with(['}', '|'])
+            {
+                let end = i + 1 + rel_end;
+                while let Some(&(next_i, _)) = chars.peek() {
+                    if next_i <= end {
+                        chars.next();
+                    } else {
+                        break;
                     }
                 }
-                _ => {}
+                prev_was_colon = false;
+                continue;
             }
+            if c == ':' {
+                seen_colon = true;
+                prev_was_colon = true;
+                continue;
+            }
+            if seen_colon && c == '|' {
+                in_prefix_suffix = true;
+                prev_was_colon = false;
+                continue;
+            }
+        }
+        prev_was_colon = false;
+        match c {
+            '{' => brace_depth += 1,
+            '}' => {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                } else {
+                    return Some(i);
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -626,35 +710,42 @@ fn find_closing_brace(s: &str) -> Option<usize> {
 
 impl Context<'_> {
     fn formatted(&self, spec: &str, current: &str) -> Result<String> {
-        // The final two top-level bars delimit the conditional prefix and suffix.
+        // The first top-level bar begins literal prefix, and the next bar begins literal suffix.
         let (fmt, prefix, suffix) = split_prefix_suffix(spec);
-        let (display, value) =
-            if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
-                let (display, program) = if let Some(p) = fmt.strip_prefix('\'') {
-                    ("", p)
-                } else {
-                    fmt.split_once(":'").unwrap()
-                };
-                (
-                    display,
-                    self.program(
-                        program
-                            .strip_suffix('\'')
-                            .ok_or("Unclosed template expression")?,
-                        current,
-                    )?,
-                )
-            } else if let Some((head, rest)) = fmt.split_once('(').filter(|_| fmt.ends_with(')')) {
-                let (display, name) = head.split_once(':').unwrap_or(("", head));
-                (
-                    display,
-                    self.simple_call(name.trim(), current, &rest[..rest.len() - 1])?
-                        .trim()
-                        .to_owned(),
-                )
+        let (display, value) = if let Some(program) = fmt.trim_start().strip_prefix("program:") {
+            ("", self.program(program, current)?)
+        } else if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
+            let (display, program) = if let Some(p) = fmt.strip_prefix('\'') {
+                ("", p)
             } else {
-                (fmt, current.to_owned())
+                fmt.split_once(":'").unwrap()
             };
+            (
+                display,
+                self.program(
+                    program
+                        .strip_suffix('\'')
+                        .ok_or("Unclosed template expression")?,
+                    current,
+                )?,
+            )
+        } else if let Some((head, rest)) = fmt.split_once('(').filter(|_| fmt.ends_with(')'))
+            && let (display, name) = head.split_once(':').unwrap_or(("", head))
+            && !name.trim().is_empty()
+            && name
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            (
+                display,
+                self.simple_call(name.trim(), current, &rest[..rest.len() - 1])?
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            (fmt, current.to_owned())
+        };
         if value.is_empty() {
             return Ok(String::new());
         }
@@ -731,5 +822,73 @@ mod tests {
         assert!(ctx.program("continue", "").is_err());
         assert!(ctx.program("1/0", "").is_err());
         assert!(ctx.program(&"(".repeat(1000), "").is_err());
+    }
+
+    #[test]
+    fn prefix_suffix_literals_allow_parens_quotes_and_preserve_gpm() {
+        let m = json!({
+            "title": "Harbor",
+            "series": "Voyages",
+            "series_index": 2,
+            "pubdate": "2024",
+            "empty": ""
+        });
+        let lookup = |key: &str| {
+            Ok(match &m[key] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+        };
+        let ctx = Context {
+            metadata: &m,
+            stored: None,
+            field: &lookup,
+        };
+        assert_eq!(
+            ctx.render("{title}{series:| (|)}").unwrap(),
+            "Harbor (Voyages)"
+        );
+        assert_eq!(
+            ctx.render("{title}{pubdate:| (|)}").unwrap(),
+            "Harbor (2024)"
+        );
+        assert_eq!(
+            ctx.render("{title}{series_index:0>2s| (|)}").unwrap(),
+            "Harbor (02)"
+        );
+        assert_eq!(
+            ctx.render("{series:|O'Brien |}{title}").unwrap(),
+            "O'Brien VoyagesHarbor"
+        );
+        assert_eq!(
+            ctx.render("{title:|| (author's copy)}").unwrap(),
+            "Harbor (author's copy)"
+        );
+        assert_eq!(
+            ctx.render("{series:|\"quoted\"|}").unwrap(),
+            "\"quoted\"Voyages"
+        );
+        // Unclosed paren in literal prefix must not hide the closing brace.
+        assert_eq!(
+            ctx.render("{series:|(|} {title}").unwrap(),
+            "(Voyages Harbor"
+        );
+        // Empty field still suppresses conditional prefix/suffix.
+        assert_eq!(ctx.render("{title}{empty:| (|)}").unwrap(), "Harbor");
+        // Inline template program mode with nested braces, quotes, and bars still works.
+        assert_eq!(
+            ctx.render("{title:'if $title == \"}\" then \"a|b\" else \"ok\" fi'| (|)}")
+                .unwrap(),
+            "(ok)"
+        );
+        // General program mode inside braces `{:program:...}` tracks strings and braces.
+        assert_eq!(
+            ctx.render("{:program: if $title == '}' then 'bad' else 'good' fi}")
+                .unwrap(),
+            "good"
+        );
+        // Simple function mode with `|` inside parens followed by prefix/suffix works.
+        assert_eq!(ctx.render("{series:re(Voy|age,X)| (|)}").unwrap(), "(XXs)");
     }
 }

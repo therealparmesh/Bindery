@@ -122,8 +122,7 @@ impl Tools {
 impl State {
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
-        self.devices.visible = false;
-        self.devices.clear_conversion();
+        self.close_devices();
         self.conversion_editor = None;
         self.tools.bulk.confirm = None;
         self.tools.recover_folder = None;

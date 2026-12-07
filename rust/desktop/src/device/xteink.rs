@@ -172,7 +172,6 @@ impl State {
             return false;
         };
         let mut change = false;
-        let mut away = false;
         for e in m.events.try_iter() {
             change = true;
             x.selection = None;
@@ -185,11 +184,10 @@ impl State {
                 Presence::Away(msg) => {
                     x.state = None;
                     x.status = msg;
-                    away = true;
                 }
             }
         }
-        if away {
+        if change {
             self.sync_on_device_filter();
         }
         change
@@ -263,6 +261,7 @@ impl State {
             Ok(s) => {
                 x.state = Some(Box::new(s));
                 self.message = r.message;
+                self.sync_on_device_filter();
             }
             Err(e) => {
                 x.status = e.to_string();

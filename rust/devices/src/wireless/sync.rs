@@ -41,6 +41,21 @@ impl Sync {
     pub(super) fn formats(&self) -> bool {
         self.root.is_some() && self.options["willAskForUpdateBooks"] == true
     }
+    pub(super) fn apply_read_state(&self, metadata: &mut Value) {
+        for (setting, attr) in [
+            ("isReadSyncCol", "_is_read_"),
+            ("isReadDateSyncCol", "_last_read_date_"),
+        ] {
+            if let Some(key) = self.options[setting].as_str().filter(|s| !s.is_empty()) {
+                let value = &metadata["user_metadata"][key]["#value#"];
+                metadata[attr] = if value == "None" {
+                    Value::Null
+                } else {
+                    value.clone()
+                };
+            }
+        }
+    }
 }
 
 impl Peer {
@@ -119,6 +134,7 @@ impl Peer {
             if decision.format.is_some() {
                 let mut book = candidate?;
                 book.metadata["user_metadata"] = user_metadata;
+                self.sync.apply_read_state(&mut book.metadata);
                 files.push((index, path, book));
             } else {
                 let mut fresh = match candidate {
@@ -199,19 +215,7 @@ impl Peer {
                         item[key] = value.clone();
                     }
                 }
-                for (setting, attr) in [
-                    ("isReadSyncCol", "_is_read_"),
-                    ("isReadDateSyncCol", "_last_read_date_"),
-                ] {
-                    if let Some(key) = self.sync.options[setting].as_str() {
-                        let value = &item["user_metadata"][key]["#value#"];
-                        item[attr] = if value == "None" {
-                            Value::Null
-                        } else {
-                            value.clone()
-                        };
-                    }
-                }
+                self.sync.apply_read_state(item);
                 item.as_object_mut().unwrap().remove("_sync_type_");
                 updates.push(item.clone());
             }

@@ -1271,16 +1271,23 @@ pub fn rename_category(
             }
             let primary_id = matched_ids[0];
             for &extra_id in matched_ids.iter().skip(1) {
-                tx.execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO {link_table}(book, {fk}) SELECT book, ?1 FROM {link_table} WHERE {fk} = ?2"
-                    ),
-                    rusqlite::params![primary_id, extra_id],
-                )?;
-                tx.execute(
-                    &format!("DELETE FROM {link_table} WHERE {fk} = ?1"),
-                    [extra_id],
-                )?;
+                if matches!(field, "series" | "publisher") {
+                    tx.execute(
+                        &format!("UPDATE {link_table} SET {fk} = ?1 WHERE {fk} = ?2"),
+                        rusqlite::params![primary_id, extra_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        &format!(
+                            "INSERT OR IGNORE INTO {link_table}(book, {fk}) SELECT book, ?1 FROM {link_table} WHERE {fk} = ?2"
+                        ),
+                        rusqlite::params![primary_id, extra_id],
+                    )?;
+                    tx.execute(
+                        &format!("DELETE FROM {link_table} WHERE {fk} = ?1"),
+                        [extra_id],
+                    )?;
+                }
                 tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [extra_id])?;
             }
             if field == "authors" {

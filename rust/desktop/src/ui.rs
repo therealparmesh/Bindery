@@ -132,8 +132,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         |s, idx, _| match idx {
             0 => {
                 s.tools_visible = false;
-                s.devices.visible = false;
-                s.devices.clear_conversion();
+                s.close_devices();
                 s.protected = Default::default();
             }
             1 => {

@@ -198,17 +198,28 @@ fn write_dc(key: &str, value: &str, attributes: &str) -> String {
     )
 }
 fn unique_id(doc: &Document<'_>, prefix: &str) -> String {
+    let mut allocated = BTreeSet::new();
+    unique_id_avoiding(doc, prefix, &mut allocated)
+}
+fn unique_id_avoiding(
+    doc: &Document<'_>,
+    prefix: &str,
+    allocated: &mut BTreeSet<String>,
+) -> String {
     let used: BTreeSet<_> = doc
         .descendants()
         .filter_map(|n| n.attribute("id"))
         .collect();
-    if !used.contains(prefix) {
-        return prefix.to_owned();
-    }
-    (1..)
-        .map(|i| format!("{prefix}-{i}"))
-        .find(|s| !used.contains(s.as_str()))
-        .unwrap()
+    let candidate = if !used.contains(prefix) && !allocated.contains(prefix) {
+        prefix.to_owned()
+    } else {
+        (1..)
+            .map(|i| format!("{prefix}-{i}"))
+            .find(|s| !used.contains(s.as_str()) && !allocated.contains(s.as_str()))
+            .unwrap()
+    };
+    allocated.insert(candidate.clone());
+    candidate
 }
 fn write_epub3_authors(
     metadata: Node<'_, '_>,
@@ -689,6 +700,10 @@ fn modify_fields(
         } else if let Some(idx_raw) = fields.get("series_index") {
             let idx_val = idx_raw.trim();
             if !existing_series.is_empty() {
+                for n in &legacy_series_nodes {
+                    remove(edits, *n, metadata);
+                }
+                let mut allocated_ids = BTreeSet::new();
                 for n in existing_series {
                     let id = if let Some(existing_id) = n.attribute("id") {
                         for p in metadata_items(metadata).into_iter().filter(|p| {
@@ -700,7 +715,7 @@ fn modify_fields(
                         }
                         Some(existing_id.to_owned())
                     } else if !idx_val.is_empty() {
-                        let new_id = unique_id(doc, "id-series");
+                        let new_id = unique_id_avoiding(doc, "id-series", &mut allocated_ids);
                         attribute(edits, src, n, "id", &new_id);
                         Some(new_id)
                     } else {

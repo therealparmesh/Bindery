@@ -85,6 +85,13 @@ pub(crate) fn normalize_edelweiss_date(raw: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn parse_edelweiss_ship_date(raw: &str) -> Option<String> {
+    normalize_edelweiss_date(raw).or_else(|| {
+        raw.split_once(':')
+            .and_then(|(_, rest)| normalize_edelweiss_date(rest))
+    })
+}
+
 impl Providers {
     pub(crate) fn edelweiss(&self, q: &Lookup) -> Result<Option<BookMetadata>, FetchError> {
         let Some(sku) = q.identifiers.get("edelweiss") else {
@@ -170,11 +177,7 @@ impl Providers {
                 .join(", "),
         );
         let date = value("[class*=pev_shipDate]");
-        if let Some(d) = date
-            .split(':')
-            .next_back()
-            .and_then(normalize_edelweiss_date)
-        {
+        if let Some(d) = parse_edelweiss_ship_date(&date) {
             m.insert("pubdate", d);
         }
         let mut isbns = value("[class*=pev_sku]")
@@ -217,7 +220,7 @@ impl Providers {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_edelweiss_date;
+    use super::{normalize_edelweiss_date, parse_edelweiss_ship_date};
 
     #[test]
     fn edelweiss_dates_normalize_to_iso() {
@@ -264,5 +267,26 @@ mod tests {
         );
         assert_eq!(normalize_edelweiss_date("TBD"), None);
         assert_eq!(normalize_edelweiss_date(""), None);
+    }
+
+    #[test]
+    fn edelweiss_ship_date_preserves_rfc3339_timestamps_with_and_without_label() {
+        assert_eq!(
+            parse_edelweiss_ship_date("2024-05-14T00:00:00Z").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(
+            parse_edelweiss_ship_date("On Sale: 2024-05-14T00:00:00Z").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(
+            parse_edelweiss_ship_date("Pub Date: 05/12/2020").as_deref(),
+            Some("2020-05-12")
+        );
+        assert_eq!(
+            parse_edelweiss_ship_date("On Sale: 05/14/2024").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(parse_edelweiss_ship_date("On Sale: TBD"), None);
     }
 }

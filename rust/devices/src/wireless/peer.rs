@@ -733,7 +733,8 @@ impl Peer {
         let mut refused = None;
         for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
             match self.send_payload(&book, path, &copy.path, len, (position, total)) {
-                Ok(meta) => {
+                Ok(mut meta) => {
+                    self.sync.apply_read_state(&mut meta);
                     inventory[index] = meta.clone();
                     refreshed.push(meta);
                 }

@@ -306,6 +306,7 @@ impl State {
             self.active_virtual_library = None;
             self.pending_edit_book = None;
             self.query = TextEdit::new("");
+            self.focused_inputs.clear();
         } else {
             let valid: BTreeSet<i64> = lib.books.iter().map(|b| b.id).collect();
             self.selected_books.retain(|id| valid.contains(id));
@@ -366,7 +367,6 @@ impl State {
                 self.tools.bulk.sr_dest = None;
             }
         }
-        self.focused_inputs.clear();
         self.library = Some(lib);
         self.grid_covers.clear();
         self.library_device_connections();
@@ -588,9 +588,13 @@ impl State {
                 self.message.clear();
             }
             Ok(Update::XteinkMatch(Some(id))) => {
-                self.devices.visible = false;
+                self.close_devices();
+                self.tools_visible = false;
                 self.query = TextEdit::new("");
-                self.select(Some(id));
+                self.tag_filters.clear();
+                self.active_virtual_library = None;
+                self.on_device_only = false;
+                self.selected = Some(id);
                 self.filter();
                 self.message.clear();
             }
@@ -614,6 +618,7 @@ impl State {
                 self.devices.model = model;
                 self.devices.folder = Some(dir);
                 self.devices.books = books;
+                self.sync_on_device_filter();
                 self.message = msg;
             }
             Ok(Update::FolderEjected(msg)) => {
@@ -684,6 +689,17 @@ impl State {
             return false;
         }
         true
+    }
+
+    pub(crate) fn close_devices(&mut self) {
+        self.devices.visible = false;
+        self.devices.clear_conversion();
+    }
+
+    pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
+        if self.library.is_some() && !self.busy && !files.is_empty() && self.can_leave_editor() {
+            self.import(files.to_vec());
+        }
     }
 
     pub(crate) fn leave_transient_screens(&mut self) {
@@ -1738,9 +1754,7 @@ fn main() {
             s.popup_menu = Some(req);
         })
         .on_open_files(|s: &mut State, files, _| {
-            if s.library.is_some() && !s.busy && !files.is_empty() {
-                s.import(files.to_vec());
-            }
+            s.open_external_files(files);
         })
         .on_close_request(|s: &mut State, _| {
             if let Some(ed) = s.editor.as_mut()
@@ -1762,331 +1776,379 @@ fn shortcut(spec: &str) -> Option<rune::Shortcut> {
     spec.parse::<rune::Shortcut>().ok()
 }
 
-fn menu_action(
-    menu: &str,
-    id: &str,
-    title: &str,
-    accel: Option<&str>,
-    action: fn(&mut State, &mut Tx),
-) -> rune::MenuItem<State> {
-    let mut item = rune::MenuItem::new(title, action).id(id).menu(menu);
-    if let Some(sc) = accel.and_then(shortcut) {
-        item = item.key_equivalent(sc).keys_first();
-    }
-    item
+enum NativeMenuEntry {
+    Separator(&'static str),
+    Action {
+        menu: &'static str,
+        id: &'static str,
+        title: &'static str,
+        accel: Option<&'static str>,
+        action: fn(&mut State, &mut Tx),
+    },
 }
 
-pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
-    vec![
-        // File menu
-        menu_action(
-            "File",
-            "menu-open-library",
-            "Open Library…",
-            Some("mod+o"),
-            |s, tx| {
-                if !s.busy && s.can_leave_editor() {
-                    State::open(tx, false);
-                }
-            },
-        ),
-        menu_action(
-            "File",
-            "menu-create-library",
-            "Create Library…",
-            Some("mod+shift+n"),
-            |s, tx| {
-                if !s.busy && s.can_leave_editor() {
-                    State::open(tx, true);
-                }
-            },
-        ),
-        rune::MenuItem::separator().menu("File"),
-        menu_action(
-            "File",
-            "menu-add-books",
-            "Add Books…",
-            Some("mod+i"),
-            |s, tx| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    tx.open_files(
-                        dialog("Add books to the library"),
-                        |s: &mut State, result, _| {
-                            if let Some(files) = s.picked(result) {
-                                s.import(files);
-                            }
-                        },
-                    );
-                }
-            },
-        ),
-        menu_action(
-            "File",
-            "menu-add-folder",
-            "Add Folder Recursively…",
-            None,
-            |s, tx| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    tx.open_folder(
-                        dialog("Choose a folder of books to import recursively"),
-                        |s: &mut State, result, _| {
-                            if let Some(dir) = s.picked(result) {
-                                s.import_folder_recursive(&dir);
-                            }
-                        },
-                    );
-                }
-            },
-        ),
-        menu_action("File", "menu-add-empty", "Add Empty Book", None, |s, _| {
+const fn menu_entry(
+    menu: &'static str,
+    id: &'static str,
+    title: &'static str,
+    accel: Option<&'static str>,
+    action: fn(&mut State, &mut Tx),
+) -> NativeMenuEntry {
+    NativeMenuEntry::Action {
+        menu,
+        id,
+        title,
+        accel,
+        action,
+    }
+}
+
+const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
+    // File menu
+    menu_entry(
+        "File",
+        "menu-open-library",
+        "Open Library…",
+        Some("mod+o"),
+        |s, tx| {
+            if !s.busy && s.can_leave_editor() {
+                State::open(tx, false);
+            }
+        },
+    ),
+    menu_entry(
+        "File",
+        "menu-create-library",
+        "Create Library…",
+        Some("mod+shift+n"),
+        |s, tx| {
+            if !s.busy && s.can_leave_editor() {
+                State::open(tx, true);
+            }
+        },
+    ),
+    NativeMenuEntry::Separator("File"),
+    menu_entry(
+        "File",
+        "menu-add-books",
+        "Add Books…",
+        Some("mod+i"),
+        |s, tx| {
             if s.library.is_some() && !s.busy && s.can_leave_editor() {
                 s.leave_transient_screens();
                 s.tools_visible = false;
-                s.devices.visible = false;
-                s.add_empty_book();
+                s.close_devices();
+                tx.open_files(
+                    dialog("Add books to the library"),
+                    |s: &mut State, result, _| {
+                        if let Some(files) = s.picked(result) {
+                            s.import(files);
+                        }
+                    },
+                );
             }
-        }),
-        menu_action(
-            "File",
-            "menu-import-purchased",
-            "Import Purchased Books…",
-            None,
-            |s, _| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.open_protected();
-                }
-            },
-        ),
-        rune::MenuItem::separator().menu("File"),
-        menu_action(
-            "File",
-            "menu-refresh",
-            "Refresh Library",
-            Some("mod+r"),
-            |s, _| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.refresh();
-                }
-            },
-        ),
-        // Book menu
-        menu_action("Book", "menu-view-book", "View Book", None, |s, tx| {
-            if !s.busy && s.selected.is_some() {
-                s.view_book(tx);
-            }
-        }),
-        menu_action(
-            "Book",
-            "menu-edit-metadata",
-            "Edit Metadata…",
-            None,
-            |s, _| {
-                if !s.busy && s.selected.is_some() && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    s.edit();
-                }
-            },
-        ),
-        menu_action(
-            "Book",
-            "menu-bulk-edit",
-            "Bulk Edit Selected…",
-            None,
-            |s, _| {
-                if !s.busy && !s.selected_books.is_empty() && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.open_bulk_editor();
-                }
-            },
-        ),
-        rune::MenuItem::separator().menu("Book"),
-        menu_action(
-            "Book",
-            "menu-convert-add",
-            "Convert & Add Formats…",
-            None,
-            |s, _| {
-                if !s.busy
-                    && s.book().is_some_and(|b| !b.formats.is_empty())
-                    && s.can_leave_editor()
-                {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    s.details_visible = true;
-                    s.conversion_visible = true;
-                }
-            },
-        ),
-        menu_action(
-            "Book",
-            "menu-embed-metadata",
-            "Embed Metadata",
-            None,
-            |s, _| {
-                if !s.busy
-                    && let Some(id) = s.selected
-                {
-                    s.embed_metadata_for(vec![id]);
-                }
-            },
-        ),
-        menu_action(
-            "Book",
-            "menu-save-disk",
-            "Save to Disk…",
-            None,
-            |s, tx| {
-                if !s.busy && s.selected.is_some() {
-                    s.save_to_disk(tx);
-                }
-            },
-        ),
-        menu_action(
-            "Book",
-            "menu-reveal-folder",
-            "Reveal Book Folder",
-            None,
-            |s, tx| {
-                if !s.busy && s.selected.is_some() {
-                    s.open_book_folder(tx);
-                }
-            },
-        ),
-        menu_action(
-            "Book",
-            "menu-copy-metadata",
-            "Copy Book Metadata",
-            None,
-            |s, tx| {
-                if !s.busy && s.selected.is_some() {
-                    s.copy_book_metadata(tx);
-                }
-            },
-        ),
-        // View menu
-        menu_action(
-            "View",
-            "menu-toggle-tag-browser",
-            "Toggle Tag Browser",
-            Some("mod+shift+t"),
-            |s, _| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    s.tag_browser_open = !s.tag_browser_open;
-                }
-            },
-        ),
-        menu_action(
-            "View",
-            "menu-toggle-cover-grid",
-            "Toggle Cover Grid",
-            Some("mod+shift+g"),
-            |s, _| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    s.cover_grid = !s.cover_grid;
-                    s.refresh_grid_covers();
-                }
-            },
-        ),
-        menu_action(
-            "View",
-            "menu-toggle-details",
-            "Toggle Book Details",
-            Some("mod+shift+d"),
-            |s, _| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.tools_visible = false;
-                    s.devices.visible = false;
-                    s.details_visible = !s.details_visible;
-                }
-            },
-        ),
-        rune::MenuItem::separator().menu("View"),
-        menu_action(
-            "View",
-            "menu-find-book-text",
-            "Find in Book Text…",
-            Some("mod+shift+f"),
-            |s, _| {
-                if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.full_text = Some(Default::default());
-                    s.message.clear();
-                }
-            },
-        ),
-        menu_action(
-            "View",
-            "menu-cycle-theme",
-            "Cycle Theme (Auto / Light / Dark)",
-            None,
-            |s, tx| {
-                if !s.busy {
-                    s.cycle_theme(tx);
-                }
-            },
-        ),
-        // Tools menu
-        menu_action(
-            "Tools",
-            "menu-library-tools",
-            "Library Tools",
-            None,
-            |s, _| {
-                if !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.open_tools();
-                }
-            },
-        ),
-        menu_action("Tools", "menu-devices", "Devices", None, |s, _| {
-            if !s.busy && s.can_leave_editor() {
+        },
+    ),
+    menu_entry(
+        "File",
+        "menu-add-folder",
+        "Add Folder Recursively…",
+        None,
+        |s, tx| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
                 s.leave_transient_screens();
                 s.tools_visible = false;
-                s.show_devices();
+                s.close_devices();
+                tx.open_folder(
+                    dialog("Choose a folder of books to import recursively"),
+                    |s: &mut State, result, _| {
+                        if let Some(dir) = s.picked(result) {
+                            s.import_folder_recursive(&dir);
+                        }
+                    },
+                );
             }
-        }),
-        rune::MenuItem::separator().menu("Tools"),
-        menu_action(
-            "Tools",
-            "menu-preferences",
-            "Preferences…",
-            Some("mod+comma"),
-            |s, _| {
-                if !s.busy && s.can_leave_editor() {
-                    s.leave_transient_screens();
-                    s.open_tools();
-                    s.tools.open_preferences_tab();
+        },
+    ),
+    menu_entry("File", "menu-add-empty", "Add Empty Book", None, |s, _| {
+        if s.library.is_some() && !s.busy && s.can_leave_editor() {
+            s.leave_transient_screens();
+            s.tools_visible = false;
+            s.close_devices();
+            s.add_empty_book();
+        }
+    }),
+    menu_entry(
+        "File",
+        "menu-import-purchased",
+        "Import Purchased Books…",
+        None,
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.open_protected();
+            }
+        },
+    ),
+    NativeMenuEntry::Separator("File"),
+    menu_entry(
+        "File",
+        "menu-refresh",
+        "Refresh Library",
+        Some("mod+r"),
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.refresh();
+            }
+        },
+    ),
+    // Book menu
+    menu_entry("Book", "menu-view-book", "View Book", None, |s, tx| {
+        if !s.busy && s.selected.is_some() {
+            s.view_book(tx);
+        }
+    }),
+    menu_entry(
+        "Book",
+        "menu-edit-metadata",
+        "Edit Metadata…",
+        None,
+        |s, _| {
+            if !s.busy && s.selected.is_some() && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.edit();
+            }
+        },
+    ),
+    menu_entry(
+        "Book",
+        "menu-bulk-edit",
+        "Bulk Edit Selected…",
+        None,
+        |s, _| {
+            if !s.busy && !s.selected_books.is_empty() && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.open_bulk_editor();
+            }
+        },
+    ),
+    NativeMenuEntry::Separator("Book"),
+    menu_entry(
+        "Book",
+        "menu-convert-add",
+        "Convert & Add Formats…",
+        None,
+        |s, _| {
+            if !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()) && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.details_visible = true;
+                s.conversion_visible = true;
+            }
+        },
+    ),
+    menu_entry(
+        "Book",
+        "menu-embed-metadata",
+        "Embed Metadata",
+        None,
+        |s, _| {
+            if !s.busy
+                && let Some(id) = s.selected
+                && s.can_leave_editor()
+            {
+                s.embed_metadata_for(vec![id]);
+            }
+        },
+    ),
+    menu_entry(
+        "Book",
+        "menu-save-disk",
+        "Save to Disk…",
+        None,
+        |s, tx| {
+            if !s.busy && s.selected.is_some() {
+                s.save_to_disk(tx);
+            }
+        },
+    ),
+    menu_entry(
+        "Book",
+        "menu-reveal-folder",
+        "Reveal Book Folder",
+        None,
+        |s, tx| {
+            if !s.busy && s.selected.is_some() {
+                s.open_book_folder(tx);
+            }
+        },
+    ),
+    menu_entry(
+        "Book",
+        "menu-copy-metadata",
+        "Copy Book Metadata",
+        None,
+        |s, tx| {
+            if !s.busy && s.selected.is_some() {
+                s.copy_book_metadata(tx);
+            }
+        },
+    ),
+    // View menu
+    menu_entry(
+        "View",
+        "menu-toggle-tag-browser",
+        "Toggle Tag Browser",
+        Some("mod+shift+t"),
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.tag_browser_open = !s.tag_browser_open;
+            }
+        },
+    ),
+    menu_entry(
+        "View",
+        "menu-toggle-cover-grid",
+        "Toggle Cover Grid",
+        Some("mod+shift+g"),
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.cover_grid = !s.cover_grid;
+                s.refresh_grid_covers();
+            }
+        },
+    ),
+    menu_entry(
+        "View",
+        "menu-toggle-details",
+        "Toggle Book Details",
+        Some("mod+shift+d"),
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.details_visible = !s.details_visible;
+            }
+        },
+    ),
+    NativeMenuEntry::Separator("View"),
+    menu_entry(
+        "View",
+        "menu-find-book-text",
+        "Find in Book Text…",
+        Some("mod+shift+f"),
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.full_text = Some(Default::default());
+                s.message.clear();
+            }
+        },
+    ),
+    menu_entry(
+        "View",
+        "menu-cycle-theme",
+        "Cycle Theme (Auto / Light / Dark)",
+        None,
+        |s, tx| {
+            if !s.busy {
+                s.cycle_theme(tx);
+            }
+        },
+    ),
+    // Tools menu
+    menu_entry(
+        "Tools",
+        "menu-library-tools",
+        "Library Tools",
+        None,
+        |s, _| {
+            if !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.open_tools();
+            }
+        },
+    ),
+    menu_entry("Tools", "menu-devices", "Devices", None, |s, _| {
+        if !s.busy && s.can_leave_editor() {
+            s.leave_transient_screens();
+            s.tools_visible = false;
+            s.show_devices();
+        }
+    }),
+    NativeMenuEntry::Separator("Tools"),
+    menu_entry(
+        "Tools",
+        "menu-preferences",
+        "Preferences…",
+        Some("mod+comma"),
+        |s, _| {
+            if !s.busy && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.open_tools();
+                s.tools.open_preferences_tab();
+            }
+        },
+    ),
+    // Help menu
+    menu_entry(
+        "Help",
+        "menu-shortcuts",
+        "Keyboard Shortcuts",
+        Some("mod+slash"),
+        |s, _| {
+            s.shortcuts_open = !s.shortcuts_open;
+        },
+    ),
+];
+
+pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
+    NATIVE_MENU_ENTRIES
+        .iter()
+        .map(|entry| match *entry {
+            NativeMenuEntry::Separator(menu) => rune::MenuItem::separator().menu(menu),
+            NativeMenuEntry::Action {
+                menu,
+                id,
+                title,
+                accel,
+                action,
+            } => {
+                let mut item = rune::MenuItem::new(title, action).id(id).menu(menu);
+                if let Some(sc) = accel.and_then(shortcut) {
+                    item = item.key_equivalent(sc).keys_first();
                 }
-            },
-        ),
-        // Help menu
-        menu_action(
-            "Help",
-            "menu-shortcuts",
-            "Keyboard Shortcuts",
-            Some("mod+slash"),
-            |s, _| {
-                s.shortcuts_open = !s.shortcuts_open;
-            },
-        ),
-    ]
+                item
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn trigger_native_menu(state: &mut State, id: &str, tx: &mut Tx) -> bool {
+    for entry in NATIVE_MENU_ENTRIES {
+        if let NativeMenuEntry::Action {
+            id: entry_id,
+            action,
+            ..
+        } = *entry
+            && entry_id == id
+        {
+            action(state, tx);
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn preferred_convertible_format<'a>(

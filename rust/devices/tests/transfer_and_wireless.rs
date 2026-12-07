@@ -981,3 +981,567 @@ fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_nul
     stop.store(true, std::sync::atomic::Ordering::Release);
     handle.join().unwrap();
 }
+
+#[test]
+fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Case 1: Case-insensitive FAT32 SD card where POST /edit for /dune.epub
+    // overwrites the existing /Dune.epub entry in place (only "Dune.epub" appears in /list).
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([(
+        "/Dune.epub".to_owned(),
+        b"OLD FAT32 BYTES".to_vec(),
+    )])));
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let case_insensitive = Arc::new(AtomicBool::new(true));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let server_files = files.clone();
+    let server_deletes = delete_count.clone();
+    let server_ci = case_insensitive.clone();
+    let server_stop = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !server_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let target = parts[1];
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+            if method == "GET" && target == "/status" {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32"}"#,
+                );
+            } else if method == "GET" && target.starts_with("/list") {
+                let list: Vec<Value> = server_files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, data)| {
+                        json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
+                    })
+                    .collect();
+                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
+            } else if method == "POST" && target == "/edit" {
+                let text = String::from_utf8_lossy(&body);
+                let fname_start = text.find("filename=\"").unwrap() + 10;
+                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+                let remote_path = text[fname_start..fname_end].to_owned();
+                let data_start = text.find("\r\n\r\n").unwrap() + 4;
+                let data_end = text.rfind("\r\n--").unwrap();
+                let payload = body[data_start..data_end].to_vec();
+                let mut map = server_files.lock().unwrap();
+                if server_ci.load(Ordering::Acquire)
+                    && let Some(existing_key) = map
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(&remote_path))
+                        .cloned()
+                {
+                    map.insert(existing_key, payload);
+                } else {
+                    map.insert(remote_path, payload);
+                }
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "DELETE" && target.starts_with("/edit?path=") {
+                server_deletes.fetch_add(1, Ordering::AcqRel);
+                let raw = target.strip_prefix("/edit?path=").unwrap();
+                let decoded = percent_encoding::percent_decode_str(raw)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                let mut map = server_files.lock().unwrap();
+                if server_ci.load(Ordering::Acquire) {
+                    if let Some(k) = map
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(&decoded))
+                        .cloned()
+                    {
+                        map.remove(&k);
+                    }
+                } else {
+                    map.remove(&decoded);
+                }
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" {
+                let decoded = percent_encoding::percent_decode_str(target)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                let map = server_files.lock().unwrap();
+                let found = if server_ci.load(Ordering::Acquire) {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
+                        .map(|(_, v)| v.clone())
+                } else {
+                    map.get(&decoded).cloned()
+                };
+                if let Some(data) = found {
+                    respond(&mut stream, "200 OK", &data);
+                } else {
+                    respond(&mut stream, "404 Not Found", b"");
+                }
+            }
+        }
+    });
+
+    let reader = xteink::Reader::find(&format!("http://{addr}")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("dune.epub");
+    fs::write(&src, b"NEW FAT32 CONTENT 123").unwrap();
+
+    let size = reader.upload("/", "dune.epub", &src).unwrap();
+    assert_eq!(size, b"NEW FAT32 CONTENT 123".len() as u64);
+    assert_eq!(
+        delete_count.load(Ordering::Acquire),
+        0,
+        "FAT32 case-differing overwrite must NOT delete the newly uploaded file"
+    );
+    assert_eq!(
+        files.lock().unwrap().get("/Dune.epub").map(Vec::as_slice),
+        Some(&b"NEW FAT32 CONTENT 123"[..])
+    );
+
+    // Case 2: Case-sensitive storage where both /Dune.epub and /dune.epub exist
+    // after uploading /dune.epub -> stale /Dune.epub IS cleaned up.
+    case_insensitive.store(false, Ordering::Release);
+    {
+        let mut map = files.lock().unwrap();
+        map.clear();
+        map.insert("/Dune.epub".into(), b"OLD CASE SENSITIVE".to_vec());
+    }
+    let size2 = reader.upload("/", "dune.epub", &src).unwrap();
+    assert_eq!(size2, b"NEW FAT32 CONTENT 123".len() as u64);
+    assert_eq!(delete_count.load(Ordering::Acquire), 1);
+    let final_files = files.lock().unwrap();
+    assert!(!final_files.contains_key("/Dune.epub"));
+    assert_eq!(
+        final_files.get("/dune.epub").map(Vec::as_slice),
+        Some(&b"NEW FAT32 CONTENT 123"[..])
+    );
+    drop(final_files);
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_without_size() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
+        ("/Append.txt".to_owned(), b"OLD".to_vec()),
+        ("/Flush.txt".to_owned(), b"AAAA".to_vec()),
+    ])));
+    let flush_get_count = Arc::new(AtomicUsize::new(0));
+    let flush_delete_count = Arc::new(AtomicUsize::new(0));
+    let append_delete_count = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let server_files = files.clone();
+    let server_flush_gets = flush_get_count.clone();
+    let server_flush_deletes = flush_delete_count.clone();
+    let server_append_deletes = append_delete_count.clone();
+    let server_stop = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !server_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let target = parts[1];
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+            if method == "GET" && target == "/status" {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-VERIFY"}"#,
+                );
+            } else if method == "GET" && target.starts_with("/list") {
+                let list: Vec<Value> = server_files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, data)| {
+                        let short = name.trim_start_matches('/');
+                        if short == "Append.txt" {
+                            // Firmware omits "size" on /list
+                            json!({"name": short, "type": "file"})
+                        } else {
+                            json!({"name": short, "type": "file", "size": data.len()})
+                        }
+                    })
+                    .collect();
+                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
+            } else if method == "POST" && target == "/edit" {
+                let text = String::from_utf8_lossy(&body);
+                let fname_start = text.find("filename=\"").unwrap() + 10;
+                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+                let remote_path = text[fname_start..fname_end].to_owned();
+                let data_start = text.find("\r\n\r\n").unwrap() + 4;
+                let data_end = text.rfind("\r\n--").unwrap();
+                let payload = body[data_start..data_end].to_vec();
+                let mut map = server_files.lock().unwrap();
+                if remote_path == "/Append.txt" {
+                    // Simulate append-only firmware when the file already exists
+                    map.entry(remote_path)
+                        .or_default()
+                        .extend_from_slice(&payload);
+                } else {
+                    map.insert(remote_path, payload);
+                }
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "DELETE" && target.starts_with("/edit?path=") {
+                let raw = target.strip_prefix("/edit?path=").unwrap();
+                let decoded = percent_encoding::percent_decode_str(raw)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if decoded == "/Append.txt" {
+                    server_append_deletes.fetch_add(1, Ordering::AcqRel);
+                } else if decoded == "/Flush.txt" {
+                    server_flush_deletes.fetch_add(1, Ordering::AcqRel);
+                }
+                server_files.lock().unwrap().remove(&decoded);
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" {
+                let decoded = percent_encoding::percent_decode_str(target)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if decoded == "/Flush.txt" {
+                    let n = server_flush_gets.fetch_add(1, Ordering::AcqRel);
+                    // Call 0 is the pre-upload identical-check (returns old "AAAA").
+                    // Call 1 is verify_upload delay==0 (still unflushed -> returns stale "AAAA"!).
+                    // Call 2+ is verify_upload delay==300 (flushed -> returns new "BBBB").
+                    if n <= 1 {
+                        respond(&mut stream, "200 OK", b"AAAA");
+                        continue;
+                    }
+                }
+                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
+                    respond(&mut stream, "200 OK", &data);
+                } else {
+                    respond(&mut stream, "404 Not Found", b"");
+                }
+            }
+        }
+    });
+
+    let reader = xteink::Reader::find(&format!("http://{addr}")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Append-firmware when /list omits size: verify_upload must NOT propagate
+    //    Incomplete read error; it must return Ok(false) so delete-and-reupload runs.
+    let append_src = dir.path().join("Append.txt");
+    fs::write(&append_src, b"NEW!").unwrap();
+    assert_eq!(reader.upload("/", "Append.txt", &append_src).unwrap(), 4);
+    assert_eq!(append_delete_count.load(Ordering::Acquire), 1);
+    assert_eq!(
+        files.lock().unwrap().get("/Append.txt").map(Vec::as_slice),
+        Some(&b"NEW!"[..])
+    );
+
+    // 2. Same-size overwrite not flushed at delay==0: verify_upload must retry at
+    //    300ms and succeed without deleting/re-uploading.
+    let flush_src = dir.path().join("Flush.txt");
+    fs::write(&flush_src, b"BBBB").unwrap();
+    assert_eq!(reader.upload("/", "Flush.txt", &flush_src).unwrap(), 4);
+    assert_eq!(
+        flush_delete_count.load(Ordering::Acquire),
+        0,
+        "unflushed same-size overwrite should succeed on retry without delete fallback"
+    );
+    assert!(
+        flush_get_count.load(Ordering::Acquire) >= 3,
+        "verify_upload must retry after stale hash on delay==0"
+    );
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
+    let child = "BINDERY_TRANSFER_WIRELESS_REFRESH_READ_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_format_refresh_preserves_read_state_and_date_in_metadata",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    fs::write(
+        cfg.join(wireless::preferences::FILE),
+        serde_json::to_vec(&json!({
+            "extra_customization": [
+                false, "", "", "", false, "9090", false, "",
+                "", "", false, "", true, "75", false, "", "", true
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(&lib, "read", "Read", "bool", false, json!({})).unwrap();
+    bindery_catalogue::custom::create(&lib, "readdate", "Read Date", "datetime", false, json!({}))
+        .unwrap();
+
+    let mut f1 = BTreeMap::new();
+    f1.insert("title".into(), "Refreshed With Date".into());
+    f1.insert("authors".into(), "Author One".into());
+    f1.insert("#read".into(), "true".into());
+    f1.insert("#readdate".into(), "2026-04-01 12:00:00+00:00".into());
+    let id1 = add_txt_book(&lib, dir.path(), "b1.txt", "updated text 1", f1);
+
+    let mut f2 = BTreeMap::new();
+    f2.insert("title".into(), "Refreshed Without Date".into());
+    f2.insert("authors".into(), "Author Two".into());
+    f2.insert("#read".into(), "false".into());
+    let id2 = add_txt_book(&lib, dir.path(), "b2.txt", "updated text 2", f2);
+
+    let meta1 = bindery_catalogue::metadata(&lib, id1).unwrap();
+    let meta2 = bindery_catalogue::metadata(&lib, id2).unwrap();
+    let uuid1 = meta1["uuid"].as_str().unwrap().to_owned();
+    let uuid2 = meta2["uuid"].as_str().unwrap().to_owned();
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "SyncLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+    let observed_opcodes: Arc<Mutex<Vec<(u8, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_client = observed_opcodes.clone();
+    let u1 = uuid1.clone();
+    let u2 = uuid2.clone();
+
+    let client = thread::spawn(move || {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let (code, body) = read_wireless_frame(&mut reader);
+            observed_client.lock().unwrap().push((code, body.clone()));
+            match code {
+                9 => write_wireless_frame(
+                    reader.get_mut(),
+                    0,
+                    json!({
+                        "versionOK": true,
+                        "canStreamBooks": true,
+                        "canStreamMetadata": true,
+                        "canReceiveBookBinary": true,
+                        "canDeleteMultipleBooks": true,
+                        "maxBookContentPacketLen": 65536,
+                        "deviceName": "Sync Reader",
+                        "acceptedExtensions": ["txt"],
+                        "canUseCachedMetadata": false,
+                        "canSendOkToSendbook": true,
+                        "canAcceptLibraryInfo": false,
+                        "isReadSyncCol": "#read",
+                        "isReadDateSyncCol": "#readdate",
+                        "willAskForUpdateBooks": true
+                    }),
+                ),
+                3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
+                1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                6 => {
+                    write_wireless_frame(reader.get_mut(), 0, json!({"count": 2}));
+                    // Both books have an ancient _format_mtime_ (triggers decision.format = Some)
+                    // and _sync_type_ = 3 (force library read state -> reader).
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "title": "Refreshed With Date",
+                            "authors": ["Author One"],
+                            "lpath": "b1.txt",
+                            "uuid": u1,
+                            "size": 10,
+                            "last_modified": "2020-01-01T00:00:00+00:00",
+                            "_format_mtime_": "2020-01-01T00:00:00+00:00",
+                            "_sync_type_": 3,
+                            "_is_read_": false,
+                            "_last_read_date_": null
+                        }),
+                    );
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "title": "Refreshed Without Date",
+                            "authors": ["Author Two"],
+                            "lpath": "b2.txt",
+                            "uuid": u2,
+                            "size": 10,
+                            "last_modified": "2020-01-01T00:00:00+00:00",
+                            "_format_mtime_": "2020-01-01T00:00:00+00:00",
+                            "_sync_type_": 3,
+                            "_is_read_": true,
+                            "_last_read_date_": "2025-01-01T00:00:00+00:00"
+                        }),
+                    );
+                }
+                8 => {
+                    let len = body["length"].as_u64().unwrap() as usize;
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    let mut payload = vec![0u8; len];
+                    reader.read_exact(&mut payload).unwrap();
+                }
+                7 | 16 => {}
+                12 => {
+                    if body["ejecting"] == true {
+                        break;
+                    }
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                other => panic!("unexpected opcode {other}: {body}"),
+            }
+        }
+    });
+
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Connected { .. } => {}
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    server.connection.eject().unwrap();
+    client.join().unwrap();
+
+    let ops = observed_opcodes.lock().unwrap();
+    let meta_msgs: Vec<&Value> = ops
+        .iter()
+        .filter(|(c, _)| *c == 16)
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(meta_msgs.len(), 2, "expected 2 SEND_BOOK_METADATA frames");
+
+    let msg1 = meta_msgs
+        .iter()
+        .find(|m| m["data"]["uuid"] == uuid1)
+        .expect("book 1 SEND_BOOK_METADATA");
+    assert_eq!(msg1["supportsSync"], true);
+    assert_eq!(msg1["data"]["_is_read_"], true);
+    assert!(
+        msg1["data"]["_last_read_date_"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("2026-04-01")),
+        "expected read date on refreshed book 1, got {:?}",
+        msg1["data"]["_last_read_date_"]
+    );
+
+    let msg2 = meta_msgs
+        .iter()
+        .find(|m| m["data"]["uuid"] == uuid2)
+        .expect("book 2 SEND_BOOK_METADATA");
+    assert_eq!(msg2["supportsSync"], true);
+    assert_eq!(msg2["data"]["_is_read_"], false);
+    assert!(
+        msg2["data"].get("_last_read_date_") == Some(&Value::Null),
+        "expected Value::Null for unset read date on refreshed book 2, got {:?}",
+        msg2["data"].get("_last_read_date_")
+    );
+}

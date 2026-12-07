@@ -325,7 +325,7 @@ impl State {
 
     pub(crate) fn open_bulk_editor(&mut self) {
         self.tools_visible = true;
-        self.devices.visible = false;
+        self.close_devices();
         self.protected = Default::default();
         self.tools.bulk.confirm = None;
         self.tools.bulk.sr_preview.clear();

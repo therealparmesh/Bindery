@@ -634,6 +634,236 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
 }
 
 #[test]
+fn kobo_shelves_skips_localized_protected_internal_name_without_rollback() {
+    run_in_isolated_config(
+        "kobo_shelves_skips_localized_protected_internal_name_without_rollback",
+        "BINDERY_PARITY_KOBO_LOCALIZED_SHELF_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Kobo");
+            bindery_catalogue::create(&lib).unwrap();
+            fs::create_dir_all(dev.join("Books")).unwrap();
+
+            let src = dir.path().join("book.txt");
+            fs::write(&src, "hello").unwrap();
+            let id1 =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut f1 = BTreeMap::new();
+            f1.insert("title".into(), "Book One".into());
+            f1.insert("authors".into(), "Author A".into());
+            // Book 1 desires SciFi (normal) and is currently on localized Favoris (InternalName=Shortlist) + StaleUser
+            f1.insert("tags".into(), "SciFi".into());
+            bindery_catalogue::edit(&lib, id1, &f1, None).unwrap();
+
+            let id2 =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut f2 = BTreeMap::new();
+            f2.insert("title".into(), "Book Two".into());
+            f2.insert("authors".into(), "Author B".into());
+            // Book 2 desires Favoris (collides with localized Shortlist!) AND Classics (normal)
+            f2.insert("tags".into(), "Favoris, Classics".into());
+            bindery_catalogue::edit(&lib, id2, &f2, None).unwrap();
+
+            fs::write(dev.join("Books/One.epub"), b"epub1").unwrap();
+            fs::write(dev.join("Books/Two.epub"), b"epub2").unwrap();
+            let db_path = create_kobo_db(&dev, true);
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO content (ContentID, BookID, Title, Attribution) VALUES
+                   ('file:///mnt/onboard/Books/One.epub', NULL, 'Book One', 'Author A'),
+                   ('file:///mnt/onboard/Books/Two.epub', NULL, 'Book Two', 'Author B');
+                 INSERT INTO Shelf (CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced) VALUES
+                   ('2025-01-01T00:00:00Z', 'Favoris', 'Shortlist', '2025-01-01T00:00:00Z', 'Favoris', 'UserTag', 'false', 'true', 'false'),
+                   ('2025-01-01T00:00:00Z', 'StaleUser', 'StaleUser', '2025-01-01T00:00:00Z', 'StaleUser', 'UserTag', 'false', 'true', 'false');
+                 INSERT INTO ShelfContent (ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced) VALUES
+                   ('Favoris', 'file:///mnt/onboard/Books/One.epub', '2025-01-01T00:00:00Z', 'false', 'false'),
+                   ('StaleUser', 'file:///mnt/onboard/Books/One.epub', '2025-01-01T00:00:00Z', 'false', 'false');",
+            )
+            .unwrap();
+            drop(conn);
+
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({ "manage_device_metadata": "on_connect" })).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "manage_collections": true,
+                    "use_collections_columns": true,
+                    "collections_columns": "tags",
+                    "create_collections": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let books = vec![
+                DeviceBook {
+                    title: "Book One".into(),
+                    authors: vec!["Author A".into()],
+                    path: "Books/One.epub".into(),
+                    uuid: None,
+                    application_id: Some(id1),
+                    kobo: None,
+                    collections: vec![],
+                },
+                DeviceBook {
+                    title: "Book Two".into(),
+                    authors: vec!["Author B".into()],
+                    path: "Books/Two.epub".into(),
+                    uuid: None,
+                    application_id: Some(id2),
+                    kobo: None,
+                    collections: vec![],
+                },
+            ];
+
+            let changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
+            assert_eq!(changes, 3, "SciFi added, StaleUser removed, Classics added");
+
+            let conn = Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ShelfName FROM ShelfContent WHERE ContentId = ? AND _IsDeleted = 'false' ORDER BY ShelfName",
+                )
+                .unwrap();
+            let b1_shelves: Vec<String> = stmt
+                .query_map(["file:///mnt/onboard/Books/One.epub"], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(b1_shelves, vec!["Favoris", "SciFi"]);
+
+            let b2_shelves: Vec<String> = stmt
+                .query_map(["file:///mnt/onboard/Books/Two.epub"], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(b2_shelves, vec!["Classics"]);
+        },
+    );
+}
+
+#[test]
+fn kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap() {
+    run_in_isolated_config(
+        "kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap",
+        "BINDERY_PARITY_KOBO_LEGACY_SHELF_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("LegacyKobo");
+            bindery_catalogue::create(&lib).unwrap();
+            fs::create_dir_all(dev.join("Books")).unwrap();
+
+            let src = dir.path().join("book.txt");
+            fs::write(&src, "hello").unwrap();
+            let id =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), "Legacy Book".into());
+            fields.insert("authors".into(), "Author".into());
+            fields.insert("tags".into(), "LegacyTag".into());
+            fields.insert("series".into(), "TouchSeries".into());
+            bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+            fs::write(dev.join("Books/Legacy.epub"), b"epub").unwrap();
+            let db_path = create_kobo_db(&dev, true);
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "UPDATE dbversion SET version = 171;
+                 INSERT INTO content (ContentID, BookID, Title, Attribution)
+                   VALUES ('file:///mnt/onboard/Books/Legacy.epub', NULL, 'Legacy Book', 'Author');",
+            )
+            .unwrap();
+            drop(conn);
+
+            // KOBOTOUCH uses series; legacy KOBO uses extra_customization[0] = "tags" (collections_columns unset!)
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "manage_collections": true,
+                    "use_collections_columns": true,
+                    "collections_columns": "series",
+                    "create_collections": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                cfg.join("device_drivers_KOBO.py.json"),
+                serde_json::to_vec(&json!({
+                    "extra_customization": ["tags", true, true, true, false, false, false],
+                    "create_collections": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let books = vec![DeviceBook {
+                title: "Legacy Book".into(),
+                authors: vec!["Author".into()],
+                path: "Books/Legacy.epub".into(),
+                uuid: None,
+                application_id: Some(id),
+                kobo: None,
+                collections: vec![],
+            }];
+
+            // DB version 171 exceeds legacy KOBO's 170 cap -> no changes
+            let capped = kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO").unwrap();
+            assert_eq!(capped, 0, "legacy KOBO must refuse DB version > 170");
+
+            // Drop DB version to 170 -> legacy KOBO loads device_drivers_KOBO.py.json and
+            // reads shelf columns from extra_customization[0] ("tags"), NOT KOBOTOUCH's "series".
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("UPDATE dbversion SET version = 170", [])
+                .unwrap();
+            drop(conn);
+
+            let legacy_changes =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO").unwrap();
+            assert_eq!(legacy_changes, 1);
+
+            let conn = Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false' ORDER BY ShelfName")
+                .unwrap();
+            let shelves: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(shelves, vec!["LegacyTag"]);
+            drop(stmt);
+            drop(conn);
+
+            // Verify KOBOTOUCH still syncs at DB version 171 using its own config
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("UPDATE dbversion SET version = 171", [])
+                .unwrap();
+            drop(conn);
+            let touch_changes =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH").unwrap();
+            assert_eq!(touch_changes, 1);
+            let conn = Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false' ORDER BY ShelfName")
+                .unwrap();
+            let shelves: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(shelves, vec!["LegacyTag", "TouchSeries"]);
+        },
+    );
+}
+
+#[test]
 fn user_defined_driver_accepts_blank_and_0xffff_bcd_as_wildcard() {
     let base = DRIVERS
         .iter()

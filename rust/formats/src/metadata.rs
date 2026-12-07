@@ -406,16 +406,24 @@ fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: 
 }
 
 pub(crate) fn language(code: &str) -> String {
-    let primary = code
-        .split(['-', '_'])
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(canonical) = crate::languages::canonical(trimmed) {
+        return canonical.to_owned();
+    }
+    let primary = trimmed
+        .split(['-', '_', '@'])
         .next()
-        .unwrap_or(code)
+        .unwrap_or(trimmed)
+        .trim()
         .to_ascii_lowercase();
     isolang::Language::from_639_1(&primary)
         .or_else(|| isolang::Language::from_639_3(&primary))
-        .or_else(|| isolang::Language::from_name(code))
+        .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
         .map(|l| l.to_639_3().to_owned())
-        .unwrap_or_else(|| code.to_owned())
+        .unwrap_or_else(|| trimmed.to_owned())
 }
 
 pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
@@ -517,11 +525,15 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         .ok()
                         .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 }
-                _ if is_series_collection(node, n) && m.series.is_none() && !val.is_empty() => {
-                    m.series = Some(val);
-                    m.series_index = refined(node, n, "group-position")
-                        .and_then(|i| i.parse::<f64>().ok())
-                        .filter(|v| v.is_finite());
+                _ if is_series_collection(node, n) && !val.is_empty() => {
+                    if m.series.is_none() {
+                        m.series = Some(val);
+                    }
+                    if m.series_index.is_none() {
+                        m.series_index = refined(node, n, "group-position")
+                            .and_then(|i| i.parse::<f64>().ok())
+                            .filter(|v| v.is_finite());
+                    }
                 }
                 _ => {}
             }

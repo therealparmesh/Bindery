@@ -271,10 +271,18 @@ pub(crate) fn edit(
             "tags" => core.push((CP, "keywords", v)),
             "languages" => {
                 let v = value.split(',').next().unwrap_or("").trim();
-                let lang = isolang::Language::from_639_3(v)
-                    .and_then(|l| l.to_639_1())
-                    .unwrap_or(v);
-                core.push((DC, "language", lang.into()));
+                let lang = if v.is_empty() {
+                    String::new()
+                } else {
+                    crate::languages::bcp47(v).unwrap_or_else(|| {
+                        let lower = v.to_ascii_lowercase();
+                        isolang::Language::from_639_3(&lower)
+                            .and_then(|l| l.to_639_1())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_owned())
+                    })
+                };
+                core.push((DC, "language", lang));
             }
             "publisher" => app.push((EP, "Company", v)),
             k => return Err(format!("Word document properties do not support {k}")),

@@ -111,6 +111,10 @@ impl AutoMerge {
         }
         drop(candidates);
         drop(db);
+        if editions.is_empty() || (self.mode == Mode::NewRecord && existing_format) {
+            add(root, file, mi)?;
+            return Ok((1, 0));
+        }
         for (id, uuid) in &editions {
             format_change(
                 root,
@@ -125,10 +129,73 @@ impl AutoMerge {
                 },
             )?;
         }
-        let new = editions.is_empty() || (self.mode == Mode::NewRecord && existing_format);
-        if new {
-            add(root, file, mi)?;
-        }
-        Ok((usize::from(new), editions.len()))
+        Ok((0, editions.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_record_mode_creates_new_record_without_mutating_existing_editions() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+
+        let txt1 = dir.path().join("a.txt");
+        let md1 = dir.path().join("a.md");
+        let txt2 = dir.path().join("b.txt");
+        let epub1 = dir.path().join("a.epub");
+        std::fs::write(&txt1, b"original txt").unwrap();
+        std::fs::write(&md1, b"original md").unwrap();
+        std::fs::write(&txt2, b"replacement txt").unwrap();
+        std::fs::write(&epub1, b"new epub").unwrap();
+
+        let mi_base = Import {
+            title: "Same Title".into(),
+            authors: vec!["Same Author".into()],
+            ..Default::default()
+        };
+        let id1 = add(&lib, &txt1, &mi_base).unwrap();
+        let id2 = add(&lib, &md1, &mi_base).unwrap();
+
+        let merger = AutoMerge {
+            mode: Mode::NewRecord,
+            articles: None,
+            space: Regex::new(r"\s+").unwrap(),
+        };
+
+        // Importing a format that already exists on edition 1 must create a new record
+        // WITHOUT mutating edition 1 (cover/content) or attaching TXT to edition 2.
+        let mut cover = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut cover),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let mi_dup = Import {
+            title: "Same Title".into(),
+            authors: vec!["Same Author".into()],
+            cover: Some(cover),
+            ..Default::default()
+        };
+        let (created, merged) = merger.import(&lib, &txt2, &mi_dup).unwrap();
+        assert_eq!((created, merged), (1, 0));
+
+        let opened = crate::library::Library::open(&lib).unwrap();
+        assert_eq!(opened.books.len(), 3);
+        let m1 = crate::metadata(&lib, id1).unwrap();
+        let m2 = crate::metadata(&lib, id2).unwrap();
+        assert_eq!(m1["formats"], serde_json::json!(["TXT"]));
+        assert_eq!(m1["has_cover"], false);
+        assert_eq!(m2["formats"], serde_json::json!(["MD"]));
+        assert_eq!(m2["has_cover"], false);
+
+        // When no existing edition has EPUB, NewRecord merges into existing editions.
+        let (created2, merged2) = merger.import(&lib, &epub1, &mi_base).unwrap();
+        assert_eq!((created2, merged2), (0, 3));
+        assert_eq!(crate::library::Library::open(&lib).unwrap().books.len(), 3);
     }
 }

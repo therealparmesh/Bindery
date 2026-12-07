@@ -96,6 +96,12 @@ pub fn apply_with_stored<'a>(
                 "series_index" if book["series"].as_str().is_none_or(|s| s.trim().is_empty()) => {
                     String::new()
                 }
+                "rating" => v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|n| *n > 0.)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
                 "authors" | "author" => book["authors"]
                     .as_array()
                     .into_iter()

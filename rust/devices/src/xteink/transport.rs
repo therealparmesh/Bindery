@@ -308,10 +308,16 @@ impl Reader {
             .collect())
     }
     pub fn lookup(&self, directory: &str, name: &str) -> io::Result<Option<Entry>> {
-        Ok(self
-            .files(directory)?
-            .into_iter()
-            .find(|v| UniCase::new(v.name.as_str()) == UniCase::new(name)))
+        let entries = self.files(directory)?;
+        Ok(entries
+            .iter()
+            .find(|v| v.name == name)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|v| UniCase::new(v.name.as_str()) == UniCase::new(name))
+            })
+            .cloned())
     }
     pub fn download(
         &self,
@@ -378,13 +384,16 @@ impl Reader {
     ) -> io::Result<bool> {
         for delay in [0, 300, 800] {
             if delay > 0 {
-                std::thread::sleep(Duration::from_millis(delay))
+                std::thread::sleep(Duration::from_millis(delay));
             }
             if let Some(entry) = self.lookup(dir, name)?
                 && !entry.folder
                 && entry.size.is_none_or(|s| s == size)
+                && self
+                    .download(path, Some(size), &mut io::sink())
+                    .is_ok_and(|actual| actual == *digest)
             {
-                return Ok(self.download(path, Some(size), &mut io::sink())? == *digest);
+                return Ok(true);
             }
         }
         Ok(false)
@@ -438,12 +447,15 @@ impl Reader {
         if self.verify_upload(&dir, name, &path, size, &digest)? {
             if let Some(ref old) = existing
                 && old.name != name
-                && let Some(stale) = self
-                    .files(&dir)?
-                    .into_iter()
-                    .find(|e| e.name == old.name && !e.folder)
             {
-                let _ = self.delete(&dir, &stale);
+                let entries = self.files(&dir)?;
+                if entries.iter().any(|e| e.name == name && !e.folder)
+                    && let Some(stale) = entries
+                        .into_iter()
+                        .find(|e| e.name == old.name && !e.folder)
+                {
+                    let _ = self.delete(&dir, &stale);
+                }
             }
             return Ok(size);
         }
@@ -468,7 +480,13 @@ impl Reader {
         while let Some((dir, e, visited)) = pending.pop() {
             let path = join(&dir, &e.name);
             if !visited {
-                if self.lookup(&dir, &e.name)?.as_ref() != Some(&e) {
+                if self
+                    .files(&dir)?
+                    .into_iter()
+                    .find(|v| v.name == e.name)
+                    .as_ref()
+                    != Some(&e)
+                {
                     return Err(io::Error::other(format!(
                         "{} has changed. Refresh before deleting.",
                         e.name
@@ -487,7 +505,7 @@ impl Reader {
                 }
             }
             self.response("DELETE", &format!("/edit?path={}", quote(&path, false)), 12)?;
-            if self.lookup(&dir, &e.name)?.is_some() {
+            if self.files(&dir)?.into_iter().any(|v| v.name == e.name) {
                 return Err(io::Error::other(format!(
                     "The reader still lists {path}. Deletion stopped."
                 )));

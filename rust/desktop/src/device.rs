@@ -162,6 +162,10 @@ impl Devices {
     pub(crate) fn clear_conversion(&mut self) {
         self.conversion = None;
     }
+    #[cfg(test)]
+    pub(crate) fn has_conversion(&self) -> bool {
+        self.conversion.is_some()
+    }
     pub(crate) fn clear_mounted_editors(&mut self) {
         self.driver_editor = None;
         self.kobo_cover = None;
@@ -392,10 +396,12 @@ impl State {
                     self.devices.selected = None;
                     self.devices.remote = books;
                     self.devices.status.clear();
+                    self.sync_on_device_filter();
                 }
                 Event::Books(books) => {
                     self.devices.selected = None;
                     self.devices.remote = books;
+                    self.sync_on_device_filter();
                 }
                 Event::Synchronized {
                     changed,

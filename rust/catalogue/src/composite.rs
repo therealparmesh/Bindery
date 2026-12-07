@@ -46,6 +46,13 @@ impl Evaluator<'_> {
             self.rendered.borrow_mut().insert(key.into(), value.clone());
             return Ok(value);
         }
+        if key == "series_index"
+            && self.data["series"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Ok(String::new());
+        }
         let v = &self.data[key];
         if v.is_null() {
             if let Some(v) = self.data["identifiers"][key].as_str() {
@@ -53,7 +60,7 @@ impl Evaluator<'_> {
             }
             if column.is_some()
                 || self.data.get(key).is_some()
-                || matches!(key, "" | "isbn" | "doi" | "lccn" | "issn")
+                || matches!(key, "" | "isbn" | "doi" | "lccn" | "issn" | "pages")
             {
                 return Ok(String::new());
             }
@@ -98,8 +105,17 @@ impl Evaluator<'_> {
                     strings.join(column.map_or(", ", Column::separator))
                 }
             }
+            Value::Number(n) if key == "rating" => {
+                let r = n.as_f64().unwrap_or(0.);
+                if r > 0. { r.to_string() } else { String::new() }
+            }
             Value::Number(n) if column.is_some_and(|c| c.kind == "rating") => {
-                (n.as_f64().unwrap_or(0.) / 2.).to_string()
+                let r = n.as_f64().unwrap_or(0.);
+                if r > 0. {
+                    (r / 2.).to_string()
+                } else {
+                    String::new()
+                }
             }
             Value::Number(n) => {
                 let number = n.as_f64().unwrap_or_default().to_string();

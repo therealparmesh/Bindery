@@ -3290,3 +3290,248 @@ fn conversion_embed_clears_stale_user_metadata_when_library_has_no_custom_column
         "stale user_metadata must be cleared when library has no custom columns: {after_text}"
     );
 }
+
+#[test]
+fn round2_regressions_rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
+    use bindery_catalogue::{bulk, conversion};
+
+    // 1. Bug 2: rename_category non-ASCII case-only merge on single-valued series & publisher
+    // must NOT lose any book's series or publisher.
+    {
+        let (dir, lib) = new_library();
+        let b1 = add_txt(
+            &lib,
+            dir.path(),
+            "s1.txt",
+            "one",
+            import(
+                "One",
+                &["Author"],
+                &[("series", "élan"), ("publisher", "élan press")],
+            ),
+        );
+        let b2 = add_txt(
+            &lib,
+            dir.path(),
+            "s2.txt",
+            "two",
+            import(
+                "Two",
+                &["Author"],
+                &[("series", "Élan"), ("publisher", "Élan Press")],
+            ),
+        );
+        bulk::rename_category(&lib, "series", "élan", Some("Élan")).unwrap();
+        bulk::rename_category(&lib, "publisher", "élan press", Some("Élan Press")).unwrap();
+        let m1 = metadata(&lib, b1).unwrap();
+        let m2 = metadata(&lib, b2).unwrap();
+        assert_eq!(m1["series"], "Élan");
+        assert_eq!(m2["series"], "Élan");
+        assert_eq!(m1["publisher"], "Élan Press");
+        assert_eq!(m2["publisher"], "Élan Press");
+    }
+
+    // 2. Bugs 3 & 4: `{pages}` on unscanned books, unrated `{rating}`, standalone `{series_index}`,
+    // and plugboard unrated `{rating}`.
+    {
+        let (dir, lib) = new_library();
+        custom::create(
+            &lib,
+            "pg_comp",
+            "Pages Comp",
+            "composite",
+            false,
+            json!({"composite_template": "{title}{pages:| (| pp)}"}),
+        )
+        .unwrap();
+        custom::create(
+            &lib,
+            "rate_comp",
+            "Rating Comp",
+            "composite",
+            false,
+            json!({"composite_template": "{title}{rating:| (|★)}"}),
+        )
+        .unwrap();
+        custom::create(
+            &lib,
+            "sidx_comp",
+            "Series Index Comp",
+            "composite",
+            false,
+            json!({"composite_template": "{title}{series_index:| #|}"}),
+        )
+        .unwrap();
+
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "unscanned.txt",
+            "hello",
+            import("Plain Book", &["Author"], &[]),
+        );
+        let meta = metadata(&lib, id).unwrap();
+        assert!(meta["pages"].is_null());
+        assert_eq!(meta["#pg_comp"], "Plain Book");
+        assert_eq!(meta["#rate_comp"], "Plain Book");
+        assert_eq!(meta["#sidx_comp"], "Plain Book");
+
+        let opened = Library::open(&lib).unwrap();
+        let book = opened.books.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(
+            book.extra.get("#pg_comp").map(Vec::as_slice),
+            Some(&["Plain Book".to_owned()][..])
+        );
+        assert_eq!(
+            book.extra.get("#rate_comp").map(Vec::as_slice),
+            Some(&["Plain Book".to_owned()][..])
+        );
+        assert_eq!(
+            book.extra.get("#sidx_comp").map(Vec::as_slice),
+            Some(&["Plain Book".to_owned()][..])
+        );
+
+        // Plugboard must treat unrated rating (0.0 or null) as empty string.
+        let boards = json!({"epub": {"any device": [["{title}{rating:| (|★)}", "title"]]}});
+        let applied_unrated = plugboard::apply(&meta, &boards, "epub", "save_to_disk").unwrap();
+        assert_eq!(applied_unrated["title"], "Plain Book");
+
+        // Once rated + pages populated + series set, templates render them cleanly.
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO books_pages_link(book, pages, algorithm, format, format_size) VALUES(?1, 320, 0, 'TXT', 5)",
+                [id],
+            )
+            .unwrap();
+        }
+        edit(
+            &lib,
+            id,
+            &fields(&[("rating", "4.5"), ("series", "Arc"), ("series_index", "2")]),
+            None,
+        )
+        .unwrap();
+        let meta2 = metadata(&lib, id).unwrap();
+        assert_eq!(meta2["pages"], 320);
+        assert_eq!(meta2["#pg_comp"], "Plain Book (320 pp)");
+        assert_eq!(meta2["#rate_comp"], "Plain Book (4.5★)");
+        assert_eq!(meta2["#sidx_comp"], "Plain Book #2");
+        let applied_rated = plugboard::apply(&meta2, &boards, "epub", "save_to_disk").unwrap();
+        assert_eq!(applied_rated["title"], "Plain Book (4.5★)");
+    }
+
+    // 3. Bug 6: `Column::restore` preserves literal `"None"` on non-datetime custom columns
+    // while still treating `"None"` as unset on datetime columns.
+    {
+        let (dir, lib) = new_library();
+        custom::create(
+            &lib,
+            "status",
+            "Status",
+            "enumeration",
+            false,
+            json!({"enum_values": ["None", "Active"]}),
+        )
+        .unwrap();
+        custom::create(&lib, "label", "Label", "text", false, json!({})).unwrap();
+        custom::create(&lib, "subseries", "Subseries", "series", false, json!({})).unwrap();
+        custom::create(&lib, "notes", "Notes", "comments", false, json!({})).unwrap();
+        custom::create(&lib, "readdate", "Read Date", "datetime", false, json!({})).unwrap();
+
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "none_lit.txt",
+            "hello",
+            import(
+                "Literal None",
+                &["Author"],
+                &[
+                    ("#status", "None"),
+                    ("#label", "None"),
+                    ("#subseries", "None"),
+                    ("#notes", "None"),
+                ],
+            ),
+        );
+        // Remove to trash and restore (which goes through `opf::restore` -> `Column::restore`).
+        remove(&lib, id).unwrap();
+        restore_book(&lib, id).unwrap();
+        let opened = Library::open(&lib).unwrap();
+        let restored = metadata(&lib, opened.books[0].id).unwrap();
+        assert_eq!(restored["#status"], "None");
+        assert_eq!(restored["#label"], "None");
+        assert_eq!(restored["#subseries"], "None");
+        assert_eq!(restored["#notes"], "None");
+        assert!(restored["#readdate"].is_null());
+    }
+
+    // 4. Bug 10: `metadata::add` skips `"und"` when picking language for `title_sort`
+    // and respects explicit `title_sort`.
+    {
+        let (dir, lib) = new_library();
+        let id_fr = add_txt(
+            &lib,
+            dir.path(),
+            "fr.txt",
+            "bonjour",
+            import(
+                "Le Petit Prince",
+                &["Antoine"],
+                &[("languages", "und, fra")],
+            ),
+        );
+        assert_eq!(
+            metadata(&lib, id_fr).unwrap()["title_sort"],
+            "Petit Prince, Le"
+        );
+
+        let id_explicit = add_txt(
+            &lib,
+            dir.path(),
+            "fr2.txt",
+            "bonjour",
+            import(
+                "Le Petit Prince",
+                &["Antoine"],
+                &[("languages", "fra"), ("title_sort", "Custom Sort")],
+            ),
+        );
+        assert_eq!(
+            metadata(&lib, id_explicit).unwrap()["title_sort"],
+            "Custom Sort"
+        );
+
+        let id_empty = add_txt(
+            &lib,
+            dir.path(),
+            "fr3.txt",
+            "bonjour",
+            import(
+                "Le Petit Prince",
+                &["Antoine"],
+                &[("languages", "fra"), ("title_sort", "")],
+            ),
+        );
+        assert_eq!(metadata(&lib, id_empty).unwrap()["title_sort"], "");
+    }
+
+    // 5. Bug 11: Converting `.pdb` -> non-writable format (`.html`) must preserve `authors`.
+    {
+        let (dir, lib) = new_library();
+        let seed_txt = dir.path().join("seed.txt");
+        fs::write(&seed_txt, "Chapter 1\n\nHello from PalmDOC.\n").unwrap();
+        let pdb_path = dir.path().join("palm.pdb");
+        bindery_formats::convert(&seed_txt, &pdb_path).unwrap();
+
+        let id = add(&lib, &pdb_path, &import("Palm Tale", &["Jane Doe"], &[])).unwrap();
+        let html_out = dir.path().join("out.html");
+        conversion::convert(&lib, id, &pdb_path, &html_out).unwrap();
+        let html = fs::read_to_string(&html_out).unwrap();
+        assert!(
+            html.contains("Jane Doe"),
+            "converted HTML from PDB must preserve author metadata: {html}"
+        );
+    }
+}

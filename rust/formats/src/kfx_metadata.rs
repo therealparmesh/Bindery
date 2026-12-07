@@ -101,9 +101,14 @@ fn clean(s: &str) -> String {
 }
 
 const YJ_MAX_SYMBOL_ID: usize = 851;
+const ION_SYSTEM_MAX_SYMBOL_ID: usize = 9;
 
-fn resolve_local_symbol(doc_symbols: &[String], sym_id: u32) -> Option<&str> {
-    let idx = (sym_id as usize).checked_sub(YJ_MAX_SYMBOL_ID + 1)?;
+fn resolve_local_symbol(
+    doc_symbols: &[String],
+    local_sym_base: usize,
+    sym_id: u32,
+) -> Option<&str> {
+    let idx = (sym_id as usize).checked_sub(local_sym_base.checked_add(1)?)?;
     doc_symbols.get(idx).map(String::as_str)
 }
 
@@ -113,6 +118,9 @@ fn read_entity_payload(
     size: u64,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, String> {
+    if size < 10 {
+        return Err("Invalid Kindle metadata entity".into());
+    }
     let at = |e: std::io::Error| e.to_string();
     file.seek(SeekFrom::Start(begin)).map_err(at)?;
     let mut en = [0; 10];
@@ -157,6 +165,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
 
     let mut index_table: Option<(u64, u64)> = None;
     let mut doc_symbols: Vec<String> = Vec::new();
+    let mut local_sym_base: Option<usize> = None;
     if (4..=METADATA_LIMIT).contains(&info_len)
         && info_off.checked_add(info_len).is_some_and(|e| e <= len)
     {
@@ -185,6 +194,8 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 if sym_bytes.starts_with(&ION_BVM)
                     && let Ok(sym_vals) = decode_stream(&sym_bytes)
                 {
+                    let mut top_max_id: Option<usize> = None;
+                    let mut imports_base: Option<usize> = None;
                     for sv in sym_vals {
                         if let Some(list) = sv.get_field(7).and_then(|f| f.as_list()) {
                             for item in list {
@@ -193,11 +204,39 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                                 }
                             }
                         }
+                        if let Some(mid) = sv
+                            .get_field(8)
+                            .and_then(|f| f.as_u64())
+                            .and_then(|v| usize::try_from(v).ok())
+                        {
+                            top_max_id = Some(mid);
+                        }
+                        if let Some(imports) = sv.get_field(6).and_then(|f| f.as_list()) {
+                            let mut sum = ION_SYSTEM_MAX_SYMBOL_ID;
+                            let mut any_import = false;
+                            for imp in imports {
+                                if let Some(mid) = imp
+                                    .get_field(8)
+                                    .and_then(|f| f.as_u64())
+                                    .and_then(|v| usize::try_from(v).ok())
+                                {
+                                    sum = sum.saturating_add(mid);
+                                    any_import = true;
+                                }
+                            }
+                            if any_import {
+                                imports_base = Some(sum);
+                            }
+                        }
                     }
+                    local_sym_base = top_max_id
+                        .and_then(|mid| mid.checked_sub(doc_symbols.len()))
+                        .or(imports_base);
                 }
             }
         }
     }
+    let local_sym_base = local_sym_base.unwrap_or(YJ_MAX_SYMBOL_ID);
 
     let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
     if let Some((idx_off, idx_len)) = index_table {
@@ -215,7 +254,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
                 .ok_or("Invalid Kindle entity offset")?;
             let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
-            if size < 10 || begin.checked_add(size).is_none_or(|n| n > len) {
+            if begin.checked_add(size).is_none_or(|n| n > len) {
                 return Err("Invalid Kindle entity boundary".into());
             }
             entries.push((entity_id, kind, begin, size));
@@ -246,7 +285,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
                 .ok_or("Invalid Kindle entity offset")?;
             let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
-            if size < 10 || begin.checked_add(size).is_none_or(|n| n > len) {
+            if begin.checked_add(size).is_none_or(|n| n > len) {
                 return Err("Invalid Kindle entity boundary".into());
             }
             entries.push((entity_id, kind, begin, size));
@@ -295,21 +334,23 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                         f.as_str().map(str::to_owned).or_else(|| {
                             f.as_symbol()
                                 .and_then(|s| u32::try_from(s).ok())
-                                .and_then(|s| resolve_local_symbol(&doc_symbols, s))
+                                .and_then(|s| resolve_local_symbol(&doc_symbols, local_sym_base, s))
                                 .map(str::to_owned)
                         })
                     })
                     .filter(|s| !s.is_empty());
                 if let Some(loc) = loc {
                     ext_by_id.insert(entity_id, loc.clone());
-                    if let Some(sym_name) = resolve_local_symbol(&doc_symbols, entity_id) {
+                    if let Some(sym_name) =
+                        resolve_local_symbol(&doc_symbols, local_sym_base, entity_id)
+                    {
                         ext_by_name.insert(sym_name.to_owned(), loc.clone());
                     }
                     if let Some(res_name) = v.get_field(175).and_then(|f| {
                         f.as_str().map(str::to_owned).or_else(|| {
                             f.as_symbol()
                                 .and_then(|s| u32::try_from(s).ok())
-                                .and_then(|s| resolve_local_symbol(&doc_symbols, s))
+                                .and_then(|s| resolve_local_symbol(&doc_symbols, local_sym_base, s))
                                 .map(str::to_owned)
                         })
                     }) {
@@ -397,13 +438,14 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 .or_else(|| {
                     cover_sym_id.and_then(|id| {
                         ext_by_id.get(&id).or_else(|| {
-                            resolve_local_symbol(&doc_symbols, id).and_then(|n| ext_by_name.get(n))
+                            resolve_local_symbol(&doc_symbols, local_sym_base, id)
+                                .and_then(|n| ext_by_name.get(n))
                         })
                     })
                 })
                 .map(String::as_str);
             for (ent_id, begin, size) in &raw_media {
-                let sym_name = resolve_local_symbol(&doc_symbols, *ent_id);
+                let sym_name = resolve_local_symbol(&doc_symbols, local_sym_base, *ent_id);
                 let matched = match target_location {
                     Some(loc) => sym_name == Some(loc),
                     None => {
@@ -435,14 +477,21 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
 }
 
 fn language(raw: &str) -> Option<String> {
-    let raw = raw
-        .trim()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(canonical) = crate::languages::canonical(trimmed) {
+        return Some(canonical.to_owned());
+    }
+    let primary = trimmed
         .split(['-', '_', '@'])
         .next()?
+        .trim()
         .to_ascii_lowercase();
-    isolang::Language::from_639_1(&raw)
-        .or_else(|| isolang::Language::from_639_3(&raw))
-        .or_else(|| isolang::Language::from_name_lowercase(&raw))
+    isolang::Language::from_639_1(&primary)
+        .or_else(|| isolang::Language::from_639_3(&primary))
+        .or_else(|| isolang::Language::from_name_lowercase(&primary))
         .map(|v| v.to_639_3().into())
 }
 fn date(s: &str) -> Option<String> {

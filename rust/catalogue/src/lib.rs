@@ -181,6 +181,7 @@ pub(crate) fn read_metadata_fields(
     } else {
         serde_json::Value::String(title_sort(&series_name))
     };
+    data["pages"] = serde_json::Value::Null;
     if let Ok(pages) = db.query_row(
         "SELECT pages FROM books_pages_link WHERE book=?",
         [id],

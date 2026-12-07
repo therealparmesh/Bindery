@@ -2,7 +2,7 @@
 use crate::{BookMetadata, Lookup, Providers};
 use serde_json::Value;
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{HashMap, HashSet},
     path::Path,
 };
@@ -152,16 +152,11 @@ impl Scored {
             data,
         }
     }
+    fn sort_key(&self) -> ([bool; 5], Reverse<usize>, usize) {
+        (self.base, Reverse(self.comment_len), self.ordinal)
+    }
     fn compare(&self, o: &Self) -> Ordering {
-        self.base.cmp(&o.base).then_with(|| {
-            let a = self.comment_len;
-            let b = o.comment_len;
-            if a > 0 && b > 0 && 20 * a.abs_diff(b) > a + b {
-                b.cmp(&a)
-            } else {
-                self.ordinal.cmp(&o.ordinal)
-            }
-        })
+        self.sort_key().cmp(&o.sort_key())
     }
 }
 
@@ -424,5 +419,118 @@ impl Providers {
                 .collect(),
             append_comments: prefs["append_comments"] == true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate_with_comment(title: &str, comment_len: usize) -> Candidate {
+        let mut book = BookMetadata::default();
+        book.insert("title", title.to_owned());
+        book.insert("authors", "A. Reader".to_owned());
+        if comment_len > 0 {
+            book.insert("comments", "x".repeat(comment_len));
+        }
+        Candidate {
+            book,
+            cached_cover: false,
+        }
+    }
+
+    #[test]
+    fn scored_compare_is_strict_total_order_and_sorts_large_lists() {
+        let query = Lookup {
+            title: "Night Harbor".into(),
+            authors: "A. Reader".into(),
+            ..Default::default()
+        };
+        // Includes the previously cyclic triples [100, 0, 200] and [100, 109, 119]
+        // plus >25 total candidates to exercise driftsort (>20 elements).
+        let lengths = [
+            100, 0, 200, 100, 109, 119, 0, 50, 55, 60, 100, 109, 119, 200, 0, 1, 10, 11, 12, 99,
+            100, 101, 109, 110, 119, 120, 250, 0, 300, 150,
+        ];
+        assert!(lengths.len() > 25);
+
+        let scored: Vec<Scored> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let title = if i % 7 == 0 {
+                    "Other Book"
+                } else {
+                    "Night Harbor"
+                };
+                Scored::new(
+                    &query,
+                    "Google",
+                    candidate_with_comment(title, len),
+                    i,
+                    "eng",
+                )
+            })
+            .collect();
+
+        // Exhaustively verify reflexivity, antisymmetry, and transitivity across all triples.
+        for a in &scored {
+            assert_eq!(a.compare(a), Ordering::Equal);
+            for b in &scored {
+                let ab = a.compare(b);
+                let ba = b.compare(a);
+                assert_eq!(ab, ba.reverse());
+                for c in &scored {
+                    let bc = b.compare(c);
+                    let ac = a.compare(c);
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(ac, Ordering::Greater);
+                    }
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less);
+                    }
+                }
+            }
+        }
+
+        // Sorting >25 candidates must not panic and must rank non-empty/longer comments first.
+        let mut sorted = scored;
+        sorted.sort_by(Scored::compare);
+        for pair in sorted.windows(2) {
+            assert_ne!(pair[0].compare(&pair[1]), Ordering::Greater);
+        }
+
+        // Verify identify_editions end-to-end with >25 unique candidates including
+        // [100, 0, 200] and [100, 109, 119].
+        let candidates: Vec<Candidate> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let mut c = candidate_with_comment(&format!("Edition {i}"), len);
+                c.book
+                    .identifiers
+                    .insert("google".into(), format!("vol-{i}"));
+                c.book
+                    .identifiers
+                    .insert("isbn".into(), format!("9780000000{i:03}"));
+                c
+            })
+            .collect();
+        let editions = identify_editions(
+            &query,
+            vec![("Google".into(), candidates)],
+            &IdentifyPreferences::default(),
+        );
+        assert_eq!(editions.len(), lengths.len());
+        assert_eq!(editions[0].values["comments"].len(), 300);
+        // Comment lengths must be non-increasing across all returned editions.
+        let returned_lens: Vec<usize> = editions
+            .iter()
+            .map(|b| b.values.get("comments").map_or(0, String::len))
+            .collect();
+        assert!(returned_lens.windows(2).all(|w| w[0] >= w[1]));
+        // Empty-comment editions sort after all commented editions.
+        let first_empty = returned_lens.iter().position(|&n| n == 0).unwrap();
+        assert!(returned_lens[first_empty..].iter().all(|&n| n == 0));
     }
 }

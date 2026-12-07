@@ -143,11 +143,17 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         (source.to_path_buf(), false)
     };
 
+    let source_writes_authors = source
+        .extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|ext| !ext.eq_ignore_ascii_case("pdb"));
     let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
     if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         opts.title = Some(title.to_owned());
     }
-    if !staged_ok && let Some(authors) = m["authors"].as_array() {
+    if (!staged_ok || !source_writes_authors)
+        && let Some(authors) = m["authors"].as_array()
+    {
         let joined: Vec<&str> = authors
             .iter()
             .filter_map(|v| v.as_str())

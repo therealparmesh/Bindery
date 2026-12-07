@@ -487,7 +487,7 @@ impl<'a> LuaParser<'a> {
 
     fn parse_quoted_string(&mut self, quote: u8) -> String {
         self.pos += 1; // skip opening quote
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == quote {
@@ -499,51 +499,51 @@ impl<'a> LuaParser<'a> {
                 let esc = self.bytes[self.pos];
                 match esc {
                     b'n' => {
-                        out.push('\n');
+                        out.push(b'\n');
                         self.pos += 1;
                     }
                     b'r' => {
-                        out.push('\r');
+                        out.push(b'\r');
                         self.pos += 1;
                     }
                     b't' => {
-                        out.push('\t');
+                        out.push(b'\t');
                         self.pos += 1;
                     }
                     b'\\' => {
-                        out.push('\\');
+                        out.push(b'\\');
                         self.pos += 1;
                     }
                     b'"' => {
-                        out.push('"');
+                        out.push(b'"');
                         self.pos += 1;
                     }
                     b'\'' => {
-                        out.push('\'');
+                        out.push(b'\'');
                         self.pos += 1;
                     }
                     b'a' => {
-                        out.push('\x07');
+                        out.push(0x07);
                         self.pos += 1;
                     }
                     b'b' => {
-                        out.push('\x08');
+                        out.push(0x08);
                         self.pos += 1;
                     }
                     b'f' => {
-                        out.push('\x0c');
+                        out.push(0x0c);
                         self.pos += 1;
                     }
                     b'v' => {
-                        out.push('\x0b');
+                        out.push(0x0b);
                         self.pos += 1;
                     }
                     b'\n' => {
-                        out.push('\n');
+                        out.push(b'\n');
                         self.pos += 1;
                     }
                     b'\r' => {
-                        out.push('\n');
+                        out.push(b'\n');
                         self.pos += 1;
                         if self.peek() == Some(b'\n') {
                             self.pos += 1;
@@ -554,7 +554,7 @@ impl<'a> LuaParser<'a> {
                             std::str::from_utf8(&self.bytes[self.pos + 1..self.pos + 3])
                             && let Ok(val) = u8::from_str_radix(hex, 16)
                         {
-                            out.push(char::from(val));
+                            out.push(val);
                             self.pos += 3;
                         } else {
                             self.pos += 1;
@@ -568,7 +568,8 @@ impl<'a> LuaParser<'a> {
                                 && let Ok(code) = u32::from_str_radix(hex, 16)
                                 && let Some(ch) = char::from_u32(code)
                             {
-                                out.push(ch);
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                             }
                             self.pos = start + rel_end + 1;
                         } else {
@@ -585,30 +586,32 @@ impl<'a> LuaParser<'a> {
                             end += 1;
                         }
                         if let Ok(dec) = std::str::from_utf8(&self.bytes[start..end])
-                            && let Ok(val) = dec.parse::<u32>()
-                            && let Some(ch) = char::from_u32(val)
+                            && let Ok(val) = dec.parse::<u16>()
+                            && let Ok(byte) = u8::try_from(val)
                         {
-                            out.push(ch);
+                            out.push(byte);
                         }
                         self.pos = end;
                     }
                     _ => {
                         if let Some(ch) = self.src[self.pos..].chars().next() {
-                            out.push(ch);
-                            self.pos += ch.len_utf8();
+                            let len = ch.len_utf8();
+                            out.extend_from_slice(&self.bytes[self.pos..self.pos + len]);
+                            self.pos += len;
                         }
                     }
                 }
                 continue;
             }
             if let Some(ch) = self.src[self.pos..].chars().next() {
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let len = ch.len_utf8();
+                out.extend_from_slice(&self.bytes[self.pos..self.pos + len]);
+                self.pos += len;
             } else {
                 break;
             }
         }
-        out
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     fn parse_ident(&mut self) -> String {
@@ -800,6 +803,7 @@ fn is_koreader_annotation_entry(val: &LuaValue) -> bool {
             || val.get("note").and_then(LuaValue::as_str).is_some()
             || val.get("notes").and_then(LuaValue::as_str).is_some()
             || val.get("page").is_some()
+            || val.get("pageno").is_some()
             || val.get("pos0").is_some())
 }
 
@@ -854,21 +858,25 @@ pub fn parse_koreader_lua(raw: &str) -> Vec<ExtractedAnnotation> {
         return Vec::new();
     };
     let (book_title, book_author) = lua_doc_props(&root);
-    let mut entry_nodes = Vec::new();
+    let mut entry_nodes: Vec<(&str, &LuaValue)> = Vec::new();
     let mut found_section = false;
     for section_key in ["annotations", "highlight", "bookmarks"] {
         if let Some(section) = root.get(section_key) {
             found_section = true;
-            collect_koreader_entries(section, &mut entry_nodes);
+            let mut nodes = Vec::new();
+            collect_koreader_entries(section, &mut nodes);
+            entry_nodes.extend(nodes.into_iter().map(|n| (section_key, n)));
         }
     }
     if !found_section {
-        collect_koreader_entries(&root, &mut entry_nodes);
+        let mut nodes = Vec::new();
+        collect_koreader_entries(&root, &mut nodes);
+        entry_nodes.extend(nodes.into_iter().map(|n| ("", n)));
     }
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in entry_nodes {
+    for (section, entry) in entry_nodes {
         let text = entry
             .get("text")
             .and_then(LuaValue::as_str)
@@ -882,14 +890,15 @@ pub fn parse_koreader_lua(raw: &str) -> Vec<ExtractedAnnotation> {
             .get("notes")
             .and_then(LuaValue::as_str)
             .map(str::to_owned);
-        let has_notes_only = text.is_empty()
+        let has_notes_only = text.trim().is_empty()
             && note_field.is_none()
             && notes_field.as_deref().is_some_and(|s| !s.trim().is_empty());
         let note = note_field.or(notes_field).unwrap_or_default();
         let drawer = entry
             .get("drawer")
             .and_then(LuaValue::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim();
         let color = entry
             .get("color")
             .and_then(LuaValue::as_str)
@@ -904,26 +913,45 @@ pub fn parse_koreader_lua(raw: &str) -> Vec<ExtractedAnnotation> {
             .and_then(LuaValue::as_str)
             .map(str::to_owned);
         let page = koreader_entry_page(entry);
-        if text.is_empty() && note.is_empty() {
+        let text_empty = text.trim().is_empty();
+        let note_empty = note.trim().is_empty();
+        if text_empty && note_empty && page.is_empty() && chapter.is_empty() {
             continue;
         }
         let key = (
             text.clone(),
             note.clone(),
             datetime.clone().unwrap_or_default(),
+            page.clone(),
         );
         if !seen.insert(key) {
             continue;
         }
-        let (kind, final_text, final_note) = if has_notes_only && drawer.is_empty() {
-            (AnnotationKind::Bookmark, note, String::new())
-        } else {
-            let kind = match drawer {
-                "underscore" | "underline" => AnnotationKind::Underline,
-                "" if text.is_empty() => AnnotationKind::Note,
-                _ => AnnotationKind::Highlight,
-            };
-            (kind, text, note)
+        let has_highlight_marker =
+            section == "highlight" || entry.get("pos1").is_some() || entry.get("pboxes").is_some();
+        let fallback_title = || {
+            if !chapter.is_empty() {
+                chapter.clone()
+            } else if !page.is_empty() {
+                page.clone()
+            } else {
+                "Bookmark".to_owned()
+            }
+        };
+        let (kind, final_text, final_note) = match drawer {
+            "underscore" | "underline" => (AnnotationKind::Underline, text, note),
+            d if !d.is_empty() => (AnnotationKind::Highlight, text, note),
+            _ if has_notes_only => (AnnotationKind::Bookmark, note, String::new()),
+            _ if section == "bookmarks" => {
+                let title = if !text_empty { text } else { fallback_title() };
+                (AnnotationKind::Bookmark, title, note)
+            }
+            _ if has_highlight_marker => (AnnotationKind::Highlight, text, note),
+            _ if text_empty && !note_empty => (AnnotationKind::Note, String::new(), note),
+            _ => {
+                let title = if !text_empty { text } else { fallback_title() };
+                (AnnotationKind::Bookmark, title, note)
+            }
         };
         let location = if !chapter.is_empty() && !page.is_empty() {
             format!("{chapter} ({page})")

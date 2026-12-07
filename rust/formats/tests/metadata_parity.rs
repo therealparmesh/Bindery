@@ -1059,15 +1059,14 @@ fn odt_preserves_meta_and_child_namespaces_and_unprefixed_manifest() {
     .unwrap();
     let updated_manifest = read_zip_string(&odt2, "META-INF/manifest.xml");
     let mdoc = roxmltree::Document::parse(&updated_manifest).unwrap();
-    assert!(
-        updated_manifest.contains(r#"<file-entry full-path="meta.xml" media-type="text/xml"/>"#),
-        "{updated_manifest}"
-    );
+    let manifest_ns = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
     assert!(
         mdoc.descendants()
-            .any(|n| n.tag_name().name() == "file-entry"
-                && n.attribute("full-path") == Some("meta.xml")),
-        "{updated_manifest}"
+            .any(|n| n.tag_name().namespace() == Some(manifest_ns)
+                && n.tag_name().name() == "file-entry"
+                && n.attribute((manifest_ns, "full-path")) == Some("meta.xml")
+                && n.attribute((manifest_ns, "media-type")) == Some("text/xml")),
+        "manifest file-entry attributes must be in MANIFESTNS per XML Namespaces 1.0 §6.2: {updated_manifest}"
     );
     assert_eq!(read_metadata(&odt2).unwrap().title, "Unprefixed");
 }
@@ -1758,4 +1757,675 @@ fn extra_css_breakout_sanitized_in_epub_and_oeb_replaces_existing() {
     assert!(oeb.is_dir());
     bindery_formats::convert_with_options(&src, &oeb, &opts).unwrap();
     assert!(oeb.is_dir());
+}
+
+#[test]
+fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. EPUB 3 with BOTH legacy calibre:series and belongs-to-collection:
+    //    readback must not lose group-position, and series_index-only edit must not lose data.
+    let hybrid = dir.path().join("hybrid_series.epub");
+    let opf_hybrid = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Hybrid</dc:title>
+    <dc:identifier id="uid">urn:uuid:hyb1</dc:identifier>
+    <meta name="calibre:series" content="Hybrid Saga"/>
+    <meta property="belongs-to-collection" id="c1">Hybrid Saga</meta>
+    <meta refines="#c1" property="group-position">2.5</meta>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"##;
+    write_zip(
+        &hybrid,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf_hybrid.as_bytes()),
+        ],
+    );
+    let before = read_metadata(&hybrid).unwrap();
+    assert_eq!(before.series.as_deref(), Some("Hybrid Saga"));
+    assert_eq!(before.series_index, Some(2.5));
+
+    edit_epub(
+        &hybrid,
+        &BTreeMap::from([("series_index".into(), "7.5".into())]),
+        None,
+    )
+    .unwrap();
+    let opf_after = read_zip_string(&hybrid, "content.opf");
+    assert!(
+        !opf_after.contains(r#"name="calibre:series""#),
+        "redundant legacy calibre:series should be removed on EPUB 3 upgrade: {opf_after}"
+    );
+    let after = read_metadata(&hybrid).unwrap();
+    assert_eq!(after.series.as_deref(), Some("Hybrid Saga"));
+    assert_eq!(after.series_index, Some(7.5));
+
+    // 2. Multiple belongs-to-collection nodes lacking id must receive distinct XML IDs.
+    let multi = dir.path().join("multi_collection.epub");
+    let opf_multi = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Multi</dc:title>
+    <dc:identifier id="uid">urn:uuid:multi1</dc:identifier>
+    <meta property="belongs-to-collection">First Saga</meta>
+    <meta property="belongs-to-collection">Second Saga</meta>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#;
+    write_zip(
+        &multi,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf_multi.as_bytes()),
+        ],
+    );
+    edit_epub(
+        &multi,
+        &BTreeMap::from([("series_index".into(), "4".into())]),
+        None,
+    )
+    .unwrap();
+    let multi_opf = read_zip_string(&multi, "content.opf");
+    let doc = roxmltree::Document::parse(&multi_opf).unwrap();
+    let ids: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.attribute("property") == Some("belongs-to-collection"))
+        .filter_map(|n| n.attribute("id"))
+        .collect();
+    assert_eq!(ids.len(), 2, "expected 2 collection IDs: {multi_opf}");
+    assert_ne!(
+        ids[0], ids[1],
+        "duplicate XML id emitted on belongs-to-collection: {multi_opf}"
+    );
+    let refines: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.attribute("property") == Some("group-position"))
+        .filter_map(|n| n.attribute("refines"))
+        .collect();
+    assert_eq!(
+        refines,
+        vec![format!("#{}", ids[0]), format!("#{}", ids[1])]
+    );
+}
+
+#[test]
+fn fb2_series_index_only_preserves_sequence_including_publish_info() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Clearing series_index alone preserves <sequence name="..."/>; clearing series deletes it.
+    let fb2 = dir.path().join("seq_clear_index.fb2");
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <book-title>Foundation</book-title>
+      <sequence name="Foundation Series" number="3"/>
+    </title-info>
+  </description>
+  <body><section><p>Text</p></section></body>
+</FictionBook>"#;
+    fs::write(&fb2, xml).unwrap();
+
+    edit_metadata(
+        &fb2,
+        &BTreeMap::from([("series_index".into(), String::new())]),
+        None,
+    )
+    .unwrap();
+    let m1 = read_metadata(&fb2).unwrap();
+    assert_eq!(m1.series.as_deref(), Some("Foundation Series"));
+    assert_eq!(m1.series_index, None);
+
+    edit_metadata(
+        &fb2,
+        &BTreeMap::from([("series".into(), String::new())]),
+        None,
+    )
+    .unwrap();
+    let m2 = read_metadata(&fb2).unwrap();
+    assert_eq!(m2.series, None);
+    assert_eq!(m2.series_index, None);
+
+    // 2. Existing <sequence> in <publish-info> is preserved on series_index-only edit.
+    let fb2_pi = dir.path().join("seq_publish_info.fb2");
+    let xml_pi = r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <book-title>Published Seq</book-title>
+    </title-info>
+    <publish-info>
+      <sequence name="Publish Saga" number="2"/>
+    </publish-info>
+  </description>
+  <body><section><p>Text</p></section></body>
+</FictionBook>"#;
+    fs::write(&fb2_pi, xml_pi).unwrap();
+
+    edit_metadata(
+        &fb2_pi,
+        &BTreeMap::from([("series_index".into(), "5".into())]),
+        None,
+    )
+    .unwrap();
+    let m_pi = read_metadata(&fb2_pi).unwrap();
+    assert_eq!(m_pi.series.as_deref(), Some("Publish Saga"));
+    assert_eq!(m_pi.series_index, Some(5.0));
+}
+
+#[test]
+fn kfx_dynamic_symbol_table_base_and_small_unrelated_entities() {
+    use bindery_formats::kfx_ion::{IonValue, encode_stream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut red_jpg = Vec::new();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([220, 20, 20]))
+        .write_to(&mut Cursor::new(&mut red_jpg), image::ImageFormat::Jpeg)
+        .unwrap();
+    let mut blue_jpg = Vec::new();
+    image::RgbImage::from_pixel(12, 16, image::Rgb([20, 60, 230]))
+        .write_to(&mut Cursor::new(&mut blue_jpg), image::ImageFormat::Jpeg)
+        .unwrap();
+
+    let build_kfx = |sym_table: IonValue, local_start: u32, path: &Path| {
+        let doc_symbols = encode_stream(&[sym_table]);
+        let enty_hdr = b"ENTY\x01\x00\x0a\x00\x00\x00";
+        let mut payload = Vec::new();
+        let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
+
+        // Add unrelated small entities (< 10 bytes) that must NOT abort parsing.
+        let small_off = payload.len() as u64;
+        payload.extend_from_slice(b"TINY");
+        entries.push((999, 999, small_off, 4));
+        entries.push((998, 998, payload.len() as u64, 0));
+
+        let mut push_entity = |entity_id: u32, type_id: u32, body: &[u8]| {
+            let off = payload.len() as u64;
+            payload.extend_from_slice(enty_hdr);
+            payload.extend_from_slice(body);
+            entries.push((
+                entity_id,
+                type_id,
+                off,
+                (enty_hdr.len() + body.len()) as u64,
+            ));
+        };
+
+        // Body image first, actual cover second.
+        push_entity(local_start + 1, 417, &red_jpg);
+        push_entity(local_start + 3, 417, &blue_jpg);
+        let ext_cover = encode_stream(&[IonValue::Struct(vec![
+            (165, IonValue::String("rsrc_cover".into())),
+            (175, IonValue::Symbol((local_start + 2) as u64)),
+        ])]);
+        push_entity(local_start + 2, 164, &ext_cover);
+        let book_meta = encode_stream(&[IonValue::Struct(vec![(
+            491,
+            IonValue::List(vec![IonValue::Struct(vec![(
+                258,
+                IonValue::List(vec![
+                    IonValue::Struct(vec![
+                        (492, IonValue::String("title".into())),
+                        (307, IonValue::String("Dynamic Sym KFX".into())),
+                    ]),
+                    IonValue::Struct(vec![
+                        (492, IonValue::String("cover_image".into())),
+                        (307, IonValue::String("e_cover".into())),
+                    ]),
+                ]),
+            )])]),
+        )])]);
+        push_entity(490, 490, &book_meta);
+
+        let sym_offset = 18usize;
+        let idx_offset = sym_offset + doc_symbols.len();
+        let idx_len = entries.len() * 24;
+        let info_offset = idx_offset + idx_len;
+        let container_info = encode_stream(&[IonValue::Struct(vec![
+            (413, IonValue::Int(idx_offset as i64)),
+            (414, IonValue::Int(idx_len as i64)),
+            (415, IonValue::Int(sym_offset as i64)),
+            (416, IonValue::Int(doc_symbols.len() as i64)),
+        ])]);
+        let header_len = info_offset + container_info.len();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"CONT");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&(header_len as u32).to_le_bytes());
+        out.extend_from_slice(&(info_offset as u32).to_le_bytes());
+        out.extend_from_slice(&(container_info.len() as u32).to_le_bytes());
+        out.extend_from_slice(&doc_symbols);
+        for (eid, tid, off, len) in entries {
+            out.extend_from_slice(&eid.to_le_bytes());
+            out.extend_from_slice(&tid.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        out.extend_from_slice(&container_info);
+        out.extend_from_slice(&payload);
+        fs::write(path, &out).unwrap();
+    };
+
+    // Case 1: imports with max_id = 500 -> base = 9 + 500 = 509, local symbols start at 510.
+    let kfx_imports = dir.path().join("imports_v5.kfx");
+    build_kfx(
+        IonValue::Struct(vec![
+            (
+                6,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (4, IonValue::String("YJ_symbols".into())),
+                    (5, IonValue::Int(5)),
+                    (8, IonValue::Int(500)),
+                ])]),
+            ),
+            (
+                7,
+                IonValue::List(vec![
+                    IonValue::String("e_body".into()),
+                    IonValue::String("rsrc_body".into()),
+                    IonValue::String("e_cover".into()),
+                    IonValue::String("rsrc_cover".into()),
+                ]),
+            ),
+        ]),
+        510,
+        &kfx_imports,
+    );
+    let m_imp = read_metadata(&kfx_imports).unwrap();
+    assert_eq!(m_imp.title, "Dynamic Sym KFX");
+    assert_eq!(m_imp.cover.as_deref(), Some(blue_jpg.as_slice()));
+
+    // Case 2: top-level max_id = 910 with 4 symbols -> base = 906, local symbols start at 907.
+    let kfx_max_id = dir.path().join("top_max_id.kfx");
+    build_kfx(
+        IonValue::Struct(vec![
+            (8, IonValue::Int(910)),
+            (
+                7,
+                IonValue::List(vec![
+                    IonValue::String("e_body".into()),
+                    IonValue::String("rsrc_body".into()),
+                    IonValue::String("e_cover".into()),
+                    IonValue::String("rsrc_cover".into()),
+                ]),
+            ),
+        ]),
+        907,
+        &kfx_max_id,
+    );
+    let m_top = read_metadata(&kfx_max_id).unwrap();
+    assert_eq!(m_top.title, "Dynamic Sym KFX");
+    assert_eq!(m_top.cover.as_deref(), Some(blue_jpg.as_slice()));
+}
+
+#[test]
+fn koreader_lua_utf8_byte_escapes_and_modern_bookmarks() {
+    use bindery_formats::annotations::{
+        AnnotationKind, extract_koreader_doc_props, parse_koreader_lua,
+    };
+
+    let lua = r#"return {
+    ["doc_props"] = {
+        ["title"] = "Caf\195\169 d'\xc3\xa9t\u{00e9}\999",
+        ["authors"] = "Ren\195\169",
+    },
+    ["annotations"] = {
+        [1] = {
+            ["chapter"] = "Ch 3",
+            ["datetime"] = "2026-04-03 10:00:00",
+            ["page"] = 42,
+            ["text"] = "Preview line with \195\169 and \xc3\xa9",
+        },
+        [2] = {
+            ["chapter"] = "Prologue",
+            ["datetime"] = "2026-04-03 10:05:00",
+            ["pageno"] = 17,
+        },
+        [3] = {
+            ["datetime"] = "2026-04-03 10:06:00",
+            ["pageno"] = 23,
+        },
+        [4] = {
+            ["datetime"] = "2026-04-03 10:07:00",
+            ["page"] = 10,
+            ["note"] = "Standalone note",
+        },
+    },
+}"#;
+    let (title, author) = extract_koreader_doc_props(lua);
+    assert_eq!(title.as_deref(), Some("Café d'été"));
+    assert_eq!(author.as_deref(), Some("René"));
+
+    let anns = parse_koreader_lua(lua);
+    assert_eq!(anns.len(), 4, "all 4 entries should be extracted: {anns:?}");
+
+    assert_eq!(anns[0].kind, AnnotationKind::Bookmark);
+    assert_eq!(anns[0].text, "Preview line with é and é");
+    assert_eq!(anns[0].location, "Ch 3 (page:42)");
+
+    assert_eq!(anns[1].kind, AnnotationKind::Bookmark);
+    assert_eq!(anns[1].text, "Prologue");
+    assert_eq!(anns[1].location, "Prologue (page:17)");
+
+    assert_eq!(anns[2].kind, AnnotationKind::Bookmark);
+    assert_eq!(anns[2].text, "page:23");
+    assert_eq!(anns[2].location, "page:23");
+
+    assert_eq!(anns[3].kind, AnnotationKind::Note);
+    assert_eq!(anns[3].text, "");
+    assert_eq!(anns[3].note, "Standalone note");
+    assert_eq!(anns[3].location, "page:10");
+}
+
+#[test]
+fn bounded_zip_decompression_rejects_oversized_fbz_and_odt_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Oversized .fb2 inside .fbz (> 64 MiB uncompressed, highly compressed zeros).
+    let fbz = dir.path().join("bomb.fbz");
+    {
+        let file = fs::File::create(&fbz).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .start_file(
+                "book.fb2",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..65 {
+            writer.write_all(&chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let fbz_err = bindery_formats::searchable_text(&fbz).unwrap_err();
+    assert!(
+        fbz_err.contains("size limit"),
+        "expected size limit error for oversized FBZ, got: {fbz_err}"
+    );
+
+    // 2. Oversized META-INF/manifest.xml inside .odt (> 16 MiB uncompressed).
+    let odt = dir.path().join("bomb.odt");
+    {
+        let file = fs::File::create(&odt).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .start_file(
+                "META-INF/manifest.xml",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..17 {
+            writer.write_all(&chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let odt_err = edit_metadata(
+        &odt,
+        &BTreeMap::from([("title".into(), "Nope".into())]),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        odt_err.contains("size limit"),
+        "expected size limit error for oversized ODT manifest, got: {odt_err}"
+    );
+}
+
+#[test]
+fn dual_mobi_kf8_cover_edit_preserves_kf8_first_image_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mobi_path = dir.path().join("dual.mobi");
+
+    let build_mobi_header = |first_image_index: u32, exth_entries: &[(u32, Vec<u8>)]| -> Vec<u8> {
+        let mut h = vec![0u8; 16 + 232];
+        h[16..20].copy_from_slice(b"MOBI");
+        h[20..24].copy_from_slice(&232u32.to_be_bytes()); // header length
+        h[28..32].copy_from_slice(&65001u32.to_be_bytes()); // UTF-8
+        h[108..112].copy_from_slice(&first_image_index.to_be_bytes());
+        h[128..132].copy_from_slice(&0x40u32.to_be_bytes()); // EXTH flag
+        let mut exth = Vec::new();
+        exth.extend_from_slice(b"EXTH");
+        exth.extend_from_slice(&0u32.to_be_bytes()); // len placeholder
+        exth.extend_from_slice(&(exth_entries.len() as u32).to_be_bytes());
+        for (code, data) in exth_entries {
+            exth.extend_from_slice(&code.to_be_bytes());
+            exth.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+            exth.extend_from_slice(data);
+        }
+        while exth.len() % 4 != 0 {
+            exth.push(0);
+        }
+        let exth_len = exth.len() as u32;
+        exth[4..8].copy_from_slice(&exth_len.to_be_bytes());
+        h.extend_from_slice(&exth);
+        let title_pos = h.len() as u32;
+        let title = b"Dual Book";
+        h.extend_from_slice(title);
+        h[84..88].copy_from_slice(&title_pos.to_be_bytes());
+        h[88..92].copy_from_slice(&(title.len() as u32).to_be_bytes());
+        h
+    };
+
+    let old_cover = jpeg_bytes(8, 8);
+    let mut kf8_body_img = Vec::new();
+    image::RgbImage::from_pixel(10, 10, image::Rgb([10, 200, 30]))
+        .write_to(
+            &mut Cursor::new(&mut kf8_body_img),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let new_cover = png_bytes(16, 20);
+
+    // Records:
+    // 0: MOBI6 header (first_image_index = 2, EXTH 121 = 5 -> BOUNDARY at 4, KF8 at 5; EXTH 201 = 0)
+    // 1: MOBI6 text
+    // 2: MOBI6 cover
+    // 3: MOBI6 body image
+    // 4: BOUNDARY
+    // 5: KF8 header (first_image_index = 7, EXTH 201 = 0)
+    // 6: KF8 text
+    // 7: KF8 cover
+    // 8: KF8 body image
+    // 9: EOF marker
+    let mobi_hdr = build_mobi_header(
+        2,
+        &[
+            (121, 5u32.to_be_bytes().to_vec()),
+            (201, 0u32.to_be_bytes().to_vec()),
+        ],
+    );
+    let kf8_hdr = build_mobi_header(7, &[(201, 0u32.to_be_bytes().to_vec())]);
+    let records: Vec<Vec<u8>> = vec![
+        mobi_hdr,
+        b"MOBI6 text".to_vec(),
+        old_cover.clone(),
+        old_cover.clone(),
+        b"BOUNDARY".to_vec(),
+        kf8_hdr,
+        b"KF8 text".to_vec(),
+        old_cover,
+        kf8_body_img.clone(),
+        vec![0xe9, 0x8e, 0x0d, 0x0a],
+    ];
+
+    let mut pdb = vec![0u8; 78 + records.len() * 8];
+    pdb[60..68].copy_from_slice(b"BOOKMOBI");
+    pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    let mut offset = pdb.len() as u32;
+    for (i, rec) in records.iter().enumerate() {
+        let entry_at = 78 + i * 8;
+        pdb[entry_at..entry_at + 4].copy_from_slice(&offset.to_be_bytes());
+        pdb[entry_at + 5..entry_at + 8].copy_from_slice(&((i as u32 + 1).to_be_bytes()[1..4]));
+        offset += rec.len() as u32;
+    }
+    for rec in &records {
+        pdb.extend_from_slice(rec);
+    }
+    fs::write(&mobi_path, &pdb).unwrap();
+
+    edit_metadata(&mobi_path, &BTreeMap::new(), Some(Some(&new_cover))).unwrap();
+
+    // Parse updated PDB directory and verify KF8 first_image_index & records.
+    let updated = fs::read(&mobi_path).unwrap();
+    let rec_count = u16::from_be_bytes([updated[76], updated[77]]) as usize;
+    assert_eq!(rec_count, 10);
+    let rec_slice = |idx: usize| -> &[u8] {
+        let start =
+            u32::from_be_bytes(updated[78 + idx * 8..82 + idx * 8].try_into().unwrap()) as usize;
+        let end = if idx + 1 < rec_count {
+            u32::from_be_bytes(
+                updated[78 + (idx + 1) * 8..82 + (idx + 1) * 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+        } else {
+            updated.len()
+        };
+        &updated[start..end]
+    };
+    let mobi_hdr_after = rec_slice(0);
+    let kf8_hdr_after = rec_slice(5);
+    let mobi_base_after = u32::from_be_bytes(mobi_hdr_after[108..112].try_into().unwrap());
+    let kf8_base_after = u32::from_be_bytes(kf8_hdr_after[108..112].try_into().unwrap());
+    assert_eq!(mobi_base_after, 2, "MOBI6 first_image_index changed");
+    assert_eq!(
+        kf8_base_after, 7,
+        "KF8 first_image_index must NOT be lowered to MOBI6 slot 2"
+    );
+    assert_eq!(rec_slice(2), new_cover.as_slice(), "MOBI6 cover updated");
+    assert_eq!(rec_slice(7), new_cover.as_slice(), "KF8 cover updated");
+    assert_eq!(
+        rec_slice(8),
+        kf8_body_img.as_slice(),
+        "KF8 kindle:embed body image preserved"
+    );
+}
+
+#[test]
+fn language_normalization_bibliographic_codes_case_and_regions() {
+    use bindery_formats::languages;
+
+    // 1. All 20 ISO 639-2/B bibliographic codes canonicalize to ISO 639-3/T.
+    for (bib, term) in [
+        ("fre", "fra"),
+        ("ger", "deu"),
+        ("dut", "nld"),
+        ("chi", "zho"),
+        ("cze", "ces"),
+        ("gre", "ell"),
+        ("rum", "ron"),
+        ("slo", "slk"),
+        ("per", "fas"),
+        ("wel", "cym"),
+        ("ice", "isl"),
+        ("tib", "bod"),
+        ("arm", "hye"),
+        ("baq", "eus"),
+        ("bur", "mya"),
+        ("geo", "kat"),
+        ("mac", "mkd"),
+        ("mao", "mri"),
+        ("may", "msa"),
+        ("alb", "sqi"),
+    ] {
+        assert_eq!(
+            languages::canonical(bib),
+            Some(term),
+            "bibliographic code {bib}"
+        );
+        assert_eq!(
+            languages::canonical(&bib.to_uppercase()),
+            Some(term),
+            "uppercase bibliographic code {bib}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 2. OPF readback trims whitespace and normalizes case, names, and ISO 639-2/B codes.
+    let opf_path = dir.path().join("langs.opf");
+    fs::write(
+        &opf_path,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Langs</dc:title>
+    <dc:identifier id="u">urn:uuid:l1</dc:identifier>
+    <dc:language>  FRE-CA  </dc:language>
+    <dc:language>ger</dc:language>
+    <dc:language>english</dc:language>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#,
+    )
+    .unwrap();
+    let opf_meta = bindery_formats::read_opf_metadata(&opf_path).unwrap();
+    assert_eq!(opf_meta.languages, vec!["fra", "deu", "eng"]);
+
+    // 3. Kindle locale (offset 92) and EXTH 524 normalize uppercase & region-tagged ISO 639-3/2B.
+    let src_txt = dir.path().join("src.txt");
+    fs::write(&src_txt, "Language test.\n").unwrap();
+    let mobi = dir.path().join("lang.mobi");
+    convert(&src_txt, &mobi).unwrap();
+
+    for (input, expected_locale, expected_lang) in [
+        ("eng-US", 0x0409u32, "eng"),
+        ("ENG", 0x0009u32, "eng"),
+        ("fre-CA", 0x0c0cu32, "fra"),
+        ("ger-AT", 0x0c07u32, "deu"),
+    ] {
+        edit_metadata(
+            &mobi,
+            &BTreeMap::from([("languages".into(), input.into())]),
+            None,
+        )
+        .unwrap();
+        let raw = fs::read(&mobi).unwrap();
+        let rec0_off = u32::from_be_bytes(raw[78..82].try_into().unwrap()) as usize;
+        let locale_val = u32::from_be_bytes(raw[rec0_off + 92..rec0_off + 96].try_into().unwrap());
+        assert_eq!(
+            locale_val, expected_locale,
+            "MOBI header locale for {input}"
+        );
+        assert_eq!(
+            read_metadata(&mobi).unwrap().languages,
+            vec![expected_lang],
+            "MOBI readback language for {input}"
+        );
+    }
+
+    // 4. DOCX dc:language normalizes uppercase & region-tagged ISO 639-3/2B codes.
+    let docx = dir.path().join("lang.docx");
+    convert(&src_txt, &docx).unwrap();
+    for (input, expected_xml, expected_readback) in [
+        ("ENG", "en", "eng"),
+        ("eng-US", "en-US", "eng"),
+        ("fre-CA", "fr-CA", "fra"),
+    ] {
+        edit_metadata(
+            &docx,
+            &BTreeMap::from([("languages".into(), input.into())]),
+            None,
+        )
+        .unwrap();
+        let core_xml = read_zip_string(&docx, "docProps/core.xml");
+        assert!(
+            core_xml.contains(&format!(">{expected_xml}<")),
+            "expected {expected_xml} in core.xml for {input}: {core_xml}"
+        );
+        assert_eq!(
+            read_metadata(&docx).unwrap().languages,
+            vec![expected_readback],
+            "DOCX readback language for {input}"
+        );
+    }
 }

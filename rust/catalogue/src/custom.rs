@@ -244,8 +244,10 @@ impl Column {
     ) -> Result<()> {
         let is_unset = |v: &Value| {
             v.is_null()
-                || v.as_str()
-                    .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
+                || v.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t.is_empty() || (self.kind == "datetime" && t.eq_ignore_ascii_case("none"))
+                })
         };
         if self.kind == "composite" || is_unset(value) {
             return Ok(());

@@ -610,7 +610,21 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
         Some(p) => {
             format!(r#"<{p}:file-entry {p}:full-path="meta.xml" {p}:media-type="text/xml"/>"#)
         }
-        None => r#"<file-entry full-path="meta.xml" media-type="text/xml"/>"#.to_owned(),
+        None => {
+            let p = ["manifest", "m", "mf"]
+                .into_iter()
+                .find(|cand| root.lookup_namespace_uri(Some(cand)).is_none())
+                .unwrap_or("manifest");
+            if root.lookup_namespace_uri(None) == Some(MANIFESTNS) {
+                format!(
+                    r#"<file-entry xmlns:{p}="{MANIFESTNS}" {p}:full-path="meta.xml" {p}:media-type="text/xml"/>"#
+                )
+            } else {
+                format!(
+                    r#"<{p}:file-entry xmlns:{p}="{MANIFESTNS}" {p}:full-path="meta.xml" {p}:media-type="text/xml"/>"#
+                )
+            }
+        }
     };
     let root_raw = &text[root.range()];
     if root_raw.ends_with("/>") {
@@ -653,22 +667,12 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         .map_err(|e| e.to_string())?;
     let mut manifest_replacement = None;
     let raw_meta = if names.iter().any(|n| n == "meta.xml") {
-        let mut bytes = Vec::new();
-        std::io::Read::take(
-            zip.by_name("meta.xml").map_err(|e| e.to_string())?,
-            16 * 1024 * 1024,
-        )
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        let bytes = crate::metadata::entry(&mut zip, "meta.xml", 16 * 1024 * 1024)?;
         crate::decode_xml_text(&bytes, "meta.xml")?
     } else {
         let mut version = None;
         if names.iter().any(|n| n == "META-INF/manifest.xml") {
-            let mut m = Vec::new();
-            zip.by_name("META-INF/manifest.xml")
-                .map_err(|e| e.to_string())?
-                .read_to_end(&mut m)
-                .map_err(|e| e.to_string())?;
+            let m = crate::metadata::entry(&mut zip, "META-INF/manifest.xml", 16 * 1024 * 1024)?;
             let (updated, ver) = ensure_manifest_has_meta(&m);
             manifest_replacement = updated;
             version = ver;

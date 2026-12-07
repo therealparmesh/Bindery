@@ -280,6 +280,46 @@ fn normalize_match(s: &str) -> String {
         .collect()
 }
 
+fn author_variants(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let norm = normalize_match(s);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    };
+    push(raw);
+    let multi = raw.contains([';', '&']);
+    if !multi {
+        if let Some((last, first)) = raw.split_once(',') {
+            push(&format!("{first} {last}"));
+        }
+    } else {
+        for part in raw.split([';', '&']) {
+            let part = part.trim();
+            if normalize_match(part).len() < 3 {
+                continue;
+            }
+            push(part);
+            if let Some((last, first)) = part.split_once(',') {
+                push(&format!("{first} {last}"));
+            }
+        }
+    }
+    out
+}
+
+fn author_tokens(raw: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
 /// Import annotations from a mounted reader (Kobo, Kindle, or KOReader) into Bindery's library,
 /// matching each entry to a library book by normalized title (and author when ambiguous).
 pub fn import_from_mounted(
@@ -301,18 +341,42 @@ pub fn import_from_mounted(
             unmatched += 1;
             continue;
         }
-        let author_needle = ann.book_author.as_deref().map(normalize_match);
+        let raw_author = ann
+            .book_author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let author_variants_needle = raw_author.map(author_variants).unwrap_or_default();
+        let author_tokens_needle = raw_author.map(author_tokens).unwrap_or_default();
         let author_matches = |b: &bindery_catalogue::library::Book| {
-            if let Some(ref an) = author_needle
-                && !an.is_empty()
-                && !b.authors.is_empty()
-            {
-                return b
-                    .authors
-                    .iter()
-                    .any(|a| normalize_match(a).contains(an) || an.contains(&normalize_match(a)));
+            if author_variants_needle.is_empty() {
+                return true;
             }
-            true
+            let candidates = b
+                .authors
+                .iter()
+                .chain(b.extra.get("author_sort").into_iter().flatten());
+            let mut any_candidate = false;
+            for candidate in candidates {
+                let cand_variants = author_variants(candidate);
+                if cand_variants.is_empty() {
+                    continue;
+                }
+                any_candidate = true;
+                if cand_variants.iter().any(|cv| {
+                    author_variants_needle
+                        .iter()
+                        .any(|nv| cv.contains(nv) || nv.contains(cv))
+                }) {
+                    return true;
+                }
+                if !author_tokens_needle.is_empty()
+                    && author_tokens(candidate) == author_tokens_needle
+                {
+                    return true;
+                }
+            }
+            !any_candidate
         };
         let matched = lib
             .books
@@ -539,5 +603,107 @@ mod tests {
         let messiah_annots =
             bindery_catalogue::annotations::list(&lib, Some(messiah_id), None, None).unwrap();
         assert_eq!(messiah_annots.len(), 2);
+    }
+
+    #[test]
+    fn kindle_clippings_matches_last_first_author_and_rejects_wrong_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("book.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let frank_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let brian_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Brian Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let leguin_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "A Wizard of Earthsea".into(),
+                authors: vec!["Ursula K. Le Guin".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let jr_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Suffix Book".into(),
+                authors: vec!["John Smith Jr.".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Kindle");
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            concat!(
+                "Dune (Herbert, Frank)\n",
+                "- Your Highlight on Location 10 | Added on Monday, April 1, 2026\n\n",
+                "Frank highlight.\n",
+                "==========\n",
+                "Dune (Herbert, Brian)\n",
+                "- Your Highlight on Location 20 | Added on Monday, April 1, 2026\n\n",
+                "Brian highlight.\n",
+                "==========\n",
+                "Dune (Someone, Else)\n",
+                "- Your Highlight on Location 30 | Added on Monday, April 1, 2026\n\n",
+                "Wrong author highlight.\n",
+                "==========\n",
+                "A Wizard of Earthsea (Le Guin, Ursula K.)\n",
+                "- Your Highlight on Location 40 | Added on Monday, April 1, 2026\n\n",
+                "Earthsea quote.\n",
+                "==========\n",
+                "Suffix Book (Smith, John, Jr.)\n",
+                "- Your Highlight on Location 50 | Added on Monday, April 1, 2026\n\n",
+                "Suffix quote.\n",
+                "==========\n",
+            ),
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 4);
+        assert_eq!(unmatched, 1);
+
+        let frank_annots =
+            bindery_catalogue::annotations::list(&lib, Some(frank_id), None, None).unwrap();
+        assert_eq!(frank_annots.len(), 1);
+        assert_eq!(frank_annots[0].highlighted_text, "Frank highlight.");
+
+        let brian_annots =
+            bindery_catalogue::annotations::list(&lib, Some(brian_id), None, None).unwrap();
+        assert_eq!(brian_annots.len(), 1);
+        assert_eq!(brian_annots[0].highlighted_text, "Brian highlight.");
+
+        let leguin_annots =
+            bindery_catalogue::annotations::list(&lib, Some(leguin_id), None, None).unwrap();
+        assert_eq!(leguin_annots.len(), 1);
+        assert_eq!(leguin_annots[0].highlighted_text, "Earthsea quote.");
+
+        let jr_annots =
+            bindery_catalogue::annotations::list(&lib, Some(jr_id), None, None).unwrap();
+        assert_eq!(jr_annots.len(), 1);
+        assert_eq!(jr_annots[0].highlighted_text, "Suffix quote.");
     }
 }

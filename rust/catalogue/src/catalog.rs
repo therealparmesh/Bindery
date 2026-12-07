@@ -1,6 +1,6 @@
 //! Generate a portable catalogue from one snapshot of the selected library records.
 use crate::{Result, custom, read_metadata};
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 use rusqlite::params;
 use serde_json::Value;
 use std::{
@@ -53,6 +53,17 @@ fn attr(s: &str) -> String {
         .replace('\t', "&#9;")
 }
 
+fn is_utc_midnight(raw: &str, time: DateTime<Utc>) -> bool {
+    if time.hour() != 0 || time.minute() != 0 || time.second() != 0 {
+        return false;
+    }
+    let iso = raw.trim().replacen(' ', "T", 1);
+    match DateTime::parse_from_rfc3339(&iso) {
+        Ok(dt) => dt.offset().local_minus_utc() == 0,
+        Err(_) => true,
+    }
+}
+
 fn date(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with("0101-") {
@@ -70,6 +81,9 @@ fn date(raw: &str) -> String {
     };
     if time.year() <= 101 {
         return String::new();
+    }
+    if is_utc_midnight(trimmed, time) {
+        return format!("{}+00:00", time.format("%Y-%m-%dT%H:%M:%S"));
     }
     let time = time.with_timezone(&Local);
     let offset = time.offset().local_minus_utc();
@@ -500,12 +514,21 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
             }
             "pubdate" => {
                 if let Some(dt) = pubdate {
-                    let local = dt.with_timezone(&Local);
-                    parts.push(format!("year = \"{}\"", local.year()));
-                    parts.push(format!(
-                        "month = \"{}\"",
-                        bibtex_escape(&local.format("%b").to_string())
-                    ));
+                    let raw = m["pubdate"].as_str().unwrap_or_default();
+                    if is_utc_midnight(raw, dt) {
+                        parts.push(format!("year = \"{}\"", dt.year()));
+                        parts.push(format!(
+                            "month = \"{}\"",
+                            bibtex_escape(&dt.format("%b").to_string())
+                        ));
+                    } else {
+                        let local = dt.with_timezone(&Local);
+                        parts.push(format!("year = \"{}\"", local.year()));
+                        parts.push(format!(
+                            "month = \"{}\"",
+                            bibtex_escape(&local.format("%b").to_string())
+                        ));
+                    }
                 }
             }
             k if k.starts_with('#') => {
@@ -707,4 +730,53 @@ pub fn generate(
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_midnight_pubdate_does_not_shift_day_or_year_in_western_timezones() {
+        let child = "BINDERY_CATALOG_TZ_CHILD";
+        if std::env::var_os(child).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "catalog::tests::utc_midnight_pubdate_does_not_shift_day_or_year_in_western_timezones",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("TZ", "PST8PDT")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        assert_eq!(
+            date("2024-01-01 00:00:00+00:00"),
+            "2024-01-01T00:00:00+00:00"
+        );
+        let entry = Entry {
+            meta: serde_json::json!({
+                "id": 1,
+                "title": "New Year Book",
+                "authors": ["Jane Doe"],
+                "publisher": "Press",
+                "pubdate": "2024-01-01 00:00:00+00:00",
+            }),
+            paths: vec![],
+            cover: None,
+        };
+        let mut out = String::new();
+        bibtex_record(
+            &mut out,
+            &entry,
+            &["title".into(), "authors".into(), "pubdate".into()],
+            "Lib",
+        );
+        assert!(out.contains("year = \"2024\""), "{out}");
+        assert!(out.contains("month = \"Jan\""), "{out}");
+    }
 }

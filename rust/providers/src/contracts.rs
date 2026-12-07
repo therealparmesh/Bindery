@@ -521,6 +521,32 @@ fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
 }
 
 #[test]
+fn edelweiss_sku_parses_rfc3339_ship_dates_with_and_without_label() {
+    for raw_date in ["2024-05-14T00:00:00Z", "On Sale: 2024-05-14T00:00:00Z"] {
+        let html = format!(
+            r#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Found by SKU</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">{raw_date}</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span></section>"#
+        );
+        let r = run(vec![
+            ok(html.as_bytes()),
+            ok(br#"<div id="desc_SKU123summary-content">Description.</div>"#),
+        ]);
+        std::fs::create_dir_all(&r.api.config).unwrap();
+        std::fs::write(
+            r.api.config.join("customize.py.json"),
+            br#"{"enabled_plugins":["Edelweiss"]}"#,
+        )
+        .unwrap();
+        let mut q = Lookup {
+            sources: vec!["Edelweiss".into()],
+            ..Default::default()
+        };
+        q.identifiers.insert("edelweiss".into(), "SKU123".into());
+        let m = r.api.lookup_with_cover(&q, false).unwrap();
+        assert_eq!(m.values["pubdate"], "2024-05-14", "failed for {raw_date}");
+    }
+}
+
+#[test]
 fn nook_product_reads_only_requested_edition_and_optional_cover() {
     let link = "https://www.barnesandnoble.com/w/night-harbor/10001?ean=9780743273565";
     let doc = format!(

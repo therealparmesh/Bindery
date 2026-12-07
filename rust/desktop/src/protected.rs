@@ -26,7 +26,7 @@ pub struct Pane {
 impl State {
     pub fn open_protected(&mut self) {
         self.tools_visible = false;
-        self.devices.visible = false;
+        self.close_devices();
         self.protected.visible = true;
         self.message.clear()
     }

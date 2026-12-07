@@ -132,6 +132,7 @@ impl State {
                     live: None,
                     rename: None,
                 };
+                self.sync_on_device_filter();
                 self.message =
                     if self.devices.mtp.devices.is_empty() && self.devices.mtp.usb.is_empty() {
                         "No matching USB readers found".into()
@@ -145,6 +146,7 @@ impl State {
             Response::Page(browser) => {
                 self.devices.mtp.rename = None;
                 self.devices.mtp.live = Some(browser);
+                self.sync_on_device_filter();
                 self.message.clear();
             }
         }

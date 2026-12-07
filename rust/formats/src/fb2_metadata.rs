@@ -290,11 +290,14 @@ pub(crate) fn edit(
     let mut replaced_ti_tags: Vec<&str> = Vec::new();
     let mut new_ti_items: Vec<(&str, String)> = Vec::new();
     let mut publishing = String::new();
-    let series = fields.get("series").cloned().or_else(|| {
-        ti.and_then(|n| child(n, "sequence"))?
-            .attribute("name")
-            .map(str::to_owned)
-    });
+    let existing_seq = [ti, pi]
+        .into_iter()
+        .flatten()
+        .find_map(|s| child(s, "sequence"));
+    let series = fields
+        .get("series")
+        .cloned()
+        .or_else(|| existing_seq?.attribute("name").map(str::to_owned));
     for (key, val) in fields {
         let (element, new, publication) = match key.as_str() {
             "title" if !val.trim().is_empty() => {
@@ -335,10 +338,26 @@ pub(crate) fn edit(
                     false,
                 )
             }
-            "publisher" => ("publisher", member("publisher", val, ns), true),
+            "publisher" => (
+                "publisher",
+                if val.trim().is_empty() {
+                    String::new()
+                } else {
+                    member("publisher", val, ns)
+                },
+                true,
+            ),
             "pubdate" => {
-                let y = val.split('-').next().unwrap_or_default();
-                ("year", member("year", y, ns), true)
+                let y = val.trim().split('-').next().unwrap_or_default();
+                (
+                    "year",
+                    if y.is_empty() {
+                        String::new()
+                    } else {
+                        member("year", y, ns)
+                    },
+                    true,
+                )
             }
             "identifiers" => {
                 let isbn = crate::edit::split_identifier_pairs(val)?
@@ -367,27 +386,34 @@ pub(crate) fn edit(
                 )
             }
             "series" | "series_index" if key == "series" || !fields.contains_key("series") => {
-                let name = series.as_deref().unwrap_or_default();
-                let index = fields
-                    .get("series_index")
-                    .map(String::as_str)
-                    .or_else(|| ti.and_then(|n| child(n, "sequence"))?.attribute("number"))
-                    .and_then(|i| i.parse::<f64>().ok())
-                    .filter(|i| i.is_finite())
-                    .unwrap_or(1.);
-                (
-                    "sequence",
-                    if name.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "<sequence xmlns=\"{}\" name=\"{}\" number=\"{index}\"/>",
-                            xml_escape(ns),
-                            xml_escape(name)
-                        )
-                    },
-                    false,
-                )
+                let name = series.as_deref().map(str::trim).unwrap_or_default();
+                let clearing_index_only = !fields.contains_key("series")
+                    && fields
+                        .get("series_index")
+                        .is_some_and(|s| s.trim().is_empty());
+                let seq = if name.is_empty() {
+                    String::new()
+                } else if clearing_index_only {
+                    format!(
+                        "<sequence xmlns=\"{}\" name=\"{}\"/>",
+                        xml_escape(ns),
+                        xml_escape(name)
+                    )
+                } else {
+                    let index = fields
+                        .get("series_index")
+                        .map(String::as_str)
+                        .or_else(|| existing_seq.and_then(|s| s.attribute("number")))
+                        .and_then(|i| i.parse::<f64>().ok())
+                        .filter(|i| i.is_finite())
+                        .unwrap_or(1.);
+                    format!(
+                        "<sequence xmlns=\"{}\" name=\"{}\" number=\"{index}\"/>",
+                        xml_escape(ns),
+                        xml_escape(name)
+                    )
+                };
+                ("sequence", seq, false)
             }
             _ => continue,
         };
@@ -399,7 +425,7 @@ pub(crate) fn edit(
         if !publication {
             replaced_ti_tags.push(element);
         }
-        if !val.trim().is_empty() && !new.is_empty() {
+        if !new.is_empty() {
             if publication {
                 publishing += &new;
             } else {

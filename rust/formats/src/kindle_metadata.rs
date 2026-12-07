@@ -11,11 +11,30 @@ use std::{
 mod locales;
 
 fn locale(language: &str) -> u32 {
-    let mut parts = language.split(['-', '_']);
-    let raw = parts.next().unwrap_or_default();
-    let prefix = isolang::Language::from_639_3(raw)
+    let trimmed = language.trim();
+    if let Some((iso3, _script, region)) = crate::languages::locale(trimmed) {
+        let prefix = crate::languages::short_code(iso3).unwrap_or(iso3);
+        if let Some(region) = region {
+            let tag = format!("{prefix}-{region}");
+            if let Some((_, value)) = locales::LOCALES
+                .iter()
+                .find(|(code, _)| code.eq_ignore_ascii_case(&tag))
+            {
+                return *value;
+            }
+        }
+        if let Some((_, value)) = locales::LOCALES
+            .iter()
+            .find(|(code, _)| code.eq_ignore_ascii_case(prefix))
+        {
+            return *value;
+        }
+    }
+    let mut parts = trimmed.split(['-', '_']);
+    let raw = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let prefix = isolang::Language::from_639_3(&raw)
         .and_then(|l| l.to_639_1())
-        .unwrap_or(raw);
+        .unwrap_or(&raw);
     for region in parts {
         let tag = format!("{prefix}-{region}");
         if let Some((_, value)) = locales::LOCALES
@@ -381,10 +400,13 @@ impl Header {
                         .filter(|s| !s.is_empty())
                         .take(1)
                         .map(|s| {
-                            isolang::Language::from_639_3(s)
-                                .and_then(|l| l.to_639_1())
-                                .unwrap_or(s)
-                                .to_owned()
+                            crate::languages::bcp47(s).unwrap_or_else(|| {
+                                let lower = s.to_ascii_lowercase();
+                                isolang::Language::from_639_3(&lower)
+                                    .and_then(|l| l.to_639_1())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| s.to_owned())
+                            })
                         })
                         .collect(),
                 ),
@@ -631,14 +653,18 @@ pub(crate) fn edit(
     }
     if let Some(replacement) = cover {
         if let Some(bytes) = replacement {
-            let declared = headers[0].1.index(201).map(|offset| image_base + offset);
+            let old_rec_count = db.offsets.len() - 1;
+            let declared = headers[0]
+                .1
+                .index(201)
+                .and_then(|offset| image_base.checked_add(offset));
             let slot = if let Some(slot) = declared
                 && picture(&mut db, slot)?.is_some()
             {
                 slot
             } else {
                 let slot = db.add_image_slot()?;
-                if image_base > slot {
+                if image_base == 0xffff_ffff || image_base >= old_rec_count {
                     image_base = slot;
                     put32(&mut headers[0].1.raw, 108, slot)?;
                 }
@@ -662,26 +688,60 @@ pub(crate) fn edit(
                     .map_err(|e| e.to_string())?;
                 full.into_inner()
             };
-            changes.insert(slot, art);
-            if let Some(thumb) = headers[0].1.index(202).map(|i| image_base + i)
-                && thumb != slot
-                && let Some(old) = picture(&mut db, thumb)?
+            changes.insert(slot, art.clone());
+            let update_thumb = |db: &mut Database,
+                                changes: &mut BTreeMap<usize, Vec<u8>>,
+                                thumb_slot: usize,
+                                cover_slot: usize|
+             -> Result<(), String> {
+                if thumb_slot != cover_slot
+                    && let Some(old) = picture(db, thumb_slot)?
+                {
+                    let (w, h) = image::ImageReader::new(Cursor::new(old))
+                        .with_guessed_format()
+                        .map_err(|e| e.to_string())?
+                        .into_dimensions()
+                        .map_err(|e| e.to_string())?;
+                    let mut data = Cursor::new(vec![]);
+                    let thumb_image = image.thumbnail(w.clamp(1, 1024), h.clamp(1, 1024));
+                    image::DynamicImage::ImageRgb8(thumb_image.to_rgb8())
+                        .write_to(&mut data, image::ImageFormat::Jpeg)
+                        .map_err(|e| e.to_string())?;
+                    changes.insert(thumb_slot, data.into_inner());
+                }
+                Ok(())
+            };
+            if let Some(thumb) = headers[0]
+                .1
+                .index(202)
+                .and_then(|i| image_base.checked_add(i))
             {
-                let (w, h) = image::ImageReader::new(Cursor::new(old))
-                    .with_guessed_format()
-                    .map_err(|e| e.to_string())?
-                    .into_dimensions()
-                    .map_err(|e| e.to_string())?;
-                let mut data = Cursor::new(vec![]);
-                let thumb_image = image.thumbnail(w.clamp(1, 1024), h.clamp(1, 1024));
-                image::DynamicImage::ImageRgb8(thumb_image.to_rgb8())
-                    .write_to(&mut data, image::ImageFormat::Jpeg)
-                    .map_err(|e| e.to_string())?;
-                changes.insert(thumb, data.into_inner());
+                update_thumb(&mut db, &mut changes, thumb, slot)?;
             }
+            let dual = headers.len() > 1;
             for (_, h) in &mut headers {
                 let mut h_base = read32(&h.raw, 108)? as usize;
-                if h_base > slot {
+                let unset = h_base == 0xffff_ffff || h_base >= old_rec_count;
+                if unset {
+                    h_base = slot;
+                    put32(&mut h.raw, 108, slot)?;
+                } else if h_base > slot {
+                    if dual {
+                        // In a dual MOBI6+KF8 file, never lower KF8's first_image_index
+                        // to a MOBI6 slot — doing so shifts every KF8 kindle:embed image.
+                        if let Some(kf8_slot) = h.index(201).and_then(|o| h_base.checked_add(o))
+                            && picture(&mut db, kf8_slot)?.is_some()
+                        {
+                            changes.insert(kf8_slot, art.clone());
+                            if let Some(kf8_thumb) =
+                                h.index(202).and_then(|o| h_base.checked_add(o))
+                            {
+                                update_thumb(&mut db, &mut changes, kf8_thumb, kf8_slot)?;
+                            }
+                            h.set(203, vec![vec![0; 4]]);
+                        }
+                        continue;
+                    }
                     h_base = slot;
                     put32(&mut h.raw, 108, slot)?;
                 }

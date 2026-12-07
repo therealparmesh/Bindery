@@ -643,7 +643,7 @@ pub fn migrate_calibre_preferences(
     }
 
     // 3. Active conversion preference files (supports modern `json:` and legacy Python literals).
-    for name in ["look_and_feel.py", "search_and_replace.py"] {
+    for name in ["look_and_feel.py", "search_and_replace.py", "pdf_output.py"] {
         let rel = format!("conversion/{name}");
         if merge_conversion_file(
             &source_calibre_dir.join("conversion").join(name),
@@ -1032,6 +1032,11 @@ save_template_title_series_sorting = "strictly_alphabetic"
         )
         .unwrap();
         fs::write(
+            src.join("conversion/pdf_output.py"),
+            r#"json:{"paper_size": "a4", "pdf_page_margin_left": 0.0, "pdf_page_margin_right": 0.0, "pdf_page_margin_top": 0.0, "pdf_page_margin_bottom": 0.0, "pdf_default_font_size": 32.0}"#,
+        )
+        .unwrap();
+        fs::write(
             src.join("device_drivers_KOBOTOUCH.py.json"),
             r#"{"upload_covers": true, "format_map": ["kepub", "epub"]}"#,
         )
@@ -1090,6 +1095,11 @@ save_template_title_series_sorting = "strictly_alphabetic"
         assert!(
             report
                 .files_migrated
+                .contains(&"conversion/pdf_output.py".into())
+        );
+        assert!(
+            report
+                .files_migrated
                 .contains(&"device_drivers_KOBOTOUCH.py.json".into())
         );
         assert!(
@@ -1144,5 +1154,7 @@ save_template_title_series_sorting = "strictly_alphabetic"
         assert_eq!(conv.search_replace.len(), 1);
         assert_eq!(conv.search_replace[0].0, "foo");
         assert_eq!(conv.search_replace[0].1, "bar");
+        assert_eq!(conv.pdf_margin, Some(0.0));
+        assert_eq!(conv.pdf_font_size, Some(32.0));
     }
 }

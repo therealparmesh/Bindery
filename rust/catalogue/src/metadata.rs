@@ -757,11 +757,12 @@ fn add_with_policy_and_identifiers(
         if let Some(ids) = identifiers {
             replace_identifiers(db, id, ids)?;
         }
-        if mi.fields.get("title_sort").is_none_or(|s| s.is_empty())
-            && let Some(language) = mi
-                .fields
-                .get("languages")
-                .and_then(|s| csv(s).find_map(crate::languages::canonical))
+        if !mi.fields.contains_key("title_sort")
+            && let Some(language) = mi.fields.get("languages").and_then(|s| {
+                csv(s)
+                    .filter_map(crate::languages::canonical)
+                    .find(|code| !matches!(*code, "und" | "zxx" | "mis" | "mul"))
+            })
         {
             let sort = crate::title_order::TitleOrder::for_language(Some(language)).sort(title);
             db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;

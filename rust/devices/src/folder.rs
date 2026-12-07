@@ -1183,11 +1183,12 @@ pub fn open_mounted_for_library(
                 crate::kobo_metadata::sync_for_device(kobo_root, lib, &books, &profile.config)
                     .map(|r| r.updated > 0)
                     .unwrap_or(false);
-            let shelves_changed = crate::kobo_shelves::sync_all_for_product(
+            let shelves_changed = crate::kobo_shelves::sync_all_for_device(
                 kobo_root,
                 profile.usb_product,
                 lib,
                 &books,
+                &profile.config,
             )
             .map(|n| n > 0)
             .unwrap_or(false);
