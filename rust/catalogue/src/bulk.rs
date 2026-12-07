@@ -270,9 +270,12 @@ pub fn preview_search_replace(
 ) -> Result<Vec<(i64, String, String)>> {
     let re = compile_sr(sr)?;
     let dest = sr_target_field(sr);
+    crate::journal::recover(root)?;
+    let mut db = crate::connect_read(root)?;
+    let tx = db.transaction()?;
     let mut rows = Vec::new();
     for &id in ids.iter().take(limit) {
-        let meta = metadata_with_definitions(root, id, true)?;
+        let meta = crate::read_metadata_fields(&tx, id, true)?;
         let src_val = read_field_text(&meta, &sr.field);
         let dest_before = read_field_text(&meta, dest);
         let dest_sep = field_list_separator(&meta, dest);
@@ -286,6 +289,7 @@ pub fn preview_search_replace(
         };
         rows.push((id, dest_before, after));
     }
+    tx.commit()?;
     Ok(rows)
 }
 

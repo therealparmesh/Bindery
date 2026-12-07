@@ -335,6 +335,7 @@ fn package_linux(
     check_elf(&binary, arch)?;
 
     let license_path = root.join("LICENSE");
+    let inter_license_path = rust.join("formats/assets/Inter-LICENSE.txt");
     let readme_path = scratch.path().join("README.md");
     let notices_path = scratch.path().join("Third-party notices.txt");
     fs::write(&readme_path, LINUX_README).map_err(|e| e.to_string())?;
@@ -344,6 +345,7 @@ fn package_linux(
     let temp_archive = scratch.path().join("package.tar.gz");
     let entries: Vec<(&Path, &str, u32)> = vec![
         (&license_path, "LICENSE", 0o644),
+        (&inter_license_path, "Inter-LICENSE.txt", 0o644),
         (&readme_path, "README.md", 0o644),
         (&notices_path, "Third-party notices.txt", 0o644),
         (&binary, "bindery", 0o755),

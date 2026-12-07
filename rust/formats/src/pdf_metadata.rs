@@ -110,11 +110,21 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .map(|s| crate::edit::split_authors(&s))
             .unwrap_or_else(|| vec!["Unknown".into()]),
         tags: value(b"Keywords")
-            .map(|s| s.split(',').map(|v| v.trim().to_owned()).collect())
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default(),
         ..Default::default()
     };
-    if let Some(subject) = value(b"Subject") {
+    if let Some(subject) = value(b"Subject")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        && !m.tags.iter().any(|t| t.eq_ignore_ascii_case(&subject))
+    {
         m.tags.insert(0, subject);
     }
     if let Some(content) = packet(&doc).ok().flatten() {

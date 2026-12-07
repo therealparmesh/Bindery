@@ -155,7 +155,11 @@ pub(crate) fn read_metadata(db: &Connection, id: i64) -> Result<serde_json::Valu
     read_metadata_fields(db, id, false)
 }
 
-fn read_metadata_fields(db: &Connection, id: i64, definitions: bool) -> Result<serde_json::Value> {
+pub(crate) fn read_metadata_fields(
+    db: &Connection,
+    id: i64,
+    definitions: bool,
+) -> Result<serde_json::Value> {
     let mut data=db.query_row("SELECT b.title,b.uuid,b.path,b.author_sort,b.sort,b.series_index,b.timestamp,b.pubdate,b.last_modified,b.has_cover,coalesce(s.name,''),coalesce(p.name,''),coalesce(c.text,''),coalesce(r.rating,0) FROM books b LEFT JOIN books_series_link bs ON b.id=bs.book LEFT JOIN series s ON s.id=bs.series LEFT JOIN books_publishers_link bp ON bp.book=b.id LEFT JOIN publishers p ON p.id=bp.publisher LEFT JOIN comments c ON c.book=b.id LEFT JOIN books_ratings_link br ON br.book=b.id LEFT JOIN ratings r ON r.id=br.rating WHERE b.id=?", [id], |r|Ok(serde_json::json!({
         "id":id,"title":r.get::<_,String>(0)?,"uuid":r.get::<_,Option<String>>(1)?,"path":r.get::<_,String>(2)?,"author_sort":r.get::<_,Option<String>>(3)?,"title_sort":r.get::<_,Option<String>>(4)?,"series_index":r.get::<_,f64>(5)?,
         "timestamp":r.get::<_,Option<String>>(6)?,"pubdate":r.get::<_,Option<String>>(7)?,"last_modified":r.get::<_,Option<String>>(8)?,"has_cover":r.get::<_,bool>(9)?,"series":r.get::<_,String>(10)?,"publisher":r.get::<_,String>(11)?,"comments":r.get::<_,String>(12)?,"rating":f64::from(r.get::<_,i32>(13)?)/2.
