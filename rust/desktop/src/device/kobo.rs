@@ -70,7 +70,7 @@ impl State {
     }
 }
 
-pub(super) struct CoverEditor {
+pub(crate) struct CoverEditor {
     legacy: bool,
     options: bindery_devices::kobo_covers::Preferences,
     color: TextEdit,
@@ -190,7 +190,13 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                             "#000000",
                             p,
                             !s.busy,
-                            |s: &mut State| &mut s.devices.kobo_cover.as_mut().unwrap().color,
+                            |s: &mut State| {
+                                if let Some(ed) = s.devices.kobo_cover.as_mut() {
+                                    &mut ed.color
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
                         )
                         .w(220.),
                     ),
@@ -207,16 +213,17 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                 p,
                 !s.busy,
                 move |s, _| {
-                    if let Some(e) = &mut s.devices.kobo_cover {
-                        e.options.letterbox_fs_covers_color = e.color.text.trim().to_string();
-                        match e.options.save(legacy) {
-                            Ok(()) => {
-                                s.message = "Kobo cover settings saved".into();
-                                s.devices.kobo_cover = None;
-                            }
-                            Err(err) => s.message = err.to_string(),
-                        }
-                    }
+                    let Some(options) = s.devices.kobo_cover.as_ref().map(|e| {
+                        let mut opts = e.options.clone();
+                        opts.letterbox_fs_covers_color = e.color.text.trim().to_string();
+                        opts
+                    }) else {
+                        return;
+                    };
+                    s.run("Saving Kobo cover settings…", move || {
+                        options.save(legacy).map_err(|e| e.to_string())?;
+                        Ok(Update::KoboCoverSaved)
+                    });
                 },
             ))
             .child(button(
@@ -299,16 +306,13 @@ fn visibility(s: &State, p: Palette) -> El {
         p,
         !s.busy,
         |s, _| {
-            if let Some(vis) = s.devices.kobo_visibility
-                && let Err(e) = vis.save()
-            {
-                s.message = e.to_string();
+            let Some(vis) = s.devices.kobo_visibility else {
                 return;
-            }
-            s.devices.kobo_visibility = None;
-            if let Some(path) = s.devices.folder.clone() {
-                s.read_mounted(path, s.devices.model.clone());
-            }
+            };
+            s.run("Saving Kobo catalogue settings…", move || {
+                vis.save().map_err(|e| e.to_string())?;
+                Ok(Update::KoboVisibilitySaved)
+            });
         },
     ))
 }
@@ -419,6 +423,18 @@ mod tests {
             assert!(status.success());
             return;
         }
+        fn drain(rt: &mut Runtime<State>) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rt.state.busy && std::time::Instant::now() < deadline {
+                if rt.state.poll_job() {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!rt.state.busy, "Kobo save job timed out");
+        }
         fn click(rt: &mut Runtime<State>, key: &str) {
             for _ in 0..30 {
                 rt.frame(1. / 60.);
@@ -471,6 +487,7 @@ mod tests {
                 rt.invalidate();
             }
             click(&mut rt, "kobo-save-covers");
+            drain(&mut rt);
             assert!(rt.state.devices.kobo_cover.is_none());
             let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(v["save_template"], "Books/{title}");
@@ -498,12 +515,11 @@ mod tests {
                     },
                 });
                 rt.paste("epub, kepub, pdf".to_string());
-                click(&mut rt, "kobo-set-hyphenation");
-                click(&mut rt, "kobo-disable-hyphenation");
                 click(&mut rt, "kobo-modify-css");
                 click(&mut rt, "kobo-update-size");
                 click(&mut rt, "kobo-kepubify");
                 click(&mut rt, "kobo-save-epub-settings");
+                drain(&mut rt);
                 assert!(rt.state.devices.kobo_epub.is_none());
                 let saved: serde_json::Value =
                     serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -513,10 +529,7 @@ mod tests {
                 );
                 assert_eq!(saved["kepubify"], false);
                 assert_eq!(saved["modify_css"], true);
-                assert_eq!(saved["affect_hyphenation"], true);
-                assert_eq!(saved["disable_hyphenation"], true);
                 assert_eq!(saved["override_kobo_replace_existing"], false);
-                assert_eq!(saved["hyphenation_min_chars"], 6);
                 assert_eq!(saved["save_template"], "Books/{title}");
                 assert_eq!(saved["letterbox_fs_covers_color"], "#123abc");
             }
@@ -540,6 +553,18 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             return;
+        }
+        fn drain(rt: &mut Runtime<State>) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rt.state.busy && std::time::Instant::now() < deadline {
+                if rt.state.poll_job() {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!rt.state.busy, "Kobo save job timed out");
         }
         fn click(rt: &mut Runtime<State>, key: &str) {
             for _ in 0..30 {
@@ -582,6 +607,7 @@ mod tests {
         click(&mut rt, "kobo-cover-settings");
         click(&mut rt, "kobo-cover-png");
         click(&mut rt, "kobo-save-covers");
+        drain(&mut rt);
         let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["upload_covers"], true);
         assert_eq!(v["upload_grayscale"], false);

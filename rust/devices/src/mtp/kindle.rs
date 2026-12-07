@@ -241,6 +241,8 @@ pub(super) async fn default_path(
     let budget = 250usize.saturating_sub(prefix_len).max(32);
     let template = settings["send_template"]
         .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("{title} - {authors}");
     let rel_parts = components(&book.relative_name(template, template.contains('/'))?)?;
     prefix.extend(folder::shorten_components_to(budget, &rel_parts, true));

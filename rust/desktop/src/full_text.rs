@@ -81,7 +81,13 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         "Search inside all books (use quotes for an exact phrase)…",
                         p,
                         ready,
-                        |s: &mut State| &mut s.full_text.as_mut().unwrap().query,
+                        |s: &mut State| {
+                            if let Some(p) = s.full_text.as_mut() {
+                                &mut p.query
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
                     )
                     .grow(1.)
                     .min_w(0.)

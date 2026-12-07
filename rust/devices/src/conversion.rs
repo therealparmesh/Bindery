@@ -53,7 +53,7 @@ fn last_input(root: &Path, id: i64) -> io::Result<Option<String>> {
     // The database stores one bytestring/string in pickle protocol 2..=5 encoding.
     let payload = decode_pickle_payload(&bytes);
     Ok(payload
-        .and_then(|b| bindery_catalogue::kepub_preferences::decode_recommendations(b).ok())
+        .and_then(|b| bindery_catalogue::conversion_preferences::decode_recommendations(b).ok())
         .and_then(|v| {
             v.get("gui_preferred_input_format")?
                 .as_str()

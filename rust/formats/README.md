@@ -1,55 +1,51 @@
 # Format Support & Conversion
 
-`bindery-formats` is Bindery's in-process ebook engine. It handles format conversion, searchable text extraction, metadata read/write, and native cover art generation.
+`bindery-formats` is Bindery's in-process ebook engine, powered by [ebook-rs](https://github.com/SV-stark/ebook-rs) (`v0.21.0`). It handles format conversion, Kobo KEPUB export, searchable text extraction, metadata reading & in-place Calibre metadata embedding, and native cover art generation.
 
 ---
 
 ## Supported Formats
 
-### Output Formats (18 Reflowable Formats)
-
-Calibre 9.20 lists 20 output plugins; legacy Sony LRF and PDF conversion are excluded, leaving all 18 retained reflowable formats written through the native OEB conversion pipeline:
+### Output Formats (27 Non-PDF Formats)
 
 | Family | Output extensions |
 | --- | --- |
-| **EPUB & Kindle** | `epub`, `kepub`, `azw3`, `mobi` |
-| **Documents & Markup** | `docx`, `fb2`, `htmlz`, `oeb` (directory), `rtf`, `zip` |
-| **Classic E-Readers** | `lit`, `pdb` (PalmDOC), `pmlz`, `rb` (RocketBook), `snb`, `tcr` |
+| **EPUB, Kobo & Kindle** | `epub`, `kepub`, `azw3`, `mobi`, `kfx` |
+| **Documents & Markup** | `adoc`, `docx`, `fb2`, `html`, `htmlz`, `md`, `odt`, `oeb` (directory), `org`, `pptx`, `rst`, `rtf`, `tex`, `typst`, `zip` |
+| **Classic E-Readers** | `lit`, `pdb` (PalmDOC), `pmlz`, `rb` (RocketBook), `tcr` |
 | **Plain Text** | `txt`, `txtz` |
 
-### Input Formats (45 Extensions)
+### Input Formats (38 Non-PDF Extensions)
 
-The input registry supports all 45 retained calibre ebook, document, comic, and archive formats—including EPUB, KEPUB, AZW3, MOBI, DOCX, ODT, RTF, FB2/FBZ, HTML/HTMLZ, TXT/TXTZ, Markdown, Textile, CHM, DjVu (`djv`/`djvu`), PalmDOC/PML/Haodoo (`pdb`/`updb`/`pml`/`pmlz`), RocketBook (`rb`), SNB, LIT, TCR, and comic/book archives (`cbz`, `cbr`, `cb7`, `cbc`, `rar`, `zip`).
+`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docx`, `epub`, `fb2`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `opf`, `org`, `pdb`, `pmlz`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `tcr`, `tex`, `txt`, `txtz`, `typ`, `typst`, `xhtml`, `zip`.
 
-Excluded inputs: legacy Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), PDF conversion, and Python news recipes (`recipe`, `downloaded_recipe`).
+Excluded from conversion: PDF (retained for storage, metadata read/write, cover extraction, full-text search, View, device transfers, and purchased-book import), legacy Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipes.
 
 ### Embedded Metadata Read & Write (17 Extensions)
 
-Both **Save a copy…** and outgoing device transfers embed current library metadata, custom columns (`calibre:user_metadata`), and cover art into a fresh copy without altering the library file:
+Conversions, **Save a copy…**, **Embed metadata**, and outgoing device transfers embed current library metadata, custom columns (`calibre:user_metadata`), and cover art into the target file without altering the original library source file:
 
 | Format | Notes |
 | --- | --- |
 | **EPUB 2 / EPUB 3 / KEPUB** | Updates OPF fields (including EPUB 3 native `belongs-to-collection`, `file-as`, `dcterms:modified`, bare custom identifiers, and `calibre:user_metadata`) and cover/SVG wrapper in place while preserving unrelated ZIP members, OPF nodes, and encoding. Signed EPUBs are left unmodified. |
 | **AZW3 / MOBI** | Edits Palm record directory, EXTH headers (preserving existing `mobi-asin` on ISBN edits), MOBI6 NCX TOC, and cover/resized-JPEG thumbnail records across MOBI6, KF8, and dual-format files while preserving unrelated records. |
-| **PDF** | Reads and writes Info dictionary + XMP metadata (`<?xpacket?>`, `calibre:series`, `calibre:custom_metadata`) and extracts page-1 covers. (PDF conversion is excluded; storage, metadata, search, View, transfers, and DRM import are supported.) |
-| **DOCX** | Updates Word document properties and designated package thumbnail; preserves body and native footnotes/endnotes. |
+| **PDF** | Reads and writes Info dictionary + XMP metadata (`<?xpacket?>`, `calibre:series`, `calibre:custom_metadata`) and extracts page-1 covers. |
+| **DOCX** | Updates Word document properties and designated package thumbnail while preserving body content. |
 | **HTMLZ / TXTZ** | Updates embedded OPF sidecar and cover inside the archive. |
 | **FB2 / FBZ** | Updates FictionBook metadata and embedded cover binary. |
 | **ODT / RTF / PDB** | Reads and updates native document metadata fields cleanly. |
 
-Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also read by `read_metadata`.
+Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also read by `read_metadata` via `ebook-rs`.
 
 ---
 
-## Conversion Pipeline & Settings
+## Conversion & Library Capabilities
 
-- **Native OEB pipeline (`oeb/flatcss.rs`, `oeb/transforms.rs`):** Implements CSS flattening (with `>`/`+`/`~` combinators, UA defaults, shorthand expansion, preserved pseudo-selectors, and relative `url(...)`/`@import` rebasing), `KeyMapper`/`ScaleMapper` font rescaling, `filter_css`, `extra_css`, paragraph spacing and blank-line insertion, text justification, table linearization, smarten/unsmarten punctuation (including the native `textile-punctuation` crate), data-URL image extraction, styled metadata jackets, `remove_first_image`, fake/Adobe margin removal, and regex search & replace.
-- **EPUB settings:** Choose EPUB 2 or EPUB 3 output (with full EPUB 3 → EPUB 2 metadata/identifier/nav downgrade), inline TOC placement (start or end) & `toc_title`, cover options (`no_default_epub_cover`, `no_svg_cover`, `preserve_cover_aspect_ratio`), flattened archive layout, image dimension caps (PNG/JPEG/GIF), `dont_split_on_page_breaks`, and `flow_size` chapter splitting (default 260 KiB; `0` disables size splitting).
-- **KEPUB settings:** Produces EPUB 3 packages with Kobo pagination spans and scripts, configurable justification, hyphenation, image caps, and `flow_size` (default 512 KiB). Both `.kepub` and `.kepub.epub` inputs can be exported back to clean standard EPUB with Kobo wrappers stripped and publisher assets preserved byte-for-byte.
-- **DOCX footnotes:** Defaults to native Word footnotes (`DocxNotes::Footnotes`), with `Endnotes` and `Links` modes available. Word import preserves native notes when converting to EPUB or HTMLZ.
-- **Text & Markup output:** `TextOptions` supports `Plain`, `Markdown`, and `Textile` formatting, with configurable link/image rendering and punctuation unsmartening.
-- **Multi-file HTML & containers:** Local HTML imports follow chapter links up to 5 levels deep within the book directory while preserving stylesheets, fonts, images, and anchors. DjVu extracts embedded text layers directly (no OCR engine is bundled).
-- **PalmDOC codec (`rust/palmdoc`):** Implements calibre's exact LZ77 compression/decompression framing for PalmDOC PDB/MOBI payloads.
+- **Conversion (`convert` / `convert_with_options`):** Runs `ebook-rs`'s `TransformPipeline` (`SmartTypographyTransform`, `StripEmptyParagraphsTransform`, `RegexReplaceTransform` with Python-style `\1` / `\g<name>` backreferences) and `ConversionOptions` (`title`, `author`, `cover_image`, `extra_css`, `optimize_epub`), writing atomically via a sibling temp file.
+- **Metadata safety on conversion:** `bindery-catalogue::conversion::convert` passes Bindery's library title, authors, and cover into `ebook-rs` and then immediately runs `edit_library_metadata` on all writable outputs so Bindery's edited metadata (series, tags, rating, identifiers, pubdate, comments, custom columns, and cover) is never overwritten or lost.
+- **Kobo KEPUB on send (`kepubify_epub`):** Uses `ebook-rs`'s `Book::export_kepub_bytes()`, with `bindery-devices` re-embedding library/plugboard metadata and optional `kobo_extra.css` / per-model stylesheets.
+- **Full-text extraction (`searchable_text`):** Uses `ebook-rs::Book::from_file` across ebooks and PDFs.
+- **PalmDOC & KFX helpers:** Delegates PalmDOC decompression (`ebook_rs::mobi::decompress_palmdoc`) and KFX Ion parsing (`ebook_rs::kfx::ion`) directly to `ebook-rs`.
 - **Cover generation:** `cover::generate` renders crisp 1200 × 1600 title-and-author covers with Unicode shaping using the bundled Inter font ([Inter license](assets/Inter-LICENSE.txt)) and system fallback fonts.
 
 ---
@@ -58,12 +54,10 @@ Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also 
 
 ```sh
 cargo test --locked --manifest-path rust/formats/Cargo.toml
-cargo test --locked --manifest-path rust/palmdoc/Cargo.toml
-cargo test --locked --manifest-path rust/textile-punctuation/Cargo.toml
 ```
 
 ---
 
 ## Third-Party Format Libraries
 
-`bindery-formats` builds on [ebook-rs](https://github.com/SV-stark/ebook-rs) (MIT), [boko](https://github.com/zacharydenton/boko) (GPL-3.0-or-later), [libchm](https://github.com/trypsynth/libchm) (MIT), [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) (Apache-2.0), [rars](https://github.com/bitplane/rars) (Apache-2.0), and [djvu-bzz](https://github.com/matyushkin/djvu-rs) (MIT).
+`bindery-formats` builds on [ebook-rs](https://github.com/SV-stark/ebook-rs) (MIT), [lopdf](https://github.com/J-F-Liu/lopdf) (MIT), and [hayro](https://github.com/LaurenzV/hayro) (Apache-2.0).

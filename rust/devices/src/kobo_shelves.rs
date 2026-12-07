@@ -515,6 +515,15 @@ pub fn edit(
 
 /// Reconcile Kobo bookshelves for all matched books on a connected Kobo reader.
 pub fn sync_all(root: &Path, library: &Path, books: &[DeviceBook]) -> Result<usize> {
+    sync_all_for_product(root, 0, library, books)
+}
+
+pub(crate) fn sync_all_for_product(
+    root: &Path,
+    usb_product: u16,
+    library: &Path,
+    books: &[DeviceBook],
+) -> Result<usize> {
     let dbpath = root.join(".kobo/KoboReader.sqlite");
     if !dbpath.is_file() {
         return Ok(0);
@@ -565,7 +574,7 @@ pub fn sync_all(root: &Path, library: &Path, books: &[DeviceBook]) -> Result<usi
     {
         return Ok(0);
     }
-    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(0, Some(root)) {
+    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(root)) {
         (Sql::Integer(0), Sql::Integer(1))
     } else {
         (Sql::Text("false".into()), Sql::Text("true".into()))

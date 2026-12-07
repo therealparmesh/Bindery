@@ -15,7 +15,6 @@ mod model_removal;
 mod mounts;
 pub mod mtp;
 mod reader_covers;
-pub mod scanner;
 mod sony;
 pub mod wireless;
 pub mod xteink;

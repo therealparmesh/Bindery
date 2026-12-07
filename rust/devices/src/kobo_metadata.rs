@@ -166,7 +166,27 @@ pub(crate) fn resolve_library_book(
     book: &DeviceBook,
 ) -> io::Result<Option<(i64, Value)>> {
     let mut id = None;
-    if let Some(app_id) = book.application_id {
+    let book_uuid = book
+        .uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(uuid) = book_uuid {
+        id = lib_db
+            .query_row("SELECT id FROM books WHERE uuid = ?", [uuid], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(io::Error::other)?;
+        // A book carrying a UUID that is absent from this library must not collide
+        // with another library's book sharing the same integer id or title.
+        if id.is_none() {
+            return Ok(None);
+        }
+    }
+    if id.is_none()
+        && let Some(app_id) = book.application_id
+    {
         let exists: bool = lib_db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?)",
@@ -178,16 +198,6 @@ pub(crate) fn resolve_library_book(
             id = Some(app_id);
         }
     }
-    if id.is_none()
-        && let Some(uuid) = book.uuid.as_deref().filter(|s| !s.is_empty())
-    {
-        id = lib_db
-            .query_row("SELECT id FROM books WHERE uuid = ?", [uuid], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()
-            .map_err(io::Error::other)?;
-    }
     if id.is_none() && !book.title.trim().is_empty() {
         let mut stmt = lib_db
             .prepare("SELECT id FROM books WHERE lower(title) = lower(?) LIMIT 2")
@@ -198,7 +208,35 @@ pub(crate) fn resolve_library_book(
             .collect::<Result<_, _>>()
             .map_err(io::Error::other)?;
         if matches.len() == 1 {
-            id = Some(matches[0]);
+            let candidate = matches[0];
+            let device_authors: Vec<String> = book
+                .authors
+                .iter()
+                .map(|a| a.trim().to_lowercase())
+                .filter(|a| !a.is_empty() && a != "unknown")
+                .collect();
+            let author_ok = if device_authors.is_empty() {
+                true
+            } else {
+                let mut astmt = lib_db
+                    .prepare(
+                        "SELECT a.name FROM authors a JOIN books_authors_link l ON a.id = l.author WHERE l.book = ?",
+                    )
+                    .map_err(io::Error::other)?;
+                let lib_authors: Vec<String> = astmt
+                    .query_map([candidate], |r| r.get::<_, String>(0))
+                    .map_err(io::Error::other)?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(io::Error::other)?
+                    .into_iter()
+                    .map(|a| a.replace('|', ",").trim().to_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                lib_authors.is_empty() || lib_authors.iter().any(|la| device_authors.contains(la))
+            };
+            if author_ok {
+                id = Some(candidate);
+            }
         }
     }
     let Some(id) = id else {

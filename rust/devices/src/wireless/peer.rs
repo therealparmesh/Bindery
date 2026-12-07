@@ -13,6 +13,15 @@ use std::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+#[derive(Debug)]
+struct PeerRejected(String);
+impl std::fmt::Display for PeerRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PeerRejected {}
+
 // A complete response before the first content byte leaves framing synchronized.
 #[derive(Debug)]
 pub(super) struct TransferRefused(String);
@@ -63,7 +72,9 @@ fn valid_extensions_with_extras(settings: &Value) -> Vec<String> {
     exts
 }
 
-fn compute_collections(books: &[Value]) -> serde_json::Map<String, Value> {
+fn compute_collections<'a>(
+    books: impl IntoIterator<Item = &'a Value>,
+) -> serde_json::Map<String, Value> {
     let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
     let attrs: Vec<&str> = settings["extra_customization"][8]
         .as_str()
@@ -75,10 +86,11 @@ fn compute_collections(books: &[Value]) -> serde_json::Map<String, Value> {
     if attrs.is_empty() {
         return serde_json::Map::new();
     }
+    let books: Vec<&Value> = books.into_iter().collect();
     let mut groups: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for attr in attrs {
-        for book in books {
+        for book in &books {
             let Some(lpath) = book["lpath"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -309,11 +321,12 @@ impl Peer {
             )));
         }
         if code != 0 {
-            return Err(io::Error::other(
+            return Err(io::Error::other(PeerRejected(
                 body["message"]
                     .as_str()
-                    .unwrap_or("Reader rejected the request"),
-            ));
+                    .unwrap_or("Reader rejected the request")
+                    .into(),
+            )));
         }
         Ok(body)
     }
@@ -350,12 +363,12 @@ impl Peer {
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("bin");
-            let Ok(tmp_dir) = tempfile::tempdir() else {
-                continue;
-            };
+            let tmp_dir = tempfile::tempdir()?;
             let tmp_path = tmp_dir.path().join(format!("sideloaded.{ext}"));
-            if self.download(&lpath, &tmp_path).is_err() {
-                continue;
+            match self.download(&lpath, &tmp_path) {
+                Ok(()) => {}
+                Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => continue,
+                Err(e) => return Err(e),
             }
             if let Ok(parsed) = bindery_formats::read_metadata(&tmp_path) {
                 if !parsed.title.is_empty() {
@@ -404,7 +417,7 @@ impl Peer {
             updates.push(item.clone());
         }
         if !updates.is_empty() {
-            self.send_metadata(&updates)?;
+            self.send_metadata(&updates, metadata.iter())?;
         }
         Ok(())
     }
@@ -544,13 +557,17 @@ impl Peer {
         if updates.is_empty() {
             return Ok(None);
         }
-        self.send_metadata(&updates)?;
+        self.send_metadata(&updates, cache.books.values())?;
         let _ = cache.persist();
         Ok(Some(cache.device_books()))
     }
-    pub(super) fn send_metadata(&mut self, books: &[Value]) -> io::Result<()> {
+    pub(super) fn send_metadata<'a>(
+        &mut self,
+        books: &[Value],
+        all_books: impl IntoIterator<Item = &'a Value>,
+    ) -> io::Result<()> {
         let count = books.len();
-        let collections = compute_collections(books);
+        let collections = compute_collections(all_books);
         self.write(
             7,
             json!({"count":count,"collections":collections,"willStreamMetadata":true,"supportsSync":self.sync.read()}),
@@ -647,7 +664,7 @@ impl Peer {
             }
             uploaded.push(meta);
         }
-        self.send_metadata(&uploaded)?;
+        self.send_metadata(&uploaded, cache.books.values())?;
         let _ = cache.persist();
         Ok(cache.device_books())
     }
@@ -677,7 +694,7 @@ impl Peer {
             inventory[index] = meta.clone();
             refreshed.push(meta);
         }
-        self.send_metadata(&refreshed)?;
+        self.send_metadata(&refreshed, inventory.iter())?;
         Ok(())
     }
     fn check_space(&mut self, len: u64) -> io::Result<()> {

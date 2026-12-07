@@ -35,8 +35,8 @@ On first launch, choose **Open library** to pick an existing folder containing `
 - **Ebook Metadata Repair:** Preview and apply edition-verified bibliographic updates and cover replacements across the selected book, checked books, or matching search results in **Merge** or **Wipe & rebuild** mode without modifying your original ebook files.
 
 ### Conversion, Viewing, Export & Preferences
-- **Native conversion pipeline:** Convert across 45 input formats and 18 reflowable output formats using a native Rust port of calibre's OEB conversion pipeline, with essential Look & Feel, EPUB, KEPUB, and preferred input-format order settings exposed in the UI while all advanced pipeline knobs follow calibre 9.20 defaults (and preserve existing JSON values on disk).
-- **Focused Preferences hub (`Library tools → Preferences` or `Cmd/Ctrl+,`):** Configure only the essential settings—**Adding books** (auto-merge duplicates, merge mode, auto-convert before device send), **Conversion** (preferred input order, essential Look & Feel, EPUB, and KEPUB options), **Metadata download** (active providers, Amazon store region, append comments, max tags), and **Export & plugboards…** (save template, companion files, and saved plugboards)—persisted directly to calibre-compatible JSON files with calibre defaults for every hidden option.
+- **Native conversion (`ebook-rs`):** Convert across 38 input formats and 27 output formats powered by [ebook-rs](https://github.com/SV-stark/ebook-rs), with smart punctuation, paragraph spacing removal, extra CSS, regex search & replace, and preferred input-format order. Every conversion leaves source library files untouched and re-embeds full Bindery library metadata, custom columns, and covers into writable outputs (while preserving unrelated keys in existing calibre JSON preference files on disk).
+- **Focused Preferences hub (`Library tools → Preferences` or `Cmd/Ctrl+,`):** Configure the active settings—**Adding books** (auto-merge duplicates, merge mode, auto-convert before device send), **Conversion** (preferred input format order, smart punctuation, paragraph spacing, extra CSS), **Metadata download** (active providers, Amazon store region, append comments, max tags), and **Export & plugboards…** (save template, companion files, and saved plugboards)—persisted directly to calibre-compatible JSON files without disturbing unrelated keys.
 - **View in default app:** Open the selected book format directly in your operating system's default reader application via native OS launch without touching library files.
 - **Export & plugboards:** **Save to disk…** exports books with companion files using customizable filename templates; **Save a copy…** exports a single format with fresh embedded metadata and artwork; **Metadata plugboards** transform outgoing fields per format and destination.
 
@@ -50,7 +50,7 @@ On first launch, choose **Open library** to pick an existing folder containing `
 
 | Guide | What it covers |
 | --- | --- |
-| [Format Support](formats/README.md) | 45 inputs, 18 outputs, OEB conversion pipeline, embedded metadata (17 extensions), and cover generation |
+| [Format Support](formats/README.md) | 38 inputs, 27 outputs via `ebook-rs`, embedded metadata (17 extensions), and cover generation |
 | [Reader & Device Compatibility](devices/README.md) | Wireless SmartDevice, USB Mass Storage, MTP, Kobo, Kindle, Sony PRS, and XTEINK support |
 | [Metadata & Cover Providers](providers/README.md) | Amazon, Google Books, Open Library, Edelweiss, Barnes & Noble, Kindle hi-res covers, and caching |
 | [Ebook Metadata Repair](repair/README.md) | Edition verification, Merge vs. Wipe & rebuild modes, artwork checks, and Google Books API key |
@@ -130,7 +130,7 @@ cargo run --locked --manifest-path rust/packager/Cargo.toml -- windows --target 
 Run unit and integration tests across every crate with Cargo:
 
 ```sh
-for crate in catalogue desktop devices formats packager palmdoc protected providers repair textile-punctuation; do
+for crate in catalogue desktop devices formats packager protected providers repair; do
   cargo test --locked --manifest-path "rust/$crate/Cargo.toml"
 done
 ```

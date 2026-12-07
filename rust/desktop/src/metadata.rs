@@ -1159,7 +1159,13 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             label,
             p,
             ready,
-            move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
+            move |s: &mut State| {
+                if let Some(ed) = s.editor.as_mut() {
+                    &mut ed.fields[i]
+                } else {
+                    &mut s.scratch_edit
+                }
+            },
         )
     } else {
         text_field(
@@ -1169,7 +1175,13 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             "",
             p,
             ready,
-            move |s: &mut State| &mut s.editor.as_mut().unwrap().fields[i],
+            move |s: &mut State| {
+                if let Some(ed) = s.editor.as_mut() {
+                    &mut ed.fields[i]
+                } else {
+                    &mut s.scratch_edit
+                }
+            },
         )
     };
 
@@ -1404,7 +1416,13 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
                         "0",
                         p,
                         ready,
-                        |s: &mut State| &mut s.editor.as_mut().unwrap().fields[8],
+                        |s: &mut State| {
+                            if let Some(ed) = s.editor.as_mut() {
+                                &mut ed.fields[8]
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
                     )
                     .w(74.),
                 ),
@@ -1581,7 +1599,15 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 "",
                 p,
                 ready,
-                move |s: &mut State| &mut s.editor.as_mut().unwrap().custom[i].3,
+                move |s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        &mut row.3
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
             );
             let mut header = row()
                 .w_full()
@@ -1866,7 +1892,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                                         "0, 0, width, height",
                                         p,
                                         ready,
-                                        |s: &mut State| &mut s.editor.as_mut().unwrap().crop_box,
+                                        |s: &mut State| {
+                                            if let Some(ed) = s.editor.as_mut() {
+                                                &mut ed.crop_box
+                                            } else {
+                                                &mut s.scratch_edit
+                                            }
+                                        },
                                     )
                                     .grow(1.)
                                     .min_w(0.),

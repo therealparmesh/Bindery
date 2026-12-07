@@ -46,8 +46,56 @@ pub(crate) struct Browser {
     pending_remove: Option<u64>,
 }
 pub(crate) enum Response {
-    Scan(Vec<ReaderInfo>, Vec<bindery_devices::UsbReader>),
+    Scan(
+        Vec<ReaderInfo>,
+        Vec<bindery_devices::UsbReader>,
+        Option<(std::path::PathBuf, super::Mounted)>,
+    ),
     Page(Browser),
+}
+
+fn detect_automatic_mount(
+    usb: &[bindery_devices::UsbReader],
+) -> Option<(std::path::PathBuf, super::Mounted)> {
+    // Only auto-open volumes with both a unique USB match and evidence
+    // identifying the storage slot, independent of Linux mount order.
+    let [reader] = usb else { return None };
+    if reader.mounts.len() != 1 || reader.candidates.len() != 1 {
+        return None;
+    }
+    let d = &reader.candidates[0];
+    let path = &reader.mounts[0];
+    let p = d
+        .profile
+        .as_ref()
+        .filter(|p| p.standalone() || p.reader_catalogue())?;
+    let info = std::fs::read(path.join("driveinfo.calibre"))
+        .ok()
+        .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok());
+    let store = match info.as_ref().and_then(|v| v["location_code"].as_str()) {
+        Some("main") => Some(bindery_devices::folder::Storage::Main),
+        Some("A" | "carda") => Some(bindery_devices::folder::Storage::CardA),
+        Some("B" | "cardb") => Some(bindery_devices::folder::Storage::CardB),
+        _ if (p.kobo() && path.join(".kobo/KoboReader.sqlite").is_file())
+            || (p.config.starts_with("KINDLE")
+                && path.join("system").is_dir()
+                && path.join("documents").is_dir()) =>
+        {
+            Some(bindery_devices::folder::Storage::Main)
+        }
+        _ => None,
+    }?;
+    if p.config == "PRS505" && store != bindery_devices::folder::Storage::Main {
+        return None;
+    }
+    Some((
+        path.clone(),
+        super::Mounted {
+            name: d.name.clone(),
+            profile: Box::new(p.clone()),
+            storage: store,
+        },
+    ))
 }
 
 impl Browser {
@@ -75,59 +123,7 @@ impl Browser {
 impl State {
     pub(crate) fn apply_mtp(&mut self, r: Response) {
         match r {
-            Response::Scan(devices, usb) => {
-                // Only auto-open volumes with both a unique USB match and evidence
-                // identifying the storage slot, independent of Linux mount order.
-                let automatic = match usb.as_slice() {
-                    [reader] if reader.mounts.len() == 1 && reader.candidates.len() == 1 => {
-                        let d = &reader.candidates[0];
-                        let path = &reader.mounts[0];
-                        d.profile
-                            .as_ref()
-                            .filter(|p| p.standalone() || p.reader_catalogue())
-                            .and_then(|p| {
-                                let info =
-                                    std::fs::read(path.join("driveinfo.calibre")).ok().and_then(
-                                        |v| serde_json::from_slice::<serde_json::Value>(&v).ok(),
-                                    );
-                                let store = match info
-                                    .as_ref()
-                                    .and_then(|v| v["location_code"].as_str())
-                                {
-                                    Some("main") => Some(bindery_devices::folder::Storage::Main),
-                                    Some("A" | "carda") => {
-                                        Some(bindery_devices::folder::Storage::CardA)
-                                    }
-                                    Some("B" | "cardb") => {
-                                        Some(bindery_devices::folder::Storage::CardB)
-                                    }
-                                    _ if (p.kobo()
-                                        && path.join(".kobo/KoboReader.sqlite").is_file())
-                                        || (p.config.starts_with("KINDLE")
-                                            && path.join("system").is_dir()
-                                            && path.join("documents").is_dir()) =>
-                                    {
-                                        Some(bindery_devices::folder::Storage::Main)
-                                    }
-                                    _ => None,
-                                }?;
-                                if p.config == "PRS505"
-                                    && store != bindery_devices::folder::Storage::Main
-                                {
-                                    return None;
-                                }
-                                Some((
-                                    path.clone(),
-                                    super::Mounted {
-                                        name: d.name.clone(),
-                                        profile: Box::new(p.clone()),
-                                        storage: store,
-                                    },
-                                ))
-                            })
-                    }
-                    _ => None,
-                };
+            Response::Scan(devices, usb, automatic) => {
                 self.devices.mtp = Panel {
                     devices,
                     usb,
@@ -250,10 +246,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             !s.busy,
             |s, _| {
                 s.run("Identifying USB readers…", || {
-                    Ok(Update::Mtp(Response::Scan(
-                        mtp::readers().map_err(|e| e.to_string())?,
-                        bindery_devices::connected_usb().map_err(|e| e.to_string())?,
-                    )))
+                    let readers = mtp::readers().map_err(|e| e.to_string())?;
+                    let usb = bindery_devices::connected_usb().map_err(|e| e.to_string())?;
+                    let automatic = detect_automatic_mount(&usb);
+                    Ok(Update::Mtp(Response::Scan(readers, usb, automatic)))
                 })
             },
         )));
@@ -387,7 +383,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             "Storage name…",
                             p,
                             !s.busy,
-                            |s: &mut State| s.devices.mtp.rename.as_mut().unwrap(),
+                            |s: &mut State| {
+                                s.devices.mtp.rename.as_mut().unwrap_or(&mut s.scratch_edit)
+                            },
                         )
                         .w(200.),
                     )

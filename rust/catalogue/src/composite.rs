@@ -74,13 +74,7 @@ impl Evaluator<'_> {
                         let pattern = column
                             .and_then(|c| c.display["date_format"].as_str())
                             .unwrap_or("dd MMM yyyy");
-                        let pattern = pattern
-                            .replace("yyyy", "%Y")
-                            .replace("MMMM", "%B")
-                            .replace("MMM", "%b")
-                            .replace("MM", "%m")
-                            .replace("dd", "%d");
-                        d.format(&pattern).to_string()
+                        format_date(d, pattern)
                     })
                     .unwrap_or_default()
             }
@@ -234,5 +228,83 @@ pub(crate) fn book_fields(
             vec![text.to_string()]
         };
         book.extra.insert(c.key.clone(), values);
+    }
+}
+
+fn format_date(d: chrono::NaiveDate, pattern: &str) -> String {
+    let pattern = pattern
+        .replace('%', "%%")
+        .replace("yyyy", "%Y")
+        .replace("MMMM", "%B")
+        .replace("MMM", "%b")
+        .replace("MM", "%m")
+        .replace("dd", "%d");
+    let mut out = String::new();
+    if std::fmt::Write::write_fmt(&mut out, format_args!("{}", d.format(&pattern))).is_ok() {
+        out
+    } else {
+        d.format("%d %b %Y").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_date_handles_qt_tokens_and_literal_percent_without_panicking() {
+        let d = chrono::NaiveDate::from_ymd_opt(2024, 3, 5).unwrap();
+        assert_eq!(format_date(d, "dd MMM yyyy"), "05 Mar 2024");
+        assert_eq!(format_date(d, "yyyy-MM-dd"), "2024-03-05");
+        assert_eq!(format_date(d, "MMMM dd, yyyy"), "March 05, 2024");
+        assert_eq!(format_date(d, "yyyy %H:%M:%S %Q %"), "2024 %H:%M:%S %Q %");
+        assert_eq!(format_date(d, "100% dd/MM/yyyy"), "100% 05/03/2024");
+    }
+
+    #[test]
+    fn composite_evaluator_does_not_panic_on_percent_date_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Date Test".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut db = crate::connect(&root).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES('readdate','Read Date','datetime',0,1,?,0)",
+            [json!({"date_format": "yyyy-MM-dd %H:%M:%S %"}).to_string()],
+        )
+        .unwrap();
+        let date_col_id = tx.last_insert_rowid();
+        tx.execute(
+            &format!("CREATE TABLE custom_column_{date_col_id}(id INTEGER PRIMARY KEY, book INTEGER NOT NULL, value TIMESTAMP NOT NULL, UNIQUE(book))"),
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            &format!("INSERT INTO custom_column_{date_col_id}(book, value) VALUES(?, ?)"),
+            rusqlite::params![id, "2024-07-19 00:00:00+00:00"],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES('datecomp','Date Comp','composite',0,1,?,0)",
+            [json!({"composite_template": "{#readdate}"}).to_string()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let meta = crate::metadata(&root, id).unwrap();
+        assert_eq!(meta["#datecomp"], "2024-07-19 %H:%M:%S %");
     }
 }

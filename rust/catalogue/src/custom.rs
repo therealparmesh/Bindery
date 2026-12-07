@@ -179,18 +179,21 @@ impl Column {
         if !self.editable {
             return Err(format!("{} is read-only", self.name).into());
         }
-        self.write_values(
-            db,
-            book,
-            if self.multiple {
+        let owned;
+        let values = if self.multiple {
+            if self.display["is_names"] == true {
+                owned = bindery_formats::split_authors(input);
+                owned.iter().map(String::as_str).collect()
+            } else {
                 input
                     .split(self.separator().trim())
                     .map(str::trim)
                     .collect()
-            } else {
-                vec![input.trim()]
-            },
-        )
+            }
+        } else {
+            vec![input.trim()]
+        };
+        self.write_values(db, book, values)
     }
 
     pub(crate) fn set_series_index(&self, db: &Connection, book: i64, input: &str) -> Result<()> {

@@ -120,8 +120,6 @@ impl State {
         self.tools_visible = true;
         self.devices.visible = false;
         self.conversion_editor = None;
-        self.epub_editor = None;
-        self.kepub_editor = None;
         self.tools.bulk.confirm = None;
         self.tools.recover_folder = None;
         self.tools.check_report = None;

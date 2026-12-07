@@ -10,11 +10,9 @@ pub mod conversion;
 pub mod conversion_preferences;
 pub mod custom;
 pub mod data_files;
-pub mod epub_preferences;
 pub mod export;
 pub mod full_text;
 mod journal;
-pub mod kepub_preferences;
 pub mod plugboard;
 mod schema;
 pub mod template;
@@ -141,7 +139,11 @@ pub fn metadata(root: &Path, id: i64) -> Result<serde_json::Value> {
     metadata_with_definitions(root, id, false)
 }
 
-fn metadata_with_definitions(root: &Path, id: i64, definitions: bool) -> Result<serde_json::Value> {
+pub fn metadata_with_definitions(
+    root: &Path,
+    id: i64,
+    definitions: bool,
+) -> Result<serde_json::Value> {
     journal::recover(root)?;
     let mut db = crate::connect_read(root)?;
     let tx = db.transaction()?;

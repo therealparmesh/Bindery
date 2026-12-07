@@ -10,10 +10,8 @@ mod conversion_settings;
 mod cover;
 mod device;
 mod duplicates;
-mod epub_settings;
 mod export_settings;
 mod full_text;
-mod kepub_settings;
 mod library;
 mod metadata;
 mod preferences;
@@ -52,7 +50,15 @@ enum Update {
     Catalogue(Library, String),
     CreatedEmptyBook(Library, i64),
     LibraryCheck(bindery_catalogue::check::Report),
-    DeviceConverted(Library, device::convert::AfterConversion),
+    DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
+    ConversionSettingsSaved,
+    DriverPrefsSaved,
+    KoboCoverSaved,
+    KoboEpubSaved,
+    KoboVisibilitySaved,
+    WirelessStorageCheck(bool),
+    XteinkMatch(Option<i64>),
+    FolderFilesFound(PathBuf, Vec<PathBuf>),
     Notice(String),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
 }
@@ -93,9 +99,8 @@ struct State {
     format: usize,
     conversion_visible: bool,
     conversion_editor: Option<conversion_settings::Editor>,
-    epub_editor: Option<epub_settings::Editor>,
-    kepub_editor: Option<kepub_settings::Editor>,
     export_editor: Option<export_settings::Editor>,
+    scratch_edit: TextEdit,
     query: TextEdit,
     search_focused: bool,
     order: usize,
@@ -163,9 +168,8 @@ impl Default for State {
             format: 0,
             conversion_visible: false,
             conversion_editor: None,
-            epub_editor: None,
-            kepub_editor: None,
             export_editor: None,
+            scratch_edit: TextEdit::new(""),
             query: TextEdit::new(""),
             search_focused: false,
             order: 0,
@@ -315,8 +319,6 @@ impl State {
         self.format_change = None;
         self.format = 0;
         self.conversion_editor = None;
-        self.epub_editor = None;
-        self.kepub_editor = None;
         self.conversion_visible = false;
         self.editor = None;
     }
@@ -351,38 +353,140 @@ impl State {
     }
 
     pub(crate) fn import_folder_recursive(&mut self, dir: &Path) {
-        let mut files = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&cur) else {
-                continue;
-            };
-            for entry in rd.flatten() {
-                let path = entry.path();
-                let Ok(ft) = entry.file_type() else {
+        let dir = dir.to_path_buf();
+        self.run("Scanning folder for ebooks…", move || {
+            let mut files = Vec::new();
+            let mut stack = vec![dir.clone()];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&cur) else {
                     continue;
                 };
-                if ft.is_dir() {
-                    if !entry.file_name().to_string_lossy().starts_with('.') {
-                        stack.push(path);
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_dir() {
+                        if !entry.file_name().to_string_lossy().starts_with('.') {
+                            stack.push(path);
+                        }
+                    } else if ft.is_file()
+                        && let Some(ext) = path.extension().and_then(|e| e.to_str())
+                        && (bindery_formats::INPUT_FORMATS
+                            .iter()
+                            .any(|i| i.eq_ignore_ascii_case(ext))
+                            || ext.eq_ignore_ascii_case("pdf"))
+                    {
+                        files.push(path);
                     }
-                } else if ft.is_file()
-                    && let Some(ext) = path.extension().and_then(|e| e.to_str())
-                    && (bindery_formats::INPUT_FORMATS
-                        .iter()
-                        .any(|i| i.eq_ignore_ascii_case(ext))
-                        || ext.eq_ignore_ascii_case("pdf"))
-                {
-                    files.push(path);
                 }
             }
+            files.sort();
+            Ok(Update::FolderFilesFound(dir, files))
+        });
+    }
+
+    pub(crate) fn poll_job(&mut self) -> bool {
+        let Some(res) = self.job.take() else {
+            return false;
+        };
+        self.busy = false;
+        match res {
+            Ok(Update::Duplicates(lib, batch)) => {
+                self.set_library(lib);
+                self.message = batch.summary();
+                self.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
+            }
+            Ok(Update::Catalogue(lib, message)) => {
+                self.set_library(lib);
+                self.message = message;
+            }
+            Ok(Update::CreatedEmptyBook(lib, id)) => {
+                self.pending_edit_book = Some(id);
+                self.set_library(lib);
+                self.message = "Created empty book — edit its metadata and save.".into();
+            }
+            Ok(Update::LibraryCheck(report)) => {
+                let count: usize = report.values().map(Vec::len).sum();
+                self.message = if count == 0 {
+                    "No problems found in library files".into()
+                } else {
+                    format!("Found {count} library file issue(s)")
+                };
+                self.tools.check_report = Some(report);
+            }
+            Ok(Update::DeviceConverted(library, job, warning)) => {
+                self.device_converted(library, job, warning)
+            }
+            Ok(Update::ConversionSettingsSaved) => {
+                self.conversion_editor = None;
+                self.message = "Saved conversion settings.".into();
+            }
+            Ok(Update::DriverPrefsSaved) => {
+                self.devices.driver_editor = None;
+                self.message = "Saved device driver settings.".into();
+            }
+            Ok(Update::KoboCoverSaved) => {
+                self.devices.kobo_cover = None;
+                self.message = "Kobo cover settings saved".into();
+            }
+            Ok(Update::KoboEpubSaved) => {
+                self.devices.kobo_epub = None;
+                self.message = "Kobo EPUB settings saved".into();
+            }
+            Ok(Update::KoboVisibilitySaved) => {
+                self.devices.kobo_visibility = None;
+                if let Some(path) = self.devices.folder.clone() {
+                    self.read_mounted(path, self.devices.model.clone());
+                }
+            }
+            Ok(Update::WirelessStorageCheck(ignore)) => {
+                self.devices.ignore_reader_space = ignore;
+                self.message.clear();
+            }
+            Ok(Update::XteinkMatch(Some(id))) => {
+                self.devices.visible = false;
+                self.query = TextEdit::new("");
+                self.select(Some(id));
+                self.filter();
+                self.message.clear();
+            }
+            Ok(Update::XteinkMatch(None)) => {
+                self.message = "This reader book has no match in the open library".into();
+            }
+            Ok(Update::FolderFilesFound(dir, files)) => {
+                if files.is_empty() {
+                    self.message = format!("No supported ebook files found in {}.", dir.display());
+                } else {
+                    self.import(files);
+                }
+            }
+            Ok(Update::Xteink(response)) => self.apply_xteink(response),
+            Ok(Update::Kobo(path, books)) => self.set_kobo_source(path, books),
+            Ok(Update::Mtp(response)) => self.apply_mtp(response),
+            Ok(Update::Folder(dir, books, model, msg)) => {
+                self.devices.mounted_selected = None;
+                self.devices.clear_mounted_editors();
+                self.devices.model = model;
+                self.devices.folder = Some(dir);
+                self.devices.books = books;
+                self.message = msg;
+            }
+            Ok(Update::FolderEjected(msg)) => {
+                self.devices.disconnect_folder();
+                self.message = msg;
+            }
+            Ok(Update::FullText(results)) => self.text_results(results),
+            Ok(Update::Lookup(book_id, query, result)) => {
+                self.received_lookup(book_id, query, result)
+            }
+            Ok(Update::Repair(path, result)) => self.received_repair(path, result),
+            Ok(Update::Attachments(root, id, entries)) => {
+                self.attachment_result(&root, id, entries)
+            }
+            Ok(Update::Notice(m)) | Err(m) => self.message = m,
         }
-        files.sort();
-        if files.is_empty() {
-            self.message = format!("No supported ebook files found in {}.", dir.display());
-            return;
-        }
-        self.import(files);
+        true
     }
 
     fn load_cover(&mut self) {
@@ -1288,8 +1392,6 @@ impl State {
             return;
         };
         self.conversion_editor = None;
-        self.epub_editor = None;
-        self.kepub_editor = None;
         self.conversion_visible = false;
         self.run("Converting for the library…", move || {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -1361,62 +1463,7 @@ fn main() {
         poll: Some(|s: &mut State, now, tx| {
             let zoom_changed = s.cover_lightbox && s.cover_zoom.poll(now, tx);
             let wireless_changed = s.poll_devices();
-            let job_changed = if let Some(res) = s.job.take() {
-                s.busy = false;
-                match res {
-                    Ok(Update::Duplicates(lib, batch)) => {
-                        s.set_library(lib);
-                        s.message = batch.summary();
-                        s.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
-                    }
-                    Ok(Update::Catalogue(lib, message)) => {
-                        s.set_library(lib);
-                        s.message = message;
-                    }
-                    Ok(Update::CreatedEmptyBook(lib, id)) => {
-                        s.pending_edit_book = Some(id);
-                        s.set_library(lib);
-                        s.message = "Created empty book — edit its metadata and save.".into();
-                    }
-                    Ok(Update::LibraryCheck(report)) => {
-                        let count: usize = report.values().map(Vec::len).sum();
-                        s.message = if count == 0 {
-                            "No problems found in library files".into()
-                        } else {
-                            format!("Found {count} library file issue(s)")
-                        };
-                        s.tools.check_report = Some(report);
-                    }
-                    Ok(Update::DeviceConverted(library, job)) => s.device_converted(library, job),
-                    Ok(Update::Xteink(response)) => s.apply_xteink(response),
-                    Ok(Update::Kobo(path, books)) => s.set_kobo_source(path, books),
-                    Ok(Update::Mtp(response)) => s.apply_mtp(response),
-                    Ok(Update::Folder(dir, books, model, msg)) => {
-                        s.devices.mounted_selected = None;
-                        s.devices.clear_mounted_editors();
-                        s.devices.model = model;
-                        s.devices.folder = Some(dir);
-                        s.devices.books = books;
-                        s.message = msg;
-                    }
-                    Ok(Update::FolderEjected(msg)) => {
-                        s.devices.disconnect_folder();
-                        s.message = msg;
-                    }
-                    Ok(Update::FullText(results)) => s.text_results(results),
-                    Ok(Update::Lookup(book_id, query, result)) => {
-                        s.received_lookup(book_id, query, result)
-                    }
-                    Ok(Update::Repair(path, result)) => s.received_repair(path, result),
-                    Ok(Update::Attachments(root, id, entries)) => {
-                        s.attachment_result(&root, id, entries)
-                    }
-                    Ok(Update::Notice(m)) | Err(m) => s.message = m,
-                }
-                true
-            } else {
-                false
-            };
+            let job_changed = s.poll_job();
             s.sync_window(tx);
             zoom_changed || wireless_changed || job_changed
         }),

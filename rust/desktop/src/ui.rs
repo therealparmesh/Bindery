@@ -2597,9 +2597,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                     .child(section("Choose target format", p))
                     .child(choices)
                     .child(subtle_divider(p))
-                    .child(crate::conversion_settings::view(s, p))
-                    .child(crate::epub_settings::view(s, p))
-                    .child(crate::kepub_settings::view(s, p)),
+                    .child(crate::conversion_settings::view(s, p)),
             );
         }
     }

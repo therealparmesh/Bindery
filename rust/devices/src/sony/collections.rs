@@ -191,18 +191,30 @@ impl Rules {
     }
 }
 
+fn value_rank(v: &Value) -> u8 {
+    match v {
+        Value::Bool(_) => 0,
+        Value::Number(_) => 1,
+        Value::String(_) => 2,
+        Value::Array(_) => 3,
+        Value::Object(_) => 4,
+        Value::Null => 5,
+    }
+}
+
 fn compare(collator: &icu_collator::CollatorBorrowed<'_>, a: &Rank, b: &Rank) -> Ordering {
-    let order = match (&a.0, &b.0) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Greater,
-        (_, Value::Null) => Ordering::Less,
-        (Value::Number(x), Value::Number(y)) => x
-            .as_f64()
-            .partial_cmp(&y.as_f64())
-            .unwrap_or(Ordering::Equal),
-        (Value::String(x), Value::String(y)) => collator.compare(x, y),
-        _ => Ordering::Equal,
-    };
+    let order = value_rank(&a.0)
+        .cmp(&value_rank(&b.0))
+        .then_with(|| match (&a.0, &b.0) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+            (Value::Number(x), Value::Number(y)) => x
+                .as_f64()
+                .unwrap_or(f64::NAN)
+                .total_cmp(&y.as_f64().unwrap_or(f64::NAN)),
+            (Value::String(x), Value::String(y)) => collator.compare(x, y),
+            _ => Ordering::Equal,
+        });
     order.then_with(|| a.1.cmp(&b.1))
 }
 

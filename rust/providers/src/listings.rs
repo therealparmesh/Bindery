@@ -41,6 +41,7 @@ pub(crate) fn amazon_suffix(region: &str) -> Option<&str> {
         "au" => Some("com.au"),
         "jp" => Some("co.jp"),
         "br" => Some("com.br"),
+        "mx" => Some("com.mx"),
         "com" | "de" | "fr" | "es" | "it" | "ca" | "in" | "nl" | "cn" | "se" => Some(region),
         _ => None,
     }
@@ -57,4 +58,41 @@ pub(crate) fn asin(value: &str) -> Option<&str> {
 pub(crate) fn dp_asin(link: &str) -> Option<&str> {
     let id = link.split("/dp/").nth(1)?.split(['/', '?', '#']).next()?;
     asin(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Lookup, Providers, preferences::AMAZON_DOMAINS};
+    use serde_json::json;
+
+    #[test]
+    fn amazon_suffix_supports_mx_and_all_configured_domains() {
+        assert_eq!(amazon_suffix("mx"), Some("com.mx"));
+        assert_eq!(amazon_suffix("uk"), Some("co.uk"));
+        assert_eq!(amazon_suffix("br"), Some("com.br"));
+        assert_eq!(amazon_suffix("invalid"), None);
+        for &domain in AMAZON_DOMAINS {
+            assert!(
+                amazon_suffix(domain).is_some(),
+                "AMAZON_DOMAINS entry {domain:?} missing from amazon_suffix"
+            );
+        }
+    }
+
+    #[test]
+    fn amazon_id_honors_mx_preference_and_identifier() {
+        let providers = Providers::new().unwrap();
+        let q = Lookup::default();
+        let (region, id) = providers.amazon_id(&q, &json!({"domain": "mx"}));
+        assert_eq!(region, "mx");
+        assert_eq!(id, None);
+
+        let mut q_id = Lookup::default();
+        q_id.identifiers
+            .insert("amazon_mx".into(), "B012345678".into());
+        let (region, id) = providers.amazon_id(&q_id, &json!({"domain": "com"}));
+        assert_eq!(region, "mx");
+        assert_eq!(id.as_deref(), Some("B012345678"));
+    }
 }

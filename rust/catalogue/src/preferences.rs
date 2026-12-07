@@ -69,7 +69,7 @@ fn is_py_ident(s: &str) -> bool {
 
 fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     if let Ok(lit) = src.parse::<py_literal::Value>() {
-        return crate::kepub_preferences::json_value(lit).ok();
+        return crate::conversion_preferences::json_value(lit).ok();
     }
     let inner = src
         .strip_prefix("'''")
@@ -100,7 +100,7 @@ fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     }
     quoted.push('"');
     let lit = quoted.parse::<py_literal::Value>().ok()?;
-    crate::kepub_preferences::json_value(lit).ok()
+    crate::conversion_preferences::json_value(lit).ok()
 }
 
 fn parse_tweaks_py(source: &str) -> serde_json::Map<String, serde_json::Value> {
@@ -282,8 +282,8 @@ pub fn remember(path: &Path) -> io::Result<()> {
 const REPLACE_FORMATS: &str = "duplicates_question_replace_formats";
 
 pub const DEFAULT_INPUT_FORMAT_ORDER: &[&str] = &[
-    "EPUB", "AZW3", "MOBI", "LIT", "PRC", "FB2", "HTML", "HTM", "XHTM", "SHTML", "XHTML", "ZIP",
-    "DOCX", "ODT", "RTF", "PDF", "TXT",
+    "EPUB", "KEPUB", "AZW3", "MOBI", "KFX", "LIT", "PRC", "FB2", "DOCX", "ODT", "RTF", "HTMLZ",
+    "HTML", "HTM", "XHTML", "ZIP", "TXTZ", "MD", "TXT",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

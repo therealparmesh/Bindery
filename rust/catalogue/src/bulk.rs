@@ -1,5 +1,5 @@
 //! Bulk metadata editing matching stock calibre's MetadataBulkDialog operations.
-use crate::{Result, edit, metadata};
+use crate::{Result, edit, metadata, metadata_with_definitions};
 use regex::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -132,10 +132,18 @@ fn compile_sr(sr: &SearchReplace) -> Result<Regex> {
 }
 
 fn read_field_text_sep(meta: &serde_json::Value, field: &str, list_sep: Option<&str>) -> String {
-    let val = if let Some(custom) = meta.get("user_metadata").and_then(|u| u.get(field)) {
-        custom.get("#value#").unwrap_or(&serde_json::Value::Null)
+    let val = meta
+        .get(field)
+        .or_else(|| {
+            meta.get("user_metadata")
+                .and_then(|u| u.get(field))
+                .and_then(|c| c.get("#value#"))
+        })
+        .unwrap_or(&serde_json::Value::Null);
+    let val = if val.get("__class__").is_some() {
+        val.get("__value__").unwrap_or(val)
     } else {
-        meta.get(field).unwrap_or(&serde_json::Value::Null)
+        val
     };
     match val {
         serde_json::Value::String(s) => s.clone(),
@@ -149,9 +157,17 @@ fn read_field_text_sep(meta: &serde_json::Value, field: &str, list_sep: Option<&
             } else {
                 ", "
             });
+            let escape_amp = field == "authors" || is_names || sep.trim() == "&";
             items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
+                .map(|item| {
+                    if escape_amp {
+                        item.replace('&', "&&")
+                    } else {
+                        item.to_owned()
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(sep)
         }
@@ -169,12 +185,43 @@ fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
     read_field_text_sep(meta, field, None)
 }
 
+fn field_list_separator<'a>(meta: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    match field {
+        "tags" | "languages" => Some(", "),
+        "authors" => Some(" & "),
+        _ => {
+            let custom = meta.get("user_metadata").and_then(|u| u.get(field))?;
+            if let Some(sep) = custom
+                .get("is_multiple")
+                .and_then(|m| m.get("list_to_ui"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(sep);
+            }
+            if meta.get(field).is_some_and(serde_json::Value::is_array)
+                || custom
+                    .get("#value#")
+                    .is_some_and(serde_json::Value::is_array)
+            {
+                return Some(if custom["display"]["is_names"] == true {
+                    " & "
+                } else {
+                    ", "
+                });
+            }
+            None
+        }
+    }
+}
+
 fn combine_sr_target(
     existing: &str,
     produced: &str,
     mode: ReplaceMode,
-    dest_field: &str,
+    sep: Option<&str>,
 ) -> String {
+    let sep = sep.unwrap_or("");
     match mode {
         ReplaceMode::Replace => produced.to_owned(),
         ReplaceMode::Prepend => {
@@ -182,12 +229,8 @@ fn combine_sr_target(
                 produced.to_owned()
             } else if produced.is_empty() {
                 existing.to_owned()
-            } else if dest_field == "tags" {
-                format!("{produced}, {existing}")
-            } else if dest_field == "authors" {
-                format!("{produced} & {existing}")
             } else {
-                format!("{produced}{existing}")
+                format!("{produced}{sep}{existing}")
             }
         }
         ReplaceMode::Append => {
@@ -195,12 +238,8 @@ fn combine_sr_target(
                 produced.to_owned()
             } else if produced.is_empty() {
                 existing.to_owned()
-            } else if dest_field == "tags" {
-                format!("{existing}, {produced}")
-            } else if dest_field == "authors" {
-                format!("{existing} & {produced}")
             } else {
-                format!("{existing}{produced}")
+                format!("{existing}{sep}{produced}")
             }
         }
     }
@@ -233,14 +272,15 @@ pub fn preview_search_replace(
     let dest = sr_target_field(sr);
     let mut rows = Vec::new();
     for &id in ids.iter().take(limit) {
-        let meta = metadata(root, id)?;
+        let meta = metadata_with_definitions(root, id, true)?;
         let src_val = read_field_text(&meta, &sr.field);
         let dest_before = read_field_text(&meta, dest);
+        let dest_sep = field_list_separator(&meta, dest);
         let produced = apply_sr_value(&re, &src_val, sr);
         let after = if dest == sr.field && sr.mode == ReplaceMode::Replace {
             produced
         } else if re.is_match(&src_val) {
-            combine_sr_target(&dest_before, &produced, sr.mode, dest)
+            combine_sr_target(&dest_before, &produced, sr.mode, dest_sep)
         } else {
             dest_before.clone()
         };
@@ -284,7 +324,7 @@ fn trim_cover_bytes(raw: &[u8]) -> Result<Vec<u8>> {
     if nw == w && nh == h {
         return Ok(raw.to_vec());
     }
-    let cropped = img.crop_imm(left, top, nw, nh);
+    let cropped = image::imageops::crop_imm(&rgb, left, top, nw, nh).to_image();
     let mut buf = std::io::Cursor::new(Vec::new());
     cropped.write_to(&mut buf, image::ImageFormat::Jpeg)?;
     Ok(buf.into_inner())
@@ -308,7 +348,7 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
     };
 
     for &id in ids {
-        let meta = match metadata(root, id) {
+        let meta = match metadata_with_definitions(root, id, true) {
             Ok(m) => m,
             Err(e) => {
                 report.errors.push(format!("Book #{id}: {e}"));
@@ -319,7 +359,13 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
 
         if spec.swap_title_author {
             let cur_title = read_field_text(&meta, "title");
-            let cur_authors = read_field_text(&meta, "authors");
+            let cur_authors = meta["authors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" & ");
             if !cur_authors.trim().is_empty() {
                 fields.insert("title".into(), cur_authors);
                 fields.insert("authors".into(), cur_title);
@@ -411,10 +457,11 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                 .unwrap_or_else(|| read_field_text(&meta, dest));
             if re.is_match(&src_val) {
                 let produced = apply_sr_value(re, &src_val, sr);
+                let dest_sep = field_list_separator(&meta, dest);
                 let final_val = if dest == sr.field && sr.mode == ReplaceMode::Replace {
                     produced
                 } else {
-                    combine_sr_target(&dest_before, &produced, sr.mode, dest)
+                    combine_sr_target(&dest_before, &produced, sr.mode, dest_sep)
                 };
                 if final_val != dest_before {
                     fields.insert(dest.to_owned(), final_val);
@@ -462,8 +509,16 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                     .unwrap_or_else(|| read_field_text(&meta, "title"));
                 let authors = fields
                     .get("authors")
-                    .cloned()
-                    .unwrap_or_else(|| read_field_text(&meta, "authors"));
+                    .map(|raw| bindery_formats::split_authors(raw).join(" & "))
+                    .unwrap_or_else(|| {
+                        meta["authors"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" & ")
+                    });
                 match bindery_formats::cover::generate(&title, &authors) {
                     Ok(img) => {
                         let mut buf = std::io::Cursor::new(Vec::new());
@@ -811,7 +866,15 @@ pub fn merge_books(
             if let Some(list) = custom_lists.get(&col.key)
                 && !list.is_empty()
             {
-                fields.insert(col.key.clone(), list.join(col.separator()));
+                let joined = if col.display["is_names"] == true {
+                    list.iter()
+                        .map(|s| s.replace('&', "&&"))
+                        .collect::<Vec<_>>()
+                        .join(col.separator())
+                } else {
+                    list.join(col.separator())
+                };
+                fields.insert(col.key.clone(), joined);
             }
         } else if let Some(val) = custom_scalars.get(&col.key)
             && !val.trim().is_empty()
@@ -1407,5 +1470,191 @@ mod tests {
         assert!(!crate::removed(&root).unwrap().is_empty());
         assert!(empty_trash(&root).unwrap() >= 1);
         assert!(crate::removed(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn trim_cover_bytes_handles_rgba_png_without_failing_jpeg_encode() {
+        let mut rgba = image::RgbaImage::from_pixel(20, 20, image::Rgba([255, 255, 255, 255]));
+        for y in 5..15 {
+            for x in 4..16 {
+                rgba.put_pixel(x, y, image::Rgba([20, 80, 180, 255]));
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let trimmed = trim_cover_bytes(&png.into_inner()).unwrap();
+        let decoded = image::load_from_memory(&trimmed).unwrap();
+        assert_eq!(decoded.width(), 12);
+        assert_eq!(decoded.height(), 10);
+    }
+
+    #[test]
+    fn bulk_swap_and_search_replace_preserve_ampersands_and_custom_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(&root, "genre", "Genre", "text", true, serde_json::json!({}))
+            .unwrap();
+        crate::custom::create(
+            &root,
+            "editors",
+            "Editors",
+            "text",
+            true,
+            serde_json::json!({"is_names": true}),
+        )
+        .unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Original Title".into(),
+                authors: vec!["Simon & Schuster".into(), "Alice Smith".into()],
+                fields: BTreeMap::from([
+                    ("#genre".into(), "Fantasy".into()),
+                    ("#editors".into(), "Barnes && Noble & Ada Lovelace".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Search & Replace on authors preserves "Simon & Schuster" instead of splitting it.
+        let sr_authors = SearchReplace {
+            field: "authors".into(),
+            destination: None,
+            mode: ReplaceMode::Replace,
+            search: "Alice Smith".into(),
+            replace: "Bob Jones".into(),
+            regex: false,
+            case_sensitive: true,
+        };
+        let preview = preview_search_replace(&root, &[id], &sr_authors, 10).unwrap();
+        assert_eq!(preview[0].1, "Simon && Schuster & Alice Smith");
+        assert_eq!(preview[0].2, "Simon && Schuster & Bob Jones");
+        let rep = apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_authors),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.updated, 1);
+        assert!(rep.errors.is_empty());
+        assert_eq!(
+            metadata(&root, id).unwrap()["authors"],
+            serde_json::json!(["Simon & Schuster", "Bob Jones"])
+        );
+
+        // 2. Prepend/Append on multi-value custom column (#genre) inserts ", ".
+        let sr_genre_append = SearchReplace {
+            field: "title".into(),
+            destination: Some("#genre".into()),
+            mode: ReplaceMode::Append,
+            search: "Original Title".into(),
+            replace: "Classic".into(),
+            regex: false,
+            case_sensitive: true,
+        };
+        let preview = preview_search_replace(&root, &[id], &sr_genre_append, 10).unwrap();
+        assert_eq!(preview[0].1, "Fantasy");
+        assert_eq!(preview[0].2, "Fantasy, Classic");
+        apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_genre_append),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&root, id).unwrap()["#genre"],
+            serde_json::json!(["Fantasy", "Classic"])
+        );
+
+        let sr_genre_prepend = SearchReplace {
+            field: "title".into(),
+            destination: Some("#genre".into()),
+            mode: ReplaceMode::Prepend,
+            search: "Original Title".into(),
+            replace: "Award".into(),
+            regex: false,
+            case_sensitive: true,
+        };
+        let preview = preview_search_replace(&root, &[id], &sr_genre_prepend, 10).unwrap();
+        assert_eq!(preview[0].2, "Award, Fantasy, Classic");
+        apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_genre_prepend),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&root, id).unwrap()["#genre"],
+            serde_json::json!(["Award", "Fantasy", "Classic"])
+        );
+
+        // 3. is_names custom column (#editors) joins with " & ", escapes "&", and appends with " & ".
+        let sr_editors = SearchReplace {
+            field: "title".into(),
+            destination: Some("#editors".into()),
+            mode: ReplaceMode::Append,
+            search: "Original Title".into(),
+            replace: "Grace Hopper".into(),
+            regex: false,
+            case_sensitive: true,
+        };
+        let preview = preview_search_replace(&root, &[id], &sr_editors, 10).unwrap();
+        assert_eq!(preview[0].1, "Barnes && Noble & Ada Lovelace");
+        assert_eq!(
+            preview[0].2,
+            "Barnes && Noble & Ada Lovelace & Grace Hopper"
+        );
+        apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_editors),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&root, id).unwrap()["#editors"],
+            serde_json::json!(["Barnes & Noble", "Ada Lovelace", "Grace Hopper"])
+        );
+
+        // 4. swap_title_author turns authors with "&" into a clean title without doubled "&&".
+        let id_swap = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Jane Austen".into(),
+                authors: vec!["Simon & Schuster".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        apply(
+            &root,
+            &[id_swap],
+            &BulkEdit {
+                swap_title_author: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let swapped = metadata(&root, id_swap).unwrap();
+        assert_eq!(swapped["title"], "Simon & Schuster");
+        assert_eq!(swapped["authors"], serde_json::json!(["Jane Austen"]));
     }
 }

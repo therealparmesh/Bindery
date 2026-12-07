@@ -61,7 +61,7 @@ pub fn mobi_page_text(path: &Path) -> Result<Vec<u8>, String> {
         let bytes = match compression {
             1 => data,
             2 => {
-                expanded = bindery_palmdoc::decompress(data).map_err(|e| format!("{e:?}"))?;
+                expanded = ebook_rs::mobi::decompress_palmdoc(data);
                 &expanded
             }
             0x4448 => {

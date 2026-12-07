@@ -597,7 +597,7 @@ impl Options {
         if out.canonicalize()?.starts_with(root.canonicalize()?) {
             return Err("Choose an export directory outside the library".into());
         }
-        let m = crate::metadata(root, book.id)?;
+        let m = crate::metadata_with_definitions(root, book.id, true)?;
         let stored = crate::template::Stored::for_library(root)?;
         let dest = Destination::with_stored(out, &m, book.id, self, Some(&stored))?;
         let cover = if self.cover || self.update {

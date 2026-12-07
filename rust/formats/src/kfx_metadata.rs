@@ -275,42 +275,80 @@ fn date(s: &str) -> Option<String> {
 }
 
 pub fn read(path: &Path) -> Result<BookMetadata, String> {
-    let r = record(path, true)?;
-    let mut m = BookMetadata {
-        title: r.first("title").unwrap_or_default().into(),
-        author_sort: None,
-        publisher: r
-            .first("publisher")
-            .filter(|p| *p != "Unknown")
-            .map(str::to_owned),
-        pubdate: r.first("issue_date").and_then(date),
-        ..Default::default()
+    let record_result = record(path, true);
+    let mut m = match record_result {
+        Ok(r) => {
+            let mut m = BookMetadata {
+                title: r.first("title").unwrap_or_default().into(),
+                author_sort: None,
+                publisher: r
+                    .first("publisher")
+                    .filter(|p| *p != "Unknown")
+                    .map(str::to_owned),
+                pubdate: r.first("issue_date").and_then(date),
+                ..Default::default()
+            };
+            let copy = copy_authors();
+            for author in r.values.get("author").into_iter().flatten() {
+                let name = if !copy && let Some(c) = AUTHOR.captures(author.trim()) {
+                    format!("{} {}", &c[2], &c[1])
+                } else {
+                    author.clone()
+                };
+                if !m.authors.contains(&name) {
+                    m.authors.push(name);
+                }
+            }
+            if let Some(asin) = r.first("ASIN").or_else(|| r.first("content_id")) {
+                m.identifiers.insert("mobi-asin".into(), asin.into());
+            }
+            m.languages = r
+                .values
+                .get("languages")
+                .into_iter()
+                .flatten()
+                .filter_map(|v| language(v))
+                .collect();
+            m.cover = r.image;
+            m
+        }
+        Err(err) => {
+            let bytes = fs::read(path).map_err(|_| err.clone())?;
+            let book = ebook_rs::KfxBook::parse(&bytes).map_err(|_| err)?;
+            let mut m = crate::metadata::from_ebook_rs(&book, "kfx");
+            if m.authors.is_empty() {
+                m.authors.push("Unknown".into());
+            }
+            return Ok(m);
+        }
     };
-    let copy = copy_authors();
-    for author in r.values.get("author").into_iter().flatten() {
-        let name = if !copy && let Some(c) = AUTHOR.captures(author.trim()) {
-            format!("{} {}", &c[2], &c[1])
-        } else {
-            author.clone()
-        };
-        if !m.authors.contains(&name) {
-            m.authors.push(name);
+    if m.title.is_empty()
+        && let Ok(bytes) = fs::read(path)
+        && let Ok(book) = ebook_rs::KfxBook::parse(&bytes)
+    {
+        let fallback = crate::metadata::from_ebook_rs(&book, "kfx");
+        if !fallback.title.is_empty() {
+            m.title = fallback.title;
+        }
+        if m.authors.is_empty() {
+            m.authors = fallback.authors;
+        }
+        if m.publisher.is_none() {
+            m.publisher = fallback.publisher;
+        }
+        if m.comments.is_none() {
+            m.comments = fallback.comments;
+        }
+        if m.languages.is_empty() {
+            m.languages = fallback.languages;
+        }
+        if m.cover.is_none() {
+            m.cover = fallback.cover;
         }
     }
     if m.authors.is_empty() {
         m.authors.push("Unknown".into());
     }
-    if let Some(asin) = r.first("ASIN").or_else(|| r.first("content_id")) {
-        m.identifiers.insert("mobi-asin".into(), asin.into());
-    }
-    m.languages = r
-        .values
-        .get("languages")
-        .into_iter()
-        .flatten()
-        .filter_map(|v| language(v))
-        .collect();
-    m.cover = r.image;
     Ok(m)
 }
 

@@ -1006,24 +1006,16 @@ fn filename_field_formats_identifiers_and_sanitizes_separators() {
 }
 
 #[test]
-fn epub_and_kepub_preferences_defaults_and_options_conversion() {
-    let epub = bindery_catalogue::epub_preferences::Defaults::default();
-    assert!(epub.options().is_ok());
-    assert!(epub.flow().size_kb > 0);
-
-    let kepub = bindery_catalogue::kepub_preferences::Defaults::default();
-    assert!(kepub.options().is_ok());
-}
-
-#[test]
-fn kepub_decode_recommendations_parses_python_dict_payload() {
-    let map = bindery_catalogue::kepub_preferences::decode_recommendations(
-        b"{'kobo_hyphenate': True, 'flow_size': 256}",
+fn conversion_decode_recommendations_parses_python_dict_payload() {
+    let map = bindery_catalogue::conversion_preferences::decode_recommendations(
+        b"{'smarten_punctuation': True, 'remove_paragraph_spacing': False}",
     )
     .unwrap();
-    assert_eq!(map["kobo_hyphenate"], true);
-    assert_eq!(map["flow_size"], 256);
-    assert!(bindery_catalogue::kepub_preferences::decode_recommendations(b"not-a-dict").is_err());
+    assert_eq!(map["smarten_punctuation"], true);
+    assert_eq!(map["remove_paragraph_spacing"], false);
+    assert!(
+        bindery_catalogue::conversion_preferences::decode_recommendations(b"not-a-dict").is_err()
+    );
 }
 
 #[test]
@@ -1998,4 +1990,288 @@ fn wave1b_metadata_opf_prefs_backup_and_embed_cover_parity() {
         after.cover.is_some(),
         "embed must preserve existing embedded cover when has_cover == false"
     );
+}
+
+fn build_stored_epub(path: &Path) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let entries: &[(&str, &[u8])] = &[
+        ("mimetype", b"application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        ),
+        (
+            "content.opf",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Placeholder</dc:title>
+    <dc:creator opf:role="aut">Placeholder Author</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#,
+        ),
+        (
+            "ch1.xhtml",
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body><p>Hello</p></body></html>"#,
+        ),
+    ];
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    let count = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn conversion_embed_and_save_book_write_custom_column_user_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    create(&lib).unwrap();
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+    bindery_catalogue::custom::create(&lib, "genre", "Genre", "text", true, json!({})).unwrap();
+
+    let src_epub = dir.path().join("source.epub");
+    build_stored_epub(&src_epub);
+    let id = add(
+        &lib,
+        &src_epub,
+        &Import {
+            title: "Custom Column Book".into(),
+            authors: vec!["Ada Lovelace".into()],
+            fields: BTreeMap::from([
+                ("#shelf".into(), "Top Shelf".into()),
+                ("#genre".into(), "Sci-Fi, Classic".into()),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Verify metadata_with_definitions populates user_metadata while metadata omits it.
+    assert!(metadata(&lib, id).unwrap().get("user_metadata").is_none());
+    let with_defs = bindery_catalogue::metadata_with_definitions(&lib, id, true).unwrap();
+    assert_eq!(with_defs["user_metadata"]["#shelf"]["#value#"], "Top Shelf");
+    assert_eq!(
+        with_defs["user_metadata"]["#genre"]["is_multiple"]["list_to_ui"],
+        ", "
+    );
+
+    // 1. conversion::embed writes calibre:user_metadata entries into the EPUB OPF.
+    let embedded_epub = dir.path().join("embedded.epub");
+    fs::copy(&src_epub, &embedded_epub).unwrap();
+    bindery_catalogue::conversion::embed(&lib, id, &embedded_epub).unwrap();
+    let embedded_text = String::from_utf8_lossy(&fs::read(&embedded_epub).unwrap()).into_owned();
+    assert!(
+        embedded_text.contains("calibre:user_metadata:#shelf"),
+        "conversion::embed must embed #shelf user_metadata"
+    );
+    assert!(
+        embedded_text.contains("Top Shelf"),
+        "conversion::embed must include #shelf value"
+    );
+    assert!(
+        embedded_text.contains("calibre:user_metadata:#genre"),
+        "conversion::embed must embed #genre user_metadata"
+    );
+
+    // 2. export::Options::save_book also embeds calibre:user_metadata into exported EPUB.
+    let out_dir = dir.path().join("export_out");
+    let opened = bindery_catalogue::library::Library::open(&lib).unwrap();
+    let opts = bindery_catalogue::export::Options {
+        template: "{title}".into(),
+        update: true,
+        opf: false,
+        cover: false,
+        ..Default::default()
+    };
+    opts.save_book(&lib, &opened.books[0], &out_dir).unwrap();
+    let exported_epub = out_dir.join("Custom Column Book.epub");
+    let exported_text = String::from_utf8_lossy(&fs::read(&exported_epub).unwrap()).into_owned();
+    assert!(
+        exported_text.contains("calibre:user_metadata:#shelf"),
+        "save_book must embed #shelf user_metadata"
+    );
+    assert!(
+        exported_text.contains("Top Shelf"),
+        "save_book must include #shelf value"
+    );
+    assert!(
+        exported_text.contains("calibre:user_metadata:#genre"),
+        "save_book must embed #genre user_metadata"
+    );
+}
+
+#[test]
+fn conversion_preserves_library_metadata_across_writable_formats_without_touching_source() {
+    let (dir, lib) = new_library();
+    custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+
+    // Start from a bare TXT file with no embedded metadata, then edit rich library metadata.
+    let raw_txt = dir.path().join("raw.txt");
+    fs::write(
+        &raw_txt,
+        "Chapter 1\n\nIt was a bright cold day in April, and the clocks were striking thirteen.",
+    )
+    .unwrap();
+    let cover_bytes = {
+        let img = image::RgbaImage::from_pixel(40, 60, image::Rgba([20, 90, 180, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        buf.into_inner()
+    };
+    let mut imp = import(
+        "Edited Library Title",
+        &["Ada Lovelace", "Grace Hopper"],
+        &[
+            ("publisher", "Bindery Press"),
+            ("series", "Analytical Engines"),
+            ("series_index", "3"),
+            ("tags", "History, Computing"),
+            ("rating", "4"),
+            ("comments", "Curated synopsis from Bindery."),
+            ("languages", "eng"),
+            ("identifiers", "isbn:9780141036144"),
+            ("#shelf", "Favorites"),
+        ],
+    );
+    imp.cover = Some(cover_bytes);
+    let id = bindery_catalogue::add(&lib, &raw_txt, &imp).unwrap();
+
+    let opened = bindery_catalogue::library::Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let src = book.file(&lib, &book.formats[0]).unwrap();
+    let src_bytes_before = fs::read(&src).unwrap();
+    let meta_before = bindery_catalogue::metadata_with_definitions(&lib, id, true).unwrap();
+
+    for ext in [
+        "epub", "kepub", "azw3", "mobi", "docx", "fb2", "odt", "rtf", "pdb", "htmlz", "txtz", "kfx",
+    ] {
+        let dest = dir.path().join(format!("out.{ext}"));
+        bindery_catalogue::conversion::convert(&lib, id, &src, &dest)
+            .unwrap_or_else(|e| panic!("convert to {ext} failed: {e}"));
+        assert!(
+            fs::metadata(&dest).unwrap().len() > 0,
+            "empty output for {ext}"
+        );
+        let parsed = bindery_formats::read_metadata(&dest)
+            .unwrap_or_else(|e| panic!("read_metadata({ext}) failed: {e}"));
+        assert_eq!(
+            parsed.title, "Edited Library Title",
+            "title mismatch for {ext}"
+        );
+        if ext != "pdb" {
+            assert!(
+                parsed.authors.iter().any(|a| a.contains("Ada Lovelace")),
+                "author missing for {ext}: {:?}",
+                parsed.authors
+            );
+        }
+        if matches!(ext, "epub" | "kepub" | "htmlz" | "txtz") {
+            assert_eq!(
+                parsed.series.as_deref(),
+                Some("Analytical Engines"),
+                "{ext}"
+            );
+            assert_eq!(parsed.series_index, Some(3.0), "{ext}");
+            assert_eq!(parsed.publisher.as_deref(), Some("Bindery Press"), "{ext}");
+            assert!(parsed.tags.iter().any(|t| t == "Computing"), "{ext}");
+            let archive = bindery_formats::ebook_rs::EpubArchive::open(&dest).unwrap();
+            let opf_name = archive
+                .list_files()
+                .into_iter()
+                .find(|n| n.ends_with(".opf"))
+                .unwrap_or_else(|| panic!("{ext} has no .opf entry"));
+            let opf_text = archive.read_string(&opf_name).unwrap();
+            assert!(
+                opf_text.contains("calibre:user_metadata")
+                    && opf_text.contains("#shelf")
+                    && opf_text.contains("Favorites"),
+                "{ext} missing custom column in OPF: {opf_text}"
+            );
+        }
+    }
+
+    // Source format and library metadata must remain completely untouched.
+    assert_eq!(fs::read(&src).unwrap(), src_bytes_before);
+    let meta_after = bindery_catalogue::metadata_with_definitions(&lib, id, true).unwrap();
+    assert_eq!(meta_after["title"], meta_before["title"]);
+    assert_eq!(meta_after["authors"], meta_before["authors"]);
+    assert_eq!(meta_after["series"], meta_before["series"]);
+    assert_eq!(meta_after["user_metadata"], meta_before["user_metadata"]);
 }

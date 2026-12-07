@@ -331,15 +331,15 @@ fn system_open_command_and_library_boundary_validation() {
     assert_eq!(reveal_reqs[0].action, rune::PathAction::Reveal);
     assert!(reveal_reqs[0].path.starts_with(lib.canonicalize().unwrap()));
 
-    // Verify Conversion settings (Look & Feel) panel opens and renders cleanly.
+    // Verify Conversion settings panel opens and renders cleanly.
     rt.state.conversion_visible = true;
     rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
     rt.invalidate();
     rt.frame(1. / 60.);
     assert!(rt.find("conv-save").is_some(), "missing conv-save button");
     assert!(
-        rt.find("conv-justification").is_some(),
-        "missing conv-justification button"
+        rt.find("conv-smarten").is_some(),
+        "missing conv-smarten button"
     );
 }
 
@@ -405,7 +405,7 @@ fn pdf_format_disables_conversion_controls_while_keeping_view() {
 }
 
 #[test]
-fn conversion_settings_mutually_excludes_smarten_and_unsmarten() {
+fn conversion_settings_toggles_smarten_and_remove_spacing() {
     let (_dir, lib) = make_library(1);
     let mut rt = rune::Runtime::new(
         State::default(),
@@ -439,8 +439,8 @@ fn conversion_settings_mutually_excludes_smarten_and_unsmarten() {
         .prefs()
         .look_and_feel;
     assert!(lf.smarten_punctuation);
-    assert!(!lf.unsmarten_punctuation);
-    click(&mut rt, "conv-unsmarten");
+    assert!(!lf.remove_paragraph_spacing);
+    click(&mut rt, "conv-remove-spacing");
     let lf = &rt
         .state
         .conversion_editor
@@ -448,8 +448,8 @@ fn conversion_settings_mutually_excludes_smarten_and_unsmarten() {
         .unwrap()
         .prefs()
         .look_and_feel;
-    assert!(lf.unsmarten_punctuation);
-    assert!(!lf.smarten_punctuation);
+    assert!(lf.smarten_punctuation);
+    assert!(lf.remove_paragraph_spacing);
 }
 
 #[test]
@@ -1189,13 +1189,13 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-automerge-toggle");
     assert_eq!(rt.state.tools.prefs.adding.add_formats_to_existing, !before);
 
-    // 2. Conversion preferences tab exposes Look & Feel, EPUB, KEPUB, and input order
+    // 2. Conversion preferences tab exposes input order and active conversion settings
     click(&mut rt, "prefs-conversion");
     assert!(rt.find("prefs-conversion-panel").is_some());
     assert!(rt.find("pref-input-format-order").is_some());
     assert!(rt.find("conversion-options").is_some());
-    assert!(rt.find("epub-options").is_some());
-    assert!(rt.find("kepub-options").is_some());
+    assert!(rt.find("epub-options").is_none());
+    assert!(rt.find("kepub-options").is_none());
 
     // 3. Metadata download preferences tab toggles sources and Amazon region
     click(&mut rt, "prefs-metadata");

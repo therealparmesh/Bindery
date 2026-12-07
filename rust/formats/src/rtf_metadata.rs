@@ -43,17 +43,32 @@ fn get_document_info(src: &[u8]) -> Option<(usize, usize)> {
 fn detect_codepage(src: &[u8]) -> Option<&'static Encoding> {
     let head = &src[..src.len().min(512)];
     let needle = br"\ansicpg";
-    let idx = head.windows(needle.len()).position(|w| w == needle)?;
-    let digits_start = idx + needle.len();
-    let digits_end = head[digits_start..]
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .map_or(head.len(), |n| digits_start + n);
-    let num = std::str::from_utf8(&head[digits_start..digits_end]).ok()?;
-    let label = if num == "0" { "windows-1252" } else { num };
-    Encoding::for_label(format!("cp{label}").as_bytes())
-        .or_else(|| Encoding::for_label(format!("windows-{label}").as_bytes()))
-        .or_else(|| Encoding::for_label(label.as_bytes()))
+    if let Some(idx) = head.windows(needle.len()).position(|w| w == needle) {
+        let digits_start = idx + needle.len();
+        let digits_end = head[digits_start..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .map_or(head.len(), |n| digits_start + n);
+        if let Ok(num) = std::str::from_utf8(&head[digits_start..digits_end]) {
+            let label = if num == "0" { "windows-1252" } else { num };
+            if let Some(enc) = Encoding::for_label(format!("cp{label}").as_bytes())
+                .or_else(|| Encoding::for_label(format!("windows-{label}").as_bytes()))
+                .or_else(|| Encoding::for_label(label.as_bytes()))
+            {
+                return Some(enc);
+            }
+        }
+    }
+    let ansi = br"\ansi";
+    if head.windows(ansi.len()).enumerate().any(|(pos, w)| {
+        w == ansi
+            && head
+                .get(pos + ansi.len())
+                .is_none_or(|b| !b.is_ascii_alphabetic())
+    }) {
+        return Some(encoding_rs::WINDOWS_1252);
+    }
+    None
 }
 
 fn encode(value: &str) -> String {
@@ -130,6 +145,18 @@ fn decode(raw: &str, codec: Option<&'static Encoding>) -> String {
                     j += 2;
                     continue;
                 }
+                'l' if j + 4 < chars.len()
+                    && chars[j + 1..j + 5] == ['l', 'i', 'n', 'e']
+                    && chars.get(j + 5).is_none_or(|c| !c.is_ascii_alphabetic()) =>
+                {
+                    flush_surrogate(&mut pending_surrogate, &mut out);
+                    out.push('\n');
+                    j += 5;
+                    if j < chars.len() && chars[j] == ' ' {
+                        j += 1;
+                    }
+                    continue;
+                }
                 'u' => {
                     let mut k = j + 2;
                     if k < chars.len() && chars[k] == '-' {
@@ -147,8 +174,19 @@ fn decode(raw: &str, codec: Option<&'static Encoding>) -> String {
                             } else {
                                 k
                             };
-                            // Skip the 1-char replacement glyph (`?` or `\'xx`-decoded char).
-                            let after = if next < chars.len() { next + 1 } else { next };
+                            // Skip the replacement glyph (`\'xx` if undecoded, else 1 char).
+                            let after = if next + 3 < chars.len()
+                                && chars[next] == '\\'
+                                && chars[next + 1] == '\''
+                                && chars[next + 2].is_ascii_hexdigit()
+                                && chars[next + 3].is_ascii_hexdigit()
+                            {
+                                next + 4
+                            } else if next < chars.len() {
+                                next + 1
+                            } else {
+                                next
+                            };
                             if (-32768..=65535).contains(&val) {
                                 let u = val as u16;
                                 if (0xD800..=0xDBFF).contains(&u) {

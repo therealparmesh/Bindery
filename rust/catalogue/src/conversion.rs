@@ -1,5 +1,5 @@
 //! Apply current library metadata to a converted copy, leaving attached originals intact.
-use crate::{Result, metadata};
+use crate::{Result, metadata_with_definitions};
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub use bindery_formats::WRITABLE_METADATA as WRITABLE;
@@ -9,7 +9,7 @@ pub fn can_embed(path: &Path) -> bool {
         .is_some_and(|ext| WRITABLE.iter().any(|v| ext.eq_ignore_ascii_case(v)))
 }
 pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
-    let m = metadata(root, id)?;
+    let m = metadata_with_definitions(root, id, true)?;
     let book_dir = Path::new(m["path"].as_str().ok_or("Missing book path")?);
     write_metadata(&m, &crate::journal::path_inside(root, book_dir)?, path)
 }
@@ -113,37 +113,41 @@ fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Re
     Ok(())
 }
 pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let meta = tmp.path().join("book.epub");
-    let transformed = tmp.path().join("transformed.epub");
-    bindery_formats::convert(source, &meta)?;
-    embed(root, id, &meta)?;
-    let pipeline = crate::conversion_preferences::Defaults::load()?.pipeline()?;
-    bindery_formats::oeb::transform_epub(&meta, &transformed, &pipeline)?;
-    if dest.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-        let name = s.to_ascii_lowercase();
-        name.ends_with(".kepub") || name.ends_with(".kepub.epub")
-    }) {
-        let prefs = crate::kepub_preferences::Defaults::load()?;
-        let flow = bindery_formats::FlowOptions {
-            size_kb: prefs.flow_size,
-            dont_split_on_page_breaks: prefs.dont_split_on_page_breaks,
-        };
-        bindery_formats::convert_kepub_flow(&transformed, dest, &prefs.options()?, flow)?;
-    } else if dest
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
-    {
-        let settings = crate::epub_preferences::Defaults::load()?;
-        bindery_formats::convert_epub_flow(
-            &transformed,
-            dest,
-            &settings.options()?,
-            settings.flow(),
-        )?;
+    let m = crate::metadata_with_definitions(root, id, true)?;
+    let book_dir = Path::new(m["path"].as_str().ok_or("Missing book path")?);
+    let dir = crate::journal::path_inside(root, book_dir)?;
+    let cover = if m["has_cover"] == true {
+        match fs::read(crate::journal::path_inside(&dir, Path::new("cover.jpg"))?) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
     } else {
-        bindery_formats::convert(&transformed, dest)?;
+        None
+    };
+
+    let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
+    if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        opts.title = Some(title.to_owned());
+    }
+    if let Some(authors) = m["authors"].as_array() {
+        let joined: Vec<&str> = authors
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            opts.author = Some(joined.join(" & "));
+        }
+    }
+    if let Some(ref bytes) = cover {
+        opts.cover_image = Some((bytes.clone(), "jpg".into()));
+    }
+
+    bindery_formats::convert_with_options(source, dest, &opts)?;
+    if can_embed(dest) {
+        edit_metadata(&m, dest, cover.as_deref())?;
     }
     Ok(())
 }

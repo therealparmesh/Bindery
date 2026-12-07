@@ -202,7 +202,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(super::input(
                 "Google Books API key",
                 &settings.key,
-                |s| &mut s.tools.repair.settings.as_mut().unwrap().key,
+                |s| {
+                    if let Some(st) = s.tools.repair.settings.as_mut() {
+                        &mut st.key
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
                 p,
             ))
             .child(

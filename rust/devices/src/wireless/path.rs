@@ -136,18 +136,17 @@ pub(super) fn upload(
             .into_iter()
             .find_map(|key| {
                 let s = book.metadata[key].as_str()?;
-                if s == "None" || s.starts_with("0101-01-01") || s.len() < 10 {
+                let b = s.as_bytes();
+                if s == "None" || s.starts_with("0101-01-01") || b.len() < 10 {
                     return None;
                 }
-                let prefix = &s[..10];
-                let b = prefix.as_bytes();
                 if b[4] == b'-'
                     && b[7] == b'-'
                     && b[0..4].iter().all(u8::is_ascii_digit)
                     && b[5..7].iter().all(u8::is_ascii_digit)
                     && b[8..10].iter().all(u8::is_ascii_digit)
                 {
-                    Some(prefix.to_owned())
+                    Some(s[..10].to_owned())
                 } else {
                     None
                 }

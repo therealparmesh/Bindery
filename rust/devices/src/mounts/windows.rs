@@ -53,11 +53,6 @@ impl Mounts {
     }
 }
 
-#[cfg(windows)]
-pub fn mounted(instance_id: &OsStr) -> Vec<PathBuf> {
-    Mounts::scan().for_device(instance_id)
-}
-
 /// Walk through storage bridges and composite interfaces. A downstream physical USB device
 /// is a distinct reader, even when its VID and PID or displayed name match the parent.
 #[cfg(any(test, windows))]

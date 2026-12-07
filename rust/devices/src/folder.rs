@@ -618,10 +618,11 @@ pub fn shorten_components_to(
 }
 
 fn split_ext_keep_kepub(name: &str) -> (&str, &str) {
-    if name.len() > ".kepub.epub".len()
-        && name[name.len() - ".kepub.epub".len()..].eq_ignore_ascii_case(".kepub.epub")
+    const KEPUB_EXT: &[u8] = b".kepub.epub";
+    if name.len() > KEPUB_EXT.len()
+        && name.as_bytes()[name.len() - KEPUB_EXT.len()..].eq_ignore_ascii_case(KEPUB_EXT)
     {
-        return name.split_at(name.len() - ".kepub.epub".len());
+        return name.split_at(name.len() - KEPUB_EXT.len());
     }
     match name.rsplit_once('.') {
         Some((base, ext)) if !base.is_empty() && !ext.is_empty() => name.split_at(base.len()),
@@ -1123,20 +1124,132 @@ pub fn open_mounted_for_library(
     let _ = update_driveinfo(&checked, profile, storage, library);
     let books = mounted_books(root, profile, storage)?;
     if profile.kobo()
-        && storage == Storage::Main
         && let Some(lib) = library
     {
-        let meta_changed = crate::kobo_metadata::sync(&checked, lib, &books)
-            .map(|r| r.updated > 0)
-            .unwrap_or(false);
-        let shelves_changed = crate::kobo_shelves::sync_all(&checked, lib, &books)
+        let kobo_root = if storage == Storage::Main {
+            Some(checked.as_path())
+        } else {
+            profile.main_storage.as_deref()
+        };
+        if let Some(kobo_root) = kobo_root {
+            let meta_changed = crate::kobo_metadata::sync(kobo_root, lib, &books)
+                .map(|r| r.updated > 0)
+                .unwrap_or(false);
+            let shelves_changed = crate::kobo_shelves::sync_all_for_product(
+                kobo_root,
+                profile.usb_product,
+                lib,
+                &books,
+            )
             .map(|n| n > 0)
             .unwrap_or(false);
-        if meta_changed || shelves_changed {
-            return mounted_books(root, profile, storage);
+            if meta_changed || shelves_changed {
+                return mounted_books(root, profile, storage);
+            }
         }
     }
     Ok(books)
+}
+
+fn read_library_metadata_for_cache(
+    db: &rusqlite::Connection,
+    library: &Path,
+    id: i64,
+) -> io::Result<Option<(Value, serde_json::Map<String, Value>)>> {
+    use rusqlite::OptionalExtension;
+    let fmt_date = |v: Option<String>| {
+        v.filter(|s| !s.is_empty() && !s.starts_with("0101-01-01"))
+            .map(|s| s.replace(' ', "T"))
+            .unwrap_or_else(|| "None".into())
+    };
+    let Some(mut m) = db
+        .query_row(
+            "SELECT title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",
+            [id],
+            |r| {
+                let get = |i| r.get::<_, Option<String>>(i);
+                let author_sort = get(2)?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Unknown".into());
+                Ok(json!({
+                    "title": get(0)?,
+                    "uuid": get(1)?,
+                    "author_sort": author_sort,
+                    "author_sort_map": {},
+                    "title_sort": get(3)?,
+                    "timestamp": fmt_date(get(4)?),
+                    "pubdate": fmt_date(get(5)?),
+                    "last_modified": fmt_date(get(6)?),
+                    "series_index": r.get::<_, Option<f64>>(7)?,
+                    "application_id": id,
+                }))
+            },
+        )
+        .optional()
+        .map_err(db_error)?
+    else {
+        return Ok(None);
+    };
+    let query = |sql: &str| -> io::Result<Vec<String>> {
+        let mut stmt = db.prepare(sql).map_err(db_error)?;
+        stmt.query_map([id], |r| r.get(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)
+    };
+    let authors = query(
+        "SELECT a.name FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? ORDER BY l.id",
+    )?;
+    m["authors"] = json!(
+        authors
+            .iter()
+            .map(|s| s.replace('|', ","))
+            .collect::<Vec<_>>()
+    );
+    m["rating"] = db
+        .query_row(
+            "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
+            [id],
+            |row| row.get::<_, Option<f64>>(0),
+        )
+        .map_err(db_error)?
+        .map_or(Value::Null, |v| json!(v));
+    m["tags"] = json!(query(
+        "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
+    )?);
+    m["languages"] = json!(query(
+        "SELECT a.lang_code FROM languages a JOIN books_languages_link l ON a.id=l.lang_code WHERE l.book=? ORDER BY l.item_order"
+    )?);
+    m["series"] = json!(
+        query(
+            "SELECT s.name FROM series s JOIN books_series_link l ON s.id=l.series WHERE l.book=?"
+        )?
+        .first()
+    );
+    if m["series"].is_null() {
+        m["series_index"] = Value::Null;
+    }
+    m["publisher"] = json!(
+        query("SELECT p.name FROM publishers p JOIN books_publishers_link l ON p.id=l.publisher WHERE l.book=?")?
+            .first()
+    );
+    m["comments"] = json!(query("SELECT text FROM comments WHERE book=?")?.first());
+    let mut identifiers = db
+        .prepare("SELECT type,val FROM identifiers WHERE book=?")
+        .map_err(db_error)?;
+    m["identifiers"] = json!(
+        identifiers
+            .query_map([id], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?
+            )))
+            .map_err(db_error)?
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(db_error)?
+    );
+    let custom =
+        bindery_catalogue::custom::device_fields(library, Some(id)).map_err(io::Error::other)?;
+    Ok(Some((m, custom)))
 }
 
 pub fn update_mounted_metadata(
@@ -1157,7 +1270,6 @@ pub fn update_mounted_metadata(
     let root = check_root(root)?;
     let library = library.canonicalize()?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
-    let formats = profile.formats_from(&settings);
     let profile = profile.configured(&settings);
     let lock = OpenOptions::new()
         .read(true)
@@ -1179,29 +1291,114 @@ pub fn update_mounted_metadata(
             .map(norm)
             .collect()
     };
+    let mut by_uuid: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut by_app_id: std::collections::HashMap<i64, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut by_title: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        if let Some(u) = rec["uuid"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_uuid.entry(u.to_owned()).or_default().push(idx);
+        }
+        if let Some(app_id) = rec["application_id"].as_i64() {
+            by_app_id.entry(app_id).or_default().push(idx);
+        }
+        let title = norm(rec["title"].as_str().unwrap_or_default());
+        if !title.is_empty() {
+            by_title.entry(title).or_default().push(idx);
+        }
+    }
+
+    let db = open_sqlite(
+        &library.join("metadata.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(db_error)?;
+    let plugboards = bindery_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
+    let stored = bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?;
     let mut updated = 0usize;
     for &id in book_ids {
-        let Ok(book) = TransferBook::from_library(&library, id, &formats)
-            .or_else(|_| TransferBook::from_library(&library, id, &EXTENSIONS))
+        use rusqlite::OptionalExtension;
+        let Some((raw_uuid, raw_title)) = db
+            .query_row("SELECT uuid, title FROM books WHERE id = ?", [id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()
+            .map_err(db_error)?
         else {
             continue;
         };
-        let mut fresh = book.plugboarded(&profile.config, &book.format)?;
-        if !book.template_fields.is_empty() {
-            fresh["user_metadata"] = Value::Object(book.template_fields.clone());
+        let target_uuid = raw_uuid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let target_title = norm(raw_title.as_deref().unwrap_or_default());
+
+        let mut candidate_indices = std::collections::BTreeSet::new();
+        if let Some(u) = target_uuid
+            && let Some(idxs) = by_uuid.get(u)
+        {
+            candidate_indices.extend(idxs.iter().copied());
         }
-        let target_uuid = book.metadata["uuid"].as_str().filter(|s| !s.is_empty());
-        let target_title = norm(book.metadata["title"].as_str().unwrap_or_default());
-        let target_authors = norm_authors(&book.metadata["authors"]);
-        for rec in &mut records {
-            let uuid_match =
-                target_uuid.is_some_and(|u| rec["uuid"].as_str().is_some_and(|ru| ru == u));
-            let id_match = rec["application_id"].as_i64() == Some(id);
-            let title_author_match = !target_title.is_empty()
-                && norm(rec["title"].as_str().unwrap_or_default()) == target_title
-                && norm_authors(&rec["authors"]) == target_authors;
-            if !(uuid_match || id_match || title_author_match) {
+        if let Some(idxs) = by_app_id.get(&id) {
+            candidate_indices.extend(idxs.iter().copied());
+        }
+        if !target_title.is_empty()
+            && let Some(idxs) = by_title.get(&target_title)
+        {
+            candidate_indices.extend(idxs.iter().copied());
+        }
+        if candidate_indices.is_empty() {
+            continue;
+        }
+        let Some((meta, custom)) = read_library_metadata_for_cache(&db, &library, id)? else {
+            continue;
+        };
+        let target_authors = norm_authors(&meta["authors"]);
+        let mut source_for_pb = meta.clone();
+        if !custom.is_empty() {
+            source_for_pb["user_metadata"] = Value::Object(custom.clone());
+        }
+        for idx in candidate_indices {
+            let rec = &mut records[idx];
+            let rec_uuid = rec["uuid"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let matched = match (target_uuid, rec_uuid) {
+                (Some(tu), Some(ru)) => tu == ru,
+                _ => {
+                    rec["application_id"].as_i64() == Some(id)
+                        || (!target_title.is_empty()
+                            && norm(rec["title"].as_str().unwrap_or_default()) == target_title
+                            && norm_authors(&rec["authors"]) == target_authors)
+                }
+            };
+            if !matched {
                 continue;
+            }
+            let fmt = rec["lpath"]
+                .as_str()
+                .and_then(|p| Path::new(p).extension())
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "epub".into());
+            let mut fresh = bindery_catalogue::plugboard::apply_with_stored(
+                &source_for_pb,
+                &plugboards,
+                &fmt,
+                &profile.config,
+                Some(&stored),
+            )
+            .map_err(io::Error::other)?
+            .into_owned();
+            if !custom.is_empty() {
+                fresh["user_metadata"] = Value::Object(custom.clone());
             }
             if let (Some(dst), Some(src)) = (rec.as_object_mut(), fresh.as_object()) {
                 for (k, v) in src {
@@ -1467,26 +1664,32 @@ pub fn send_mounted(
     };
     if let Some(copy) = &converted {
         if copy.kepub {
-            if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".epub") {
+            if name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".epub") {
                 name.truncate(name.len() - 5);
             }
             name.push_str(".kepub.epub");
-            // Match "kepub" plugboard rules (falling back to "epub" / "any format") on kepubified sends.
-            if book.plugboards.get("kepub").is_some() {
-                let mut kepub_book = book.clone();
-                kepub_book.file = copy.file();
-                kepub_book.format = "kepub".into();
-                let pb = kepub_book.prepared_for_format(&profile.config, "kepub")?;
-                if pb.path != copy.file() {
-                    fs::copy(&pb.path, copy.file())?;
-                }
-                prepared.metadata = pb.metadata;
+            // Always re-embed library/plugboard metadata into the kepubified copy
+            // because ebook-rs's KEPUB export rebuilds the OPF from core fields only.
+            let pb_format = if book.plugboards.get("kepub").is_some() {
+                "kepub"
+            } else {
+                "epub"
+            };
+            let mut kepub_book = book.clone();
+            kepub_book.file = copy.file();
+            kepub_book.format = "kepub".into();
+            let pb = kepub_book.prepared_for_format(&profile.config, pb_format)?;
+            if pb.path != copy.file() {
+                fs::copy(&pb.path, copy.file())?;
             }
+            prepared.metadata = pb.metadata;
         }
         book.file = copy.file();
-        book.metadata["size"] = json!(book.file.metadata()?.len());
     }
     book.metadata = prepared.metadata;
+    if converted.is_some() {
+        book.metadata["size"] = json!(book.file.metadata()?.len());
+    }
     if !book.template_fields.is_empty() {
         book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     }
@@ -1691,14 +1894,7 @@ impl DriverPreferences {
                 "Save template cannot be empty.",
             ));
         }
-        fs::create_dir_all(&dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(".bindery-device-driver.lock"))?;
-        lock.lock()?;
+        let _lock = driver_config_lock(&dir)?;
         let name = format!("device_drivers_{}.py.json", self.config);
         let mut settings = config_file(&name)?;
         if !settings.is_object() {

@@ -2,7 +2,7 @@
 use crate::metadata::{BookMetadata, save_edited};
 use ebook_rs::dom::xml_escape as esc;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Write},
     path::Path,
@@ -187,6 +187,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
 fn serialize_node(
     node: roxmltree::Node<'_, '_>,
     skip: &dyn Fn(roxmltree::Node<'_, '_>) -> bool,
+    in_scope: &BTreeMap<Option<String>, String>,
     out: &mut String,
 ) {
     if skip(node) {
@@ -197,6 +198,41 @@ fn serialize_node(
             let tag = qualified_name(node);
             out.push('<');
             out.push_str(&tag);
+            let mut next_scope = in_scope.clone();
+            let mut seen_prefixes: BTreeSet<Option<&str>> = BTreeSet::new();
+            for ns in node.namespaces() {
+                let name = ns.name();
+                if name == Some("xml") || !seen_prefixes.insert(name) {
+                    continue;
+                }
+                let effective = node.lookup_namespace_uri(name).unwrap_or(ns.uri());
+                if let Some(prefix) = name {
+                    let key = Some(prefix.to_owned());
+                    if next_scope.get(&key).map(String::as_str) != Some(effective) {
+                        out.push_str(" xmlns:");
+                        out.push_str(prefix);
+                        out.push_str("=\"");
+                        out.push_str(&esc(effective));
+                        out.push('"');
+                        next_scope.insert(key, effective.to_owned());
+                    }
+                }
+            }
+            if !tag.contains(':') {
+                let elem_ns = node.tag_name().namespace();
+                let current_default = next_scope.get(&None).map(String::as_str);
+                if elem_ns != current_default {
+                    let uri = elem_ns.unwrap_or("");
+                    out.push_str(" xmlns=\"");
+                    out.push_str(&esc(uri));
+                    out.push('"');
+                    if uri.is_empty() {
+                        next_scope.remove(&None);
+                    } else {
+                        next_scope.insert(None, uri.to_owned());
+                    }
+                }
+            }
             for attr in node.attributes() {
                 let aname = qualified_attr(node, attr);
                 out.push(' ');
@@ -210,7 +246,7 @@ fn serialize_node(
             } else {
                 out.push('>');
                 for child in node.children() {
-                    serialize_node(child, skip, out);
+                    serialize_node(child, skip, &next_scope, out);
                 }
                 out.push_str("</");
                 out.push_str(&tag);
@@ -479,24 +515,33 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         }
         false
     };
-    if let Some(meta_el) = doc
+    let meta_el = doc
         .descendants()
-        .find(|n| n.tag_name().namespace() == Some(OFFICENS) && n.tag_name().name() == "meta")
-    {
-        for child in meta_el.children() {
-            serialize_node(child, &skip, &mut inner);
-        }
-    }
-    // Preserve all original namespace declarations (e.g. xmlns:xlink, xmlns:ooo) on root.
+        .find(|n| n.tag_name().namespace() == Some(OFFICENS) && n.tag_name().name() == "meta");
+    // Preserve namespace declarations from root and <office:meta> (e.g. xmlns:xlink, xmlns:ooo).
     let mut ns_map: BTreeMap<String, String> = BTreeMap::new();
     ns_map.insert("office".into(), OFFICENS.into());
     ns_map.insert("meta".into(), METANS.into());
     ns_map.insert("dc".into(), DCNS.into());
-    for ns in doc.root_element().namespaces() {
-        if let Some(prefix) = ns.name() {
-            ns_map
-                .entry(prefix.to_owned())
-                .or_insert_with(|| ns.uri().to_owned());
+    for node in std::iter::once(doc.root_element()).chain(meta_el) {
+        for ns in node.namespaces() {
+            if let Some(prefix) = ns.name()
+                && prefix != "xml"
+            {
+                let uri = node.lookup_namespace_uri(Some(prefix)).unwrap_or(ns.uri());
+                ns_map
+                    .entry(prefix.to_owned())
+                    .or_insert_with(|| uri.to_owned());
+            }
+        }
+    }
+    let root_scope: BTreeMap<Option<String>, String> = ns_map
+        .iter()
+        .map(|(k, v)| (Some(k.clone()), v.clone()))
+        .collect();
+    if let Some(meta_el) = meta_el {
+        for child in meta_el.children() {
+            serialize_node(child, &skip, &root_scope, &mut inner);
         }
     }
     let ns_decls: String = ns_map
@@ -518,24 +563,54 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return (None, None);
     };
-    let version = doc
-        .root_element()
+    let root = doc.root_element();
+    let version = root
         .attribute((MANIFESTNS, "version"))
+        .or_else(|| root.attribute("version"))
         .map(str::to_owned);
     let has_meta = doc.descendants().any(|n| {
         n.tag_name().namespace() == Some(MANIFESTNS)
             && n.tag_name().name() == "file-entry"
-            && n.attribute((MANIFESTNS, "full-path")) == Some("meta.xml")
+            && n.attribute((MANIFESTNS, "full-path"))
+                .or_else(|| n.attribute("full-path"))
+                == Some("meta.xml")
     });
     if has_meta {
         return (None, version);
     }
+    let entry = match root.lookup_prefix(MANIFESTNS).filter(|p| !p.is_empty()) {
+        Some(p)
+            if root.lookup_namespace_uri(None) == Some(MANIFESTNS)
+                && !text[root.range()].starts_with(&format!("<{p}:")) =>
+        {
+            format!(r#"<file-entry {p}:full-path="meta.xml" {p}:media-type="text/xml"/>"#)
+        }
+        Some(p) => {
+            format!(r#"<{p}:file-entry {p}:full-path="meta.xml" {p}:media-type="text/xml"/>"#)
+        }
+        None => r#"<file-entry full-path="meta.xml" media-type="text/xml"/>"#.to_owned(),
+    };
+    let root_raw = &text[root.range()];
+    if root_raw.ends_with("/>") {
+        let tag_name = root_raw[1..]
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("manifest");
+        let close_slash = root.range().end - 2;
+        let mut updated = String::with_capacity(text.len() + entry.len() + tag_name.len() + 4);
+        updated.push_str(&text[..close_slash]);
+        updated.push('>');
+        updated.push_str(&entry);
+        updated.push_str("</");
+        updated.push_str(tag_name);
+        updated.push('>');
+        updated.push_str(&text[root.range().end..]);
+        return (Some(updated.into_bytes()), version);
+    }
     if let Some(idx) = text.rfind("</") {
-        let mut updated = String::with_capacity(text.len() + 96);
+        let mut updated = String::with_capacity(text.len() + entry.len());
         updated.push_str(&text[..idx]);
-        updated.push_str(
-            r#"<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>"#,
-        );
+        updated.push_str(&entry);
         updated.push_str(&text[idx..]);
         return (Some(updated.into_bytes()), version);
     }

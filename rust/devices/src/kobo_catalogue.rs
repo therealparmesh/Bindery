@@ -319,7 +319,7 @@ pub(crate) fn books(
             application_id: None,
             collections: groups,
             kobo: Some(Box::new(KoboBook {
-                sideloaded: id.starts_with("file:///mnt/"),
+                sideloaded: id.starts_with("file:///mnt/") || id.starts_with("/mnt/"),
                 content_id: id,
                 mime,
                 available_file,

@@ -314,6 +314,8 @@ impl Reader {
             }
             let template = settings["send_template"]
                 .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("{title} - {authors}");
             let rel = book.relative_name(template, template.contains('/'))?;
             let parts: Vec<String> = rel

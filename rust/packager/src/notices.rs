@@ -217,13 +217,9 @@ pub(crate) fn write_notices(
         writeln!(out).map_err(|e| e.to_string())?;
     }
 
-    for extra in [
-        rust_dir.join("formats/vendor/rustextile/LICENSE.txt"),
-        rust_dir.join("formats/assets/Inter-LICENSE.txt"),
-    ] {
-        let data = fs::read_to_string(&extra)
-            .map_err(|e| format!("failed to read {}: {e}", extra.display()))?;
-        writeln!(out, "{data}").map_err(|e| e.to_string())?;
-    }
+    let extra = rust_dir.join("formats/assets/Inter-LICENSE.txt");
+    let data = fs::read_to_string(&extra)
+        .map_err(|e| format!("failed to read {}: {e}", extra.display()))?;
+    writeln!(out, "{data}").map_err(|e| e.to_string())?;
     Ok(())
 }

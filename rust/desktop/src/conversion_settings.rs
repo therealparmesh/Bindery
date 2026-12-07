@@ -1,49 +1,36 @@
-//! Desktop panel for Bindery's essential conversion pipeline preferences
-//! (Look & Feel and metadata jacket; all other options stay at calibre defaults).
+//! Desktop panel for Bindery's active conversion preferences (`look_and_feel`
+//! options applied by `ebook-rs`: smart punctuation, paragraph spacing, extra CSS).
 
 use crate::{
-    State,
+    State, Update,
     theme::Palette,
-    ui::{button, chip_button, field_label, filled_button, heading, text_field},
+    ui::{button, field_label, filled_button, heading, text_field},
 };
 use bindery_catalogue::conversion_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
 
 pub struct Editor {
     prefs: Defaults,
-    fields: [TextEdit; 2],
+    extra_css: TextEdit,
 }
 
 impl Editor {
     pub(crate) fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
-        let lf = &prefs.look_and_feel;
-        let fields = [
-            TextEdit::new(lf.base_font_size.to_string()),
-            TextEdit::new(lf.extra_css.clone().unwrap_or_default()),
-        ];
-        Ok(Self { prefs, fields })
+        let extra_css = TextEdit::new(prefs.look_and_feel.extra_css.clone().unwrap_or_default());
+        Ok(Self { prefs, extra_css })
     }
 
-    pub(crate) fn save(&self) -> bindery_catalogue::Result<()> {
+    fn prepared(&self) -> Defaults {
         let mut prefs = self.prefs.clone();
-        prefs.look_and_feel.base_font_size = parse_f64(&self.fields[0].text, "Base font size")?;
-        prefs.look_and_feel.extra_css = non_empty(&self.fields[1].text);
-        prefs.save()
+        prefs.look_and_feel.extra_css = non_empty(&self.extra_css.text);
+        prefs
     }
 
     #[cfg(test)]
     pub(crate) fn prefs(&self) -> &Defaults {
         &self.prefs
     }
-}
-
-fn parse_f64(raw: &str, label: &str) -> bindery_catalogue::Result<f64> {
-    raw.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("{label} must be a valid number.").into())
 }
 
 fn non_empty(raw: &str) -> Option<String> {
@@ -56,7 +43,7 @@ pub fn view(s: &State, p: Palette) -> El {
     let Some(edit) = &s.conversion_editor else {
         return button(
             "conversion-options",
-            "Conversion settings (Look & Feel)",
+            "Conversion settings",
             p,
             ready,
             |s, _| match Editor::load() {
@@ -66,7 +53,6 @@ pub fn view(s: &State, p: Palette) -> El {
         );
     };
     let lf = &edit.prefs.look_and_feel;
-    let st = &edit.prefs.structure;
     let mut pane = col()
         .key("conversion-editor")
         .w_full()
@@ -81,77 +67,33 @@ pub fn view(s: &State, p: Palette) -> El {
                     p,
                     ready,
                     |s, _| {
-                        if let Some(edit) = s.conversion_editor.as_ref() {
-                            match edit.save() {
-                                Ok(()) => {
-                                    s.conversion_editor = None;
-                                    s.message = "Saved conversion settings.".into();
-                                }
-                                Err(e) => s.message = e.to_string(),
-                            }
-                        }
+                        let Some(prefs) = s.conversion_editor.as_ref().map(Editor::prepared) else {
+                            return;
+                        };
+                        s.run("Saving conversion settings…", move || {
+                            prefs.save().map_err(|e| e.to_string())?;
+                            Ok(Update::ConversionSettingsSaved)
+                        });
                     },
                 ))
                 .child(button("conv-cancel", "Close", p, ready, |s, _| {
                     s.conversion_editor = None;
                 })),
-        )
-        .child(chip_button(
-            "conv-justification",
-            &format!("Text justification: {}", lf.change_justification),
-            lf.change_justification != "original",
-            p,
-            ready,
-            |s, _| {
-                if let Some(edit) = s.conversion_editor.as_mut() {
-                    let j = &mut edit.prefs.look_and_feel.change_justification;
-                    *j = match j.as_str() {
-                        "original" => "left",
-                        "left" => "justify",
-                        _ => "original",
-                    }
-                    .into();
-                }
-            },
-        ));
+        );
 
     type Toggle = fn(&mut Defaults) -> &mut bool;
     for (key, label, enabled, field) in [
         (
-            "conv-disable-font-rescaling",
-            "Disable font size rescaling",
-            lf.disable_font_rescaling,
-            (|p: &mut Defaults| &mut p.look_and_feel.disable_font_rescaling) as Toggle,
-        ),
-        (
             "conv-remove-spacing",
             "Remove spacing between paragraphs",
             lf.remove_paragraph_spacing,
-            |p| &mut p.look_and_feel.remove_paragraph_spacing,
-        ),
-        (
-            "conv-blank-line",
-            "Insert blank line between paragraphs",
-            lf.insert_blank_line,
-            |p| &mut p.look_and_feel.insert_blank_line,
+            (|p: &mut Defaults| &mut p.look_and_feel.remove_paragraph_spacing) as Toggle,
         ),
         (
             "conv-smarten",
             "Smarten punctuation",
             lf.smarten_punctuation,
             |p| &mut p.look_and_feel.smarten_punctuation,
-        ),
-        (
-            "conv-unsmarten",
-            "Unsmarten punctuation",
-            lf.unsmarten_punctuation,
-            |p| &mut p.look_and_feel.unsmarten_punctuation,
-        ),
-        (
-            "conv-insert-jacket",
-            "Insert metadata as jacket page",
-            st.insert_metadata,
-            |p| &mut p.structure.insert_metadata,
         ),
     ] {
         pane = pane.child(crate::theme::switch_control(
@@ -164,32 +106,24 @@ pub fn view(s: &State, p: Palette) -> El {
                 if let Some(edit) = s.conversion_editor.as_mut() {
                     let v = field(&mut edit.prefs);
                     *v = !*v;
-                    if *v {
-                        if key == "conv-unsmarten" {
-                            edit.prefs.look_and_feel.smarten_punctuation = false;
-                        } else if key == "conv-smarten" {
-                            edit.prefs.look_and_feel.unsmarten_punctuation = false;
-                        }
-                    }
                 }
             },
         ));
     }
 
-    for (i, label) in ["Base font size (pt, 0 for calibre default)", "Extra CSS"]
-        .into_iter()
-        .enumerate()
-    {
-        pane = pane.child(field_label(label, p)).child(text_field(
-            &edit.fields[i],
-            format!("conv-option-{i}"),
-            label,
-            "",
-            p,
-            ready,
-            move |s: &mut State| &mut s.conversion_editor.as_mut().unwrap().fields[i],
-        ));
-    }
-
-    pane
+    pane.child(field_label("Extra CSS", p)).child(text_field(
+        &edit.extra_css,
+        "conv-extra-css",
+        "Extra CSS",
+        "",
+        p,
+        ready,
+        |s: &mut State| {
+            if let Some(ed) = s.conversion_editor.as_mut() {
+                &mut ed.extra_css
+            } else {
+                &mut s.scratch_edit
+            }
+        },
+    ))
 }

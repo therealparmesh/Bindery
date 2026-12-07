@@ -173,15 +173,16 @@ pub fn view(e: &Editor, p: Palette) -> El {
                                         "Source template",
                                         template,
                                         move |s| {
-                                            &mut s
+                                            if let Some(row) = s
                                                 .export_editor
                                                 .as_mut()
-                                                .unwrap()
-                                                .rules
-                                                .as_mut()
-                                                .unwrap()
-                                                .rows[i]
-                                                .0
+                                                .and_then(|e| e.rules.as_mut())
+                                                .and_then(|r| r.rows.get_mut(i))
+                                            {
+                                                &mut row.0
+                                            } else {
+                                                &mut s.scratch_edit
+                                            }
                                         },
                                     )),
                             )
@@ -197,15 +198,16 @@ pub fn view(e: &Editor, p: Palette) -> El {
                                         "Destination field",
                                         dest,
                                         move |s| {
-                                            &mut s
+                                            if let Some(row) = s
                                                 .export_editor
                                                 .as_mut()
-                                                .unwrap()
-                                                .rules
-                                                .as_mut()
-                                                .unwrap()
-                                                .rows[i]
-                                                .1
+                                                .and_then(|e| e.rules.as_mut())
+                                                .and_then(|r| r.rows.get_mut(i))
+                                            {
+                                                &mut row.1
+                                            } else {
+                                                &mut s.scratch_edit
+                                            }
                                         },
                                     )),
                             ),
@@ -303,7 +305,13 @@ pub fn view(e: &Editor, p: Palette) -> El {
                         "export-pref-0",
                         "Filename template",
                         &e.fields[0],
-                        |s| &mut s.export_editor.as_mut().unwrap().fields[0],
+                        |s| {
+                            if let Some(ed) = s.export_editor.as_mut() {
+                                &mut ed.fields[0]
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
                     )),
             )
             .child(
@@ -316,7 +324,13 @@ pub fn view(e: &Editor, p: Palette) -> El {
                         "export-pref-1",
                         "Formats (all or comma-separated)",
                         &e.fields[1],
-                        |s| &mut s.export_editor.as_mut().unwrap().fields[1],
+                        |s| {
+                            if let Some(ed) = s.export_editor.as_mut() {
+                                &mut ed.fields[1]
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
                     )),
             )
             .child(section("Export options", p))
@@ -388,7 +402,11 @@ pub fn view(e: &Editor, p: Palette) -> El {
                             .gap(4.)
                             .child(field_label("Format", p))
                             .child(input(p, "rule-target-0", "Format", &e.target[0], |s| {
-                                &mut s.export_editor.as_mut().unwrap().target[0]
+                                if let Some(ed) = s.export_editor.as_mut() {
+                                    &mut ed.target[0]
+                                } else {
+                                    &mut s.scratch_edit
+                                }
                             })),
                     )
                     .child(
@@ -402,7 +420,13 @@ pub fn view(e: &Editor, p: Palette) -> El {
                                 "rule-target-1",
                                 "Destination",
                                 &e.target[1],
-                                |s| &mut s.export_editor.as_mut().unwrap().target[1],
+                                |s| {
+                                    if let Some(ed) = s.export_editor.as_mut() {
+                                        &mut ed.target[1]
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
                             )),
                     ),
             )

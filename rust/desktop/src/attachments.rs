@@ -132,7 +132,13 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             "Optional name when adding or renaming…",
             p,
             ready,
-            |s: &mut State| &mut s.attachments.as_mut().unwrap().name,
+            |s: &mut State| {
+                if let Some(p) = s.attachments.as_mut() {
+                    &mut p.name
+                } else {
+                    &mut s.scratch_edit
+                }
+            },
         ))
         .child(chip_button(
             "data-replace",

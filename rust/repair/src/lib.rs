@@ -6,7 +6,6 @@ pub mod edition;
 mod plan;
 mod sort;
 pub use bindery_providers::repair::{Batch, Edition};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -287,49 +286,6 @@ pub fn preview(
     stop: &AtomicBool,
 ) -> Result<Vec<Preview>, String> {
     preview_with(root, ids, mode, stop, &mut Batch::default())
-}
-/// Offline replay fixture. The app path uses retailer evidence from the active batch.
-#[derive(Serialize, Deserialize)]
-pub struct Case {
-    pub original: Value,
-    pub evidence: edition::Evidence,
-    pub mode: String,
-    pub rows: BTreeMap<String, Vec<Edition>>,
-    pub failures: BTreeSet<String>,
-}
-pub fn replay(case: Case) -> Value {
-    struct Recorded {
-        rows: BTreeMap<String, Vec<Edition>>,
-        fail: BTreeSet<String>,
-    }
-    impl Sources for Recorded {
-        fn lookup(&mut self, s: &str, k: &str, _: bool) -> Result<Vec<Edition>, String> {
-            let key = format!("{s}|{k}");
-            if self.fail.contains(&key) {
-                return Err("fixture offline".into());
-            }
-            Ok(self.rows.get(&key).cloned().unwrap_or_default())
-        }
-        fn download(&mut self, _: &str, _: usize) -> Result<Vec<u8>, String> {
-            Err("offline".into())
-        }
-    }
-    let mut notes = vec![];
-    let mut source = Recorded {
-        rows: case.rows,
-        fail: case.failures,
-    };
-    match plan::fields(
-        &case.original,
-        &case.evidence,
-        case.mode == "wipe",
-        &AtomicBool::new(false),
-        &mut notes,
-        &mut source,
-    ) {
-        Ok((changes, _)) => serde_json::json!({"changes":changes}),
-        Err(e) => serde_json::json!({"error":e}),
-    }
 }
 
 /// Choose verified art from a batch of exact retailer editions.

@@ -63,7 +63,7 @@ pub(crate) fn is_tolino(product: u16, main: Option<&Path>) -> bool {
     if matches!(product, 0x5237..=0x5239) {
         return true;
     }
-    product == 0x4237
+    matches!(product, 0 | 0x4237)
         && main.is_some_and(|p| {
             let version = version_info(p);
             let model = version.trim().rsplit(',').next().unwrap_or("");

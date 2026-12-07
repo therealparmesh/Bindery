@@ -304,22 +304,16 @@ impl State {
         let (Some(book), Some(root)) = (
             x.state
                 .as_ref()
-                .and_then(|st| x.selection.and_then(|i| st.books.get(i))),
+                .and_then(|st| x.selection.and_then(|i| st.books.get(i)))
+                .cloned(),
             self.root(),
         ) else {
             return;
         };
-        match book.library_id(&root) {
-            Ok(Some(id)) => {
-                self.devices.visible = false;
-                self.query = TextEdit::new("");
-                self.select(Some(id));
-                self.filter();
-                self.message.clear();
-            }
-            Ok(None) => self.message = "This reader book has no match in the open library".into(),
-            Err(e) => self.message = e.to_string(),
-        }
+        self.run("Matching book in library…", move || {
+            let matched = book.library_id(&root).map_err(|e| e.to_string())?;
+            Ok(Update::XteinkMatch(matched))
+        });
     }
     fn xteink_receive(&mut self, tx: &mut Tx, import: bool) {
         let x = &self.devices.xteink;

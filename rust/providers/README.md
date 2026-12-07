@@ -10,7 +10,7 @@
 
 | Source | Capabilities |
 | --- | --- |
-| **Amazon** *(14 regional markets)* | Metadata lookup by Amazon ID, ASIN, optional `MOBI-ASIN`, or title/author search; cover lookup backed by a shared SQLite ISBN→ASIN and ASIN→cover cache. |
+| **Amazon** *(15 regional markets)* | Metadata lookup by Amazon ID, ASIN, optional `MOBI-ASIN`, or title/author search; cover lookup backed by a shared SQLite ISBN→ASIN and ASIN→cover cache. |
 | **Google Books** | Direct Atom lookup by Google ID, feed lookup by ISBN, and site-restricted fallback search; zoom-level thumbnail selection that rejects known dummy placeholders. |
 | **Google Images** | Optional cover-image search honoring configured size limits, candidate counts, best-cover selection, and early refusal handling. |
 | **Open Library** | Default cover source fetching large covers by ISBN, ranked alongside Amazon by configured priority and dimensions. |

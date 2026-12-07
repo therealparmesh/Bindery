@@ -1,7 +1,6 @@
 //! KOBOTOUCH.upload_books preparation and post-transfer firmware updates.
 use crate::folder::{self, Profile, Storage, TransferBook};
 use crate::kobo_covers::{self, image_id, screen, version_info};
-mod condition;
 use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::{
@@ -20,12 +19,6 @@ pub struct Settings {
     #[serde(deserialize_with = "nullable_text")]
     pub template_for_kepubify: String,
     pub override_kobo_replace_existing: bool,
-    pub affect_hyphenation: bool,
-    pub disable_hyphenation: bool,
-    pub hyphenation_min_chars: i32,
-    pub hyphenation_min_chars_before: i32,
-    pub hyphenation_min_chars_after: i32,
-    pub hyphenation_limit_lines: i32,
     pub modify_css: bool,
     pub per_device_css: String,
 }
@@ -39,12 +32,6 @@ impl Default for Settings {
             kepubify: true,
             template_for_kepubify: String::new(),
             override_kobo_replace_existing: true,
-            affect_hyphenation: false,
-            disable_hyphenation: false,
-            hyphenation_min_chars: 6,
-            hyphenation_min_chars_before: 3,
-            hyphenation_min_chars_after: 3,
-            hyphenation_limit_lines: 2,
             modify_css: false,
             per_device_css: "{}".into(),
         }
@@ -143,6 +130,15 @@ impl Copy {
         })
     }
 }
+fn condition_matches(template: &str, book: &TransferBook) -> io::Result<bool> {
+    let data = book.template_metadata();
+    let result = crate::kobo_metadata::render_template(template, &data, Some(&book.stored))?;
+    Ok(!matches!(
+        result.trim().to_lowercase().as_str(),
+        "" | "false" | "0" | "no"
+    ))
+}
+
 pub(super) fn prepare(
     main: Option<&Path>,
     product: u16,
@@ -158,7 +154,7 @@ pub(super) fn prepare(
         book.format == "epub" && prefs.kepubify && !kobo_covers::is_tolino(product, main);
     let convert = can_convert
         && (prefs.template_for_kepubify.is_empty()
-            || condition::matches(&prefs.template_for_kepubify, book)?);
+            || condition_matches(&prefs.template_for_kepubify, book)?);
     let css = css_for(main, product, &prefs)?;
     if !convert && css.trim().is_empty() {
         return Ok(None);
@@ -171,19 +167,13 @@ pub(super) fn prepare(
         kepub: convert,
     };
     if convert {
-        let opts = bindery_formats::KepubOptions {
-            affect_hyphenation: prefs.affect_hyphenation,
-            disable_hyphenation: prefs.disable_hyphenation,
-            min_chars: prefs.hyphenation_min_chars,
-            min_chars_before: prefs.hyphenation_min_chars_before,
-            min_chars_after: prefs.hyphenation_min_chars_after,
-            limit_lines: prefs.hyphenation_limit_lines,
-            prefer_justification: bindery_catalogue::kepub_preferences::Defaults::load()
-                .is_ok_and(|p| p.kepub_prefer_justification),
-            extra_css: css,
-            ..Default::default()
-        };
-        bindery_formats::kepubify_epub(source, &new.file(), &opts).map_err(io::Error::other)?;
+        bindery_formats::kepubify_epub(source, &new.file()).map_err(io::Error::other)?;
+        if !css.trim().is_empty() {
+            let styled = new.dir.path().join("styled.kepub");
+            if append_styles(&new.file(), &styled, &css)? {
+                fs::rename(&styled, new.file())?;
+            }
+        }
     } else if !append_styles(source, &new.file(), &css)? {
         return Ok(None);
     }

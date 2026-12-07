@@ -568,16 +568,8 @@ fn find_cover_resource(
         {
             return resolve(&path, src);
         }
-        let parsed = scraper::Html::parse_document(&html);
-        if let Ok(sel) = scraper::Selector::parse("img, image")
-            && let Some(el) = parsed.select(&sel).next()
-            && let Some(src) = el
-                .value()
-                .attr("src")
-                .or_else(|| el.value().attr("xlink:href"))
-                .or_else(|| el.value().attr("href"))
-        {
-            return resolve(&path, src);
+        if let Some(src) = html_cover_src(&bytes) {
+            return resolve(&path, &src);
         }
         return None;
     }
@@ -880,7 +872,7 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     {
         return Ok(m.clone());
     }
-    let book = match super::open_book(path, &ext) {
+    let book = match ebook_rs::Book::from_file(path) {
         Ok(b) => b,
         Err(e) => {
             if ext == "pdb"
@@ -888,7 +880,7 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
             {
                 return Ok(m);
             }
-            return docx.ok_or(e);
+            return docx.ok_or_else(|| format!("Could not open {}: {e}", path.display()));
         }
     };
     if let Some(mut m) = docx {
@@ -903,26 +895,88 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
         }
         return Ok(m);
     }
+    Ok(from_ebook_rs(&book, &ext))
+}
+
+pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
     let source = book.metadata();
     let mut identifiers = BTreeMap::new();
     if let Some(id) = &source.identifier {
         identifier(&mut identifiers, None, id);
     }
-    Ok(BookMetadata {
+    for id in &source.identifiers {
+        identifier(&mut identifiers, None, id);
+    }
+    let languages = match ext {
+        "htm" | "html" | "xhtml" => html_languages(book),
+        _ => {
+            let mut langs = Vec::new();
+            for code in &source.languages {
+                let norm = language(code);
+                if !langs.contains(&norm) {
+                    langs.push(norm);
+                }
+            }
+            langs
+        }
+    };
+    let cover = book.cover_image().map(|(bytes, _)| bytes).or_else(|| {
+        (ext == "cbz")
+            .then(|| {
+                let first = book.sections().first()?;
+                let src = html_cover_src(first.raw_html.as_bytes())?;
+                book.get_resource_bytes(&src).ok().map(|(bytes, _)| bytes)
+            })
+            .flatten()
+    });
+    BookMetadata {
         title: source.title.clone(),
         authors: source.creators.clone(),
         tags: source.subjects.clone(),
-        languages: match ext.as_str() {
-            "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => html_languages(&book),
-            _ => source.languages.iter().map(|code| language(code)).collect(),
-        },
+        languages,
         publisher: source.publisher().map(str::to_owned),
         comments: source.description.clone(),
         pubdate: source.pub_date.clone(),
+        series: source.series.clone(),
+        series_index: source.series_index,
         identifiers,
-        cover: book.cover_image().map(|(bytes, _)| bytes),
+        cover,
         ..Default::default()
-    })
+    }
+}
+
+fn html_cover_src(bytes: &[u8]) -> Option<String> {
+    let book = ebook_rs::formats::parse_html(bytes, "cover").ok()?;
+    let section = book.sections().first()?;
+    let dom = ebook_rs::EbookDomTree::parse(&section.raw_html);
+    let mut stack: Vec<_> = dom.root_nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        let ebook_rs::DomNode::Element {
+            tag_name,
+            attributes,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        let local = tag_name.rsplit(':').next().unwrap_or(tag_name.as_str());
+        if local.eq_ignore_ascii_case("img") || local.eq_ignore_ascii_case("image") {
+            let attr = |key: &str| {
+                attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v.to_string())
+            };
+            if let Some(src) = attr("src")
+                .or_else(|| attr("xlink:href"))
+                .or_else(|| attr("href"))
+            {
+                return Some(src);
+            }
+        }
+        stack.extend(children.iter().rev());
+    }
+    None
 }
 
 pub(crate) fn save_edited(

@@ -123,19 +123,38 @@ impl State {
             "Converting selected books for the reader…"
         };
         self.run(label, move || {
-            if prompt.offers.len() == 1 {
+            let mut failures = Vec::new();
+            let total = prompt.offers.len();
+            if total == 1 {
                 let item = prompt.offers.into_iter().next().unwrap();
                 item.offer
                     .attach(&prompt.root, item.id)
                     .map_err(|e| e.to_string())?;
             } else {
                 for item in prompt.offers {
-                    let _ = item.offer.attach(&prompt.root, item.id);
+                    if let Err(e) = item.offer.attach(&prompt.root, item.id) {
+                        failures.push(format!("{}: {e}", item.title));
+                    }
+                }
+                if failures.len() == total {
+                    return Err(format!(
+                        "Could not convert any selected book: {}",
+                        failures.join("; ")
+                    ));
                 }
             }
+            let warning = (!failures.is_empty()).then(|| {
+                format!(
+                    "Converted {} of {total} books; {} failed ({})",
+                    total - failures.len(),
+                    failures.len(),
+                    failures.join("; ")
+                )
+            });
             Ok(Update::DeviceConverted(
                 Library::open(&prompt.root)?,
                 prompt.after,
+                warning,
             ))
         });
     }
@@ -143,16 +162,24 @@ impl State {
         job.generation
             .is_none_or(|g| self.devices.generation == g && self.devices.reader.is_some())
     }
-    pub(crate) fn device_converted(&mut self, library: Library, job: AfterConversion) {
+    pub(crate) fn device_converted(
+        &mut self,
+        library: Library,
+        job: AfterConversion,
+        warning: Option<String>,
+    ) {
         if self.root().as_ref() != Some(&library.root) {
-            self.message = "Converted book saved to its library.".into();
+            self.message = warning.unwrap_or_else(|| "Converted book saved to its library.".into());
             return;
         }
         self.set_library(library);
         if self.current_reader(&job) {
-            self.run("Sending converted book…", job.send)
+            let label = warning.as_deref().unwrap_or("Sending converted book…");
+            self.run(label, job.send)
         } else {
-            self.message="Converted book saved to the library. The wireless reader disconnected before it could be sent.".into()
+            self.message = warning.unwrap_or_else(|| {
+                "Converted book saved to the library. The wireless reader disconnected before it could be sent.".into()
+            });
         }
     }
 }
@@ -286,10 +313,11 @@ mod tests {
         s.send_folder();
         let prompt = s.devices.conversion.take().unwrap();
         s.convert_then_send(prompt);
-        let Update::DeviceConverted(library, after) = result(&mut s) else {
+        let Update::DeviceConverted(library, after, warning) = result(&mut s) else {
             panic!("Conversion result missing")
         };
-        s.device_converted(library, after);
+        assert!(warning.is_none());
+        s.device_converted(library, after, warning);
         let Update::Folder(_, books, _, _) = result(&mut s) else {
             panic!("Folder transfer missing")
         };

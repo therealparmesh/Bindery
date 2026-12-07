@@ -3,7 +3,7 @@
 A standalone, 100% native Rust desktop application for managing calibre ebook libraries — built with [Rune](https://github.com/anomalyco/rune) and `rune-kit`, with zero Python, Qt, or external calibre runtime dependencies.
 
 - **Library-compatible:** Reads and writes standard calibre `metadata.db` folders, OPF backups, virtual libraries, custom columns, saved searches, and GPM templates.
-- **Complete native desktop workflow:** Resizable 3-pane workspace (Tag Browser, Cover Grid / List with customizable columns, Book Details), native OS menu bar, drag-and-drop import & drag-out export, interactive zoomable cover preview, live metadata autocomplete & pickers, clipboard metadata/cover actions, multi-select bulk editing (with regex search & replace), merge records, find duplicates, embed metadata, copy/move to library, full-text search, native conversion (45 inputs, 18 reflowable outputs), online metadata/cover lookups, Ebook Metadata Repair, purchased-book import, and reader transports (Wireless SmartDevice, USB Mass Storage, USB MTP, Kobo, Kindle, Sony PRS, XTEINK).
+- **Complete native desktop workflow:** Resizable 3-pane workspace (Tag Browser, Cover Grid / List with customizable columns, Book Details), native OS menu bar, drag-and-drop import & drag-out export, interactive zoomable cover preview, live metadata autocomplete & pickers, clipboard metadata/cover actions, multi-select bulk editing (with regex search & replace), merge records, find duplicates, embed metadata, copy/move to library, full-text search, native conversion (38 inputs, 27 outputs via `ebook-rs`, preserving full library metadata), online metadata/cover lookups, Ebook Metadata Repair, purchased-book import, and reader transports (Wireless SmartDevice, USB Mass Storage, USB MTP, Kobo, Kindle, Sony PRS, XTEINK).
 
 ## Quick Start
 
@@ -12,7 +12,7 @@ A standalone, 100% native Rust desktop application for managing calibre ebook li
 cargo run --locked --manifest-path rust/desktop/Cargo.toml
 
 # Run all crate tests
-for crate in catalogue desktop devices formats packager palmdoc protected providers repair textile-punctuation; do
+for crate in catalogue desktop devices formats packager protected providers repair; do
   cargo test --locked --manifest-path "rust/$crate/Cargo.toml"
 done
 ```

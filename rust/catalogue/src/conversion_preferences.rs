@@ -1,47 +1,18 @@
-//! Read and write calibre's saved conversion defaults (`look_and_feel`, `page_setup`,
-//! `structure_detection`, `search_and_replace`, `heuristics`, `toc`, and format outputs).
+//! Read and write calibre's saved conversion defaults (`look_and_feel` and
+//! `search_and_replace`) used by `ebook-rs`'s conversion pipeline.
 
-use crate::{
-    Result,
-    kepub_preferences::{load_output, save_output},
-};
-use bindery_formats::oeb::PipelineOptions;
+use crate::{Result, preferences::config_dir};
+use bindery_formats::ConvertOptions;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-fn null_as_zero<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.0))
-}
-
-fn null_as_min_line_height<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(120.0))
-}
-
-fn null_as_indent<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(1.5))
-}
-
-fn null_as_blank_line<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.5))
-}
-
-fn null_as_margin<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(5.0))
-}
+use serde_json::{Map, Value};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::Path,
+};
 
 fn null_as_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
-}
-
-fn null_as_true<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
-}
-
-fn null_as_original<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "original".into()))
-}
-
-fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
 fn none_as_empty_str<S: Serializer>(
@@ -51,98 +22,15 @@ fn none_as_empty_str<S: Serializer>(
     s.serialize_str(value.as_deref().unwrap_or(""))
 }
 
-fn null_as_unwrap_factor<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.4))
-}
-
-fn null_as_toc_threshold<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
-    Ok(Option::<i32>::deserialize(d)?.unwrap_or(6))
-}
-
-fn null_as_max_toc_links<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
-    Ok(Option::<i32>::deserialize(d)?.unwrap_or(50))
-}
-
-fn null_as_mobi_type<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "old".into()))
-}
-
-fn null_as_pdoc<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "[PDOC]".into()))
-}
-
-fn null_as_docx_page_size<'de, D: Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "letter".into()))
-}
-
-fn null_as_docx_margin<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(72.0))
-}
-
-fn null_as_fb2_sectionize<'de, D: Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "files".into()))
-}
-
-fn null_as_fb2_genre<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(|| "antique".into()))
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LookAndFeel {
-    #[serde(deserialize_with = "null_as_zero")]
-    pub base_font_size: f64,
-    pub font_size_mapping: Option<String>,
-    #[serde(deserialize_with = "null_as_false")]
-    pub disable_font_rescaling: bool,
-    #[serde(deserialize_with = "null_as_zero")]
-    pub line_height: f64,
-    #[serde(deserialize_with = "null_as_min_line_height")]
-    pub minimum_line_height: f64,
-    #[serde(deserialize_with = "null_as_original")]
-    pub change_justification: String,
     #[serde(deserialize_with = "null_as_false")]
     pub remove_paragraph_spacing: bool,
-    #[serde(deserialize_with = "null_as_indent")]
-    pub remove_paragraph_spacing_indent_size: f64,
-    #[serde(deserialize_with = "null_as_false")]
-    pub insert_blank_line: bool,
-    #[serde(deserialize_with = "null_as_blank_line")]
-    pub insert_blank_line_size: f64,
-    pub filter_css: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_css: Option<String>,
     #[serde(deserialize_with = "null_as_false")]
-    pub linearize_tables: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub unsmarten_punctuation: bool,
-    #[serde(deserialize_with = "null_as_false")]
     pub smarten_punctuation: bool,
-}
-
-impl Default for LookAndFeel {
-    fn default() -> Self {
-        Self {
-            base_font_size: 0.0,
-            font_size_mapping: None,
-            disable_font_rescaling: false,
-            line_height: 0.0,
-            minimum_line_height: 120.0,
-            change_justification: "original".into(),
-            remove_paragraph_spacing: false,
-            remove_paragraph_spacing_indent_size: 1.5,
-            insert_blank_line: false,
-            insert_blank_line_size: 0.5,
-            filter_css: None,
-            extra_css: None,
-            linearize_tables: false,
-            unsmarten_punctuation: false,
-            smarten_punctuation: false,
-        }
-    }
 }
 
 impl LookAndFeel {
@@ -151,76 +39,16 @@ impl LookAndFeel {
     }
 
     pub fn save(&self) -> Result<()> {
-        save_output("look_and_feel", self)
+        let remove: &[&str] = if self.extra_css.is_none() {
+            &["extra_css"]
+        } else {
+            &[]
+        };
+        save_output_removing("look_and_feel", self, remove)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PageSetup {
-    #[serde(deserialize_with = "null_as_margin")]
-    pub margin_top: f64,
-    #[serde(deserialize_with = "null_as_margin")]
-    pub margin_bottom: f64,
-    #[serde(deserialize_with = "null_as_margin")]
-    pub margin_left: f64,
-    #[serde(deserialize_with = "null_as_margin")]
-    pub margin_right: f64,
-}
-
-impl Default for PageSetup {
-    fn default() -> Self {
-        Self {
-            margin_top: 5.0,
-            margin_bottom: 5.0,
-            margin_left: 5.0,
-            margin_right: 5.0,
-        }
-    }
-}
-
-impl PageSetup {
-    pub fn load() -> Result<Self> {
-        load_output("page_setup")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("page_setup", self)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StructureDetection {
-    #[serde(deserialize_with = "null_as_true")]
-    pub remove_fake_margins: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub remove_first_image: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub insert_metadata: bool,
-}
-
-impl Default for StructureDetection {
-    fn default() -> Self {
-        Self {
-            remove_fake_margins: true,
-            remove_first_image: false,
-            insert_metadata: false,
-        }
-    }
-}
-
-impl StructureDetection {
-    pub fn load() -> Result<Self> {
-        load_output("structure_detection")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("structure_detection", self)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchAndReplace {
     /// Calibre 9.20 GUI JSON-encoded array of `[pattern, replacement]` pairs.
@@ -262,259 +90,6 @@ impl SearchAndReplace {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Heuristics {
-    #[serde(deserialize_with = "null_as_false")]
-    pub enable_heuristics: bool,
-    #[serde(deserialize_with = "null_as_true")]
-    pub markup_chapter_headings: bool,
-    #[serde(deserialize_with = "null_as_true")]
-    pub italicize_common_cases: bool,
-    #[serde(deserialize_with = "null_as_true")]
-    pub fix_indents: bool,
-    #[serde(deserialize_with = "null_as_unwrap_factor")]
-    pub html_unwrap_factor: f64,
-    #[serde(deserialize_with = "null_as_true")]
-    pub unwrap_lines: bool,
-    #[serde(deserialize_with = "null_as_true")]
-    pub delete_blank_paragraphs: bool,
-    #[serde(deserialize_with = "null_as_true")]
-    pub format_scene_breaks: bool,
-    #[serde(deserialize_with = "null_as_empty")]
-    pub replace_scene_breaks: String,
-    #[serde(deserialize_with = "null_as_true")]
-    pub dehyphenate: bool,
-    #[serde(deserialize_with = "null_as_true")]
-    pub renumber_headings: bool,
-}
-
-impl Default for Heuristics {
-    fn default() -> Self {
-        Self {
-            enable_heuristics: false,
-            markup_chapter_headings: true,
-            italicize_common_cases: true,
-            fix_indents: true,
-            html_unwrap_factor: 0.4,
-            unwrap_lines: true,
-            delete_blank_paragraphs: true,
-            format_scene_breaks: true,
-            replace_scene_breaks: String::new(),
-            dehyphenate: true,
-            renumber_headings: true,
-        }
-    }
-}
-
-impl Heuristics {
-    pub fn load() -> Result<Self> {
-        load_output("heuristics")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("heuristics", self)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Toc {
-    pub level1_toc: Option<String>,
-    pub level2_toc: Option<String>,
-    pub level3_toc: Option<String>,
-    #[serde(deserialize_with = "null_as_toc_threshold")]
-    pub toc_threshold: i32,
-    #[serde(deserialize_with = "null_as_max_toc_links")]
-    pub max_toc_links: i32,
-    #[serde(deserialize_with = "null_as_false")]
-    pub no_chapters_in_toc: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub use_auto_toc: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub duplicate_links_in_toc: bool,
-    pub toc_filter: Option<String>,
-}
-
-impl Default for Toc {
-    fn default() -> Self {
-        Self {
-            level1_toc: None,
-            level2_toc: None,
-            level3_toc: None,
-            toc_threshold: 6,
-            max_toc_links: 50,
-            no_chapters_in_toc: false,
-            use_auto_toc: false,
-            duplicate_links_in_toc: false,
-            toc_filter: None,
-        }
-    }
-}
-
-impl Toc {
-    pub fn load() -> Result<Self> {
-        load_output("toc")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("toc", self)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Azw3Output {
-    #[serde(deserialize_with = "null_as_false")]
-    pub no_inline_toc: bool,
-    pub toc_title: Option<String>,
-    #[serde(deserialize_with = "null_as_false")]
-    pub mobi_toc_at_start: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub dont_compress: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub share_not_sync: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub prefer_author_sort: bool,
-}
-
-impl Azw3Output {
-    pub fn load() -> Result<Self> {
-        load_output("azw3_output")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("azw3_output", self)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MobiOutput {
-    #[serde(deserialize_with = "null_as_mobi_type")]
-    pub mobi_file_type: String,
-    #[serde(deserialize_with = "null_as_false")]
-    pub no_inline_toc: bool,
-    pub toc_title: Option<String>,
-    #[serde(deserialize_with = "null_as_false")]
-    pub mobi_toc_at_start: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub dont_compress: bool,
-    #[serde(deserialize_with = "null_as_pdoc")]
-    pub personal_doc: String,
-    #[serde(deserialize_with = "null_as_false")]
-    pub share_not_sync: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub prefer_author_sort: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub mobi_ignore_margins: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub mobi_keep_original_images: bool,
-}
-
-impl Default for MobiOutput {
-    fn default() -> Self {
-        Self {
-            mobi_file_type: "old".into(),
-            no_inline_toc: false,
-            toc_title: None,
-            mobi_toc_at_start: false,
-            dont_compress: false,
-            personal_doc: "[PDOC]".into(),
-            share_not_sync: false,
-            prefer_author_sort: false,
-            mobi_ignore_margins: false,
-            mobi_keep_original_images: false,
-        }
-    }
-}
-
-impl MobiOutput {
-    pub fn load() -> Result<Self> {
-        load_output("mobi_output")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("mobi_output", self)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DocxOutput {
-    #[serde(deserialize_with = "null_as_docx_page_size")]
-    pub docx_page_size: String,
-    pub docx_custom_page_size: Option<String>,
-    #[serde(deserialize_with = "null_as_false")]
-    pub docx_no_cover: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub docx_no_toc: bool,
-    #[serde(deserialize_with = "null_as_false")]
-    pub docx_preserve_spaces: bool,
-    #[serde(deserialize_with = "null_as_docx_margin")]
-    pub docx_page_margin_left: f64,
-    #[serde(deserialize_with = "null_as_docx_margin")]
-    pub docx_page_margin_top: f64,
-    #[serde(deserialize_with = "null_as_docx_margin")]
-    pub docx_page_margin_right: f64,
-    #[serde(deserialize_with = "null_as_docx_margin")]
-    pub docx_page_margin_bottom: f64,
-}
-
-impl Default for DocxOutput {
-    fn default() -> Self {
-        Self {
-            docx_page_size: "letter".into(),
-            docx_custom_page_size: None,
-            docx_no_cover: false,
-            docx_no_toc: false,
-            docx_preserve_spaces: false,
-            docx_page_margin_left: 72.0,
-            docx_page_margin_top: 72.0,
-            docx_page_margin_right: 72.0,
-            docx_page_margin_bottom: 72.0,
-        }
-    }
-}
-
-impl DocxOutput {
-    pub fn load() -> Result<Self> {
-        load_output("docx_output")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("docx_output", self)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Fb2Output {
-    #[serde(deserialize_with = "null_as_fb2_sectionize")]
-    pub sectionize: String,
-    #[serde(deserialize_with = "null_as_fb2_genre")]
-    pub fb2_genre: String,
-}
-
-impl Default for Fb2Output {
-    fn default() -> Self {
-        Self {
-            sectionize: "files".into(),
-            fb2_genre: "antique".into(),
-        }
-    }
-}
-
-impl Fb2Output {
-    pub fn load() -> Result<Self> {
-        load_output("fb2_output")
-    }
-
-    pub fn save(&self) -> Result<()> {
-        save_output("fb2_output", self)
-    }
-}
-
 fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, String)>> {
     // Match calibre.ebooks.conversion.preprocess.HTMLPreProcessor:
     // sr1..sr3 are inserted at index 0, then reversed(search_replace) at index 0,
@@ -544,12 +119,10 @@ fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, Stri
     Ok(rules)
 }
 
-/// Combined general conversion preferences stored in Calibre's `conversion/*.py` files.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Active conversion preferences stored in Calibre's `conversion/*.py` files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Defaults {
     pub look_and_feel: LookAndFeel,
-    pub page_setup: PageSetup,
-    pub structure: StructureDetection,
     pub search_replace: SearchAndReplace,
 }
 
@@ -557,8 +130,6 @@ impl Defaults {
     pub fn load() -> Result<Self> {
         Ok(Self {
             look_and_feel: load_output("look_and_feel")?,
-            page_setup: load_output("page_setup")?,
-            structure: load_output("structure_detection")?,
             search_replace: load_output("search_and_replace")?,
         })
     }
@@ -566,132 +137,160 @@ impl Defaults {
     pub fn save(&self) -> Result<()> {
         self.validate()?;
         if load_output::<LookAndFeel>("look_and_feel").unwrap_or_default() != self.look_and_feel {
-            save_output("look_and_feel", &self.look_and_feel)?;
-        }
-        if load_output::<PageSetup>("page_setup").unwrap_or_default() != self.page_setup {
-            save_output("page_setup", &self.page_setup)?;
-        }
-        if load_output::<StructureDetection>("structure_detection").unwrap_or_default()
-            != self.structure
-        {
-            save_output("structure_detection", &self.structure)?;
+            self.look_and_feel.save()?;
         }
         if !load_output::<SearchAndReplace>("search_and_replace")
             .unwrap_or_default()
             .semantically_eq(&self.search_replace)
         {
-            save_output("search_and_replace", &self.search_replace)?;
+            self.search_replace.save()?;
         }
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !matches!(
-            self.look_and_feel.change_justification.as_str(),
-            "original" | "left" | "justify"
-        ) {
-            return Err("Justification must be original, left, or justify".into());
-        }
-        if self.look_and_feel.base_font_size < 0.0 || !self.look_and_feel.base_font_size.is_finite()
-        {
-            return Err("Base font size must be a non-negative number".into());
-        }
-        if self.look_and_feel.line_height < 0.0 || !self.look_and_feel.line_height.is_finite() {
-            return Err("Line height must be a non-negative number".into());
-        }
-        if self.look_and_feel.minimum_line_height < 0.0
-            || !self.look_and_feel.minimum_line_height.is_finite()
-        {
-            return Err("Minimum line height must be a non-negative percentage".into());
-        }
-        if !self
-            .look_and_feel
-            .remove_paragraph_spacing_indent_size
-            .is_finite()
-        {
-            return Err("Paragraph indent size must be a finite number".into());
-        }
-        if self.look_and_feel.insert_blank_line_size < 0.0
-            || !self.look_and_feel.insert_blank_line_size.is_finite()
-        {
-            return Err("Blank line size must be a non-negative number".into());
-        }
-        for (name, val) in [
-            ("Top margin", self.page_setup.margin_top),
-            ("Bottom margin", self.page_setup.margin_bottom),
-            ("Left margin", self.page_setup.margin_left),
-            ("Right margin", self.page_setup.margin_right),
-        ] {
-            if !val.is_finite() {
-                return Err(format!("{name} must be a finite number").into());
-            }
-        }
-        if let Some(raw) = self
-            .look_and_feel
-            .font_size_mapping
-            .as_deref()
-            .map(str::trim)
-            && !raw.is_empty()
-        {
-            for tok in raw.split(',') {
-                let n: f64 = tok
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("Invalid font size mapping value: {tok:?}"))?;
-                if !n.is_finite() || n <= 0.0 {
-                    return Err("Font size mapping values must be positive numbers".into());
-                }
-            }
-        }
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
-            bindery_formats::oeb::transforms::apply_search_replace(
-                "",
-                &[(pat.clone(), String::new())],
-            )?;
+            bindery_formats::apply_search_replace("", &[(pat.clone(), String::new())])?;
         }
         Ok(())
     }
 
-    pub fn pipeline(&self) -> Result<PipelineOptions> {
+    pub fn convert_options(&self) -> Result<ConvertOptions> {
         self.validate()?;
         let lf = &self.look_and_feel;
-        let ps = &self.page_setup;
-        let st = &self.structure;
-        let font_size_mapping = lf
-            .font_size_mapping
-            .as_deref()
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|p| p.trim().parse::<f64>().ok())
-            .collect();
         let search_replace = parse_search_replace_rules(&self.search_replace)?;
-        Ok(PipelineOptions {
-            base_font_size: lf.base_font_size,
-            font_size_mapping,
-            disable_font_rescaling: lf.disable_font_rescaling,
-            line_height: lf.line_height,
-            minimum_line_height: lf.minimum_line_height,
-            margin_top: ps.margin_top,
-            margin_bottom: ps.margin_bottom,
-            margin_left: ps.margin_left,
-            margin_right: ps.margin_right,
-            change_justification: lf.change_justification.clone(),
-            remove_paragraph_spacing: lf.remove_paragraph_spacing,
-            remove_paragraph_spacing_indent_size: lf.remove_paragraph_spacing_indent_size,
-            insert_blank_line: lf.insert_blank_line,
-            insert_blank_line_size: lf.insert_blank_line_size,
-            filter_css: lf.filter_css.clone().unwrap_or_default(),
-            extra_css: lf.extra_css.clone().unwrap_or_default(),
-            linearize_tables: lf.linearize_tables,
-            unsmarten_punctuation: lf.unsmarten_punctuation,
+        let extra_css = lf
+            .extra_css
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(ConvertOptions {
+            extra_css,
             smarten_punctuation: lf.smarten_punctuation,
-            remove_fake_margins: st.remove_fake_margins,
-            remove_first_image: st.remove_first_image,
-            insert_metadata: st.insert_metadata,
+            remove_paragraph_spacing: lf.remove_paragraph_spacing,
             search_replace,
+            ..Default::default()
         })
     }
+}
+
+fn load_output<T>(name: &str) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let Some(dir) = config_dir() else {
+        return Ok(T::default());
+    };
+    let data = contents(&dir.join("conversion").join(format!("{name}.py")))?;
+    let fields = decode_recommendations(&data)?;
+    Ok(serde_json::from_value(Value::Object(fields))?)
+}
+
+fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
+    save_output_removing(name, prefs, &[])
+}
+
+fn save_output_removing<T: Serialize>(name: &str, prefs: &T, remove_keys: &[&str]) -> Result<()> {
+    let dir = config_dir()
+        .ok_or("No Bindery settings directory")?
+        .join("conversion");
+    fs::create_dir_all(&dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!(
+            ".bindery-{}.lock",
+            name.trim_end_matches("_output")
+        )))?;
+    lock.lock()?;
+    let dest = dir.join(format!("{name}.py"));
+    let mut existing = decode_recommendations(&contents(&dest)?)?;
+    for key in remove_keys {
+        existing.remove(*key);
+    }
+    if let Value::Object(v) = serde_json::to_value(prefs)? {
+        existing.extend(v);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(b"json:")?;
+    serde_json::to_writer_pretty(file.as_file_mut(), &existing)?;
+    file.as_file_mut().sync_all()?;
+    file.persist(dest)?;
+    Ok(())
+}
+
+fn contents(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(data) => Ok(data),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Decode calibre's current JSON and historical literal conversion settings.
+pub fn decode_recommendations(data: &[u8]) -> Result<Map<String, Value>> {
+    if data.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Map::new());
+    }
+    if let Some(json) = data.strip_prefix(b"json:") {
+        return Ok(serde_json::from_slice(json)?);
+    }
+    let raw = std::str::from_utf8(data)?;
+    let literal = match raw.trim().parse::<py_literal::Value>() {
+        Ok(v) => v,
+        // Historical GuiRecommendations wrote one repr-escaped key/value per line.
+        Err(_) if !raw.contains("'''") && !raw.contains("\"\"\"") => {
+            raw.lines().collect::<Vec<_>>().join(" ").trim().parse()?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match json_value(literal)? {
+        Value::Object(map) => Ok(map),
+        _ => Err("Expected a dictionary of conversion settings".into()),
+    }
+}
+
+pub(crate) fn json_value(literal: py_literal::Value) -> Result<Value> {
+    use py_literal::Value as Py;
+    Ok(match literal {
+        Py::String(v) => Value::String(v),
+        Py::Boolean(v) => Value::Bool(v),
+        Py::None => Value::Null,
+        Py::Integer(v) => {
+            let n: serde_json::Number = v.to_string().parse()?;
+            if n.is_f64() {
+                return Err(
+                    "Integer in saved conversion settings exceeds JSON integer precision".into(),
+                );
+            }
+            Value::Number(n)
+        }
+        Py::Float(v) => Value::Number(
+            serde_json::Number::from_f64(v).ok_or("Invalid number in conversion settings")?,
+        ),
+        Py::List(v) | Py::Tuple(v) | Py::Set(v) => {
+            Value::Array(v.into_iter().map(json_value).collect::<Result<_>>()?)
+        }
+        Py::Dict(v) => {
+            let mut map = Map::new();
+            for (key, value) in v {
+                let Py::String(key) = key else {
+                    return Err("Expected a conversion setting name".into());
+                };
+                map.insert(key, json_value(value)?);
+            }
+            Value::Object(map)
+        }
+        _ => {
+            return Err(
+                "Cannot preserve an unsupported value in the saved conversion settings".into(),
+            );
+        }
+    })
 }
 
 #[cfg(test)]
@@ -701,16 +300,10 @@ mod tests {
     #[test]
     fn stock_calibre_nulls_and_search_replace_json_array_work() {
         let lf: LookAndFeel = serde_json::from_str(
-            r#"{"base_font_size":null,"change_justification":null,"disable_font_rescaling":null,"minimum_line_height":null,"filter_css":null}"#,
+            r#"{"remove_paragraph_spacing":null,"smarten_punctuation":null,"extra_css":null,"base_font_size":12.0}"#,
         )
         .unwrap();
         assert_eq!(lf, LookAndFeel::default());
-        let ps: PageSetup = serde_json::from_str(
-            r#"{"margin_top":null,"margin_bottom":10,"margin_left":null,"margin_right":null}"#,
-        )
-        .unwrap();
-        assert_eq!(ps.margin_top, 5.0);
-        assert_eq!(ps.margin_bottom, 10.0);
 
         let mut d = Defaults::default();
         d.search_replace.search_replace = Some(r#"[["foo","bar"],["baz","qux"]]"#.into());
@@ -718,9 +311,9 @@ mod tests {
         d.search_replace.sr1_replace = Some("1".into());
         d.search_replace.sr3_search = Some("three".into());
         d.search_replace.sr3_replace = Some("3".into());
-        let pipe = d.pipeline().unwrap();
+        let opts = d.convert_options().unwrap();
         assert_eq!(
-            pipe.search_replace,
+            opts.search_replace,
             vec![
                 ("foo".into(), "bar".into()),
                 ("baz".into(), "qux".into()),
@@ -731,27 +324,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_finite_numbers_and_invalid_search_replace_json() {
+    fn rejects_invalid_search_replace_json_and_regex() {
         let mut d = Defaults::default();
-        d.page_setup.margin_top = f64::NAN;
-        assert!(d.validate().is_err());
-        d.page_setup.margin_top = 5.0;
-        d.look_and_feel.insert_blank_line_size = -1.0;
-        assert!(d.validate().is_err());
-        d.look_and_feel.insert_blank_line_size = 0.5;
         d.search_replace.search_replace = Some("not-json".into());
+        assert!(d.validate().is_err());
+
+        d.search_replace.search_replace = None;
+        d.search_replace.sr1_search = Some("[unclosed".into());
         assert!(d.validate().is_err());
     }
 
     #[test]
-    fn saves_only_modified_sections_and_supports_extended_conversion_files() {
+    fn saves_only_modified_sections_and_preserves_unknown_calibre_keys() {
         let child = "BINDERY_CONV_PREFS_CHILD";
         if std::env::var_os(child).is_none() {
             let cfg = tempfile::tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "conversion_preferences::tests::saves_only_modified_sections_and_supports_extended_conversion_files",
+                    "conversion_preferences::tests::saves_only_modified_sections_and_preserves_unknown_calibre_keys",
                     "--nocapture",
                 ])
                 .env(child, "1")
@@ -762,15 +353,33 @@ mod tests {
             return;
         }
         let conv = crate::preferences::config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(
+            conv.join("look_and_feel.py"),
+            b"json:{\"base_font_size\": 11.5, \"unknown_key\": 42}",
+        )
+        .unwrap();
 
-        // Modifying only look_and_feel must not create untouched page_setup / search_and_replace files.
+        // Modifying only look_and_feel preserves unknown keys and does not create search_and_replace.py.
         let mut d = Defaults::load().unwrap();
-        d.look_and_feel.base_font_size = 11.0;
+        d.look_and_feel.smarten_punctuation = true;
+        d.look_and_feel.extra_css = Some("p { margin: 0; }".into());
         d.save().unwrap();
         assert!(conv.join("look_and_feel.py").is_file());
-        assert!(!conv.join("page_setup.py").exists());
-        assert!(!conv.join("structure_detection.py").exists());
         assert!(!conv.join("search_and_replace.py").exists());
+        let lf_map =
+            decode_recommendations(&fs::read(conv.join("look_and_feel.py")).unwrap()).unwrap();
+        assert_eq!(lf_map["base_font_size"], 11.5);
+        assert_eq!(lf_map["unknown_key"], 42);
+        assert_eq!(lf_map["extra_css"], "p { margin: 0; }");
+
+        // Clearing extra_css removes the stale key while still preserving unknown keys.
+        d.look_and_feel.extra_css = None;
+        d.save().unwrap();
+        let lf_map =
+            decode_recommendations(&fs::read(conv.join("look_and_feel.py")).unwrap()).unwrap();
+        assert!(!lf_map.contains_key("extra_css"));
+        assert_eq!(lf_map["unknown_key"], 42);
 
         // SearchAndReplace serializes None sr1_search/sr1_replace as empty strings.
         let sr = SearchAndReplace {
@@ -778,70 +387,11 @@ mod tests {
             ..Default::default()
         };
         sr.save().unwrap();
-        let raw_sr = std::fs::read(conv.join("search_and_replace.py")).unwrap();
+        let raw_sr = fs::read(conv.join("search_and_replace.py")).unwrap();
         assert!(raw_sr.starts_with(b"json:"));
-        let sr_map = crate::kepub_preferences::decode_recommendations(&raw_sr).unwrap();
+        let sr_map = decode_recommendations(&raw_sr).unwrap();
         assert_eq!(sr_map["sr1_search"], "old");
         assert_eq!(sr_map["sr1_replace"], "");
         assert_eq!(sr_map["sr2_search"], "");
-
-        // Extended conversion preference files preserve unknown keys and use `json:` prefix.
-        for name in [
-            "heuristics",
-            "toc",
-            "azw3_output",
-            "mobi_output",
-            "docx_output",
-            "fb2_output",
-        ] {
-            std::fs::write(
-                conv.join(format!("{name}.py")),
-                b"json:{\"preserve_me\": \"yes\"}",
-            )
-            .unwrap();
-        }
-        let mut h = Heuristics::load().unwrap();
-        h.enable_heuristics = true;
-        h.save().unwrap();
-        assert!(Heuristics::load().unwrap().enable_heuristics);
-
-        let mut toc = Toc::load().unwrap();
-        toc.max_toc_links = 100;
-        toc.save().unwrap();
-        assert_eq!(Toc::load().unwrap().max_toc_links, 100);
-
-        let mut azw3 = Azw3Output::load().unwrap();
-        azw3.no_inline_toc = true;
-        azw3.save().unwrap();
-        assert!(Azw3Output::load().unwrap().no_inline_toc);
-
-        let mut mobi = MobiOutput::load().unwrap();
-        mobi.mobi_file_type = "both".into();
-        mobi.save().unwrap();
-        assert_eq!(MobiOutput::load().unwrap().mobi_file_type, "both");
-
-        let mut docx = DocxOutput::load().unwrap();
-        docx.docx_page_size = "a4".into();
-        docx.save().unwrap();
-        assert_eq!(DocxOutput::load().unwrap().docx_page_size, "a4");
-
-        let mut fb2 = Fb2Output::load().unwrap();
-        fb2.sectionize = "toc".into();
-        fb2.save().unwrap();
-        assert_eq!(Fb2Output::load().unwrap().sectionize, "toc");
-
-        for name in [
-            "heuristics",
-            "toc",
-            "azw3_output",
-            "mobi_output",
-            "docx_output",
-            "fb2_output",
-        ] {
-            let raw = std::fs::read(conv.join(format!("{name}.py"))).unwrap();
-            assert!(raw.starts_with(b"json:"));
-            let map = crate::kepub_preferences::decode_recommendations(&raw).unwrap();
-            assert_eq!(map["preserve_me"], "yes");
-        }
     }
 }

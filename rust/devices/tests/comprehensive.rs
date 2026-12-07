@@ -1,6 +1,6 @@
 use bindery_devices::{
     DRIVERS, DeviceBook, EXTENSIONS, drivers, folder, folder_books, kobo_catalogue, kobo_covers,
-    kobo_send, kobo_shelves, preferred_format, scanner, send_to_folder, xteink,
+    kobo_send, kobo_shelves, preferred_format, send_to_folder, xteink,
 };
 use std::fs;
 
@@ -152,46 +152,6 @@ fn folder_default_name_formats_author_and_title() {
     assert!(name.contains("Lantern Light"), "{name}");
     assert!(name.contains("Ada Lovelace"), "{name}");
     assert!(name.ends_with(".epub"), "{name}");
-}
-
-#[test]
-fn scanner_parses_linux_sysfs_usb_tree_and_skips_hubs() {
-    let dir = tempfile::tempdir().unwrap();
-    let dev = dir.path().join("1-2");
-    fs::create_dir_all(&dev).unwrap();
-    fs::write(dev.join("bDeviceClass"), "00\n").unwrap();
-    fs::write(dev.join("idVendor"), "2237\n").unwrap();
-    fs::write(dev.join("idProduct"), "4236\n").unwrap();
-    fs::write(dev.join("bcdDevice"), "0100\n").unwrap();
-    fs::write(dev.join("manufacturer"), "Kobo\n").unwrap();
-    fs::write(dev.join("product"), "eReader\n").unwrap();
-    fs::write(dev.join("serial"), "N123456\n").unwrap();
-    fs::write(dev.join("busnum"), "2\n").unwrap();
-    fs::write(dev.join("devnum"), "7\n").unwrap();
-
-    // USB hub (bDeviceClass 09) and non-device entry without bDeviceClass are skipped.
-    let hub = dir.path().join("usb1");
-    fs::create_dir_all(&hub).unwrap();
-    fs::write(hub.join("bDeviceClass"), "09\n").unwrap();
-    fs::write(hub.join("idVendor"), "1d6b\n").unwrap();
-    fs::write(hub.join("idProduct"), "0002\n").unwrap();
-    fs::write(hub.join("bcdDevice"), "0515\n").unwrap();
-
-    let found = scanner::scan(dir.path()).unwrap();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].vendor_id, 0x2237);
-    assert_eq!(found[0].product_id, 0x4236);
-    assert_eq!(found[0].bcd, 0x0100);
-    assert_eq!(found[0].serial, "N123456");
-    assert_eq!(found[0].busnum, 2);
-    assert_eq!(found[0].devnum, 7);
-}
-
-#[test]
-fn scanner_errors_for_missing_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("does-not-exist");
-    assert!(scanner::scan(&missing).is_err());
 }
 
 #[test]

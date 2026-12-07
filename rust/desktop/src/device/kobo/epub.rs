@@ -1,11 +1,10 @@
 //! KoboTouch preferences used while sending EPUBs.
 use super::*;
 use bindery_devices::kobo_send::Settings;
-pub(in crate::device) struct Editor {
+pub(crate) struct Editor {
     options: Settings,
     condition: TextEdit,
     formats: TextEdit,
-    limits: [TextEdit; 4],
     css: TextEdit,
     device_css: TextEdit,
     pid: u16,
@@ -23,37 +22,14 @@ impl Editor {
         Ok(Self {
             condition: TextEdit::new(&options.template_for_kepubify),
             formats: TextEdit::new(options.format_map.as_deref().unwrap_or(defaults).join(", ")),
-            limits: [
-                options.hyphenation_min_chars,
-                options.hyphenation_min_chars_before,
-                options.hyphenation_min_chars_after,
-                options.hyphenation_limit_lines,
-            ]
-            .map(|n| TextEdit::new(n.to_string())),
             css: edit("pid=-1"),
             device_css: edit(&format!("pid={pid}")),
             pid,
             options,
         })
     }
-    fn save(&mut self) -> Result<(), String> {
-        let mut n = [0; 4];
-        for (i, text) in self.limits.iter().enumerate() {
-            let min = if i == 1 || i == 2 { 2 } else { 0 };
-            n[i] = text
-                .text
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .filter(|v| (min..=20).contains(v))
-                .ok_or_else(|| format!("Enter a hyphenation limit between {min} and 20"))?;
-        }
-        [
-            self.options.hyphenation_min_chars,
-            self.options.hyphenation_min_chars_before,
-            self.options.hyphenation_min_chars_after,
-            self.options.hyphenation_limit_lines,
-        ] = n;
+    fn prepared(&self) -> Result<Settings, String> {
+        let mut options = self.options.clone();
         let mut formats = Vec::new();
         for token in self
             .formats
@@ -72,13 +48,13 @@ impl Editor {
         if formats.is_empty() {
             return Err("Choose at least one book format".into());
         }
-        self.options.format_map = Some(formats);
-        self.options.template_for_kepubify = self.condition.text.clone();
+        options.format_map = Some(formats);
+        options.template_for_kepubify = self.condition.text.clone();
         let mut map: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(if self.options.per_device_css.is_empty() {
+            serde_json::from_str(if options.per_device_css.is_empty() {
                 "{}"
             } else {
-                &self.options.per_device_css
+                &options.per_device_css
             })
             .map_err(|e| e.to_string())?;
         for (key, value) in [
@@ -91,8 +67,8 @@ impl Editor {
                 map.insert(key, value.clone());
             }
         }
-        self.options.per_device_css = serde_json::to_string(&map).map_err(|e| e.to_string())?;
-        self.options.save().map_err(|e| e.to_string())
+        options.per_device_css = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+        Ok(options)
     }
 }
 pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
@@ -164,72 +140,41 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 "kepub, epub, pdf",
                 p,
                 !s.busy,
-                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().formats,
+                |s: &mut State| {
+                    if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                        &mut ed.formats
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
             )
             .w(340.),
         );
     if opts.kepubify {
-        let mut kepub_box = col()
-            .key("kobo-kepubify-options")
-            .gap(6.)
-            .child(field_label(
-                "Conversion template (leave empty to convert all)",
-                p,
-            ))
-            .child(text_field(
-                &e.condition,
-                "kobo-convert-condition",
-                "Conversion template (empty converts all)",
-                "",
-                p,
-                !s.busy,
-                |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().condition,
-            ))
-            .child(
-                row()
-                    .gap(6.)
-                    .flex_wrap()
-                    .child(toggle(
-                        "kobo-set-hyphenation",
-                        "Set hyphenation",
-                        opts.affect_hyphenation,
-                        true,
-                        |o| &mut o.affect_hyphenation,
-                    ))
-                    .child(toggle(
-                        "kobo-disable-hyphenation",
-                        "Disable hyphenation",
-                        opts.disable_hyphenation,
-                        opts.affect_hyphenation,
-                        |o| &mut o.disable_hyphenation,
-                    )),
-            );
-        if opts.affect_hyphenation && !opts.disable_hyphenation {
-            let mut fields = row().key("kobo-hyphen-fields").gap(6.).flex_wrap();
-            for (i, label) in [
-                "Word length",
-                "Before break",
-                "After break",
-                "Consecutive lines",
-            ]
-            .iter()
-            .enumerate()
-            {
-                fields = fields.child(col().gap(3.).w(140.).child(field_label(label, p)).child(
-                    text_field(
-                        &e.limits[i],
-                        format!("kobo-hyphen-{i}"),
-                        *label,
-                        "",
-                        p,
-                        !s.busy,
-                        move |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().limits[i],
-                    ),
-                ));
-            }
-            kepub_box = kepub_box.child(fields);
-        }
-        controls = controls.child(kepub_box);
+        controls = controls.child(
+            col()
+                .key("kobo-kepubify-options")
+                .gap(6.)
+                .child(field_label(
+                    "Conversion template (leave empty to convert all)",
+                    p,
+                ))
+                .child(text_field(
+                    &e.condition,
+                    "kobo-convert-condition",
+                    "Conversion template (empty converts all)",
+                    "",
+                    p,
+                    !s.busy,
+                    |s: &mut State| {
+                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                            &mut ed.condition
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
+                )),
+        );
     }
     controls = controls.child(toggle(
         "kobo-modify-css",
@@ -250,7 +195,13 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                     "Stylesheet for all Kobo readers",
                     p,
                     !s.busy,
-                    |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().css,
+                    |s: &mut State| {
+                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                            &mut ed.css
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
                 ))
                 .child(field_label("Stylesheet for this model", p))
                 .child(crate::ui::multiline_field(
@@ -259,7 +210,13 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                     "Stylesheet for this model",
                     p,
                     !s.busy,
-                    |s: &mut State| &mut s.devices.kobo_epub.as_mut().unwrap().device_css,
+                    |s: &mut State| {
+                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                            &mut ed.device_css
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
                 )),
         );
     }
@@ -273,14 +230,17 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 p,
                 !s.busy,
                 |s, _| {
-                    if let Some(e) = &mut s.devices.kobo_epub {
-                        match e.save() {
-                            Ok(()) => {
-                                s.devices.kobo_epub = None;
-                                s.message = "Kobo EPUB settings saved".into();
-                            }
-                            Err(msg) => s.message = msg,
+                    let Some(ed) = s.devices.kobo_epub.as_ref() else {
+                        return;
+                    };
+                    match ed.prepared() {
+                        Ok(options) => {
+                            s.run("Saving Kobo EPUB settings…", move || {
+                                options.save().map_err(|e| e.to_string())?;
+                                Ok(Update::KoboEpubSaved)
+                            });
                         }
+                        Err(msg) => s.message = msg,
                     }
                 },
             ))

@@ -25,7 +25,7 @@
 - **Outgoing metadata & plugboards:** Transfers always prepare a temporary copy—your library file is never modified. Supported formats (EPUB, KEPUB, MOBI/PRC/AZW/AZW3/AZW4, DOCX, HTMLZ, TXTZ) receive fresh library metadata, cover artwork, and any matching metadata plugboards before upload.
 - **Automatic conversion before send:** If a connected reader accepts none of a book's existing formats, Bindery prompts to convert it to the reader's highest-priority format, attaches the converted file to the library, and delivers it. Declining leaves both library and reader untouched.
 - **Safe transfers & rollback:** FAT32/Windows reserved filenames (`CON`, `AUX`, etc.) and 250-character path budgets are enforced automatically (preserving `.kepub.epub` extensions). Mounted transfers roll back on cache write failure, and SQLite device databases use a 10-second busy timeout.
-- **KoboTouch settings:** Configure format priority, EPUB-to-KEPUB conversion conditions (supporting GPM templates), hyphenation limits, global and per-model CSS stylesheets, cover sizing/dithering, and store-book visibility directly from the mounted Kobo view.
+- **KoboTouch settings:** Configure format priority, EPUB-to-KEPUB conversion conditions (supporting GPM templates), global and per-model CSS stylesheets, cover sizing/dithering, and store-book visibility directly from the mounted Kobo view.
 
 ---
 

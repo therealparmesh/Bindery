@@ -45,7 +45,7 @@ impl DriverEditor {
         })
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    fn prepared(&self) -> folder::DriverPreferences {
         let mut next = self.prefs.clone();
         next.format_map = self
             .formats
@@ -55,7 +55,7 @@ impl DriverEditor {
             .filter(|s| !s.is_empty())
             .collect();
         next.save_template = self.template.text.trim().to_owned();
-        next.save()
+        next
     }
 }
 
@@ -69,17 +69,17 @@ pub(crate) struct Devices {
     pub folder: Option<PathBuf>,
     pub mounted_selected: Option<usize>,
     confirm_mounted: Option<std::path::PathBuf>,
-    driver_editor: Option<DriverEditor>,
+    pub(crate) driver_editor: Option<DriverEditor>,
     kobo_shelf: TextEdit,
-    kobo_visibility: Option<bindery_devices::kobo_catalogue::Visibility>,
-    kobo_cover: Option<kobo::CoverEditor>,
-    kobo_epub: Option<kobo::epub::Editor>,
+    pub(crate) kobo_visibility: Option<bindery_devices::kobo_catalogue::Visibility>,
+    pub(crate) kobo_cover: Option<kobo::CoverEditor>,
+    pub(crate) kobo_epub: Option<kobo::epub::Editor>,
     pub books: Vec<DeviceBook>,
     pub(crate) mounted_filter: TextEdit,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
     wireless_autostart: bool,
-    ignore_reader_space: bool,
+    pub(crate) ignore_reader_space: bool,
     startup_library: Option<PathBuf>,
     reader: Option<String>,
     accepted: Vec<String>,
@@ -142,7 +142,11 @@ impl Default for Devices {
 }
 impl Devices {
     pub(crate) fn disconnect(&mut self) {
-        self.wireless.take();
+        if let Some(w) = self.wireless.take() {
+            let _ = std::thread::Builder::new()
+                .name("wireless-stop".into())
+                .spawn(move || drop(w));
+        }
         self.conversion = None;
         self.generation = self.generation.wrapping_add(1);
         self.sync_marks.clear();
@@ -243,9 +247,8 @@ fn matches_library_book(
             .get("uuid")
             .and_then(|v| v.first())
             .filter(|s| !s.is_empty())
-        && dev_uuid.eq_ignore_ascii_case(lib_uuid)
     {
-        return true;
+        return dev_uuid.eq_ignore_ascii_case(lib_uuid);
     }
     if application_id == Some(book.id) {
         return true;
@@ -987,11 +990,11 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     !s.busy,
                     |s, _| {
                         let ignore = !s.devices.ignore_reader_space;
-                        match bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
-                        {
-                            Ok(()) => s.devices.ignore_reader_space = ignore,
-                            Err(e) => s.message = e.to_string(),
-                        }
+                        s.run("Saving wireless storage setting…", move || {
+                            bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::WirelessStorageCheck(ignore))
+                        });
                     },
                 )),
         );
@@ -1432,7 +1435,13 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     "epub, azw3, mobi, pdf",
                     p,
                     !s.busy,
-                    |s: &mut State| &mut s.devices.driver_editor.as_mut().unwrap().formats,
+                    |s: &mut State| {
+                        if let Some(ed) = s.devices.driver_editor.as_mut() {
+                            &mut ed.formats
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
                 ))
                 .child(field_label("Save template", p))
                 .child(text_field(
@@ -1442,7 +1451,13 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     "{author_sort}/{title} - {authors}",
                     p,
                     !s.busy,
-                    |s: &mut State| &mut s.devices.driver_editor.as_mut().unwrap().template,
+                    |s: &mut State| {
+                        if let Some(ed) = s.devices.driver_editor.as_mut() {
+                            &mut ed.template
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
                 ));
             if ed.prefs.supports_subdirs {
                 box_el = box_el.child(row().child(chip_button(
@@ -1471,15 +1486,15 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         p,
                         !s.busy,
                         |s, _| {
-                            if let Some(ed) = s.devices.driver_editor.as_ref() {
-                                match ed.save() {
-                                    Ok(()) => {
-                                        s.devices.driver_editor = None;
-                                        s.message = "Saved device driver settings.".into();
-                                    }
-                                    Err(e) => s.message = e.to_string(),
-                                }
-                            }
+                            let Some(next) =
+                                s.devices.driver_editor.as_ref().map(DriverEditor::prepared)
+                            else {
+                                return;
+                            };
+                            s.run("Saving device driver settings…", move || {
+                                next.save().map_err(|e| e.to_string())?;
+                                Ok(Update::DriverPrefsSaved)
+                            });
                         },
                     ))
                     .child(button("driver-cancel", "Cancel", p, !s.busy, |s, _| {
@@ -1632,6 +1647,14 @@ mod wireless_storage_tests {
             ui.pointer_down(x, y);
             ui.pointer_up(x, y);
             ui.frame(1. / 60.);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ui.state.busy && std::time::Instant::now() < deadline {
+                if ui.state.poll_job() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!ui.state.busy);
             assert_eq!(ui.state.devices.ignore_reader_space, expected);
             let config: serde_json::Value =
                 serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
@@ -1789,10 +1812,11 @@ mod wave3b_tests {
         s.devices.folder = Some(volume.clone());
 
         s.send_selected_folder();
-        let Update::DeviceConverted(library, after) = wait_job(&mut s) else {
+        let Update::DeviceConverted(library, after, warning) = wait_job(&mut s) else {
             panic!("Expected batch conversion update")
         };
-        s.device_converted(library, after);
+        assert!(warning.is_none());
+        s.device_converted(library, after, warning);
         let Update::Folder(_, books, _, msg) = wait_job(&mut s) else {
             panic!("Expected folder update after batch send")
         };

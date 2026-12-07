@@ -1,11 +1,15 @@
 use bindery_formats::{
-    DocxNotes, EpubOptions, EpubVersion, FlowOptions, INPUT_FORMATS, ImageSize, KepubOptions,
-    MetadataTarget, OUTPUT_FORMATS, TextFormatting, TextOptions, WRITABLE_METADATA, convert,
-    convert_docx, convert_epub, convert_epub_flow, convert_kepub, convert_text, cover,
-    decode_xml_text, edit_epub, edit_library_metadata, edit_metadata, extract_book, kepubify_epub,
-    languages, read_metadata, searchable_text, split_authors,
+    ConvertOptions, INPUT_FORMATS, MetadataTarget, OUTPUT_FORMATS, WRITABLE_METADATA,
+    apply_search_replace, convert, convert_with_options, cover, decode_xml_text, edit_epub,
+    edit_library_metadata, edit_metadata, kepubify_epub, kobo_css_overrides, languages,
+    read_metadata, read_opf_metadata, searchable_text, split_authors, split_identifier_pairs,
 };
-use std::{collections::BTreeMap, fs, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 fn sample_epub(path: &Path) {
@@ -22,7 +26,7 @@ fn sample_epub(path: &Path) {
     z.start_file("toc.ncx", defl).unwrap();
     z.write_all(br#"<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/><docTitle><text>Harbour Lantern</text></docTitle><navMap><navPoint id="n1" playOrder="1"><navLabel><text>Chapter 1</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap></ncx>"#).unwrap();
     z.start_file("ch1.xhtml", defl).unwrap();
-    z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 1</title></head><body><h1>Chapter One</h1><p>A brass lantern glowed above the harbour pier.</p><p>Second paragraph with cafe accents.</p></body></html>"#).unwrap();
+    z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 1</title></head><body><h1>Chapter One</h1><p>A "brass lantern" glowed -- above the harbour pier...</p><p>&nbsp;</p><p>Second paragraph with cafe accents.</p></body></html>"#).unwrap();
     z.finish().unwrap();
 }
 
@@ -33,9 +37,67 @@ fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn tiny_jpeg(title: &str, authors: &str) -> Vec<u8> {
+    let img = cover::generate(title, authors).unwrap();
+    let mut out = Vec::new();
+    let mut cur = std::io::Cursor::new(&mut out);
+    img.write_to(&mut cur, image::ImageFormat::Jpeg).unwrap();
+    out
+}
+
+fn sample_pdf(path: &Path, text: &str) {
+    use lopdf::{
+        Object, Stream,
+        content::{Content, Operation},
+        dictionary,
+    };
+    let mut doc = lopdf::Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![72.into(), 720.into()]),
+            Operation::new("Tj", vec![Object::string_literal(text)]),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(path).unwrap();
+}
+
 #[test]
-fn registries_exclude_legacy_lrf_topaz_and_pdf_conversion_and_include_all_18_outputs() {
-    assert_eq!(OUTPUT_FORMATS.len(), 18);
+fn registries_exclude_legacy_lrf_topaz_and_pdf_conversion_and_are_sorted() {
+    assert!(INPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
+    assert!(OUTPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
     for excluded in ["lrf", "lrx", "tpz", "azw1"] {
         assert!(!OUTPUT_FORMATS.contains(&excluded), "output {excluded}");
         assert!(!INPUT_FORMATS.contains(&excluded), "input {excluded}");
@@ -44,6 +106,21 @@ fn registries_exclude_legacy_lrf_topaz_and_pdf_conversion_and_include_all_18_out
     assert!(!OUTPUT_FORMATS.contains(&"pdf"));
     assert!(!INPUT_FORMATS.contains(&"pdf"));
     assert!(WRITABLE_METADATA.contains(&"pdf"));
+    for required in [
+        "epub", "kepub", "azw3", "mobi", "kfx", "docx", "odt", "fb2", "rtf", "htmlz", "txtz",
+        "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "zip",
+    ] {
+        assert!(
+            OUTPUT_FORMATS.contains(&required),
+            "missing output {required}"
+        );
+        assert!(
+            INPUT_FORMATS.contains(&required),
+            "missing input {required}"
+        );
+    }
+    assert!(INPUT_FORMATS.contains(&"cbz"));
+    assert!(INPUT_FORMATS.contains(&"opf"));
 }
 
 #[test]
@@ -62,7 +139,7 @@ fn convert_rejects_excluded_and_unknown_extensions() {
 }
 
 #[test]
-fn convert_writes_every_retained_output_format() {
+fn convert_writes_every_supported_output_format() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("source.epub");
     sample_epub(&src);
@@ -70,18 +147,141 @@ fn convert_writes_every_retained_output_format() {
         let dest = dir.path().join(format!("out.{ext}"));
         convert(&src, &dest).unwrap_or_else(|e| panic!("failed {ext}: {e}"));
         assert!(dest.exists(), "missing output for {ext}");
-        if *ext != "oeb" {
+        if *ext == "oeb" {
+            assert!(dest.is_dir(), "expected OEB directory");
+            assert!(dest.join("content.opf").is_file() || fs::read_dir(&dest).unwrap().count() > 0);
+        } else {
             assert!(fs::metadata(&dest).unwrap().len() > 0, "empty {ext}");
         }
     }
 }
 
-fn tiny_jpeg(title: &str, authors: &str) -> Vec<u8> {
-    let img = cover::generate(title, authors).unwrap();
-    let mut out = Vec::new();
-    let mut cur = std::io::Cursor::new(&mut out);
-    img.write_to(&mut cur, image::ImageFormat::Jpeg).unwrap();
-    out
+#[test]
+fn convert_roundtrips_all_major_ebook_formats_back_to_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.epub");
+    sample_epub(&src);
+    for ext in [
+        "epub", "kepub", "azw3", "mobi", "kfx", "docx", "odt", "fb2", "rtf", "htmlz", "txtz",
+        "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb",
+    ] {
+        let mid = dir.path().join(format!("mid.{ext}"));
+        let back = dir.path().join(format!("back_{ext}.txt"));
+        convert(&src, &mid).unwrap_or_else(|e| panic!("epub->{ext} failed: {e}"));
+        convert(&mid, &back).unwrap_or_else(|e| panic!("{ext}->txt failed: {e}"));
+        let text = fs::read_to_string(&back).unwrap();
+        assert!(
+            text.contains("brass lantern") && text.contains("harbour pier"),
+            "{ext} lost prose: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn convert_with_options_runs_transform_pipeline_and_conversion_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    sample_epub(&src);
+    let dst = dir.path().join("out.epub");
+    let art = tiny_jpeg("Overridden Title", "Overridden Author");
+    let opts = ConvertOptions {
+        extra_css: Some("p { letter-spacing: 0.04em; }".into()),
+        smarten_punctuation: true,
+        remove_paragraph_spacing: true,
+        search_replace: vec![
+            (r"(brass) (lantern)".into(), r"\g<2> \1 ($5)".into()),
+            ("cafe accents".into(), "harbour notes".into()),
+        ],
+        optimize_epub: true,
+        title: Some("Overridden Title".into()),
+        author: Some("Overridden Author".into()),
+        cover_image: Some((art.clone(), "jpg".into())),
+    };
+    convert_with_options(&src, &dst, &opts).unwrap();
+
+    let meta = read_metadata(&dst).unwrap();
+    assert_eq!(meta.title, "Overridden Title");
+    assert_eq!(meta.authors, vec!["Overridden Author"]);
+    assert!(meta.cover.is_some());
+
+    let text = searchable_text(&dst).unwrap();
+    assert!(text.contains("lantern brass ($5)"), "{text}");
+    assert!(text.contains("harbour notes"), "{text}");
+    assert!(!text.contains("brass lantern"), "{text}");
+    assert!(
+        text.contains('\u{2014}') || text.contains('\u{2026}'),
+        "{text}"
+    );
+
+    let mut z = ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
+    let mut combined_html = String::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".css") {
+            let mut s = String::new();
+            let _ = f.read_to_string(&mut s);
+            combined_html.push_str(&s);
+        }
+    }
+    assert!(combined_html.contains("letter-spacing: 0.04em"));
+    assert!(!combined_html.contains("<p>&nbsp;</p>"));
+}
+
+#[test]
+fn apply_search_replace_supports_python_backrefs_and_literal_dollars() {
+    let html = "<p>Price is 100 and brass lantern glows</p>";
+    let out = apply_search_replace(
+        html,
+        &[
+            (r"Price is (\d+)".into(), r"Cost: $\1".into()),
+            (r"(?P<adj>brass) (lantern)".into(), r"\2 \g<adj>".into()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(out, "<p>Cost: $100 and lantern brass glows</p>");
+    assert!(apply_search_replace(html, &[("[unclosed".into(), "x".into())]).is_err());
+}
+
+#[test]
+fn kepubify_epub_emits_kobo_spans_and_roundtrips_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    let kepub = dir.path().join("book.kepub.epub");
+    sample_epub(&src);
+    kepubify_epub(&src, &kepub).unwrap();
+
+    let mut z = ZipArchive::new(fs::File::open(&kepub).unwrap()).unwrap();
+    let mut found_span = false;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") || name.ends_with(".html") {
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            if s.contains("koboSpan") {
+                found_span = true;
+            }
+        }
+    }
+    assert!(
+        found_span,
+        "expected koboSpan markup in kepubify_epub output"
+    );
+    let text = searchable_text(&kepub).unwrap();
+    assert!(text.contains("brass lantern"));
+}
+
+#[test]
+fn kfx_conversion_and_metadata_read_work_via_ebook_rs() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    let kfx = dir.path().join("book.kfx");
+    sample_epub(&src);
+    convert(&src, &kfx).unwrap();
+    let meta = read_metadata(&kfx).unwrap();
+    assert_eq!(meta.title, "Harbour Lantern");
+    assert!(searchable_text(&kfx).unwrap().contains("brass lantern"));
 }
 
 #[test]
@@ -116,84 +316,12 @@ fn epub_metadata_roundtrip_updates_fields_and_cover() {
 }
 
 #[test]
-fn kepub_conversion_and_clean_epub_export_roundtrip() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    let kepub = dir.path().join("book.kepub");
-    let clean = dir.path().join("clean.epub");
-    sample_epub(&src);
-    convert_kepub(&src, &kepub, &KepubOptions::default()).unwrap();
-    let mut z = ZipArchive::new(fs::File::open(&kepub).unwrap()).unwrap();
-    let mut ch = String::new();
-    std::io::Read::read_to_string(&mut z.by_name("ch1.xhtml").unwrap(), &mut ch).unwrap();
-    assert!(ch.contains("koboSpan"));
-
-    convert(&kepub, &clean).unwrap();
-    let mut z2 = ZipArchive::new(fs::File::open(&clean).unwrap()).unwrap();
-    let mut ch2 = String::new();
-    std::io::Read::read_to_string(&mut z2.by_name("ch1.xhtml").unwrap(), &mut ch2).unwrap();
-    assert!(!ch2.contains("koboSpan"));
-    assert!(ch2.contains("brass lantern"));
-}
-
-#[test]
-fn kepubify_in_place_preserves_epub2_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    let out = dir.path().join("book.kepub.epub");
-    sample_epub(&src);
-    kepubify_epub(&src, &out, &KepubOptions::default()).unwrap();
-    let mut z = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
-    let mut opf = String::new();
-    std::io::Read::read_to_string(&mut z.by_name("package.opf").unwrap(), &mut opf).unwrap();
-    assert!(opf.contains("version=\"2.0\""));
-}
-
-#[test]
-fn epub_options_write_epub3_inline_toc_and_flattened_archive() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    let out = dir.path().join("v3.epub");
-    sample_epub(&src);
-    let opts = EpubOptions {
-        version: EpubVersion::Three,
-        inline_toc: true,
-        toc_at_end: true,
-        flatten: true,
-        max_image_size: ImageSize::Bounds(120, 160),
-        ..Default::default()
-    };
-    convert_epub(&src, &out, &opts).unwrap();
-    let mut z = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
-    let mut opf = String::new();
-    std::io::Read::read_to_string(&mut z.by_name("package.opf").unwrap(), &mut opf).unwrap();
-    assert!(opf.contains("version=\"3.0\""));
-}
-
-#[test]
-fn epub_flow_and_extract_book_write_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    let out = dir.path().join("flow.epub");
-    let extracted = dir.path().join("unpacked");
-    sample_epub(&src);
-    let flow = FlowOptions {
-        size_kb: 128,
-        dont_split_on_page_breaks: true,
-    };
-    convert_epub_flow(&src, &out, &EpubOptions::default(), flow).unwrap();
-    extract_book(&out, &extracted, &src).unwrap();
-    assert!(extracted.join("package.opf").exists());
-    assert!(extracted.join("ch1.xhtml").exists());
-}
-
-#[test]
 fn docx_convert_and_embedded_metadata_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("book.epub");
     let docx = dir.path().join("book.docx");
     sample_epub(&src);
-    convert_docx(&src, &docx, DocxNotes::Endnotes).unwrap();
+    convert(&src, &docx).unwrap();
     let art = tiny_jpeg("Word Title", "Word Author");
     edit_metadata(
         &docx,
@@ -242,33 +370,8 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
     let src = dir.path().join("book.epub");
     sample_epub(&src);
 
-    // Create a minimal valid PDF directly via lopdf (PDF metadata editing stays supported
-    // even though PDF conversion is excluded).
     let pdf = dir.path().join("book.pdf");
-    {
-        use lopdf::dictionary;
-        let mut doc = lopdf::Document::with_version("1.4");
-        let pages_id = doc.new_object_id();
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-        });
-        doc.objects.insert(
-            pages_id,
-            lopdf::Object::Dictionary(dictionary! {
-                "Type" => "Pages",
-                "Kids" => vec![page_id.into()],
-                "Count" => 1,
-            }),
-        );
-        let catalog_id = doc.add_object(dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        });
-        doc.trailer.set("Root", catalog_id);
-        doc.save(&pdf).unwrap();
-    }
+    sample_pdf(&pdf, "Harbour PDF Beacon");
     edit_library_metadata(
         &pdf,
         fields(&[("title", "PDF Title"), ("authors", "PDF Author")]),
@@ -325,19 +428,9 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
 fn odt_embedded_metadata_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let odt = dir.path().join("sample.odt");
-    let f = fs::File::create(&odt).unwrap();
-    let mut z = ZipWriter::new(f);
-    z.start_file("mimetype", SimpleFileOptions::default())
-        .unwrap();
-    z.write_all(b"application/vnd.oasis.opendocument.text")
-        .unwrap();
-    z.start_file("meta.xml", SimpleFileOptions::default())
-        .unwrap();
-    z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" office:version="1.3"><office:meta><dc:title>Old</dc:title></office:meta></office:document-meta>"#).unwrap();
-    z.start_file("content.xml", SimpleFileOptions::default())
-        .unwrap();
-    z.write_all(br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>"#).unwrap();
-    z.finish().unwrap();
+    let src = dir.path().join("book.epub");
+    sample_epub(&src);
+    convert(&src, &odt).unwrap();
 
     edit_library_metadata(
         &odt,
@@ -357,33 +450,7 @@ fn odt_embedded_metadata_roundtrip() {
 }
 
 #[test]
-fn text_output_supports_plain_markdown_and_textile_formatting() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    sample_epub(&src);
-    for (fmt, name) in [
-        (TextFormatting::Plain, "plain.txt"),
-        (TextFormatting::Markdown, "md.txt"),
-        (TextFormatting::Textile, "tex.txt"),
-    ] {
-        let out = dir.path().join(name);
-        convert_text(
-            &src,
-            &out,
-            &TextOptions {
-                formatting: fmt,
-                unsmarten_punctuation: true,
-                ..TextOptions::default()
-            },
-        )
-        .unwrap();
-        let body = fs::read_to_string(&out).unwrap();
-        assert!(body.contains("brass lantern"), "{name}");
-    }
-}
-
-#[test]
-fn searchable_text_extracts_body_from_epub_and_txt() {
+fn searchable_text_extracts_body_from_epub_txt_and_pdf() {
     let dir = tempfile::tempdir().unwrap();
     let epub = dir.path().join("book.epub");
     sample_epub(&epub);
@@ -394,6 +461,11 @@ fn searchable_text_extracts_body_from_epub_and_txt() {
     let txt = dir.path().join("note.txt");
     fs::write(&txt, "Silver compass on deck.").unwrap();
     assert!(searchable_text(&txt).unwrap().contains("Silver compass"));
+
+    let pdf = dir.path().join("doc.pdf");
+    sample_pdf(&pdf, "Lighthouse signal on the coast");
+    let pdf_text = searchable_text(&pdf).unwrap();
+    assert!(pdf_text.contains("Lighthouse signal"), "{pdf_text}");
 }
 
 #[test]
@@ -410,14 +482,30 @@ fn decode_xml_text_handles_utf8_and_utf16_bom() {
 }
 
 #[test]
-fn split_authors_and_language_normalization_behave_like_calibre() {
+fn split_authors_identifiers_and_language_normalization_behave_like_calibre() {
     assert_eq!(
         split_authors("Ada Lovelace & Grace Hopper"),
         vec!["Ada Lovelace", "Grace Hopper"]
     );
+    assert_eq!(
+        split_identifier_pairs("isbn:9780143127741, url:https://a.example/x,y").unwrap(),
+        vec![
+            ("isbn".into(), "9780143127741".into()),
+            ("url".into(), "https://a.example/x,y".into()),
+        ]
+    );
     assert_eq!(languages::canonical("en"), Some("eng"));
     assert_eq!(languages::canonical("fr-CA"), Some("fra"));
     assert_eq!(languages::canonical("deu"), Some("deu"));
+    assert!(
+        kobo_css_overrides(
+            "@page { margin: 4pt; } p { widows: 2; }",
+            "@page { margin: 0; } p { widows: 1; }",
+            false
+        )
+        .trim()
+        .starts_with("p")
+    );
 }
 
 #[test]
@@ -434,7 +522,6 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
     let src = dir.path().join("book.epub");
     sample_epub(&src);
 
-    // Create FBZ by zipping a converted FB2 file.
     let fb2 = dir.path().join("book.fb2");
     convert(&src, &fb2).unwrap();
     let fbz = dir.path().join("book.fbz");
@@ -523,7 +610,7 @@ fn cbz_comic_extracts_first_page_as_cover_and_converts_to_epub() {
 }
 
 #[test]
-fn standalone_opf_metadata_reads_cleanly() {
+fn standalone_opf_and_pdf_xmp_and_fb2_lang_behave_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let opf = dir.path().join("metadata.opf");
     fs::write(
@@ -534,6 +621,7 @@ fn standalone_opf_metadata_reads_cleanly() {
     <dc:title>OPF Standalone</dc:title>
     <dc:creator opf:role="aut">H. G. Wells</dc:creator>
     <dc:publisher>Solaris</dc:publisher>
+    <dc:language>en</dc:language>
     <dc:language>eng</dc:language>
     <dc:subject>SciFi</dc:subject>
     <meta name="calibre:series" content="Classics"/>
@@ -542,12 +630,44 @@ fn standalone_opf_metadata_reads_cleanly() {
 </package>"#,
     )
     .unwrap();
-    let meta = read_metadata(&opf).unwrap();
+    let meta = read_opf_metadata(&opf).unwrap();
     assert_eq!(meta.title, "OPF Standalone");
     assert_eq!(meta.authors, vec!["H. G. Wells"]);
     assert_eq!(meta.publisher.as_deref(), Some("Solaris"));
+    assert_eq!(meta.languages, vec!["eng"]);
     assert_eq!(meta.series.as_deref(), Some("Classics"));
     assert_eq!(meta.series_index, Some(2.0));
+
+    let fb2_lang = dir.path().join("lang.fb2");
+    fs::write(
+        &fb2_lang,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description><title-info><book-title>Война и мир</book-title><lang>ru</lang></title-info></description>
+  <body><section><title><p>Глава 1</p></title><p>Привет мир.</p></section></body>
+</FictionBook>"#,
+    )
+    .unwrap();
+    edit_metadata(&fb2_lang, &fields(&[("languages", "fr")]), None).unwrap();
+    assert_eq!(read_metadata(&fb2_lang).unwrap().languages, vec!["fra"]);
+
+    let pdf_path = dir.path().join("series.pdf");
+    sample_pdf(&pdf_path, "Earthsea text");
+    edit_metadata(
+        &pdf_path,
+        &fields(&[("series", "Old"), ("series_index", "1")]),
+        None,
+    )
+    .unwrap();
+    edit_metadata(
+        &pdf_path,
+        &fields(&[("series", "Earthsea"), ("series_index", "2.5")]),
+        None,
+    )
+    .unwrap();
+    let pdf_meta = read_metadata(&pdf_path).unwrap();
+    assert_eq!(pdf_meta.series.as_deref(), Some("Earthsea"));
+    assert_eq!(pdf_meta.series_index, Some(2.5));
 }
 
 #[test]
@@ -576,192 +696,5 @@ fn encrypted_epub_is_refused_cleanly_by_converter() {
         err.to_lowercase().contains("drm") || err.to_lowercase().contains("encrypt"),
         "unexpected error: {err}"
     );
-}
-
-#[test]
-fn oeb_pipeline_applies_flatcss_unsmarten_linearize_jacket_and_search_replace() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    sample_epub(&src);
-    let dst = dir.path().join("out.epub");
-    let opts = bindery_formats::oeb::PipelineOptions {
-        remove_paragraph_spacing: true,
-        remove_paragraph_spacing_indent_size: 1.5,
-        change_justification: "left".into(),
-        linearize_tables: true,
-        unsmarten_punctuation: true,
-        insert_metadata: true,
-        extra_css: "p { letter-spacing: 0.04em; }".into(),
-        search_replace: vec![("brass lantern".into(), "silver beacon".into())],
-        ..Default::default()
-    };
-    bindery_formats::convert_with_pipeline(&src, &dst, &opts).unwrap();
-    let text = searchable_text(&dst).unwrap();
-    assert!(text.contains("silver beacon"), "{text}");
-    assert!(!text.contains("brass lantern"), "{text}");
-
-    let mut z = zip::ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
-    let mut css = String::new();
-    let mut has_jacket = false;
-    for i in 0..z.len() {
-        let mut f = z.by_index(i).unwrap();
-        let name = f.name().unwrap().into_owned();
-        if name.ends_with(".css") {
-            std::io::Read::read_to_string(&mut f, &mut css).unwrap();
-        }
-        if name.ends_with("jacket.xhtml") {
-            has_jacket = true;
-        }
-    }
-    assert!(has_jacket, "expected jacket.xhtml");
-    assert!(css.contains("letter-spacing: 0.04em"), "{css}");
-    assert!(css.contains("text-indent: 1.5em"), "{css}");
-    assert!(css.contains("text-align: left"), "{css}");
-}
-
-#[test]
-fn parity_metadata_and_conversion_fixes_roundtrip() {
-    // 1. split_identifier_pairs preserves commas inside identifier values
-    let pairs =
-        bindery_formats::split_identifier_pairs("isbn:9780143127741, url:https://a.example/x,y")
-            .unwrap();
-    assert_eq!(
-        pairs,
-        vec![
-            ("isbn".into(), "9780143127741".into()),
-            ("url".into(), "https://a.example/x,y".into()),
-        ]
-    );
-
-    // 2. OEB preserves @font-face, @media, and :first-letter rules, supports Python \1/\g<1>,
-    //    and smartens quotes across inline tags (<p>"<em>Hi</em>"</p>)
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("rich.epub");
-    sample_epub(&src);
-    let dst = dir.path().join("rich_out.epub");
-    let opts = bindery_formats::oeb::PipelineOptions {
-        smarten_punctuation: true,
-        extra_css: "@font-face { font-family: 'Custom'; src: url(f.otf); } @media screen { .k { color: red; } } p::first-letter { font-size: 2em; }".into(),
-        search_replace: vec![(r"(brass) (lantern)".into(), r"\g<2> \1".into())],
-        ..Default::default()
-    };
-    bindery_formats::convert_with_pipeline(&src, &dst, &opts).unwrap();
-    let text = searchable_text(&dst).unwrap();
-    assert!(text.contains("lantern brass"), "{text}");
-    let mut z = zip::ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
-    let mut css = String::new();
-    std::io::Read::read_to_string(&mut z.by_name("stylesheet.css").unwrap(), &mut css).unwrap();
-    assert!(css.contains("@font-face"), "{css}");
-    assert!(css.contains("@media screen"), "{css}");
-    assert!(css.contains("p::first-letter"), "{css}");
-
-    let mut dom = bindery_formats::oeb::dom::parse_xml(
-        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>"<em>Hello</em>"</p></body></html>"#,
-    )
-    .unwrap();
-    bindery_formats::oeb::transforms::smarten_xhtml(&mut dom);
-    let xml = dom.to_xml();
-    assert!(xml.contains("“<em>Hello</em>”"), "{xml}");
-
-    // 3. Direct non-EPUB -> AZW3 stages through KF8 and writes a real unique ASIN (not EBOK000000)
-    let txt = dir.path().join("story.txt");
-    fs::write(&txt, "Chapter 1\n\nA crisp paragraph for Kindle KF8.\n").unwrap();
-    let azw3 = dir.path().join("story.azw3");
-    convert(&txt, &azw3).unwrap();
-    let azw_meta = read_metadata(&azw3).unwrap();
-    assert_ne!(
-        azw_meta.identifiers.get("mobi-asin").map(String::as_str),
-        Some("EBOK000000")
-    );
-    assert!(azw_meta.identifiers.contains_key("mobi-asin"));
-
-    // 4. FBZ + non-UTF-8 (Windows-1251) FB2 conversion preserves Russian prose
-    let fb2_utf8 = r#"<?xml version="1.0" encoding="windows-1251"?>
-<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
-  <description><title-info><book-title>Война и мир</book-title><lang>ru</lang></title-info></description>
-  <body><section><title><p>Глава 1</p></title><p>Привет мир.</p></section></body>
-</FictionBook>"#;
-    let (cp1251, _, _) = encoding_rs::WINDOWS_1251.encode(fb2_utf8);
-    let fbz = dir.path().join("ru.fbz");
-    {
-        let mut zw = zip::ZipWriter::new(fs::File::create(&fbz).unwrap());
-        zw.start_file("book.fb2", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        std::io::Write::write_all(&mut zw, &cp1251).unwrap();
-        zw.finish().unwrap();
-    }
-    let fbz_epub = dir.path().join("ru.epub");
-    convert(&fbz, &fbz_epub).unwrap();
-    let ru_text = searchable_text(&fbz_epub).unwrap();
-    assert!(ru_text.contains("Привет мир"), "{ru_text}");
-
-    // 5. FB2 writes <lang> cleanly
-    let fb2_lang = dir.path().join("lang.fb2");
-    fs::write(&fb2_lang, fb2_utf8.replace("windows-1251", "utf-8")).unwrap();
-    edit_metadata(&fb2_lang, &fields(&[("languages", "fr")]), None).unwrap();
-    let fb2_after = read_metadata(&fb2_lang).unwrap();
-    assert_eq!(fb2_after.languages, vec!["fra"]);
-
-    // 6. OPF deduplicates equivalent dc:language tags (en + eng -> ["eng"])
-    let dup_opf = dir.path().join("dup.opf");
-    fs::write(
-        &dup_opf,
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>Dup Lang</dc:title>
-    <dc:language>en</dc:language>
-    <dc:language>eng</dc:language>
-  </metadata>
-</package>"#,
-    )
-    .unwrap();
-    assert_eq!(
-        bindery_formats::read_opf_metadata(&dup_opf)
-            .unwrap()
-            .languages,
-        vec!["eng"]
-    );
-
-    // 7. PDF XMP edit drops empty leftover <rdf:Description> blocks so calibre:series stays readable
-    let pdf_path = dir.path().join("series.pdf");
-    {
-        use lopdf::dictionary;
-        let mut doc = lopdf::Document::with_version("1.4");
-        let pages_id = doc.new_object_id();
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-        });
-        doc.objects.insert(
-            pages_id,
-            lopdf::Object::Dictionary(dictionary! {
-                "Type" => "Pages",
-                "Kids" => vec![page_id.into()],
-                "Count" => 1,
-            }),
-        );
-        let catalog_id = doc.add_object(dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        });
-        doc.trailer.set("Root", catalog_id);
-        doc.save(&pdf_path).unwrap();
-    }
-    edit_metadata(
-        &pdf_path,
-        &fields(&[("series", "Old"), ("series_index", "1")]),
-        None,
-    )
-    .unwrap();
-    edit_metadata(
-        &pdf_path,
-        &fields(&[("series", "Earthsea"), ("series_index", "2.5")]),
-        None,
-    )
-    .unwrap();
-    let pdf_meta = read_metadata(&pdf_path).unwrap();
-    assert_eq!(pdf_meta.series.as_deref(), Some("Earthsea"));
-    assert_eq!(pdf_meta.series_index, Some(2.5));
+    assert!(kepubify_epub(&epub, &dir.path().join("out.kepub")).is_err());
 }

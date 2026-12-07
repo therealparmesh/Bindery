@@ -58,7 +58,16 @@ fn insert_before_close(
             .split(|c: char| c.is_whitespace() || c == '/')
             .next()
             .ok_or_else(|| format!("Invalid or empty {} element", n.tag_name().name()))?;
-        edits.push((range.end - 2..range.end, format!(">{value}</{tag_name}>")));
+        let edit_range = range.end - 2..range.end;
+        let close_tag = format!("</{tag_name}>");
+        if let Some((_, existing)) = edits.iter_mut().find(|(r, _)| *r == edit_range)
+            && existing.ends_with(&close_tag)
+        {
+            let at = existing.len() - close_tag.len();
+            existing.insert_str(at, &value);
+        } else {
+            edits.push((edit_range, format!(">{value}{close_tag}")));
+        }
         return Ok(());
     }
     let pos = close_start(source, n)?;
@@ -489,6 +498,8 @@ fn modify_fields(
         n.tag_name().name() == "meta" && n.attribute("name") == Some(key)
     };
     let mut created_title_id: Option<String> = None;
+    let mut replaced_title_node = false;
+    let title_cleared = fields.get("title").is_some_and(|v| v.trim().is_empty());
     let handles_epub3_series =
         is_epub3 && (fields.contains_key("series") || fields.contains_key("series_index"));
     if handles_epub3_series {
@@ -688,8 +699,25 @@ fn modify_fields(
                     replace_element_text(edits, src, *n, val);
                 } else {
                     remove(edits, *n, metadata);
+                    if dc == "title" {
+                        replaced_title_node = true;
+                    }
                     if let Some(val) = values.get(i) {
-                        added.push_str(&write_dc(dc, val, ""));
+                        let extra_attr = if dc == "title"
+                            && is_epub3
+                            && created_title_id.is_none()
+                            && fields
+                                .get("title_sort")
+                                .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            let id = unique_id(doc, "id-title");
+                            let attr = format!(" id=\"{}\"", xml_escape(&id));
+                            created_title_id = Some(id);
+                            attr
+                        } else {
+                            String::new()
+                        };
+                        added.push_str(&write_dc(dc, val, &extra_attr));
                     }
                 }
             }
@@ -718,8 +746,17 @@ fn modify_fields(
             {
                 remove(edits, n, metadata);
             }
-            if let Some(title_node) =
-                select_main_title(metadata, true).filter(|n| n.tag_name().name() == "title")
+            if let Some(ref id) = created_title_id {
+                if !value.is_empty() {
+                    added.push_str(&meta_prop(
+                        opf_el_prefix,
+                        &format!(" refines=\"#{}\" property=\"file-as\"", xml_escape(id)),
+                        value,
+                    ));
+                }
+            } else if !title_cleared
+                && !replaced_title_node
+                && let Some(title_node) = select_main_title(metadata, true)
             {
                 let id = if let Some(existing_id) = title_node.attribute("id") {
                     for item in metadata.children().filter(|m| {
@@ -744,14 +781,6 @@ fn modify_fields(
                         value,
                     ));
                 }
-            } else if let Some(ref id) = created_title_id
-                && !value.is_empty()
-            {
-                added.push_str(&meta_prop(
-                    opf_el_prefix,
-                    &format!(" refines=\"#{}\" property=\"file-as\"", xml_escape(id)),
-                    value,
-                ));
             }
             continue;
         }
@@ -833,6 +862,9 @@ fn modify_fields(
                 }
             }
             "identifiers" | "isbn" => {
+                if key == "isbn" && fields.contains_key("identifiers") {
+                    continue;
+                }
                 let mut values = BTreeMap::new();
                 if key == "isbn" && !value.is_empty() {
                     values.insert("isbn".to_owned(), value.to_owned());
@@ -840,6 +872,14 @@ fn modify_fields(
                 if key == "identifiers" {
                     for (kind, val) in split_identifier_pairs(value)? {
                         values.insert(kind, val);
+                    }
+                    if let Some(isbn_raw) = fields.get("isbn") {
+                        let isbn_val = isbn_raw.trim();
+                        if isbn_val.is_empty() {
+                            values.remove("isbn");
+                        } else {
+                            values.insert("isbn".to_owned(), isbn_val.to_owned());
+                        }
                     }
                 }
                 let unique = doc.root_element().attribute("unique-identifier");

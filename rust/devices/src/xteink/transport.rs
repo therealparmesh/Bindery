@@ -88,8 +88,10 @@ pub fn filename_with_ext(s: &str, ext: &str) -> String {
     let stem = v.split('.').next().unwrap_or(v).to_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|p| {
-            stem.strip_prefix(p)
-                .is_some_and(|s| s.chars().count() == 1 && s.chars().all(char::is_numeric))
+            stem.strip_prefix(p).is_some_and(|s| {
+                let b = s.as_bytes();
+                b.len() == 1 && matches!(b[0], b'1'..=b'9')
+            })
         });
     format!("{}{v}.{ext}", if reserved { "_" } else { "" })
 }
