@@ -217,8 +217,31 @@ fn convert_with_options_runs_transform_pipeline_and_conversion_options() {
         title: Some("Overridden Title".into()),
         author: Some("Overridden Author".into()),
         cover_image: Some((art, "jpg".into())),
+        ..Default::default()
     };
     convert_with_options(&src, &dst, &opts).unwrap();
+
+    // Unzipped OEB directory also receives pipeline + ConversionOptions overrides.
+    let oeb_dir = dir.path().join("out.oeb");
+    convert_with_options(&src, &oeb_dir, &opts).unwrap();
+    let opf = fs::read_to_string(oeb_dir.join("content.opf")).unwrap();
+    assert!(opf.contains("Overridden Title"), "missing OEB title: {opf}");
+
+    // PDF layout options flow through to ebook-rs without error.
+    let pdf_out = dir.path().join("custom.pdf");
+    convert_with_options(
+        &src,
+        &pdf_out,
+        &ConvertOptions {
+            pdf_page_width: Some(595.0),
+            pdf_page_height: Some(842.0),
+            pdf_margin: Some(48.0),
+            pdf_font_size: Some(10.5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fs::metadata(&pdf_out).unwrap().len() > 0);
 
     let meta = read_metadata(&dst).unwrap();
     assert_eq!(meta.title, "Overridden Title");

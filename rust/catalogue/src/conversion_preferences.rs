@@ -31,6 +31,8 @@ pub struct LookAndFeel {
     pub extra_css: Option<String>,
     #[serde(deserialize_with = "null_as_false")]
     pub smarten_punctuation: bool,
+    #[serde(deserialize_with = "null_as_false")]
+    pub optimize_epub: bool,
 }
 
 impl LookAndFeel {
@@ -119,11 +121,68 @@ fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, Stri
     Ok(rules)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdfOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_page_width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_page_height: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_margin: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_font_size: Option<f32>,
+}
+
+impl PdfOutput {
+    pub fn load() -> Result<Self> {
+        load_output("pdf_output")
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let mut remove = Vec::new();
+        if self.pdf_page_width.is_none() {
+            remove.push("pdf_page_width");
+        }
+        if self.pdf_page_height.is_none() {
+            remove.push("pdf_page_height");
+        }
+        if self.pdf_margin.is_none() {
+            remove.push("pdf_margin");
+        }
+        if self.pdf_font_size.is_none() {
+            remove.push("pdf_font_size");
+        }
+        save_output_removing("pdf_output", self, &remove)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let width = self.pdf_page_width.unwrap_or(612.0);
+        let height = self.pdf_page_height.unwrap_or(792.0);
+        let margin = self.pdf_margin.unwrap_or(54.0);
+        let font = self.pdf_font_size.unwrap_or(11.0);
+        if !width.is_finite() || width < 72.0 {
+            return Err("PDF page width must be at least 72 pt.".into());
+        }
+        if !height.is_finite() || height < 72.0 {
+            return Err("PDF page height must be at least 72 pt.".into());
+        }
+        if !margin.is_finite() || margin < 0.0 || margin * 2.0 >= width.min(height) {
+            return Err("PDF margin must be non-negative and smaller than half the page.".into());
+        }
+        if !font.is_finite() || !(4.0..=72.0).contains(&font) {
+            return Err("PDF font size must be between 4 and 72 pt.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Active conversion preferences stored in Calibre's `conversion/*.py` files.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Defaults {
     pub look_and_feel: LookAndFeel,
     pub search_replace: SearchAndReplace,
+    pub pdf_output: PdfOutput,
 }
 
 impl Defaults {
@@ -131,6 +190,7 @@ impl Defaults {
         Ok(Self {
             look_and_feel: load_output("look_and_feel")?,
             search_replace: load_output("search_and_replace")?,
+            pdf_output: load_output("pdf_output")?,
         })
     }
 
@@ -145,10 +205,14 @@ impl Defaults {
         {
             self.search_replace.save()?;
         }
+        if load_output::<PdfOutput>("pdf_output").unwrap_or_default() != self.pdf_output {
+            self.pdf_output.save()?;
+        }
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.pdf_output.validate()?;
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
             if !pat.is_empty() {
@@ -162,6 +226,7 @@ impl Defaults {
     pub fn convert_options(&self) -> Result<ConvertOptions> {
         self.validate()?;
         let lf = &self.look_and_feel;
+        let pdf = &self.pdf_output;
         let search_replace = parse_search_replace_rules(&self.search_replace)?;
         let extra_css = lf
             .extra_css
@@ -174,6 +239,11 @@ impl Defaults {
             smarten_punctuation: lf.smarten_punctuation,
             remove_paragraph_spacing: lf.remove_paragraph_spacing,
             search_replace,
+            optimize_epub: lf.optimize_epub,
+            pdf_page_width: pdf.pdf_page_width,
+            pdf_page_height: pdf.pdf_page_height,
+            pdf_margin: pdf.pdf_margin,
+            pdf_font_size: pdf.pdf_font_size,
             ..Default::default()
         })
     }
@@ -335,6 +405,16 @@ mod tests {
         d.search_replace.search_replace = None;
         d.search_replace.sr1_search = Some("[unclosed".into());
         assert!(d.validate().is_err());
+
+        let mut bad_pdf = Defaults::default();
+        bad_pdf.pdf_output.pdf_page_width = Some(50.0);
+        assert!(bad_pdf.validate().is_err());
+        bad_pdf.pdf_output.pdf_page_width = Some(400.0);
+        bad_pdf.pdf_output.pdf_margin = Some(250.0);
+        assert!(bad_pdf.validate().is_err());
+        bad_pdf.pdf_output.pdf_margin = Some(36.0);
+        bad_pdf.pdf_output.pdf_font_size = Some(100.0);
+        assert!(bad_pdf.validate().is_err());
     }
 
     #[test]

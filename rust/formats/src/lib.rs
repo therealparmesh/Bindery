@@ -82,6 +82,10 @@ pub struct ConvertOptions {
     pub remove_paragraph_spacing: bool,
     pub search_replace: Vec<(String, String)>,
     pub optimize_epub: bool,
+    pub pdf_page_width: Option<f32>,
+    pub pdf_page_height: Option<f32>,
+    pub pdf_margin: Option<f32>,
+    pub pdf_font_size: Option<f32>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub cover_image: Option<(Vec<u8>, String)>,
@@ -141,6 +145,34 @@ fn export_oeb_atomic(book: &Book, destination: &Path) -> Result<(), String> {
     let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
     let staged = dir.path().join("book");
     book.export_oeb_dir(&staged).map_err(|e| e.to_string())?;
+    if destination.exists() {
+        fs::remove_dir_all(destination).map_err(|e| e.to_string())?;
+    }
+    fs::rename(staged, destination).map_err(|e| format!("Could not save OEB directory: {e}"))?;
+    Ok(())
+}
+
+fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String> {
+    let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
+    let staged = dir.path().join("book");
+    fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("Invalid OEB archive path".to_owned());
+        };
+        let out_path = staged.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut f = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
+        }
+    }
     if destination.exists() {
         fs::remove_dir_all(destination).map_err(|e| e.to_string())?;
     }
@@ -258,7 +290,7 @@ pub fn convert_with_options(
     if matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
     }
-    let mut book =
+    let book =
         Book::from_file(source).map_err(|e| format!("Could not open {}: {e}", source.display()))?;
     let mut pipeline = TransformPipeline::new();
     if opts.smarten_punctuation {
@@ -277,23 +309,24 @@ pub fn convert_with_options(
                 .map_err(|e| e.to_string())?;
         pipeline.add(transform);
     }
-    if output == "oeb" {
-        if !pipeline.is_empty() {
-            pipeline.run(&mut book).map_err(|e| e.to_string())?;
-        }
-        return export_oeb_atomic(&book, destination);
-    }
+    let defaults = ConversionOptions::default();
     let conv_opts = ConversionOptions {
         title: opts.title.clone(),
         author: opts.author.clone(),
         cover_image: opts.cover_image.clone(),
         extra_css: opts.extra_css.clone(),
+        pdf_page_width: opts.pdf_page_width.unwrap_or(defaults.pdf_page_width),
+        pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
+        pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),
+        pdf_font_size: opts.pdf_font_size.unwrap_or(defaults.pdf_font_size),
         optimize_epub: opts.optimize_epub,
-        ..ConversionOptions::default()
     };
     let bytes = book
         .export_format_bytes_with_pipeline(ebook_rs_export_format(output), &conv_opts, &pipeline)
         .map_err(|e| e.to_string())?;
+    if output == "oeb" {
+        return extract_oeb_zip_atomic(&bytes, destination);
+    }
     write_atomic(destination, &bytes)
 }
 

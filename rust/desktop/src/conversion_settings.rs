@@ -1,10 +1,11 @@
 //! Desktop panel for Bindery's active conversion preferences (`look_and_feel`
-//! options applied by `ebook-rs`: smart punctuation, paragraph spacing, extra CSS).
+//! and `pdf_output` options applied by `ebook-rs`: smart punctuation, paragraph spacing,
+//! EPUB optimization, extra CSS, and PDF page layout).
 
 use crate::{
     State, Update,
     theme::Palette,
-    ui::{button, field_label, filled_button, heading, text_field},
+    ui::{button, field_label, filled_button, heading, segmented_control, text_field},
 };
 use bindery_catalogue::conversion_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
@@ -12,19 +13,71 @@ use rune::{El, TextEdit, col, row};
 pub struct Editor {
     prefs: Defaults,
     extra_css: TextEdit,
+    pdf_width: TextEdit,
+    pdf_height: TextEdit,
+    pdf_margin: TextEdit,
+    pdf_font: TextEdit,
+}
+
+fn fmt_opt_pt(v: Option<f32>) -> String {
+    match v {
+        Some(n) if (n.fract()).abs() < 1e-4 => format!("{}", n.round() as i32),
+        Some(n) => format!("{n:.1}"),
+        None => String::new(),
+    }
+}
+
+fn parse_opt_pt(raw: &str, name: &str) -> Result<Option<f32>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    t.parse::<f32>()
+        .map(Some)
+        .map_err(|_| format!("{name} must be a number in points."))
 }
 
 impl Editor {
     pub(crate) fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
         let extra_css = TextEdit::new(prefs.look_and_feel.extra_css.clone().unwrap_or_default());
-        Ok(Self { prefs, extra_css })
+        let pdf_width = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_page_width));
+        let pdf_height = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_page_height));
+        let pdf_margin = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_margin));
+        let pdf_font = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_font_size));
+        Ok(Self {
+            prefs,
+            extra_css,
+            pdf_width,
+            pdf_height,
+            pdf_margin,
+            pdf_font,
+        })
     }
 
-    fn prepared(&self) -> Defaults {
+    fn prepared(&self) -> Result<Defaults, String> {
         let mut prefs = self.prefs.clone();
         prefs.look_and_feel.extra_css = non_empty(&self.extra_css.text);
-        prefs
+        prefs.pdf_output.pdf_page_width = parse_opt_pt(&self.pdf_width.text, "PDF page width")?;
+        prefs.pdf_output.pdf_page_height = parse_opt_pt(&self.pdf_height.text, "PDF page height")?;
+        prefs.pdf_output.pdf_margin = parse_opt_pt(&self.pdf_margin.text, "PDF margin")?;
+        prefs.pdf_output.pdf_font_size = parse_opt_pt(&self.pdf_font.text, "PDF font size")?;
+        prefs.validate().map_err(|e| e.to_string())?;
+        Ok(prefs)
+    }
+
+    fn page_preset(&self) -> usize {
+        let w = self.pdf_width.text.trim();
+        let h = self.pdf_height.text.trim();
+        if (w.is_empty() && h.is_empty()) || (w == "612" && h == "792") {
+            0
+        } else if w == "595" && h == "842" {
+            1
+        } else if w == "432" && h == "648" {
+            2
+        } else {
+            3
+        }
     }
 
     #[cfg(test)]
@@ -56,7 +109,7 @@ pub fn view(s: &State, p: Palette) -> El {
     let mut pane = col()
         .key("conversion-editor")
         .w_full()
-        .gap(6.)
+        .gap(8.)
         .child(heading("Conversion settings", 16., p))
         .child(
             row()
@@ -67,13 +120,18 @@ pub fn view(s: &State, p: Palette) -> El {
                     p,
                     ready,
                     |s, _| {
-                        let Some(prefs) = s.conversion_editor.as_ref().map(Editor::prepared) else {
+                        let Some(res) = s.conversion_editor.as_ref().map(Editor::prepared) else {
                             return;
                         };
-                        s.run("Saving conversion settings…", move || {
-                            prefs.save().map_err(|e| e.to_string())?;
-                            Ok(Update::ConversionSettingsSaved)
-                        });
+                        match res {
+                            Ok(prefs) => {
+                                s.run("Saving conversion settings…", move || {
+                                    prefs.save().map_err(|e| e.to_string())?;
+                                    Ok(Update::ConversionSettingsSaved)
+                                });
+                            }
+                            Err(msg) => s.message = msg,
+                        }
                     },
                 ))
                 .child(button("conv-cancel", "Close", p, ready, |s, _| {
@@ -95,6 +153,12 @@ pub fn view(s: &State, p: Palette) -> El {
             lf.smarten_punctuation,
             |p| &mut p.look_and_feel.smarten_punctuation,
         ),
+        (
+            "conv-optimize-epub",
+            "Optimize EPUB output (minify & deduplicate assets)",
+            lf.optimize_epub,
+            |p| &mut p.look_and_feel.optimize_epub,
+        ),
     ] {
         pane = pane.child(crate::theme::switch_control(
             key,
@@ -111,19 +175,139 @@ pub fn view(s: &State, p: Palette) -> El {
         ));
     }
 
-    pane.child(field_label("Extra CSS", p)).child(text_field(
-        &edit.extra_css,
-        "conv-extra-css",
-        "Extra CSS",
-        "",
+    let pdf_presets = segmented_control(
+        "conv-pdf-preset",
+        "PDF page size",
+        &["Letter", "A4", "6×9 Trade", "Custom"],
+        edit.page_preset(),
         p,
         ready,
-        |s: &mut State| {
+        |s, idx, _| {
             if let Some(ed) = s.conversion_editor.as_mut() {
-                &mut ed.extra_css
-            } else {
-                &mut s.scratch_edit
+                match idx {
+                    0 => {
+                        ed.pdf_width = TextEdit::new("");
+                        ed.pdf_height = TextEdit::new("");
+                    }
+                    1 => {
+                        ed.pdf_width = TextEdit::new("595");
+                        ed.pdf_height = TextEdit::new("842");
+                    }
+                    2 => {
+                        ed.pdf_width = TextEdit::new("432");
+                        ed.pdf_height = TextEdit::new("648");
+                    }
+                    _ => {}
+                }
             }
         },
-    ))
+    );
+
+    pane.child(field_label("Extra CSS", p))
+        .child(text_field(
+            &edit.extra_css,
+            "conv-extra-css",
+            "Extra CSS",
+            "",
+            p,
+            ready,
+            |s: &mut State| {
+                if let Some(ed) = s.conversion_editor.as_mut() {
+                    &mut ed.extra_css
+                } else {
+                    &mut s.scratch_edit
+                }
+            },
+        ))
+        .child(field_label("PDF layout (points)", p))
+        .child(pdf_presets)
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .child(
+                    col()
+                        .grow(1.)
+                        .gap(4.)
+                        .child(field_label("Width", p))
+                        .child(text_field(
+                            &edit.pdf_width,
+                            "conv-pdf-width",
+                            "PDF page width (pt)",
+                            "612",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(ed) = s.conversion_editor.as_mut() {
+                                    &mut ed.pdf_width
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    col()
+                        .grow(1.)
+                        .gap(4.)
+                        .child(field_label("Height", p))
+                        .child(text_field(
+                            &edit.pdf_height,
+                            "conv-pdf-height",
+                            "PDF page height (pt)",
+                            "792",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(ed) = s.conversion_editor.as_mut() {
+                                    &mut ed.pdf_height
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    col()
+                        .grow(1.)
+                        .gap(4.)
+                        .child(field_label("Margin", p))
+                        .child(text_field(
+                            &edit.pdf_margin,
+                            "conv-pdf-margin",
+                            "PDF margin (pt)",
+                            "54",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(ed) = s.conversion_editor.as_mut() {
+                                    &mut ed.pdf_margin
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    col()
+                        .grow(1.)
+                        .gap(4.)
+                        .child(field_label("Font size", p))
+                        .child(text_field(
+                            &edit.pdf_font,
+                            "conv-pdf-font",
+                            "PDF font size (pt)",
+                            "11",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(ed) = s.conversion_editor.as_mut() {
+                                    &mut ed.pdf_font
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )),
+                ),
+        )
 }

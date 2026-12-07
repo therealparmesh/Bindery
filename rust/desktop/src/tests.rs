@@ -514,6 +514,20 @@ fn conversion_settings_toggles_smarten_and_remove_spacing() {
         .look_and_feel;
     assert!(lf.smarten_punctuation);
     assert!(lf.remove_paragraph_spacing);
+    assert!(!lf.optimize_epub);
+    click(&mut rt, "conv-optimize-epub");
+    assert!(
+        rt.state
+            .conversion_editor
+            .as_ref()
+            .unwrap()
+            .prefs()
+            .look_and_feel
+            .optimize_epub
+    );
+    assert!(rt.find("conv-pdf-preset/segment1").is_some());
+    assert!(rt.find("conv-pdf-width").is_some());
+    assert!(rt.find("conv-pdf-font").is_some());
 }
 
 #[test]

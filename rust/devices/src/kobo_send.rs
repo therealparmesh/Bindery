@@ -161,6 +161,12 @@ pub(super) fn prepare(
     if bindery_formats::epub_has_encrypted_content(source).map_err(io::Error::other)? {
         return Ok(None);
     }
+    if !convert
+        && bindery_formats::ebook_rs::EpubArchive::open(source)
+            .is_ok_and(|a| a.contains("META-INF/signatures.xml"))
+    {
+        return Ok(None);
+    }
     let new = Copy {
         dir: tempfile::tempdir()?,
         kepub: convert,
