@@ -8,8 +8,9 @@ use rune::{
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonMetrics, ButtonVariant, BySize, Checkbox, CheckboxColors,
-    ControlSize, Divider, FieldMetrics, Keybind, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar,
-    SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput,
+    ControlSize, DateValue, Divider, FieldMetrics, Keybind, Kit, Loader, PaletteFocus, PaletteSeed,
+    ScrollBar, SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics,
+    TextInput,
 };
 use std::sync::OnceLock;
 
@@ -609,6 +610,26 @@ pub fn with_scroll_bar(viewport: El, p: Palette) -> El {
     viewport.scroll_bar(kit_ref(p))
 }
 
+/// Parse a Calibre/ISO date prefix (`YYYY-MM-DD…`) into a [`rune_kit::DateValue`].
+pub fn parse_date_value(raw: &str) -> Option<DateValue> {
+    let trimmed = raw.trim();
+    let prefix = trimmed.get(..10)?;
+    if prefix.starts_with("0101-") {
+        return None;
+    }
+    DateValue::parse(prefix)
+}
+
+/// Format a [`rune_kit::DateValue`] as canonical `YYYY-MM-DD`.
+pub fn format_date_value(date: DateValue) -> String {
+    date.to_string()
+}
+
+/// Local calendar date for highlighting "today" in [`rune_kit::DateField`].
+pub fn local_today_date() -> Option<DateValue> {
+    parse_date_value(&bindery_catalogue::local_today())
+}
+
 /// Exclusive segmented choice control backed directly by [`rune_kit::SegmentedControl`].
 pub fn segmented_control(
     key: impl Into<String>,
@@ -621,6 +642,29 @@ pub fn segmented_control(
 ) -> El {
     let mut ctrl = SegmentedControl::new(options, Some(selected))
         .fit()
+        .label(label)
+        .on_pick(on_pick);
+    if !enabled {
+        for i in 0..options.len() {
+            ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
+        }
+    }
+    ctrl.build(kit_ref(p)).key(key.into())
+}
+
+/// Tab bar backed directly by [`rune_kit::SegmentedControl::as_tabs`].
+pub fn segmented_tabs(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    options: &[&str],
+    selected: usize,
+    p: Palette,
+    enabled: bool,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    let mut ctrl = SegmentedControl::new(options, Some(selected))
+        .fit()
+        .as_tabs()
         .label(label)
         .on_pick(on_pick);
     if !enabled {

@@ -2,10 +2,11 @@
 use crate::{
     State, Update,
     metadata::{apply_completion_value, completion_suggestions},
-    theme::Palette,
+    theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, chip_button, elevated_card, field_label, filled_button,
-        heading, muted, section, subtle_divider, text_field, tonal_button,
+        heading, muted, section, segmented_control, segmented_tabs, subtle_divider, text_field,
+        tonal_button,
     },
 };
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
@@ -37,6 +38,7 @@ pub(crate) struct BulkState {
     pub(crate) languages: TextEdit,
     pub(crate) clear_languages: bool,
     pub(crate) pubdate: TextEdit,
+    pub(crate) pubdate_field: rune_kit::DateFieldState,
     pub(crate) clear_pubdate: bool,
     pub(crate) clear_comments: bool,
     pub(crate) add_tags: TextEdit,
@@ -44,14 +46,18 @@ pub(crate) struct BulkState {
     pub(crate) clear_tags: bool,
     pub(crate) swap_title_author: bool,
     pub(crate) title_case: Option<TitleCase>,
+    pub(crate) case_select_open: bool,
     pub(crate) cover: Option<CoverAction>,
+    pub(crate) cover_select_open: bool,
     pub(crate) custom_values: BTreeMap<String, TextEdit>,
     pub(crate) custom_clears: BTreeSet<String>,
-    pub(crate) picker_field: Option<String>,
+    pub(crate) pick_combos: BTreeMap<String, rune_kit::ComboboxState>,
     pub(crate) focused_field: Option<String>,
     // Search & replace
     pub(crate) sr_field: String,
+    pub(crate) sr_field_combo: rune_kit::ComboboxState,
     pub(crate) sr_dest: Option<String>,
+    pub(crate) sr_dest_combo: rune_kit::ComboboxState,
     pub(crate) sr_mode: ReplaceMode,
     pub(crate) sr_search: TextEdit,
     pub(crate) sr_replace: TextEdit,
@@ -80,6 +86,7 @@ impl Default for BulkState {
             languages: TextEdit::new(""),
             clear_languages: false,
             pubdate: TextEdit::new(""),
+            pubdate_field: rune_kit::DateFieldState::empty(),
             clear_pubdate: false,
             clear_comments: false,
             add_tags: TextEdit::new(""),
@@ -87,13 +94,17 @@ impl Default for BulkState {
             clear_tags: false,
             swap_title_author: false,
             title_case: None,
+            case_select_open: false,
             cover: None,
+            cover_select_open: false,
             custom_values: BTreeMap::new(),
             custom_clears: BTreeSet::new(),
-            picker_field: None,
+            pick_combos: BTreeMap::new(),
             focused_field: None,
             sr_field: "title".into(),
+            sr_field_combo: rune_kit::ComboboxState::default(),
             sr_dest: None,
+            sr_dest_combo: rune_kit::ComboboxState::default(),
             sr_mode: ReplaceMode::Replace,
             sr_search: TextEdit::new(""),
             sr_replace: TextEdit::new(""),
@@ -420,16 +431,29 @@ fn labeled_input(
         .grow(1.)
 }
 
-fn bulk_field_with_picker(
-    s: &State,
+struct PickerField<'a> {
     key: &'static str,
     label: &'static str,
     placeholder: &'static str,
-    edit: &TextEdit,
+    edit: &'a TextEdit,
     accessor: fn(&mut State) -> &mut TextEdit,
+}
+
+fn bulk_field_with_picker(
+    s: &State,
+    field: PickerField<'_>,
     p: Palette,
+    overlays: &mut Vec<El>,
 ) -> El {
+    let PickerField {
+        key,
+        label,
+        placeholder,
+        edit,
+        accessor,
+    } = field;
     let ready = !s.busy;
+    let kit = theme::kit_ref(p);
     let completion_key = if key == "add_tags" || key == "remove_tags" {
         "tags"
     } else {
@@ -441,7 +465,6 @@ fn bulk_field_with_picker(
         .as_ref()
         .map(|l| l.completion_values(completion_key))
         .unwrap_or_default();
-    let open = s.tools.bulk.picker_field.as_deref() == Some(key);
     let focused = s.tools.bulk.focused_field.as_deref() == Some(key);
 
     let mut hdr = row()
@@ -451,20 +474,39 @@ fn bulk_field_with_picker(
         .gap(6.)
         .child(field_label(label, p).grow(1.));
     if !values.is_empty() {
-        hdr = hdr.child(chip_button(
-            &format!("bulk-pick-toggle-{key}"),
-            if open { "Hide list" } else { "Pick…" },
-            open,
-            p,
-            ready,
-            move |s, _| {
-                if s.tools.bulk.picker_field.as_deref() == Some(key) {
-                    s.tools.bulk.picker_field = None;
-                } else {
-                    s.tools.bulk.picker_field = Some(key.to_owned());
-                }
-            },
-        ));
+        let options: Vec<rune_kit::ComboboxOption> = values
+            .iter()
+            .map(|v| rune_kit::ComboboxOption::new(v.clone(), v.clone()))
+            .collect();
+        let default_combo = rune_kit::ComboboxState::default();
+        let combo_state = s.tools.bulk.pick_combos.get(key).unwrap_or(&default_combo);
+        let trigger = rune_kit::Button::new("Pick…")
+            .variant(rune_kit::ButtonVariant::Outline)
+            .control_size(rune_kit::ControlSize::Regular)
+            .disabled(!ready)
+            .build(kit)
+            .key(format!("bulk-pick-toggle-{key}"));
+        let picker = rune_kit::Combobox::new(
+            format!("bulk-combo-{key}"),
+            combo_state,
+            &options,
+            move |s: &mut State| s.tools.bulk.pick_combos.entry(key.to_owned()).or_default(),
+        )
+        .label(format!("Pick {label}"))
+        .search_placeholder(format!("Filter {label}…"))
+        .width(240.)
+        .trigger(trigger)
+        .disabled(!ready)
+        .on_choose(move |s: &mut State, picked: &str, _| {
+            let current = accessor(s).text.clone();
+            let updated = apply_completion_value(completion_key, &current, picked, false);
+            *accessor(s) = TextEdit::new(updated);
+            if !multi && s.tools.bulk.focused_field.as_deref() == Some(key) {
+                s.tools.bulk.focused_field = None;
+            }
+        })
+        .build(kit, overlays);
+        hdr = hdr.child(picker);
     }
 
     let mut box_col = col()
@@ -490,10 +532,8 @@ fn bulk_field_with_picker(
             }
         });
 
-    if (open || focused) && !values.is_empty() {
-        let limit = if open { 20 } else { 8 };
-        let ranked =
-            completion_suggestions(completion_key, &edit.text, &values, false, open, limit);
+    if focused && !values.is_empty() {
+        let ranked = completion_suggestions(completion_key, &edit.text, &values, false, false, 8);
         if !ranked.is_empty() {
             let mut chips = row().w_full().gap(5.).flex_wrap();
             for (i, val) in ranked.into_iter().enumerate() {
@@ -509,11 +549,8 @@ fn bulk_field_with_picker(
                         let updated =
                             apply_completion_value(completion_key, &current, &picked, false);
                         *accessor(s) = TextEdit::new(updated);
-                        if !multi {
-                            s.tools.bulk.picker_field = None;
-                            if s.tools.bulk.focused_field.as_deref() == Some(key) {
-                                s.tools.bulk.focused_field = None;
-                            }
+                        if !multi && s.tools.bulk.focused_field.as_deref() == Some(key) {
+                            s.tools.bulk.focused_field = None;
                         }
                     },
                 ));
@@ -533,7 +570,8 @@ fn bulk_field_with_picker(
     box_col
 }
 
-pub(crate) fn view(s: &State, p: Palette) -> El {
+pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let bulk = &s.tools.bulk;
     let (target_ids, scope_label) = s.bulk_target_ids();
@@ -572,40 +610,35 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             .filter(|c| c.kind != "composite")
             .count()
     });
-    let tabs = row()
-        .w_full()
-        .gap(6.)
-        .flex_wrap()
-        .child(chip_button(
-            "bulk-tab-basic",
+    let custom_tab_label = format!("Custom metadata ({custom_count})");
+    let tab_idx = match bulk.tab {
+        BulkTab::Basic => 0,
+        BulkTab::Custom => 1,
+        BulkTab::SearchReplace => 2,
+    };
+    let tabs = row().child(segmented_tabs(
+        "bulk-tabs",
+        "Bulk metadata sections",
+        &[
             "Basic metadata",
-            bulk.tab == BulkTab::Basic,
-            p,
-            ready,
-            |s, _| s.tools.bulk.tab = BulkTab::Basic,
-        ))
-        .child(chip_button(
-            "bulk-tab-custom",
-            &format!("Custom metadata ({custom_count})"),
-            bulk.tab == BulkTab::Custom,
-            p,
-            ready,
-            |s, _| {
+            custom_tab_label.as_str(),
+            "Search & replace",
+        ],
+        tab_idx,
+        p,
+        ready,
+        |s, idx, _| match idx {
+            0 => s.tools.bulk.tab = BulkTab::Basic,
+            1 => {
                 if let Some(lib) = &s.library {
                     let cols = lib.custom_columns.clone();
                     s.tools.bulk.sync_custom_columns(&cols);
                 }
                 s.tools.bulk.tab = BulkTab::Custom;
-            },
-        ))
-        .child(chip_button(
-            "bulk-tab-sr",
-            "Search & replace",
-            bulk.tab == BulkTab::SearchReplace,
-            p,
-            ready,
-            |s, _| s.tools.bulk.tab = BulkTab::SearchReplace,
-        ));
+            }
+            _ => s.tools.bulk.tab = BulkTab::SearchReplace,
+        },
+    ));
 
     let mut content = card(p)
         .key("bulk-editor-card")
@@ -633,69 +666,125 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
 
     match bulk.tab {
         BulkTab::Basic => {
-            let mut rating_row = row().w_full().gap(5.).center_y().flex_wrap();
-            rating_row = rating_row.child(chip_button(
-                "bulk-rating-keep",
-                "Keep",
-                bulk.rating.is_none(),
+            let rating_selected = match bulk.rating {
+                None => 0,
+                Some(0) => 1,
+                Some(star) => usize::from(star).clamp(1, 5) + 1,
+            };
+            let rating_row = row().child(segmented_control(
+                "bulk-rating",
+                "Bulk rating",
+                &["Keep", "Clear", "★", "★★", "★★★", "★★★★", "★★★★★"],
+                rating_selected,
                 p,
                 ready,
-                |s, _| s.tools.bulk.rating = None,
+                |s, idx, _| {
+                    s.tools.bulk.rating = match idx {
+                        0 => None,
+                        1 => Some(0),
+                        n => Some((n - 1) as u8),
+                    };
+                },
             ));
-            rating_row = rating_row.child(chip_button(
-                "bulk-rating-0",
-                "Clear",
-                bulk.rating == Some(0),
-                p,
-                ready,
-                |s, _| s.tools.bulk.rating = Some(0),
-            ));
-            for star in 1..=5u8 {
-                rating_row = rating_row.child(chip_button(
-                    &format!("bulk-rating-{star}"),
-                    &"★".repeat(usize::from(star)),
-                    bulk.rating == Some(star),
-                    p,
-                    ready,
-                    move |s, _| s.tools.bulk.rating = Some(star),
-                ));
-            }
 
-            let mut case_row = row().w_full().gap(5.).flex_wrap();
-            for (id, label, value) in [
-                ("none", "Keep case", None),
-                ("title", "Title Case", Some(TitleCase::Title)),
-                ("sentence", "Sentence case", Some(TitleCase::Sentence)),
-                ("upper", "UPPER", Some(TitleCase::Upper)),
-                ("lower", "lower", Some(TitleCase::Lower)),
-            ] {
-                case_row = case_row.child(chip_button(
-                    &format!("bulk-case-{id}"),
-                    label,
-                    bulk.title_case == value,
-                    p,
-                    ready,
-                    move |s, _| s.tools.bulk.title_case = value,
-                ));
-            }
+            let case_options = ["Keep case", "Title Case", "Sentence case", "UPPER", "lower"];
+            let case_current = match bulk.title_case {
+                None => "Keep case",
+                Some(TitleCase::Title) => "Title Case",
+                Some(TitleCase::Sentence) => "Sentence case",
+                Some(TitleCase::Upper) => "UPPER",
+                Some(TitleCase::Lower) => "lower",
+            };
+            let case_row = row().child(
+                rune_kit::Select::new("bulk-case", &case_options)
+                    .label("Change title case")
+                    .current(Some(case_current))
+                    .appearance(rune_kit::SelectAppearance::Field)
+                    .width(200.)
+                    .open(bulk.case_select_open)
+                    .disabled(!ready)
+                    .on_toggle(|s: &mut State| {
+                        s.tools.bulk.case_select_open = !s.tools.bulk.case_select_open
+                    })
+                    .on_close(|s: &mut State| s.tools.bulk.case_select_open = false)
+                    .on_choose(|s: &mut State, picked: &str, _| {
+                        s.tools.bulk.case_select_open = false;
+                        s.tools.bulk.title_case = match picked {
+                            "Title Case" => Some(TitleCase::Title),
+                            "Sentence case" => Some(TitleCase::Sentence),
+                            "UPPER" => Some(TitleCase::Upper),
+                            "lower" => Some(TitleCase::Lower),
+                            _ => None,
+                        };
+                    })
+                    .build(kit, overlays),
+            );
 
-            let mut cover_row = row().w_full().gap(5.).flex_wrap();
-            for (id, label, value) in [
-                ("keep", "Keep covers", None),
-                ("generate", "Generate covers", Some(CoverAction::Generate)),
-                ("ebook", "From ebook", Some(CoverAction::FromEbook)),
-                ("trim", "Trim borders", Some(CoverAction::Trim)),
-                ("remove", "Remove covers", Some(CoverAction::Remove)),
-            ] {
-                cover_row = cover_row.child(chip_button(
-                    &format!("bulk-cover-{id}"),
-                    label,
-                    bulk.cover == value,
-                    p,
-                    ready,
-                    move |s, _| s.tools.bulk.cover = value,
-                ));
+            let cover_options = [
+                "Keep covers",
+                "Generate covers",
+                "From ebook",
+                "Trim borders",
+                "Remove covers",
+            ];
+            let cover_current = match bulk.cover {
+                None => "Keep covers",
+                Some(CoverAction::Generate) => "Generate covers",
+                Some(CoverAction::FromEbook) => "From ebook",
+                Some(CoverAction::Trim) => "Trim borders",
+                Some(CoverAction::Remove) => "Remove covers",
+            };
+            let cover_row = row().child(
+                rune_kit::Select::new("bulk-cover", &cover_options)
+                    .label("Cover action")
+                    .current(Some(cover_current))
+                    .appearance(rune_kit::SelectAppearance::Field)
+                    .width(200.)
+                    .open(bulk.cover_select_open)
+                    .disabled(!ready)
+                    .on_toggle(|s: &mut State| {
+                        s.tools.bulk.cover_select_open = !s.tools.bulk.cover_select_open
+                    })
+                    .on_close(|s: &mut State| s.tools.bulk.cover_select_open = false)
+                    .on_choose(|s: &mut State, picked: &str, _| {
+                        s.tools.bulk.cover_select_open = false;
+                        s.tools.bulk.cover = match picked {
+                            "Generate covers" => Some(CoverAction::Generate),
+                            "From ebook" => Some(CoverAction::FromEbook),
+                            "Trim borders" => Some(CoverAction::Trim),
+                            "Remove covers" => Some(CoverAction::Remove),
+                            _ => None,
+                        };
+                    })
+                    .build(kit, overlays),
+            );
+
+            let mut pubdate_picker = rune_kit::DateField::new(&bulk.pubdate_field)
+                .key("bulk-input-pubdate")
+                .label("Publication date")
+                .width(None)
+                .disabled(!ready || bulk.clear_pubdate)
+                .on_edit(|s: &mut State| &mut s.tools.bulk.pubdate_field)
+                .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
+                    s.tools.bulk.pubdate =
+                        TextEdit::new(date.map(theme::format_date_value).unwrap_or_default());
+                });
+            if let Some(today) = theme::local_today_date() {
+                pubdate_picker = pubdate_picker.today(today);
             }
+            let pubdate_col = col()
+                .w_full()
+                .min_w(0.)
+                .gap(4.)
+                .child(
+                    row()
+                        .w_full()
+                        .min_h(32.)
+                        .center_y()
+                        .child(field_label("Publication date", p)),
+                )
+                .child(pubdate_picker.build(kit, overlays))
+                .grow(1.);
 
             tab_body = tab_body
                 .child(muted(
@@ -709,12 +798,15 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         .child(
                             bulk_field_with_picker(
                                 s,
-                                "authors",
-                                "Authors (separate with &)",
-                                "Leave blank to keep existing",
-                                &bulk.authors,
-                                |s| &mut s.tools.bulk.authors,
+                                PickerField {
+                                    key: "authors",
+                                    label: "Authors (separate with &)",
+                                    placeholder: "Leave blank to keep existing",
+                                    edit: &bulk.authors,
+                                    accessor: |s| &mut s.tools.bulk.authors,
+                                },
                                 p,
+                                overlays,
                             )
                             .grow(1.),
                         )
@@ -735,24 +827,30 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         .child(
                             bulk_field_with_picker(
                                 s,
-                                "publisher",
-                                "Publisher",
-                                "Pick or enter publisher",
-                                &bulk.publisher,
-                                |s| &mut s.tools.bulk.publisher,
+                                PickerField {
+                                    key: "publisher",
+                                    label: "Publisher",
+                                    placeholder: "Pick or enter publisher",
+                                    edit: &bulk.publisher,
+                                    accessor: |s| &mut s.tools.bulk.publisher,
+                                },
                                 p,
+                                overlays,
                             )
                             .grow(1.),
                         )
                         .child(
                             bulk_field_with_picker(
                                 s,
-                                "series",
-                                "Series",
-                                "Pick or enter series",
-                                &bulk.series,
-                                |s| &mut s.tools.bulk.series,
+                                PickerField {
+                                    key: "series",
+                                    label: "Series",
+                                    placeholder: "Pick or enter series",
+                                    edit: &bulk.series,
+                                    accessor: |s| &mut s.tools.bulk.series,
+                                },
                                 p,
+                                overlays,
                             )
                             .grow(1.),
                         ),
@@ -760,57 +858,41 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(6.)
+                        .gap(14.)
                         .flex_wrap()
-                        .child(chip_button(
+                        .child(theme::switch_control(
                             "bulk-autonumber-series",
-                            if bulk.auto_number_series {
-                                "Auto-number series: On"
-                            } else {
-                                "Auto-number series: Off"
-                            },
+                            "Auto-number series",
                             bulk.auto_number_series,
                             p,
                             ready && !bulk.clear_series,
-                            |s, _| {
+                            |s| {
                                 s.tools.bulk.auto_number_series = !s.tools.bulk.auto_number_series
                             },
                         ))
-                        .child(chip_button(
+                        .child(theme::switch_control(
                             "bulk-auto-author-sort",
-                            if bulk.auto_author_sort {
-                                "Auto-set author sort: On"
-                            } else {
-                                "Auto-set author sort: Off"
-                            },
+                            "Auto-set author sort",
                             bulk.auto_author_sort,
                             p,
                             ready,
-                            |s, _| s.tools.bulk.auto_author_sort = !s.tools.bulk.auto_author_sort,
+                            |s| s.tools.bulk.auto_author_sort = !s.tools.bulk.auto_author_sort,
                         ))
-                        .child(chip_button(
+                        .child(theme::switch_control(
                             "bulk-auto-title-sort",
-                            if bulk.auto_title_sort {
-                                "Auto-set title sort: On"
-                            } else {
-                                "Auto-set title sort: Off"
-                            },
+                            "Auto-set title sort",
                             bulk.auto_title_sort,
                             p,
                             ready,
-                            |s, _| s.tools.bulk.auto_title_sort = !s.tools.bulk.auto_title_sort,
+                            |s| s.tools.bulk.auto_title_sort = !s.tools.bulk.auto_title_sort,
                         ))
-                        .child(chip_button(
+                        .child(theme::switch_control(
                             "bulk-swap-title-author",
-                            if bulk.swap_title_author {
-                                "Swap title & author: On"
-                            } else {
-                                "Swap title & author: Off"
-                            },
+                            "Swap title & author",
                             bulk.swap_title_author,
                             p,
                             ready,
-                            |s, _| {
+                            |s| {
                                 s.tools.bulk.swap_title_author = !s.tools.bulk.swap_title_author
                             },
                         )),
@@ -849,24 +931,30 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         .child(
                             bulk_field_with_picker(
                                 s,
-                                "add_tags",
-                                "Add tags (comma-separated)",
-                                "e.g. Favorites, Read",
-                                &bulk.add_tags,
-                                |s| &mut s.tools.bulk.add_tags,
+                                PickerField {
+                                    key: "add_tags",
+                                    label: "Add tags (comma-separated)",
+                                    placeholder: "e.g. Favorites, Read",
+                                    edit: &bulk.add_tags,
+                                    accessor: |s| &mut s.tools.bulk.add_tags,
+                                },
                                 p,
+                                overlays,
                             )
                             .grow(1.),
                         )
                         .child(
                             bulk_field_with_picker(
                                 s,
-                                "remove_tags",
-                                "Remove tags (comma-separated)",
-                                "e.g. Draft, Unread",
-                                &bulk.remove_tags,
-                                |s| &mut s.tools.bulk.remove_tags,
+                                PickerField {
+                                    key: "remove_tags",
+                                    label: "Remove tags (comma-separated)",
+                                    placeholder: "e.g. Draft, Unread",
+                                    edit: &bulk.remove_tags,
+                                    accessor: |s| &mut s.tools.bulk.remove_tags,
+                                },
                                 p,
+                                overlays,
                             )
                             .grow(1.),
                         ),
@@ -878,24 +966,19 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         .child(
                             bulk_field_with_picker(
                                 s,
-                                "languages",
-                                "Languages",
-                                "e.g. eng, fra",
-                                &bulk.languages,
-                                |s| &mut s.tools.bulk.languages,
+                                PickerField {
+                                    key: "languages",
+                                    label: "Languages",
+                                    placeholder: "e.g. eng, fra",
+                                    edit: &bulk.languages,
+                                    accessor: |s| &mut s.tools.bulk.languages,
+                                },
                                 p,
+                                overlays,
                             )
                             .grow(1.),
                         )
-                        .child(labeled_input(
-                            "bulk-input-pubdate",
-                            "Publication date",
-                            "YYYY-MM-DD",
-                            &bulk.pubdate,
-                            p,
-                            ready && !bulk.clear_pubdate,
-                            |s| &mut s.tools.bulk.pubdate,
-                        )),
+                        .child(pubdate_col),
                 )
                 .child(
                     col()
@@ -1063,24 +1146,31 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     if !clearing {
                         if col_info.kind == "bool" {
                             let cur = te.text.trim().to_ascii_lowercase();
-                            let mut bool_row = row().gap(6.);
-                            for (lbl, val) in [("Keep", ""), ("Yes", "true"), ("No", "false")] {
-                                let k_set = key.clone();
-                                bool_row = bool_row.child(chip_button(
-                                    &format!("bulk-custom-bool-{key}-{lbl}"),
-                                    lbl,
-                                    cur == val,
-                                    p,
-                                    ready,
-                                    move |s, _| {
-                                        s.tools
-                                            .bulk
-                                            .custom_values
-                                            .insert(k_set.clone(), TextEdit::new(val));
-                                    },
-                                ));
-                            }
-                            col_box = col_box.child(bool_row);
+                            let sel = match cur.as_str() {
+                                "true" => 1,
+                                "false" => 2,
+                                _ => 0,
+                            };
+                            let k_set = key.clone();
+                            col_box = col_box.child(row().child(segmented_control(
+                                format!("bulk-custom-bool-{key}"),
+                                &col_info.name,
+                                &["Keep", "Yes", "No"],
+                                sel,
+                                p,
+                                ready,
+                                move |s, idx, _| {
+                                    let val = match idx {
+                                        1 => "true",
+                                        2 => "false",
+                                        _ => "",
+                                    };
+                                    s.tools
+                                        .bulk
+                                        .custom_values
+                                        .insert(k_set.clone(), TextEdit::new(val));
+                                },
+                            )));
                         } else {
                             let k_acc = key.clone();
                             col_box = col_box.child(text_field(
@@ -1163,87 +1253,99 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     }
                 }
             }
-            let mut field_chips = row().w_full().gap(5.).flex_wrap();
-            let mut dest_chips = row().w_full().gap(5.).flex_wrap().child(chip_button(
-                "bulk-sr-dest-same",
-                "Same as search",
-                bulk.sr_dest.is_none(),
+            let field_options: Vec<rune_kit::ComboboxOption> = sr_fields
+                .iter()
+                .map(|(k, lbl)| rune_kit::ComboboxOption::new(k.clone(), lbl.clone()))
+                .collect();
+            let mut dest_options =
+                vec![rune_kit::ComboboxOption::new("__same__", "Same as search")];
+            dest_options.extend(field_options.iter().cloned());
+            let field_picker = rune_kit::Combobox::new(
+                "bulk-sr-field",
+                &bulk.sr_field_combo,
+                &field_options,
+                |s: &mut State| &mut s.tools.bulk.sr_field_combo,
+            )
+            .label("Search field")
+            .current(Some(bulk.sr_field.as_str()))
+            .search_placeholder("Filter fields…")
+            .width(240.)
+            .disabled(!ready)
+            .on_choose(|s: &mut State, picked: &str, _| {
+                s.tools.bulk.sr_field = picked.to_owned();
+                s.tools.bulk.sr_preview.clear();
+            })
+            .build(kit, overlays);
+            let dest_current = bulk.sr_dest.as_deref().unwrap_or("__same__");
+            let dest_picker = rune_kit::Combobox::new(
+                "bulk-sr-dest",
+                &bulk.sr_dest_combo,
+                &dest_options,
+                |s: &mut State| &mut s.tools.bulk.sr_dest_combo,
+            )
+            .label("Destination field")
+            .current(Some(dest_current))
+            .search_placeholder("Filter destination…")
+            .width(240.)
+            .disabled(!ready)
+            .on_choose(|s: &mut State, picked: &str, _| {
+                s.tools.bulk.sr_dest = if picked == "__same__" {
+                    None
+                } else {
+                    Some(picked.to_owned())
+                };
+                s.tools.bulk.sr_preview.clear();
+            })
+            .build(kit, overlays);
+            let mode_idx = match bulk.sr_mode {
+                ReplaceMode::Replace => 0,
+                ReplaceMode::Prepend => 1,
+                ReplaceMode::Append => 2,
+            };
+            let mode_ctrl = row().child(segmented_control(
+                "bulk-sr-mode",
+                "Write mode",
+                &["Replace", "Prepend", "Append"],
+                mode_idx,
                 p,
                 ready,
-                |s, _| {
-                    s.tools.bulk.sr_dest = None;
+                |s, idx, _| {
+                    s.tools.bulk.sr_mode = match idx {
+                        1 => ReplaceMode::Prepend,
+                        2 => ReplaceMode::Append,
+                        _ => ReplaceMode::Replace,
+                    };
                     s.tools.bulk.sr_preview.clear();
                 },
             ));
-            for (k, lbl) in &sr_fields {
-                let k1 = k.clone();
-                let k2 = k.clone();
-                field_chips = field_chips.child(chip_button(
-                    &format!("bulk-sr-field-{k}"),
-                    lbl,
-                    bulk.sr_field == *k,
-                    p,
-                    ready,
-                    move |s, _| {
-                        s.tools.bulk.sr_field = k1.clone();
-                        s.tools.bulk.sr_preview.clear();
-                    },
-                ));
-                dest_chips = dest_chips.child(chip_button(
-                    &format!("bulk-sr-dest-{k}"),
-                    lbl,
-                    bulk.sr_dest.as_deref() == Some(k.as_str()),
-                    p,
-                    ready,
-                    move |s, _| {
-                        s.tools.bulk.sr_dest = Some(k2.clone());
-                        s.tools.bulk.sr_preview.clear();
-                    },
-                ));
-            }
-            let mut mode_chips = row().w_full().gap(5.).flex_wrap();
-            for (id, lbl, mode) in [
-                ("replace", "Replace", ReplaceMode::Replace),
-                ("prepend", "Prepend", ReplaceMode::Prepend),
-                ("append", "Append", ReplaceMode::Append),
-            ] {
-                mode_chips = mode_chips.child(chip_button(
-                    &format!("bulk-sr-mode-{id}"),
-                    lbl,
-                    bulk.sr_mode == mode,
-                    p,
-                    ready,
-                    move |s, _| {
-                        s.tools.bulk.sr_mode = mode;
-                        s.tools.bulk.sr_preview.clear();
-                    },
-                ));
-            }
             tab_body = tab_body
                 .child(muted(
                     "Search and replace text (literal or regular expression) in place or into another destination field.",
                     p,
                 ))
                 .child(
-                    col()
+                    row()
                         .w_full()
-                        .gap(4.)
-                        .child(field_label("Search field", p))
-                        .child(field_chips),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Destination field", p))
-                        .child(dest_chips),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Write mode", p))
-                        .child(mode_chips),
+                        .gap(16.)
+                        .flex_wrap()
+                        .child(
+                            col()
+                                .gap(4.)
+                                .child(field_label("Search field", p))
+                                .child(field_picker),
+                        )
+                        .child(
+                            col()
+                                .gap(4.)
+                                .child(field_label("Destination field", p))
+                                .child(dest_picker),
+                        )
+                        .child(
+                            col()
+                                .gap(4.)
+                                .child(field_label("Write mode", p))
+                                .child(mode_ctrl),
+                        ),
                 )
                 .child(
                     row()
@@ -1271,31 +1373,24 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(8.)
+                        .gap(14.)
                         .center_y()
-                        .child(chip_button(
+                        .flex_wrap()
+                        .child(theme::switch_control(
                             "bulk-sr-regex",
-                            if bulk.sr_regex {
-                                "Regular expression: On"
-                            } else {
-                                "Regular expression: Off"
-                            },
+                            "Regular expression",
                             bulk.sr_regex,
                             p,
                             ready,
-                            |s, _| s.tools.bulk.sr_regex = !s.tools.bulk.sr_regex,
+                            |s| s.tools.bulk.sr_regex = !s.tools.bulk.sr_regex,
                         ))
-                        .child(chip_button(
+                        .child(theme::switch_control(
                             "bulk-sr-case",
-                            if bulk.sr_case_sensitive {
-                                "Case sensitive: On"
-                            } else {
-                                "Case sensitive: Off"
-                            },
+                            "Case sensitive",
                             bulk.sr_case_sensitive,
                             p,
                             ready,
-                            |s, _| {
+                            |s| {
                                 s.tools.bulk.sr_case_sensitive = !s.tools.bulk.sr_case_sensitive
                             },
                         ))

@@ -2,9 +2,9 @@
 //! Every setting persists directly to Calibre 9.20-compatible JSON files.
 use crate::{
     State, Update,
-    theme::Palette,
+    theme::{self, Palette},
     ui::{
-        card, chip_button, field_label, filled_button, heading, muted, section, segmented_control,
+        card, field_label, filled_button, heading, muted, section, segmented_control,
         subtle_divider, text_field, tonal_button,
     },
 };
@@ -17,8 +17,10 @@ pub(crate) struct PrefsState {
     pub(crate) adding: cat_prefs::AddingBooks,
     pub(crate) auto_convert: bool,
     pub(crate) output_format: String,
+    pub(crate) output_format_combo: rune_kit::ComboboxState,
     pub(crate) input_order: TextEdit,
     pub(crate) metadata: MetadataSourcePrefs,
+    pub(crate) amazon_domain_open: bool,
     pub(crate) max_tags: TextEdit,
     pub(crate) calibre_dir: Option<PathBuf>,
     pub(crate) bindery_dir: Option<PathBuf>,
@@ -35,6 +37,7 @@ impl Default for PrefsState {
             },
             auto_convert: false,
             output_format: cat_prefs::DEFAULT_OUTPUT_FORMAT.into(),
+            output_format_combo: rune_kit::ComboboxState::default(),
             input_order: TextEdit::new(cat_prefs::DEFAULT_INPUT_FORMAT_ORDER.join(", ")),
             metadata: MetadataSourcePrefs {
                 sources: SOURCES
@@ -48,6 +51,7 @@ impl Default for PrefsState {
                 append_comments: false,
                 keep_dups: false,
             },
+            amazon_domain_open: false,
             max_tags: TextEdit::new("20"),
             calibre_dir: None,
             bindery_dir: None,
@@ -260,33 +264,37 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .child(migrate_card)
 }
 
-pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
+pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let ready = !s.busy;
     let st = &s.tools.prefs;
+    let kit = theme::kit_ref(p);
 
-    let mut output_chips = row()
-        .key("pref-output-format-row")
-        .w_full()
-        .gap(6.)
-        .flex_wrap();
-    for &ext in bindery_formats::OUTPUT_FORMATS {
-        if ext != "oeb" {
-            let selected = st.output_format.eq_ignore_ascii_case(ext);
-            output_chips = output_chips.child(chip_button(
-                &format!("pref-output-format-{ext}"),
-                &ext.to_uppercase(),
-                selected,
-                p,
-                ready,
-                move |s, _| {
-                    s.run("Saving preferred output format…", move || {
-                        cat_prefs::set_output_format(ext).map_err(|e| e.to_string())?;
-                        Ok(Update::OutputFormatSaved(cat_prefs::output_format()))
-                    });
-                },
-            ));
-        }
-    }
+    let output_options: Vec<rune_kit::ComboboxOption> = bindery_formats::OUTPUT_FORMATS
+        .iter()
+        .copied()
+        .filter(|&ext| ext != "oeb")
+        .map(|ext| rune_kit::ComboboxOption::new(ext, ext.to_uppercase()))
+        .collect();
+    let current_fmt = st.output_format.to_ascii_lowercase();
+    let output_picker = rune_kit::Combobox::new(
+        "pref-output-format",
+        &st.output_format_combo,
+        &output_options,
+        |s: &mut State| &mut s.tools.prefs.output_format_combo,
+    )
+    .label("Preferred output format")
+    .current(Some(current_fmt.as_str()))
+    .search_placeholder("Search 28 output formats…")
+    .width(240.)
+    .disabled(!ready)
+    .on_choose(|s: &mut State, picked: &str, _| {
+        let ext = picked.to_owned();
+        s.run("Saving preferred output format…", move || {
+            cat_prefs::set_output_format(&ext).map_err(|e| e.to_string())?;
+            Ok(Update::OutputFormatSaved(cat_prefs::output_format()))
+        });
+    })
+    .build(kit, overlays);
 
     col()
         .key("prefs-conversion-panel")
@@ -307,7 +315,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
                         .w_full()
                         .gap(4.)
                         .child(field_label("Preferred output format", p))
-                        .child(output_chips),
+                        .child(row().child(output_picker)),
                 )
                 .child(
                     col()
@@ -365,20 +373,21 @@ pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
         )
 }
 
-pub(crate) fn metadata_view(s: &State, p: Palette) -> El {
+pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let ready = !s.busy;
     let m = &s.tools.prefs.metadata;
+    let kit = theme::kit_ref(p);
 
-    let mut source_chips = row().w_full().gap(6.).flex_wrap();
+    let mut source_switches = row().w_full().gap(14.).flex_wrap();
     for &name in SOURCES {
         let on = m.sources.get(name).copied().unwrap_or(false);
-        source_chips = source_chips.child(chip_button(
-            &format!("pref-source-{name}"),
-            &format!("{name}: {}", if on { "On" } else { "Off" }),
+        source_switches = source_switches.child(theme::switch_control(
+            format!("pref-source-{name}"),
+            name,
             on,
             p,
             ready,
-            move |s, _| {
+            move |s| {
                 let entry = s
                     .tools
                     .prefs
@@ -391,17 +400,29 @@ pub(crate) fn metadata_view(s: &State, p: Palette) -> El {
         ));
     }
 
-    let mut region_chips = row().w_full().gap(5.).flex_wrap();
-    for &dom in AMAZON_DOMAINS {
-        region_chips = region_chips.child(chip_button(
-            &format!("pref-amazon-domain-{dom}"),
-            &format!("amazon.{dom}"),
-            m.amazon_domain == dom,
-            p,
-            ready,
-            move |s, _| s.tools.prefs.metadata.amazon_domain = dom.to_owned(),
-        ));
-    }
+    let domain_labels: Vec<String> = AMAZON_DOMAINS
+        .iter()
+        .map(|dom| format!("amazon.{dom}"))
+        .collect();
+    let current_domain = format!("amazon.{}", m.amazon_domain);
+    let region_select = rune_kit::Select::new("pref-amazon-domain", &domain_labels)
+        .label("Amazon store region")
+        .current(Some(current_domain.as_str()))
+        .appearance(rune_kit::SelectAppearance::Field)
+        .width(200.)
+        .open(s.tools.prefs.amazon_domain_open)
+        .disabled(!ready)
+        .on_toggle(|s: &mut State| {
+            s.tools.prefs.amazon_domain_open = !s.tools.prefs.amazon_domain_open
+        })
+        .on_close(|s: &mut State| s.tools.prefs.amazon_domain_open = false)
+        .on_choose(|s: &mut State, picked: &str, _| {
+            s.tools.prefs.amazon_domain_open = false;
+            if let Some(dom) = picked.strip_prefix("amazon.") {
+                s.tools.prefs.metadata.amazon_domain = dom.to_owned();
+            }
+        })
+        .build(kit, overlays);
 
     card(p)
         .key("prefs-metadata-card")
@@ -413,10 +434,10 @@ pub(crate) fn metadata_view(s: &State, p: Palette) -> El {
             p,
         ))
         .child(section("Active metadata & cover sources", p))
-        .child(source_chips)
+        .child(source_switches)
         .child(subtle_divider(p))
         .child(section("Amazon store region", p))
-        .child(region_chips)
+        .child(row().child(region_select))
         .child(subtle_divider(p))
         .child(section("Result merging", p))
         .child(row().child(crate::theme::switch_control(

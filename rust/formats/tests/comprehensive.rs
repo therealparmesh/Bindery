@@ -1,8 +1,8 @@
 use bindery_formats::{
     ConvertOptions, INPUT_FORMATS, MetadataTarget, OUTPUT_FORMATS, WRITABLE_METADATA,
     apply_search_replace, convert, convert_with_options, cover, decode_xml_text, edit_epub,
-    edit_library_metadata, edit_metadata, kepubify_epub, languages,
-    read_metadata, read_opf_metadata, searchable_text, split_authors, split_identifier_pairs,
+    edit_library_metadata, edit_metadata, kepubify_epub, languages, read_metadata,
+    read_opf_metadata, searchable_text, split_authors, split_identifier_pairs,
 };
 use std::{
     collections::BTreeMap,

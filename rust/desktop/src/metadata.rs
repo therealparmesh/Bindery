@@ -3,11 +3,11 @@ use crate::{
     Book, Library, State, Update,
     actions::{self, Result},
     cover, dialog,
-    theme::Palette,
+    theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, chip_button, danger_button, divider, field_label,
-        filled_button, heading, headline, multiline_field, muted, section, status_banner,
-        subtle_divider, text_field, tonal_button, top_bar,
+        filled_button, heading, headline, multiline_field, muted, section, segmented_control,
+        status_banner, subtle_divider, text_field, tonal_button, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -99,9 +99,10 @@ pub(crate) struct Editor {
     editions: Option<(LookupQuery, Vec<bindery_providers::BookMetadata>)>,
     custom: Vec<(String, String, String, TextEdit)>,
     fields: Vec<TextEdit>,
+    pubdate_field: rune_kit::DateFieldState,
     catalog: CompletionCatalog,
     focused_field: Option<String>,
-    picker_field: Option<String>,
+    pick_combos: BTreeMap<String, rune_kit::ComboboxState>,
     tag_manager_open: bool,
     book_formats: Vec<(String, PathBuf)>,
     selected_format: usize,
@@ -338,6 +339,10 @@ impl Editor {
 
     fn set_field_text(&mut self, key: &str, value: String) {
         if let Some(i) = FIELDS.iter().position(|(k, _)| *k == key) {
+            if key == "pubdate" {
+                self.pubdate_field
+                    .set_value(theme::parse_date_value(&value));
+            }
             self.fields[i] = TextEdit::new(value);
         } else if let Some(entry) = self.custom.iter_mut().find(|(k, _, _, _)| k == key) {
             entry.3 = TextEdit::new(value);
@@ -371,7 +376,7 @@ impl Editor {
             self.field_text(key),
             &candidates,
             self.is_multi_custom(key),
-            self.picker_field.as_deref() == Some(key),
+            false,
             limit,
         )
     }
@@ -388,7 +393,9 @@ impl Editor {
             self.set_field_text("series_index", idx.to_string());
         }
         if key != "tags" && key != "authors" && key != "languages" && !multi_custom {
-            self.picker_field = None;
+            if let Some(combo) = self.pick_combos.get_mut(key) {
+                combo.close();
+            }
             if self.focused_field.as_deref() == Some(key) {
                 self.focused_field = None;
             }
@@ -449,7 +456,7 @@ impl Editor {
     ) -> Self {
         let root = &lib.root;
         let original = details(book);
-        let fields = FIELDS
+        let fields: Vec<TextEdit> = FIELDS
             .iter()
             .map(|(k, _)| TextEdit::new(&original[*k]))
             .collect();
@@ -490,13 +497,19 @@ impl Editor {
                 (c.key.clone(), c.name.clone(), value, draft)
             })
             .collect();
+        let pubdate_field = rune_kit::DateFieldState::new(
+            fields
+                .get(10)
+                .and_then(|f| theme::parse_date_value(&f.text)),
+        );
         Self {
             book_id: book.id,
             custom,
             fields,
+            pubdate_field,
             catalog: reused_catalog.unwrap_or_else(|| CompletionCatalog::from_library(lib)),
             focused_field: None,
-            picker_field: None,
+            pick_combos: BTreeMap::new(),
             tag_manager_open: false,
             book_formats,
             selected_format: 0,
@@ -541,6 +554,11 @@ impl Editor {
             .iter()
             .map(|(k, _)| TextEdit::new(self.original.get(*k).map(String::as_str).unwrap_or("")))
             .collect();
+        self.pubdate_field.set_value(
+            self.fields
+                .get(10)
+                .and_then(|f| theme::parse_date_value(&f.text)),
+        );
         for (_, _, orig, draft) in &mut self.custom {
             *draft = TextEdit::new(orig.as_str());
         }
@@ -1207,13 +1225,10 @@ fn field_supports_picker(key: &str) -> bool {
 }
 
 fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Option<El> {
-    let picker_open = editor.picker_field.as_deref() == Some(key);
-    let focused = editor.focused_field.as_deref() == Some(key);
-    if !picker_open && !focused {
+    if editor.focused_field.as_deref() != Some(key) {
         return None;
     }
-    let limit = if picker_open { 24 } else { 8 };
-    let suggestions = editor.suggestions_for(key, limit);
+    let suggestions = editor.suggestions_for(key, 8);
     if suggestions.is_empty() {
         return None;
     }
@@ -1251,9 +1266,64 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
     )
 }
 
-fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
+fn value_picker_combobox(
+    editor: &Editor,
+    key: &str,
+    label: &str,
+    p: Palette,
+    ready: bool,
+    overlays: &mut Vec<El>,
+) -> Option<El> {
+    let values = editor.catalog.values_for(key);
+    if values.is_empty() {
+        return None;
+    }
+    let kit = theme::kit_ref(p);
+    let options: Vec<rune_kit::ComboboxOption> = values
+        .into_iter()
+        .map(|v| rune_kit::ComboboxOption::new(v.clone(), v))
+        .collect();
+    let default_state = rune_kit::ComboboxState::default();
+    let state = editor.pick_combos.get(key).unwrap_or(&default_state);
+    let k_state = key.to_owned();
+    let k_choose = key.to_owned();
+    let current_val = editor.field_text(key).trim().to_owned();
+    let trigger = rune_kit::Button::new("Pick…")
+        .variant(rune_kit::ButtonVariant::Outline)
+        .control_size(rune_kit::ControlSize::Regular)
+        .disabled(!ready)
+        .build(kit)
+        .key(format!("toggle-pick-{key}"));
+    Some(
+        rune_kit::Combobox::new(
+            format!("combo-pick-{key}"),
+            state,
+            &options,
+            move |s: &mut State| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.pick_combos.entry(k_state.clone()).or_default()
+                } else {
+                    &mut s.scratch_combo
+                }
+            },
+        )
+        .label(format!("Pick existing {label}"))
+        .current((!current_val.is_empty()).then_some(current_val.as_str()))
+        .search_placeholder(format!("Filter {label}…"))
+        .width(260.)
+        .trigger(trigger)
+        .disabled(!ready)
+        .on_choose(move |s: &mut State, picked: &str, _| {
+            s.pick_metadata_suggestion(&k_choose, picked);
+        })
+        .build(kit, overlays),
+    )
+}
+
+fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
     let (key, label) = FIELDS[i];
     let key_focus = key.to_owned();
+    let kit = theme::kit_ref(p);
     let input = if i == 9 {
         multiline_field(
             &editor.fields[i],
@@ -1269,6 +1339,29 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
                 }
             },
         )
+    } else if key == "pubdate" {
+        let mut date_el = rune_kit::DateField::new(&editor.pubdate_field)
+            .key(format!("field-{i}"))
+            .label(label)
+            .width(None)
+            .disabled(!ready)
+            .on_edit(|s: &mut State| {
+                if let Some(ed) = s.editor.as_mut() {
+                    &mut ed.pubdate_field
+                } else {
+                    &mut s.scratch_date
+                }
+            })
+            .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.fields[10] =
+                        TextEdit::new(date.map(theme::format_date_value).unwrap_or_default());
+                }
+            });
+        if let Some(today) = theme::local_today_date() {
+            date_el = date_el.today(today);
+        }
+        date_el.build(kit, overlays)
     } else {
         text_field(
             &editor.fields[i],
@@ -1294,26 +1387,10 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
         .gap(6.)
         .child(field_label(label, p).grow(1.));
 
-    if field_supports_picker(key) && !editor.catalog.values_for(key).is_empty() {
-        let open = editor.picker_field.as_deref() == Some(key);
-        let k_toggle = key.to_owned();
-        header = header.child(chip_button(
-            &format!("toggle-pick-{key}"),
-            if open { "Hide list" } else { "Pick…" },
-            open,
-            p,
-            ready,
-            move |s, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    if ed.picker_field.as_deref() == Some(k_toggle.as_str()) {
-                        ed.picker_field = None;
-                    } else {
-                        ed.picker_field = Some(k_toggle.clone());
-                        ed.tag_manager_open = false;
-                    }
-                }
-            },
-        ));
+    if field_supports_picker(key)
+        && let Some(picker) = value_picker_combobox(editor, key, label, p, ready, overlays)
+    {
+        header = header.child(picker);
     }
     if key == "tags" && !editor.catalog.tags.is_empty() {
         header = header.child(chip_button(
@@ -1329,18 +1406,14 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
             |s, _| {
                 if let Some(ed) = s.editor.as_mut() {
                     ed.tag_manager_open = !ed.tag_manager_open;
-                    if ed.tag_manager_open {
-                        ed.picker_field = None;
-                    }
                 }
             },
         ));
     }
     if key == "title_sort" {
-        header = header.child(chip_button(
+        header = header.child(button(
             "compute-title-sort",
             "Auto-compute",
-            false,
             p,
             ready,
             |s, _| {
@@ -1351,10 +1424,9 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
         ));
     }
     if key == "author_sort" {
-        header = header.child(chip_button(
+        header = header.child(button(
             "compute-author-sort",
             "Auto-compute",
-            false,
             p,
             ready,
             |s, _| {
@@ -1368,10 +1440,9 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
         && editor.fields[9].text.contains('<')
         && editor.fields[9].text.contains('>')
     {
-        header = header.child(chip_button(
+        header = header.child(button(
             "comments-strip-html",
             "Clean HTML",
-            false,
             p,
             ready,
             |s, _| {
@@ -1384,30 +1455,16 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
     }
     if key == "pubdate" {
         header = header
-            .child(chip_button(
-                "pubdate-today",
-                "Today",
-                false,
-                p,
-                ready,
-                |s, _| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        ed.set_field_text("pubdate", bindery_catalogue::local_today());
-                    }
-                },
-            ))
-            .child(chip_button(
-                "pubdate-clear",
-                "Clear",
-                false,
-                p,
-                ready,
-                |s, _| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        ed.set_field_text("pubdate", String::new());
-                    }
-                },
-            ));
+            .child(button("pubdate-today", "Today", p, ready, |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.set_field_text("pubdate", bindery_catalogue::local_today());
+                }
+            }))
+            .child(button("pubdate-clear", "Clear", p, ready, |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.set_field_text("pubdate", String::new());
+                }
+            }));
     }
 
     let mut box_col = col()
@@ -1469,35 +1526,24 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool) -> El {
 
 fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
     let current = editor.value("rating").trim().parse::<f64>().unwrap_or(0.0);
-    let mut stars = row().w_full().gap(4.).center_y().flex_wrap();
-    stars = stars.child(chip_button(
-        "rating-star-0",
-        "None",
-        current <= 0.0,
+    let selected = if current <= 0.0 {
+        0
+    } else {
+        (current.round() as usize).clamp(1, 5)
+    };
+    let stars = segmented_control(
+        "rating-picker",
+        "Book rating",
+        &["None", "★", "★★", "★★★", "★★★★", "★★★★★"],
+        selected,
         p,
         ready,
-        |s, _| {
+        |s, idx, _| {
             if let Some(ed) = s.editor.as_mut() {
-                ed.set_field_text("rating", "0".into());
+                ed.set_field_text("rating", idx.to_string());
             }
         },
-    ));
-    for star in 1..=5 {
-        let label = "★".repeat(star);
-        let active = (current - star as f64).abs() < 0.25;
-        stars = stars.child(chip_button(
-            &format!("rating-star-{star}"),
-            &label,
-            active,
-            p,
-            ready,
-            move |s, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.set_field_text("rating", star.to_string());
-                }
-            },
-        ));
-    }
+    );
     col()
         .key("field-wrap-rating")
         .w_full()
@@ -1509,7 +1555,8 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
                 .w_full()
                 .gap(8.)
                 .center_y()
-                .child(stars.grow(1.))
+                .child(stars)
+                .child(el().grow(1.))
                 .child(
                     text_field(
                         &editor.fields[8],
@@ -1531,7 +1578,7 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
         )
 }
 
-pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
+pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El>) -> El {
     let ready = !s.busy;
     let mut fields = card(p)
         .w_full()
@@ -1652,41 +1699,41 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 0, p, ready).grow(3.))
-                .child(labeled_field(editor, 11, p, ready).grow(2.)),
+                .child(labeled_field(editor, 0, p, ready, overlays).grow(3.))
+                .child(labeled_field(editor, 11, p, ready, overlays).grow(2.)),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 1, p, ready).grow(3.))
-                .child(labeled_field(editor, 12, p, ready).grow(2.)),
+                .child(labeled_field(editor, 1, p, ready, overlays).grow(3.))
+                .child(labeled_field(editor, 12, p, ready, overlays).grow(2.)),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 2, p, ready).grow(3.))
-                .child(labeled_field(editor, 3, p, ready).w(130.)),
+                .child(labeled_field(editor, 2, p, ready, overlays).grow(3.))
+                .child(labeled_field(editor, 3, p, ready, overlays).w(130.)),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 5, p, ready).grow(3.))
-                .child(labeled_field(editor, 10, p, ready).grow(2.)),
+                .child(labeled_field(editor, 5, p, ready, overlays).grow(3.))
+                .child(labeled_field(editor, 10, p, ready, overlays).grow(2.)),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 7, p, ready).grow(2.))
-                .child(labeled_field(editor, 6, p, ready).grow(3.)),
+                .child(labeled_field(editor, 7, p, ready, overlays).grow(2.))
+                .child(labeled_field(editor, 6, p, ready, overlays).grow(3.)),
         )
-        .child(labeled_field(editor, 4, p, ready))
+        .child(labeled_field(editor, 4, p, ready, overlays))
         .child(rating_picker(editor, p, ready))
         .child(subtle_divider(p))
-        .child(labeled_field(editor, 9, p, ready));
+        .child(labeled_field(editor, 9, p, ready, overlays));
 
     if !editor.custom.is_empty() {
         fields = fields
@@ -1716,25 +1763,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .center_y()
                 .gap(6.)
                 .child(field_label(name, p).grow(1.));
-            if !editor.catalog.values_for(key).is_empty() {
-                let open = editor.picker_field.as_deref() == Some(key.as_str());
-                let k_toggle = key.clone();
-                header = header.child(chip_button(
-                    &format!("toggle-pick-{key}"),
-                    if open { "Hide list" } else { "Pick…" },
-                    open,
-                    p,
-                    ready,
-                    move |s, _| {
-                        if let Some(ed) = s.editor.as_mut() {
-                            if ed.picker_field.as_deref() == Some(k_toggle.as_str()) {
-                                ed.picker_field = None;
-                            } else {
-                                ed.picker_field = Some(k_toggle.clone());
-                            }
-                        }
-                    },
-                ));
+            if let Some(picker) = value_picker_combobox(editor, key, name, p, ready, overlays) {
+                header = header.child(picker);
             }
             let mut custom_box = col()
                 .key(format!("custom-wrap-{key}"))

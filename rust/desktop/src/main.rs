@@ -110,10 +110,16 @@ struct State {
     conversion_editor: Option<conversion_settings::Editor>,
     export_editor: Option<export_settings::Editor>,
     scratch_edit: TextEdit,
+    scratch_date: rune_kit::DateFieldState,
+    scratch_combo: rune_kit::ComboboxState,
     query: TextEdit,
     search_focused: bool,
     order: usize,
     sort_desc: bool,
+    sort_select_open: bool,
+    book_table: rune_kit::TableState,
+    convert_target_combo: rune_kit::ComboboxState,
+    bulk_convert_combo: rune_kit::ComboboxState,
     tag_browser_open: bool,
     tag_browser_filter: TextEdit,
     tag_browser_sort_count: bool,
@@ -179,10 +185,20 @@ impl Default for State {
             conversion_editor: None,
             export_editor: None,
             scratch_edit: TextEdit::new(""),
+            scratch_date: rune_kit::DateFieldState::empty(),
+            scratch_combo: rune_kit::ComboboxState::default(),
             query: TextEdit::new(""),
             search_focused: false,
             order: 0,
             sort_desc: false,
+            sort_select_open: false,
+            book_table: {
+                let mut t = rune_kit::TableState::new().key("book-table");
+                t.set_sort("title", rune_kit::SortDir::Ascending);
+                t
+            },
+            convert_target_combo: rune_kit::ComboboxState::default(),
+            bulk_convert_combo: rune_kit::ComboboxState::default(),
             tag_browser_open: false,
             tag_browser_filter: TextEdit::new(""),
             tag_browser_sort_count: false,
@@ -322,6 +338,10 @@ impl State {
 
     fn select(&mut self, id: Option<i64>) {
         self.selected = id;
+        match id {
+            Some(bid) => self.book_table.select(format!("book-{bid}")),
+            None => self.book_table.clear_selection(),
+        }
         self.confirming_removal = false;
         self.details_description_expanded = false;
         self.details_tags_expanded = false;
@@ -1001,13 +1021,33 @@ impl State {
         });
     }
 
-    pub(crate) fn sort_by(&mut self, column: usize) {
-        if self.order == column {
-            self.sort_desc = !self.sort_desc;
-        } else {
-            self.order = column;
-            self.sort_desc = false;
+    pub(crate) fn sort_col_id(order: usize) -> &'static str {
+        match order {
+            0 => "title",
+            1 => "author",
+            2 => "series",
+            3 => "date",
+            4 => "rating",
+            5 => "format",
+            _ => "title",
         }
+    }
+
+    pub(crate) fn sync_book_table_sort(&mut self) {
+        self.book_table.set_sort(
+            Self::sort_col_id(self.order),
+            if self.sort_desc {
+                rune_kit::SortDir::Descending
+            } else {
+                rune_kit::SortDir::Ascending
+            },
+        );
+    }
+
+    pub(crate) fn set_sort(&mut self, column: usize, desc: bool) {
+        self.order = column;
+        self.sort_desc = desc;
+        self.sync_book_table_sort();
         self.filter();
     }
 

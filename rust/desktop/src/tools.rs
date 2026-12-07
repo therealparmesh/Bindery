@@ -4,7 +4,8 @@ use crate::{
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, chip_button, danger_button, elevated_card, field_label,
-        filled_button, heading, headline, muted, section, text_field, tonal_button,
+        filled_button, heading, headline, muted, section, segmented_control, text_field,
+        tonal_button,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
@@ -20,6 +21,7 @@ pub struct Tools {
     label: TextEdit,
     name: TextEdit,
     kind: TextEdit,
+    kind_select_open: bool,
     multiple: bool,
     confirm_delete_column: Option<String>,
     cat_field: String,
@@ -63,6 +65,7 @@ impl Default for Tools {
             label: TextEdit::new(""),
             name: TextEdit::new(""),
             kind: TextEdit::new("text"),
+            kind_select_open: false,
             multiple: false,
             confirm_delete_column: None,
             cat_field: "tags".into(),
@@ -291,7 +294,7 @@ fn input(label: &str, edit: &TextEdit, field: fn(&mut State) -> &mut TextEdit, p
             field,
         ))
 }
-pub fn view(s: &State, p: Palette) -> El {
+pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let ready = !s.busy;
 
     if s.library.is_none() {
@@ -1134,19 +1137,29 @@ pub fn view(s: &State, p: Palette) -> El {
             }
         }
         Tab::Columns => {
-            let mut type_chips = row().w_full().gap(5.).flex_wrap();
-            for t in [
+            let kit = theme::kit_ref(p);
+            let col_types = [
                 "text", "series", "rating", "bool", "int", "float", "datetime", "comments",
-            ] {
-                type_chips = type_chips.child(chip_button(
-                    &format!("col-type-{t}"),
-                    t,
-                    s.tools.kind.text.trim().eq_ignore_ascii_case(t),
-                    p,
-                    ready,
-                    move |s, _| s.tools.kind = TextEdit::new(t),
-                ));
-            }
+            ];
+            let current_kind = s.tools.kind.text.trim();
+            let type_select = rune_kit::Select::new("col-type", &col_types)
+                .label("Column type")
+                .current(Some(if current_kind.is_empty() {
+                    "text"
+                } else {
+                    current_kind
+                }))
+                .appearance(rune_kit::SelectAppearance::Field)
+                .width(150.)
+                .open(s.tools.kind_select_open)
+                .disabled(!ready)
+                .on_toggle(|s: &mut State| s.tools.kind_select_open = !s.tools.kind_select_open)
+                .on_close(|s: &mut State| s.tools.kind_select_open = false)
+                .on_choose(|s: &mut State, picked: &str, _| {
+                    s.tools.kind_select_open = false;
+                    s.tools.kind = TextEdit::new(picked);
+                })
+                .build(kit, overlays);
             panel = panel.child(
                 card(p)
                     .padding(18.)
@@ -1173,24 +1186,24 @@ pub fn view(s: &State, p: Palette) -> El {
                                 )
                                 .grow(1.),
                             )
-                            .child(input("Type", &s.tools.kind, |s| &mut s.tools.kind, p).w(150.)),
+                            .child(
+                                col()
+                                    .gap(4.)
+                                    .child(field_label("Type", p))
+                                    .child(type_select),
+                            ),
                     )
-                    .child(type_chips)
                     .child(
                         row()
-                            .gap(8.)
+                            .gap(14.)
                             .center_y()
-                            .child(chip_button(
+                            .child(theme::switch_control(
                                 "multiple-values",
-                                if s.tools.multiple {
-                                    "Multiple text values: On"
-                                } else {
-                                    "Multiple text values: Off"
-                                },
+                                "Multiple text values",
                                 s.tools.multiple,
                                 p,
                                 ready,
-                                |s, _| s.tools.multiple = !s.tools.multiple,
+                                |s| s.tools.multiple = !s.tools.multiple,
                             ))
                             .child(filled_button(
                                 "save-column",
@@ -1267,27 +1280,26 @@ pub fn view(s: &State, p: Palette) -> El {
             }
         }
         Tab::Categories => {
-            let fields = [
-                ("tags", "Tags"),
-                ("authors", "Authors"),
-                ("series", "Series"),
-                ("publisher", "Publishers"),
-            ];
-            let mut field_bar = row().w_full().gap(6.).flex_wrap();
-            for (k, lbl) in fields {
-                field_bar = field_bar.child(chip_button(
-                    &format!("cat-field-{k}"),
-                    lbl,
-                    s.tools.cat_field == k,
-                    p,
-                    ready,
-                    move |s, _| {
+            let field_keys = ["tags", "authors", "series", "publisher"];
+            let field_idx = field_keys
+                .iter()
+                .position(|&k| k == s.tools.cat_field)
+                .unwrap_or(0);
+            let field_bar = row().child(segmented_control(
+                "cat-field",
+                "Category type",
+                &["Tags", "Authors", "Series", "Publishers"],
+                field_idx,
+                p,
+                ready,
+                move |s, idx, _| {
+                    if let Some(&k) = field_keys.get(idx) {
                         s.tools.cat_field = k.to_owned();
                         s.tools.cat_old = TextEdit::new("");
                         s.tools.cat_new = TextEdit::new("");
-                    },
-                ));
-            }
+                    }
+                },
+            ));
             let form = card(p)
                 .key("manage-categories-form")
                 .padding(18.)
@@ -1466,16 +1478,16 @@ pub fn view(s: &State, p: Palette) -> El {
             }
         }
         Tab::Bulk => {
-            panel = panel.child(crate::bulk_edit::view(s, p));
+            panel = panel.child(crate::bulk_edit::view(s, p, overlays));
         }
         Tab::AddingPrefs => {
             panel = panel.child(crate::prefs_ui::adding_view(s, p));
         }
         Tab::ConversionPrefs => {
-            panel = panel.child(crate::prefs_ui::conversion_view(s, p));
+            panel = panel.child(crate::prefs_ui::conversion_view(s, p, overlays));
         }
         Tab::MetadataPrefs => {
-            panel = panel.child(crate::prefs_ui::metadata_view(s, p));
+            panel = panel.child(crate::prefs_ui::metadata_view(s, p, overlays));
         }
     }
 

@@ -441,8 +441,17 @@ fn pdf_enables_conversion_controls_and_unsupported_format_disables_them() {
     rt.pointer_up(x, y);
     rt.frame(1. / 60.);
     assert!(rt.state.conversion_visible);
-    assert!(rt.find("convert-epub").is_some());
-    assert!(rt.find("convert-pdf").is_some());
+    // Open rune_kit::Combobox for conversion target formats, verify EPUB and search-filter for PDF
+    let (x, y) = rt
+        .find("convert-target-trigger")
+        .expect("convert-target-trigger");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1. / 60.);
+    assert!(rt.find("convert-target-option-epub").is_some());
+    rt.key(rune::Key::Text("pdf".into()).into());
+    rt.frame(1. / 60.);
+    assert!(rt.find("convert-target-option-pdf").is_some());
 
     // Unsupported legacy format (LRF) disables conversion while keeping View.
     rt.state.select(Some(lrf_id));
@@ -456,7 +465,7 @@ fn pdf_enables_conversion_controls_and_unsupported_format_disables_them() {
         rt.frame(1. / 60.);
     }
     assert!(!rt.state.conversion_visible);
-    assert!(rt.find("convert-epub").is_none());
+    assert!(rt.find("convert-target-trigger").is_none());
 }
 
 #[test]
@@ -674,37 +683,41 @@ fn metadata_autocomplete_picker_series_autonumber_tags_stars_sorts_and_stepping(
         rt.frame(0.5);
     };
 
-    // Publisher autocomplete picker
+    // Publisher rune_kit::Combobox picker
     click(&mut rt, "toggle-pick-publisher");
-    click(&mut rt, "pick-publisher-0");
+    click(&mut rt, "combo-pick-publisher-option-Chilton");
     assert_eq!(
         rt.state.editor.as_ref().unwrap().value("publisher"),
         "Chilton"
     );
     // Re-opening Pick… lets the user switch to another existing publisher without backspacing
     click(&mut rt, "toggle-pick-publisher");
+    assert!(rt.find("combo-pick-publisher-option-Putnam").is_some());
+    click(&mut rt, "combo-pick-publisher-option-Putnam");
     assert_eq!(
-        rt.state
-            .editor
-            .as_ref()
-            .unwrap()
-            .suggestions_for("publisher", 5),
-        vec!["Putnam".to_string()]
+        rt.state.editor.as_ref().unwrap().value("publisher"),
+        "Putnam"
     );
 
-    // Series picker automatically assigns next series index (4 for Dune [1, 3])
+    // Series rune_kit::Combobox automatically assigns next series index (4 for Dune [1, 3])
     click(&mut rt, "toggle-pick-series");
-    click(&mut rt, "pick-series-0");
+    click(&mut rt, "combo-pick-series-option-Dune");
     assert_eq!(rt.state.editor.as_ref().unwrap().value("series"), "Dune");
     assert_eq!(rt.state.editor.as_ref().unwrap().value("series_index"), "4");
+
+    // Publication date rune_kit::DateField calendar popover opens cleanly
+    assert!(rt.find("field-10-picker").is_some());
+    click(&mut rt, "field-10-picker");
+    assert!(rt.find("field-10-calendar").is_some());
+    click(&mut rt, "field-10-picker");
 
     // Tag manager toggles tags cleanly
     click(&mut rt, "toggle-tag-manager");
     click(&mut rt, "tag-mgr-0");
     assert!(rt.state.editor.as_ref().unwrap().has_tag("Classic"));
 
-    // Interactive star rating picker
-    click(&mut rt, "rating-star-4");
+    // Interactive star rating rune_kit::SegmentedControl
+    click(&mut rt, "rating-picker/segment4");
     assert_eq!(rt.state.editor.as_ref().unwrap().value("rating"), "4");
 
     // Auto-compute title & author sorts
@@ -792,13 +805,13 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
 
     let click = |rt: &mut rune::Runtime<State>, key: &str| {
         rt.invalidate();
-        rt.frame(1. / 60.);
+        rt.frame(0.5);
         let (x, y) = rt
             .find(key)
             .unwrap_or_else(|| panic!("missing control `{key}`"));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(1. / 60.);
+        rt.frame(0.5);
     };
 
     // Virtual library pill scopes both book list and Tag Browser
@@ -818,11 +831,11 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     rt.state.toggle_tag_filter("publisher", "Orbit");
     assert_eq!(rt.state.matches.len(), 3);
 
-    // Clickable column header sorting asc/desc
-    click(&mut rt, "sort-col-rating");
+    // Clickable rune_kit::Table column header sorting asc/desc
+    click(&mut rt, "book-table/header/rating");
     let top_rating_id = rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id;
     assert_eq!(top_rating_id, id1);
-    click(&mut rt, "sort-col-rating");
+    click(&mut rt, "book-table/header/rating");
     let low_rating_id = rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id;
     assert_eq!(low_rating_id, id2);
 
@@ -834,7 +847,7 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     assert_eq!(target_ids.len(), 2);
     click(&mut rt, "bulk-edit-selected");
     assert!(rt.state.tools_visible);
-    click(&mut rt, "bulk-tab-sr");
+    click(&mut rt, "bulk-tabs/segment2");
     rt.state.tools.bulk.sr_search = TextEdit::new("Alpha");
     rt.state.tools.bulk.sr_replace = TextEdit::new("Omega");
     click(&mut rt, "bulk-sr-preview");
@@ -1069,9 +1082,9 @@ fn tools_custom_columns_delete_and_manage_categories_ui() {
     assert!(rt.find("confirm-del-col-#shelf").is_some());
     click(&mut rt, "cancel-del-col-#shelf");
 
-    // Manage categories tab lists existing tags/publishers and populates selection
+    // Manage categories tab lists existing tags/publishers via SegmentedControl and populates selection
     click(&mut rt, "manage-categories");
-    click(&mut rt, "cat-field-publisher");
+    click(&mut rt, "cat-field/segment3");
     click(&mut rt, "cat-val-0");
     assert!(rt.find("cat-rename").is_some());
     assert!(rt.find("cat-delete").is_some());
@@ -1260,18 +1273,20 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-automerge-mode/segment1");
     assert_eq!(rt.state.tools.prefs.adding.automerge, "overwrite");
 
-    // 2. Conversion preferences tab exposes preferred output format, input order, and active settings
+    // 2. Conversion preferences tab exposes preferred output format Combobox, input order, and active settings
     click(&mut rt, "prefs-conversion");
     assert!(rt.find("prefs-conversion-panel").is_some());
-    assert!(rt.find("pref-output-format-row").is_some());
-    assert!(rt.find("pref-output-format-epub").is_some());
-    assert!(rt.find("pref-output-format-kepub").is_some());
+    assert!(rt.find("pref-output-format-trigger").is_some());
+    click(&mut rt, "pref-output-format-trigger");
+    assert!(rt.find("pref-output-format-option-epub").is_some());
+    assert!(rt.find("pref-output-format-option-kepub").is_some());
+    click(&mut rt, "pref-output-format-trigger");
     assert!(rt.find("pref-input-format-order").is_some());
     assert!(rt.find("conversion-options").is_some());
     assert!(rt.find("epub-options").is_none());
     assert!(rt.find("kepub-options").is_none());
 
-    // 3. Metadata download preferences tab toggles sources and Amazon region
+    // 3. Metadata download preferences tab toggles sources (Switch) and Amazon region (Select)
     click(&mut rt, "prefs-metadata");
     assert!(rt.find("prefs-metadata-card").is_some());
     let edel_before = rt
@@ -1288,7 +1303,12 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
         rt.state.tools.prefs.metadata.sources.get("Edelweiss"),
         Some(&!edel_before)
     );
-    click(&mut rt, "pref-amazon-domain-uk");
+    let uk_idx = bindery_providers::preferences::AMAZON_DOMAINS
+        .iter()
+        .position(|&d| d == "uk")
+        .unwrap();
+    click(&mut rt, "pref-amazon-domain-trigger");
+    click(&mut rt, &format!("option{uk_idx}"));
     assert_eq!(rt.state.tools.prefs.metadata.amazon_domain, "uk");
 }
 
@@ -1361,14 +1381,15 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
         rt.frame(0.5);
     };
 
-    // 1. Toggle Cover Grid & back to List
+    // 1. Toggle Cover Grid & back to List via rune_kit::SegmentedControl (checking rune_kit::Table header)
     assert!(!rt.state.cover_grid);
-    click(&mut rt, "toggle-cover-grid");
+    assert!(rt.find("book-table/header").is_some());
+    click(&mut rt, "view-mode/segment1");
     assert!(rt.state.cover_grid);
-    assert!(rt.find("catalogue-column-header").is_none());
-    click(&mut rt, "toggle-cover-grid");
+    assert!(rt.find("book-table/header").is_none());
+    click(&mut rt, "view-mode/segment0");
     assert!(!rt.state.cover_grid);
-    assert!(rt.find("catalogue-column-header").is_some());
+    assert!(rt.find("book-table/header").is_some());
 
     // 2. Toggle Details pane & Shortcuts overlay
     assert!(rt.state.details_visible);
@@ -1382,12 +1403,12 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     click(&mut rt, "close-shortcuts");
     assert!(rt.find("shortcuts-overlay").is_none());
 
-    // 3. Tag Browser filter, sort-by-count, match-any mode, and rune_kit::Collapsible toggle
+    // 3. Tag Browser filter, sort-by-count, match-any mode (SegmentedControl), and rune_kit::Collapsible toggle
     click(&mut rt, "toggle-tag-browser");
     assert!(rt.find("tb-filter").is_some());
-    click(&mut rt, "tb-sort-toggle");
+    click(&mut rt, "tb-sort/segment1");
     assert!(rt.state.tag_browser_sort_count);
-    click(&mut rt, "tb-match-mode");
+    click(&mut rt, "tb-match/segment1");
     assert!(rt.state.tag_browser_match_any);
     let was_expanded = rt.state.tag_browser_expanded.contains("authors");
     click(&mut rt, "tb-sec-authors/header/trigger");
@@ -1412,17 +1433,18 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     rt.invalidate();
     rt.frame(0.5);
 
-    // 4. Bulk Edit: Custom metadata tab & S&R destination controls
+    // 4. Bulk Edit: Custom metadata tab & S&R destination controls (SegmentedControl + Combobox + DateField)
     rt.state.open_bulk_editor();
     rt.invalidate();
     rt.frame(0.5);
     assert!(rt.find("bulk-clear-series").is_some());
     assert!(rt.find("bulk-auto-author-sort").is_some());
-    click(&mut rt, "bulk-tab-custom");
+    assert!(rt.find("bulk-input-pubdate-picker").is_some());
+    click(&mut rt, "bulk-tabs/segment1");
     assert!(rt.find("bulk-custom-row-#shelf").is_some());
-    click(&mut rt, "bulk-tab-sr");
-    assert!(rt.find("bulk-sr-dest-same").is_some());
-    assert!(rt.find("bulk-sr-mode-append").is_some());
+    click(&mut rt, "bulk-tabs/segment2");
+    assert!(rt.find("bulk-sr-dest-trigger").is_some());
+    assert!(rt.find("bulk-sr-mode/segment2").is_some());
 }
 
 #[test]
