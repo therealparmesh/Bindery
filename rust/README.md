@@ -12,6 +12,7 @@
 - **Library management:** Switch recent libraries, import via file picker, recursive folder scan, drag-and-drop, or OS *Open With*; drag books out as files; create empty records (`+ Empty`); merge records (`M`); find duplicates; attach/remove/restore formats and manage trash; reveal book folders (`O`); copy metadata to clipboard; and manage per-book `data/` attachments.
 - **3-pane workspace:** Resizable **Tag Browser**, customizable **List / Cover Grid**, and **Book Details** with native OS menus, right-click context menus, zoomable Cover Preview, Auto/Light/Dark themes, unsaved-changes close guard, and `?` keyboard shortcuts.
 - **Search, virtual libraries & full-text search:** Filter by standard fields, custom columns, saved searches, virtual libraries, boolean expressions, and on-device status; index and search full ebook body text (phrases, prefix, diacritic folding, optional stemming).
+- **Cross-format annotations:** Create, edit, and soft-delete highlights, underlines, bookmarks, and notes stored in calibre's native `annotations` tables with FTS5 search (exact and stemmed), import from PDFs, Kindle `My Clippings.txt`, KOReader `.sdr/*.lua` sidecars, Kobo `KoboReader.sqlite`, and Calibre JSON, and export as Markdown, W3C Web Annotation JSON-LD, or Calibre JSON.
 - **Bulk editing & maintenance:** Multi-select bulk edit (basic fields, series autonumbering, cover actions, custom columns, regex search & replace), custom column CRUD, category rename/delete, GPM templates & stored functions, library integrity check, OPF backup & `metadata.db` recovery, library clone/copy/move, embed metadata, and CSV/XML/BibTeX/EPUB/AZW3/MOBI catalogues.
 
 ### Metadata, Covers & Repair
@@ -19,7 +20,7 @@
 - **Online lookups & Ebook Metadata Repair:** Query Amazon (15 regions), Google Books, Open Library, Edelweiss, Barnes & Noble direct URLs, and Kindle hi-res covers; preview and apply edition-verified Merge or Wipe & rebuild repairs without touching original ebook files.
 
 ### Conversion, Export & Preferences
-- **Conversion (`ebook-rs`):** Convert across 41 input formats and 29 output formats (including PDF input and output) powered by [ebook-rs](https://github.com/SV-stark/ebook-rs), with smart punctuation, paragraph spacing removal, extra CSS, regex search & replace, preferred output format, and preferred input-format order. Conversions leave source files untouched and re-embed full Bindery library metadata, custom columns, and covers into writable outputs.
+- **Conversion (`ebook-rs`):** Convert across 42 input formats and 29 output formats (including PDF input and output) powered by [ebook-rs](https://github.com/SV-stark/ebook-rs), with smart punctuation, paragraph spacing removal, extra CSS, regex search & replace, preferred output format, and preferred input-format order. Conversions leave source files untouched and re-embed full Bindery library metadata, custom columns, and covers into writable outputs.
 - **Preferences & Calibre migration (`Library tools → Preferences` or `Cmd/Ctrl+,`):** Configure Adding books (duplicate automerge, auto-convert before send), Conversion (preferred output format, preferred input order, smart punctuation, paragraph spacing, extra CSS), Metadata download (providers, Amazon region, append comments, max tags), and Export & plugboards—persisted to calibre-compatible JSON files while preserving unrelated keys. Import existing calibre preferences non-destructively (including legacy `tweaks.py` and Python-literal conversion configs) and open existing calibre libraries directly with automatic schema migration.
 - **View & export:** Open books in the OS default reader app without touching library files; export via **Save to disk…**, **Save a copy…**, and **Metadata plugboards**.
 
@@ -33,7 +34,7 @@
 
 | Guide | What it covers |
 | --- | --- |
-| [Format Support](formats/README.md) | 41 inputs, 29 outputs (including PDF) via `ebook-rs`, embedded metadata (17 extensions), and cover generation |
+| [Format Support](formats/README.md) | 42 inputs, 29 outputs (including PDF) via `ebook-rs`, embedded metadata (18 extensions), and cover generation |
 | [Reader & Device Compatibility](devices/README.md) | Wireless SmartDevice, USB Mass Storage, MTP, Kobo, Kindle, Sony PRS, and XTEINK support |
 | [Metadata & Cover Providers](providers/README.md) | Amazon, Google Books, Open Library, Edelweiss, Barnes & Noble, Kindle hi-res covers, and caching |
 | [Ebook Metadata Repair](repair/README.md) | Edition verification, Merge vs. Wipe & rebuild modes, artwork checks, and Google Books API key |
@@ -44,7 +45,7 @@
 
 ## Scope Exclusions
 
-- Built-in ebook viewer and annotations *(books open in the OS default reader app)*
+- Built-in ebook viewer *(books open in the OS default reader app; cross-format annotations are natively supported)*
 - Ebook content editor, Polish Books, email-to-reader delivery, and Bookstores ("Get Books")
 - News/RSS fetching, social/AI features, third-party plugins, Content server, public CLI tools, Python templates, and legacy Sony LRF / Amazon Topaz formats
 

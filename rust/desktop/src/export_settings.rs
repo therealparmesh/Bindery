@@ -2,16 +2,17 @@ use crate::{
     State, Update,
     theme::Palette,
     ui::{
-        button, card, danger_button, field_label, filled_button, heading, headline, muted, section,
+        button, card, danger_button, filled_button, heading, headline, muted, section,
         status_banner, text_field, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{export::Options, plugboard};
 use rune::{El, ScrollSpec, TextEdit, col, row};
+use rune_kit::ScrollBar;
 use serde_json::Value;
 use std::path::PathBuf;
 
-type Field = (TextEdit, TextEdit);
+type RuleRow = (TextEdit, TextEdit);
 pub struct Editor {
     prefs: Options,
     fields: [TextEdit; 2],
@@ -25,7 +26,7 @@ struct Rules {
     format: String,
     device: String,
     expected: Value,
-    rows: Vec<Field>,
+    rows: Vec<RuleRow>,
 }
 
 impl Editor {
@@ -106,17 +107,8 @@ fn existing_plugboards(root: &std::path::Path) -> Vec<(String, String, usize)> {
     rows
 }
 
-fn input(
-    p: Palette,
-    id: &str,
-    label: &str,
-    edit: &TextEdit,
-    field: impl Fn(&mut State) -> &mut TextEdit + 'static,
-) -> El {
-    text_field(edit, id, label, "", p, true, field)
-}
-
 pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
+    let kit = crate::theme::kit_ref(p);
     let bar = row()
         .w_full()
         .center_y()
@@ -159,17 +151,16 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                             .w_full()
                             .gap(12.)
                             .child(
-                                col()
-                                    .grow(2.)
-                                    .min_w(0.)
-                                    .gap(4.)
-                                    .child(field_label("Source template", p))
-                                    .child(input(
-                                        p,
-                                        &format!("rule-template-{i}"),
-                                        "Source template",
+                                rune_kit::Field::new()
+                                    .label("Source template")
+                                    .control(text_field(
                                         template,
-                                        move |s| {
+                                        format!("rule-template-{i}"),
+                                        "Source template",
+                                        "",
+                                        p,
+                                        !busy,
+                                        move |s: &mut State| {
                                             if let Some(row) = s
                                                 .export_editor
                                                 .as_mut()
@@ -181,20 +172,22 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                                                 &mut s.scratch_edit
                                             }
                                         },
-                                    )),
+                                    ))
+                                    .build(kit)
+                                    .grow(2.)
+                                    .min_w(0.),
                             )
                             .child(
-                                col()
-                                    .grow(1.)
-                                    .min_w(0.)
-                                    .gap(4.)
-                                    .child(field_label("Destination field", p))
-                                    .child(input(
-                                        p,
-                                        &format!("rule-field-{i}"),
-                                        "Destination field",
+                                rune_kit::Field::new()
+                                    .label("Destination field")
+                                    .control(text_field(
                                         dest,
-                                        move |s| {
+                                        format!("rule-field-{i}"),
+                                        "Destination field",
+                                        "",
+                                        p,
+                                        !busy,
+                                        move |s: &mut State| {
                                             if let Some(row) = s
                                                 .export_editor
                                                 .as_mut()
@@ -206,7 +199,10 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                                                 &mut s.scratch_edit
                                             }
                                         },
-                                    )),
+                                    ))
+                                    .build(kit)
+                                    .grow(1.)
+                                    .min_w(0.),
                             ),
                     )
                     .child(row().child(danger_button(
@@ -306,42 +302,44 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                 p,
             ))
             .child(
-                col()
-                    .w_full()
-                    .gap(4.)
-                    .child(field_label("Filename template", p))
-                    .child(input(
-                        p,
+                rune_kit::Field::new()
+                    .label("Filename template")
+                    .control(text_field(
+                        &e.fields[0],
                         "export-pref-0",
                         "Filename template",
-                        &e.fields[0],
-                        |s| {
+                        "",
+                        p,
+                        !busy,
+                        |s: &mut State| {
                             if let Some(ed) = s.export_editor.as_mut() {
                                 &mut ed.fields[0]
                             } else {
                                 &mut s.scratch_edit
                             }
                         },
-                    )),
+                    ))
+                    .build(kit),
             )
             .child(
-                col()
-                    .w_full()
-                    .gap(4.)
-                    .child(field_label("Formats (all or comma-separated)", p))
-                    .child(input(
-                        p,
+                rune_kit::Field::new()
+                    .label("Formats (all or comma-separated)")
+                    .control(text_field(
+                        &e.fields[1],
                         "export-pref-1",
                         "Formats (all or comma-separated)",
-                        &e.fields[1],
-                        |s| {
+                        "",
+                        p,
+                        !busy,
+                        |s: &mut State| {
                             if let Some(ed) = s.export_editor.as_mut() {
                                 &mut ed.fields[1]
                             } else {
                                 &mut s.scratch_edit
                             }
                         },
-                    )),
+                    ))
+                    .build(kit),
             )
             .child(section("Export options", p))
             .child(toggles)
@@ -408,38 +406,48 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                     .w_full()
                     .gap(12.)
                     .child(
-                        col()
+                        rune_kit::Field::new()
+                            .label("Format")
+                            .control(text_field(
+                                &e.target[0],
+                                "rule-target-0",
+                                "Format",
+                                "",
+                                p,
+                                !busy,
+                                |s: &mut State| {
+                                    if let Some(ed) = s.export_editor.as_mut() {
+                                        &mut ed.target[0]
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
+                            ))
+                            .build(kit)
                             .grow(1.)
-                            .min_w(0.)
-                            .gap(4.)
-                            .child(field_label("Format", p))
-                            .child(input(p, "rule-target-0", "Format", &e.target[0], |s| {
-                                if let Some(ed) = s.export_editor.as_mut() {
-                                    &mut ed.target[0]
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            })),
+                            .min_w(0.),
                     )
                     .child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .gap(4.)
-                            .child(field_label("Destination", p))
-                            .child(input(
-                                p,
+                        rune_kit::Field::new()
+                            .label("Destination")
+                            .control(text_field(
+                                &e.target[1],
                                 "rule-target-1",
                                 "Destination",
-                                &e.target[1],
-                                |s| {
+                                "",
+                                p,
+                                !busy,
+                                |s: &mut State| {
                                     if let Some(ed) = s.export_editor.as_mut() {
                                         &mut ed.target[1]
                                     } else {
                                         &mut s.scratch_edit
                                     }
                                 },
-                            )),
+                            ))
+                            .build(kit)
+                            .grow(1.)
+                            .min_w(0.),
                     ),
             )
             .child(
@@ -469,8 +477,9 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
         .w_full()
         .h_full()
         .child(top_bar(bar, p))
-        .child(crate::theme::with_scroll_bar(
+        .child(
             col()
+                .key("export-settings-scroll")
                 .w_full()
                 .grow(1.)
                 .min_h(0.)
@@ -485,7 +494,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                         .child(rune::el().grow(1.))
                         .child(content)
                         .child(rune::el().grow(1.)),
-                ),
-            p,
-        ))
+                )
+                .scroll_bar(kit),
+        )
 }

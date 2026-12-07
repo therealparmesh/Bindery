@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
 };
@@ -40,34 +40,10 @@ pub(crate) fn format_sqlite_timestamp(v: Option<String>) -> String {
     iso
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-fn external_lock_dir() -> PathBuf {
-    bindery_catalogue::preferences::bindery_state_dir().join("locks")
-}
-
 /// Acquire an exclusive lock for a mounted device root outside the device volume,
 /// avoiding leaving `.bindery-device.lock` files on the mounted e-reader.
 pub(crate) fn device_lock(root: &Path) -> io::Result<File> {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let hash = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
-    let lock_dir = external_lock_dir();
-    fs::create_dir_all(&lock_dir)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_dir.join(format!("device-{hash:016x}.lock")))?;
-    lock.lock()?;
-    Ok(lock)
+    bindery_catalogue::preferences::acquire_path_lock("device", root)
 }
 
 fn read_authors_and_sort_map(
@@ -613,7 +589,7 @@ pub fn sanitize_windows_reserved(component: &str) -> String {
 }
 
 /// Faithful port of `calibre.utils.filenames.shorten_component`.
-pub fn shorten_component(s: &str, by_what: usize) -> String {
+fn shorten_component(s: &str, by_what: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() < by_what {
         return s.to_owned();
@@ -629,7 +605,7 @@ pub fn shorten_component(s: &str, by_what: usize) -> String {
 }
 
 /// Faithful port of `calibre.utils.filenames.limit_component`.
-pub fn limit_component(x: &str, limit: usize) -> String {
+fn limit_component(x: &str, limit: usize) -> String {
     fn encoded_len(s: &str) -> usize {
         if cfg!(any(target_os = "windows", target_os = "macos")) {
             // Python's `s.encode('utf-16')` includes a 2-byte BOM plus 2 bytes per UTF-16 code unit.
@@ -2083,7 +2059,8 @@ pub struct DriverPreferences {
 
 impl DriverPreferences {
     pub fn save(&self) -> io::Result<()> {
-        let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+        let dir = bindery_catalogue::preferences::config_dir()
+            .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
         let mut seen = std::collections::BTreeSet::new();
         let formats: Vec<String> = self
             .format_map
@@ -2133,18 +2110,7 @@ impl DriverPreferences {
 }
 
 pub(crate) fn driver_config_lock(dir: &Path) -> io::Result<File> {
-    let lock_dir = external_lock_dir();
-    fs::create_dir_all(&lock_dir)?;
-    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let hash = fnv1a_64(canon.as_os_str().as_encoded_bytes());
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_dir.join(format!("driver-{hash:016x}.lock")))?;
-    lock.lock()?;
-    Ok(lock)
+    bindery_catalogue::preferences::acquire_path_lock("driver", dir)
 }
 
 pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
@@ -2159,11 +2125,8 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     tmp.persist(path)?;
     Ok(())
 }
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    bindery_catalogue::preferences::config_dir()
-}
 pub fn config_file(name: &str) -> io::Result<Value> {
-    let Some(dir) = config_dir() else {
+    let Some(dir) = bindery_catalogue::preferences::config_dir() else {
         return Ok(Value::Null);
     };
     let read_one = |filename: &str| -> io::Result<Option<Value>> {
@@ -2214,7 +2177,7 @@ mod driver_prefs_tests {
             assert!(status.success());
             return;
         }
-        let dir = config_dir().unwrap();
+        let dir = bindery_catalogue::preferences::config_dir().unwrap();
         fs::create_dir_all(&dir).unwrap();
         let legacy_file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
         fs::write(
@@ -2262,7 +2225,7 @@ mod driver_prefs_tests {
             assert!(status.success());
             return;
         }
-        let dir = config_dir().unwrap();
+        let dir = bindery_catalogue::preferences::config_dir().unwrap();
         assert_ne!(dir, PathBuf::from(""));
         assert!(dir.is_absolute());
     }

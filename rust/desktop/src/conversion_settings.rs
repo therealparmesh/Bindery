@@ -4,28 +4,25 @@
 
 use crate::{
     State, Update,
-    theme::Palette,
+    theme::{self, Palette},
     ui::{button, field_label, filled_button, heading, segmented_control, text_field},
 };
 use bindery_catalogue::conversion_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
+use rune_kit::{Field, NumberField, NumberFieldState};
 
 pub struct Editor {
     prefs: Defaults,
     extra_css: TextEdit,
-    pdf_width: TextEdit,
-    pdf_height: TextEdit,
-    pdf_margin: TextEdit,
-    pdf_font: TextEdit,
+    pdf_width: NumberFieldState,
+    pdf_height: NumberFieldState,
+    pdf_margin: NumberFieldState,
+    pdf_font: NumberFieldState,
     sr_rules: Vec<(TextEdit, TextEdit)>,
 }
 
-fn fmt_opt_pt(v: Option<f32>) -> String {
-    match v {
-        Some(n) if (n.fract()).abs() < 1e-4 => format!("{}", n.round() as i32),
-        Some(n) => format!("{n:.1}"),
-        None => String::new(),
-    }
+fn opt_number_state(v: Option<f32>) -> NumberFieldState {
+    NumberFieldState::new(v.map(f64::from))
 }
 
 fn parse_opt_pt(raw: &str, name: &str) -> Result<Option<f32>, String> {
@@ -42,10 +39,10 @@ impl Editor {
     pub(crate) fn load() -> bindery_catalogue::Result<Self> {
         let prefs = Defaults::load()?;
         let extra_css = TextEdit::new(prefs.look_and_feel.extra_css.clone().unwrap_or_default());
-        let pdf_width = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_page_width));
-        let pdf_height = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_page_height));
-        let pdf_margin = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_margin));
-        let pdf_font = TextEdit::new(fmt_opt_pt(prefs.pdf_output.pdf_font_size));
+        let pdf_width = opt_number_state(prefs.pdf_output.pdf_page_width);
+        let pdf_height = opt_number_state(prefs.pdf_output.pdf_page_height);
+        let pdf_margin = opt_number_state(prefs.pdf_output.pdf_margin);
+        let pdf_font = opt_number_state(prefs.pdf_output.pdf_font_size);
         let sr_rules = prefs
             .search_replace
             .rules()
@@ -67,10 +64,10 @@ impl Editor {
     fn prepared(&self) -> Result<Defaults, String> {
         let mut prefs = self.prefs.clone();
         prefs.look_and_feel.extra_css = non_empty(&self.extra_css.text);
-        prefs.pdf_output.pdf_page_width = parse_opt_pt(&self.pdf_width.text, "PDF page width")?;
-        prefs.pdf_output.pdf_page_height = parse_opt_pt(&self.pdf_height.text, "PDF page height")?;
-        prefs.pdf_output.pdf_margin = parse_opt_pt(&self.pdf_margin.text, "PDF margin")?;
-        prefs.pdf_output.pdf_font_size = parse_opt_pt(&self.pdf_font.text, "PDF font size")?;
+        prefs.pdf_output.pdf_page_width = parse_opt_pt(self.pdf_width.text(), "PDF page width")?;
+        prefs.pdf_output.pdf_page_height = parse_opt_pt(self.pdf_height.text(), "PDF page height")?;
+        prefs.pdf_output.pdf_margin = parse_opt_pt(self.pdf_margin.text(), "PDF margin")?;
+        prefs.pdf_output.pdf_font_size = parse_opt_pt(self.pdf_font.text(), "PDF font size")?;
         let rules: Vec<(String, String)> = self
             .sr_rules
             .iter()
@@ -86,8 +83,8 @@ impl Editor {
     }
 
     fn page_preset(&self) -> usize {
-        let w = self.pdf_width.text.trim();
-        let h = self.pdf_height.text.trim();
+        let w = self.pdf_width.text().trim();
+        let h = self.pdf_height.text().trim();
         if (w.is_empty() && h.is_empty()) || (w == "612" && h == "792") {
             0
         } else if w == "595" && h == "842" {
@@ -194,6 +191,7 @@ pub fn view(s: &State, p: Palette) -> El {
         ));
     }
 
+    let kit = theme::kit_ref(p);
     let pdf_presets = segmented_control(
         "conv-pdf-preset",
         "PDF page size",
@@ -205,16 +203,16 @@ pub fn view(s: &State, p: Palette) -> El {
             if let Some(ed) = s.conversion_editor.as_mut() {
                 match idx {
                     0 => {
-                        ed.pdf_width = TextEdit::new("");
-                        ed.pdf_height = TextEdit::new("");
+                        ed.pdf_width.set_value(None);
+                        ed.pdf_height.set_value(None);
                     }
                     1 => {
-                        ed.pdf_width = TextEdit::new("595");
-                        ed.pdf_height = TextEdit::new("842");
+                        ed.pdf_width.set_value(Some(595.0));
+                        ed.pdf_height.set_value(Some(842.0));
                     }
                     2 => {
-                        ed.pdf_width = TextEdit::new("432");
-                        ed.pdf_height = TextEdit::new("648");
+                        ed.pdf_width.set_value(Some(432.0));
+                        ed.pdf_height.set_value(Some(648.0));
                     }
                     _ => {}
                 }
@@ -222,188 +220,179 @@ pub fn view(s: &State, p: Palette) -> El {
         },
     );
 
-    pane.child(field_label("Extra CSS", p))
-        .child(text_field(
-            &edit.extra_css,
-            "conv-extra-css",
-            "Extra CSS",
-            "",
-            p,
-            ready,
-            |s: &mut State| {
-                if let Some(ed) = s.conversion_editor.as_mut() {
-                    &mut ed.extra_css
-                } else {
-                    &mut s.scratch_edit
-                }
-            },
-        ))
-        .child(field_label("PDF layout (points)", p))
-        .child(pdf_presets)
-        .child(
+    let pt_field = |state: &NumberFieldState,
+                    key: &'static str,
+                    label: &'static str,
+                    a11y_label: &'static str,
+                    placeholder: &'static str,
+                    lens: fn(&mut Editor) -> &mut NumberFieldState| {
+        Field::new()
+            .label(label)
+            .control(
+                NumberField::new(state)
+                    .label(a11y_label)
+                    .placeholder(placeholder)
+                    .min(1.0)
+                    .step(1.0)
+                    .width(None)
+                    .caret_color(p.primary)
+                    .disabled(!ready)
+                    .on_edit(move |s: &mut State| {
+                        if let Some(ed) = s.conversion_editor.as_mut() {
+                            lens(ed)
+                        } else {
+                            &mut s.scratch_number
+                        }
+                    })
+                    .on_focus_change(move |s: &mut State, focused, _| {
+                        s.set_input_focus(key, focused)
+                    })
+                    .build(kit)
+                    .key(key),
+            )
+            .build(kit)
+            .grow(1.)
+            .min_w(0.)
+    };
+
+    pane.child(
+        Field::new()
+            .label("Extra CSS")
+            .control(text_field(
+                &edit.extra_css,
+                "conv-extra-css",
+                "Extra CSS",
+                "",
+                p,
+                ready,
+                |s: &mut State| {
+                    if let Some(ed) = s.conversion_editor.as_mut() {
+                        &mut ed.extra_css
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
+            ))
+            .build(kit),
+    )
+    .child(
+        Field::new()
+            .label("PDF layout (points)")
+            .control(pdf_presets)
+            .build(kit),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(8.)
+            .child(pt_field(
+                &edit.pdf_width,
+                "conv-pdf-width",
+                "Width",
+                "PDF page width (pt)",
+                "612",
+                |ed| &mut ed.pdf_width,
+            ))
+            .child(pt_field(
+                &edit.pdf_height,
+                "conv-pdf-height",
+                "Height",
+                "PDF page height (pt)",
+                "792",
+                |ed| &mut ed.pdf_height,
+            ))
+            .child(pt_field(
+                &edit.pdf_margin,
+                "conv-pdf-margin",
+                "Margin",
+                "PDF margin (pt)",
+                "54",
+                |ed| &mut ed.pdf_margin,
+            ))
+            .child(pt_field(
+                &edit.pdf_font,
+                "conv-pdf-font",
+                "Font size",
+                "PDF font size (pt)",
+                "11",
+                |ed| &mut ed.pdf_font,
+            )),
+    )
+    .child({
+        let mut sr_box = col().key("conv-sr-box").w_full().gap(6.).child(
             row()
                 .w_full()
+                .center_y()
                 .gap(8.)
-                .child(
-                    col()
-                        .grow(1.)
-                        .gap(4.)
-                        .child(field_label("Width", p))
-                        .child(text_field(
-                            &edit.pdf_width,
-                            "conv-pdf-width",
-                            "PDF page width (pt)",
-                            "612",
-                            p,
-                            ready,
-                            |s: &mut State| {
-                                if let Some(ed) = s.conversion_editor.as_mut() {
-                                    &mut ed.pdf_width
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    col()
-                        .grow(1.)
-                        .gap(4.)
-                        .child(field_label("Height", p))
-                        .child(text_field(
-                            &edit.pdf_height,
-                            "conv-pdf-height",
-                            "PDF page height (pt)",
-                            "792",
-                            p,
-                            ready,
-                            |s: &mut State| {
-                                if let Some(ed) = s.conversion_editor.as_mut() {
-                                    &mut ed.pdf_height
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    col()
-                        .grow(1.)
-                        .gap(4.)
-                        .child(field_label("Margin", p))
-                        .child(text_field(
-                            &edit.pdf_margin,
-                            "conv-pdf-margin",
-                            "PDF margin (pt)",
-                            "54",
-                            p,
-                            ready,
-                            |s: &mut State| {
-                                if let Some(ed) = s.conversion_editor.as_mut() {
-                                    &mut ed.pdf_margin
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    col()
-                        .grow(1.)
-                        .gap(4.)
-                        .child(field_label("Font size", p))
-                        .child(text_field(
-                            &edit.pdf_font,
-                            "conv-pdf-font",
-                            "PDF font size (pt)",
-                            "11",
-                            p,
-                            ready,
-                            |s: &mut State| {
-                                if let Some(ed) = s.conversion_editor.as_mut() {
-                                    &mut ed.pdf_font
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )),
-                ),
-        )
-        .child({
-            let mut sr_box = col().key("conv-sr-box").w_full().gap(6.).child(
+                .child(field_label("Search & replace regex rules", p).grow(1.))
+                .child(button("conv-sr-add", "+ Add rule", p, ready, |s, _| {
+                    if let Some(ed) = s.conversion_editor.as_mut() {
+                        ed.sr_rules.push((TextEdit::new(""), TextEdit::new("")));
+                    }
+                })),
+        );
+        for (idx, (pat, rep)) in edit.sr_rules.iter().enumerate() {
+            sr_box = sr_box.child(
                 row()
+                    .key(format!("conv-sr-row-{idx}"))
                     .w_full()
                     .center_y()
-                    .gap(8.)
-                    .child(field_label("Search & replace regex rules", p).grow(1.))
-                    .child(button("conv-sr-add", "+ Add rule", p, ready, |s, _| {
-                        if let Some(ed) = s.conversion_editor.as_mut() {
-                            ed.sr_rules.push((TextEdit::new(""), TextEdit::new("")));
-                        }
-                    })),
-            );
-            for (idx, (pat, rep)) in edit.sr_rules.iter().enumerate() {
-                sr_box = sr_box.child(
-                    row()
-                        .key(format!("conv-sr-row-{idx}"))
-                        .w_full()
-                        .center_y()
-                        .gap(6.)
-                        .child(
-                            text_field(
-                                pat,
-                                format!("conv-sr-pat-{idx}"),
-                                "Search regex",
-                                "Search regex…",
-                                p,
-                                ready,
-                                move |s: &mut State| {
-                                    if let Some(ed) = s.conversion_editor.as_mut()
-                                        && let Some((p_edit, _)) = ed.sr_rules.get_mut(idx)
-                                    {
-                                        p_edit
-                                    } else {
-                                        &mut s.scratch_edit
-                                    }
-                                },
-                            )
-                            .grow(1.),
-                        )
-                        .child(
-                            text_field(
-                                rep,
-                                format!("conv-sr-rep-{idx}"),
-                                "Replacement",
-                                "Replacement (\\1 supported)…",
-                                p,
-                                ready,
-                                move |s: &mut State| {
-                                    if let Some(ed) = s.conversion_editor.as_mut()
-                                        && let Some((_, r_edit)) = ed.sr_rules.get_mut(idx)
-                                    {
-                                        r_edit
-                                    } else {
-                                        &mut s.scratch_edit
-                                    }
-                                },
-                            )
-                            .grow(1.),
-                        )
-                        .child(button(
-                            &format!("conv-sr-del-{idx}"),
-                            "Remove",
+                    .gap(6.)
+                    .child(
+                        text_field(
+                            pat,
+                            format!("conv-sr-pat-{idx}"),
+                            "Search regex",
+                            "Search regex…",
                             p,
                             ready,
-                            move |s, _| {
+                            move |s: &mut State| {
                                 if let Some(ed) = s.conversion_editor.as_mut()
-                                    && idx < ed.sr_rules.len()
+                                    && let Some((p_edit, _)) = ed.sr_rules.get_mut(idx)
                                 {
-                                    ed.sr_rules.remove(idx);
+                                    p_edit
+                                } else {
+                                    &mut s.scratch_edit
                                 }
                             },
-                        )),
-                );
-            }
-            sr_box
-        })
+                        )
+                        .grow(1.),
+                    )
+                    .child(
+                        text_field(
+                            rep,
+                            format!("conv-sr-rep-{idx}"),
+                            "Replacement",
+                            "Replacement (\\1 supported)…",
+                            p,
+                            ready,
+                            move |s: &mut State| {
+                                if let Some(ed) = s.conversion_editor.as_mut()
+                                    && let Some((_, r_edit)) = ed.sr_rules.get_mut(idx)
+                                {
+                                    r_edit
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )
+                        .grow(1.),
+                    )
+                    .child(button(
+                        &format!("conv-sr-del-{idx}"),
+                        "Remove",
+                        p,
+                        ready,
+                        move |s, _| {
+                            if let Some(ed) = s.conversion_editor.as_mut()
+                                && idx < ed.sr_rules.len()
+                            {
+                                ed.sr_rules.remove(idx);
+                            }
+                        },
+                    )),
+            );
+        }
+        sr_box
+    })
 }

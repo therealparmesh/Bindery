@@ -129,6 +129,27 @@ fn resolve_local_symbol(
     doc_symbols.get(idx).map(String::as_str)
 }
 
+fn resolve_ion_str<'a>(
+    field: &'a IonValue,
+    doc_symbols: &'a [String],
+    local_sym_base: usize,
+) -> Option<&'a str> {
+    field.as_str().or_else(|| {
+        field
+            .as_symbol()
+            .and_then(|s| u32::try_from(s).ok())
+            .and_then(|s| resolve_local_symbol(doc_symbols, local_sym_base, s))
+    })
+}
+
+fn parse_dir_entry(dir: &[u8; 24]) -> (u32, u32, u64, u64) {
+    let entity_id = u32::from_le_bytes(dir[0..4].try_into().unwrap());
+    let type_id = u32::from_le_bytes(dir[4..8].try_into().unwrap());
+    let offset = u64::from_le_bytes(dir[8..16].try_into().unwrap());
+    let length = u64::from_le_bytes(dir[16..24].try_into().unwrap());
+    (entity_id, type_id, offset, length)
+}
+
 fn read_entity_payload(
     file: &mut File,
     begin: u64,
@@ -182,7 +203,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
 
     let mut index_table: Option<(u64, u64)> = None;
     let mut doc_symbols: Vec<String> = Vec::new();
-    let mut local_sym_base: Option<usize> = None;
+    let mut local_sym_base = YJ_MAX_SYMBOL_ID;
     if (4..=METADATA_LIMIT).contains(&info_len)
         && info_off.checked_add(info_len).is_some_and(|e| e <= len)
     {
@@ -211,49 +232,11 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 if sym_bytes.starts_with(&ION_BVM)
                     && let Ok(sym_vals) = decode_stream(&sym_bytes)
                 {
-                    let mut top_max_id: Option<usize> = None;
-                    let mut imports_base: Option<usize> = None;
-                    for sv in sym_vals {
-                        if let Some(list) = sv.get_field(7).and_then(|f| f.as_list()) {
-                            for item in list {
-                                if let Some(s) = item.as_str() {
-                                    doc_symbols.push(s.to_owned());
-                                }
-                            }
-                        }
-                        if let Some(mid) = sv
-                            .get_field(8)
-                            .and_then(|f| f.as_u64())
-                            .and_then(|v| usize::try_from(v).ok())
-                        {
-                            top_max_id = Some(mid);
-                        }
-                        if let Some(imports) = sv.get_field(6).and_then(|f| f.as_list()) {
-                            let mut sum = ION_SYSTEM_MAX_SYMBOL_ID;
-                            let mut any_import = false;
-                            for imp in imports {
-                                if let Some(mid) = imp
-                                    .get_field(8)
-                                    .and_then(|f| f.as_u64())
-                                    .and_then(|v| usize::try_from(v).ok())
-                                {
-                                    sum = sum.saturating_add(mid);
-                                    any_import = true;
-                                }
-                            }
-                            if any_import {
-                                imports_base = Some(sum);
-                            }
-                        }
-                    }
-                    local_sym_base = top_max_id
-                        .and_then(|mid| mid.checked_sub(doc_symbols.len()))
-                        .or(imports_base);
+                    (doc_symbols, local_sym_base) = parse_doc_symbols_meta(&sym_vals);
                 }
             }
         }
     }
-    let local_sym_base = local_sym_base.unwrap_or(YJ_MAX_SYMBOL_ID);
 
     let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
     if let Some((idx_off, idx_len)) = index_table {
@@ -265,12 +248,10 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
         for _ in 0..count {
             let mut directory = [0; 24];
             file.read_exact(&mut directory).map_err(at)?;
-            let entity_id = u32::from_le_bytes(directory[0..4].try_into().unwrap());
-            let kind = u32::from_le_bytes(directory[4..8].try_into().unwrap());
+            let (entity_id, kind, offset, size) = parse_dir_entry(&directory);
             let begin = header
-                .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
+                .checked_add(offset)
                 .ok_or("Invalid Kindle entity offset")?;
-            let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
             if begin.checked_add(size).is_none_or(|n| n > len) {
                 return Err("Invalid Kindle entity boundary".into());
             }
@@ -296,12 +277,10 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
             }
             file.read_exact(&mut directory[4..]).map_err(at)?;
             off += 24;
-            let entity_id = u32::from_le_bytes(directory[0..4].try_into().unwrap());
-            let kind = u32::from_le_bytes(directory[4..8].try_into().unwrap());
+            let (entity_id, kind, offset, size) = parse_dir_entry(&directory);
             let begin = header
-                .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
+                .checked_add(offset)
                 .ok_or("Invalid Kindle entity offset")?;
-            let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
             if begin.checked_add(size).is_none_or(|n| n > len) {
                 return Err("Invalid Kindle entity boundary".into());
             }
@@ -351,15 +330,9 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
             if kind == 164 {
                 let loc = v
                     .get_field(165)
-                    .and_then(|f| {
-                        f.as_str().map(str::to_owned).or_else(|| {
-                            f.as_symbol()
-                                .and_then(|s| u32::try_from(s).ok())
-                                .and_then(|s| resolve_local_symbol(&doc_symbols, local_sym_base, s))
-                                .map(str::to_owned)
-                        })
-                    })
-                    .filter(|s| !s.is_empty());
+                    .and_then(|f| resolve_ion_str(f, &doc_symbols, local_sym_base))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 if let Some(loc) = loc {
                     ext_by_id.insert(entity_id, loc.clone());
                     if let Some(sym_name) =
@@ -367,15 +340,11 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                     {
                         ext_by_name.insert(sym_name.to_owned(), loc.clone());
                     }
-                    if let Some(res_name) = v.get_field(175).and_then(|f| {
-                        f.as_str().map(str::to_owned).or_else(|| {
-                            f.as_symbol()
-                                .and_then(|s| u32::try_from(s).ok())
-                                .and_then(|s| resolve_local_symbol(&doc_symbols, local_sym_base, s))
-                                .map(str::to_owned)
-                        })
-                    }) {
-                        ext_by_name.insert(res_name, loc);
+                    if let Some(res_name) = v
+                        .get_field(175)
+                        .and_then(|f| resolve_ion_str(f, &doc_symbols, local_sym_base))
+                    {
+                        ext_by_name.insert(res_name.to_owned(), loc);
                     }
                 }
             } else if kind == 258 {
@@ -497,24 +466,6 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
     Ok(result)
 }
 
-fn language(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(canonical) = crate::languages::canonical(trimmed) {
-        return Some(canonical.to_owned());
-    }
-    let primary = trimmed
-        .split(['-', '_', '@'])
-        .next()?
-        .trim()
-        .to_ascii_lowercase();
-    isolang::Language::from_639_1(&primary)
-        .or_else(|| isolang::Language::from_639_3(&primary))
-        .or_else(|| isolang::Language::from_name_lowercase(&primary))
-        .map(|v| v.to_639_3().into())
-}
 fn date(s: &str) -> Option<String> {
     let s = s.trim();
     let mut dt = if let Ok(t) = DateTime::parse_from_rfc3339(s) {
@@ -585,7 +536,7 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
                 .flatten()
                 .chain(r.values.get("language").into_iter().flatten())
             {
-                if let Some(code) = language(lang_val)
+                if let Some(code) = crate::metadata::canonical_language_opt(lang_val)
                     && !m.languages.contains(&code)
                 {
                     m.languages.push(code);
@@ -1030,12 +981,8 @@ impl EditableContainer {
                 let count = idx_len / 24;
                 for i in 0..count {
                     let pos = idx_off + i * 24;
-                    let dir = &bytes[pos..pos + 24];
-                    let entity_id = u32::from_le_bytes(dir[0..4].try_into().unwrap());
-                    let type_id = u32::from_le_bytes(dir[4..8].try_into().unwrap());
-                    let offset = u64::from_le_bytes(dir[8..16].try_into().unwrap());
-                    let length = u64::from_le_bytes(dir[16..24].try_into().unwrap());
-                    entries.push((entity_id, type_id, offset, length));
+                    let dir: &[u8; 24] = bytes[pos..pos + 24].try_into().unwrap();
+                    entries.push(parse_dir_entry(dir));
                 }
             }
 
@@ -1071,13 +1018,9 @@ impl EditableContainer {
                 if off + 24 > header_len {
                     return Err("Incomplete Kindle entity directory".into());
                 }
-                let dir = &bytes[off..off + 24];
+                let dir: &[u8; 24] = bytes[off..off + 24].try_into().unwrap();
                 off += 24;
-                let entity_id = u32::from_le_bytes(dir[0..4].try_into().unwrap());
-                let type_id = u32::from_le_bytes(dir[4..8].try_into().unwrap());
-                let offset = u64::from_le_bytes(dir[8..16].try_into().unwrap());
-                let length = u64::from_le_bytes(dir[16..24].try_into().unwrap());
-                entries.push((entity_id, type_id, offset, length));
+                entries.push(parse_dir_entry(dir));
             }
             let extra_header = bytes[off..header_len].to_vec();
             let old_entry_count = entries.len();
@@ -1398,7 +1341,7 @@ fn normalize_issue_date(raw: &str) -> Option<String> {
         && let Some(prefix) = s.get(..10)
         && NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
     {
-        return (!prefix.starts_with("0101-")).then(|| prefix.to_owned());
+        return Some(prefix.to_owned());
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return (dt.year() != 101).then(|| dt.format("%Y-%m-%d").to_string());
@@ -1414,7 +1357,7 @@ fn normalize_issue_date(raw: &str) -> Option<String> {
         }
     }
     if s.len() == 7 && NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d").is_ok() {
-        return (!s.starts_with("0101-")).then(|| s.to_owned());
+        return Some(s.to_owned());
     }
     if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
         return Some(s.to_owned());
@@ -1593,13 +1536,9 @@ fn find_cover_entities(
             continue;
         };
         let ent_name = container.resolve_sym(ent.entity_id);
-        let res_name = v.get_field(175).and_then(|f| {
-            f.as_str().or_else(|| {
-                f.as_symbol()
-                    .and_then(|s| u32::try_from(s).ok())
-                    .and_then(|s| container.resolve_sym(s))
-            })
-        });
+        let res_name = v
+            .get_field(175)
+            .and_then(|f| resolve_ion_str(f, &container.doc_symbols, container.local_sym_base));
         let matched = match cover_ref {
             CoverRef::Name(n) => ent_name == Some(n.as_str()) || res_name == Some(n.as_str()),
             CoverRef::Symbol(sym) => {
@@ -1613,15 +1552,9 @@ fn find_cover_entities(
             ext_idx = Some(idx);
             target_location = v
                 .get_field(165)
-                .and_then(|f| {
-                    f.as_str().map(str::to_owned).or_else(|| {
-                        f.as_symbol()
-                            .and_then(|s| u32::try_from(s).ok())
-                            .and_then(|s| container.resolve_sym(s))
-                            .map(str::to_owned)
-                    })
-                })
-                .filter(|s| !s.is_empty());
+                .and_then(|f| resolve_ion_str(f, &container.doc_symbols, container.local_sym_base))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             break;
         }
     }

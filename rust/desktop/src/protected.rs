@@ -11,6 +11,7 @@ use bindery_catalogue::protected::{
     kobo::{Book, Library as Kobo},
 };
 use rune::{El, ScrollSpec, col, row};
+use rune_kit::ScrollBar;
 use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Default)]
@@ -281,8 +282,9 @@ pub fn view(s: &State, p: Palette) -> El {
             )),
     );
 
+    let kit = crate::theme::kit_ref(p);
     let mut list_inner = col().w_full().gap(4.).shrink_by(0.);
-    for book in pane.books.iter().skip(pane.page * 50).take(50) {
+    for (idx, book) in pane.books.iter().skip(pane.page * 50).take(50).enumerate() {
         let id = book.id.clone();
         let selected = pane.selected.contains(&id);
         let status = if !book.downloaded {
@@ -298,7 +300,7 @@ pub fn view(s: &State, p: Palette) -> El {
             format!(" — {}", book.author)
         };
         let label = format!("{}{}{}", book.title, author, status);
-        let row_key = format!("kobo-book-{id}");
+        let row_key = format!("kobo-book-{idx}");
         list_inner = list_inner.child(
             rune_kit::Checkbox::new(selected)
                 .label(&label)
@@ -308,22 +310,20 @@ pub fn view(s: &State, p: Palette) -> El {
                         s.protected.selected.insert(id.clone());
                     }
                 })
-                .build(crate::theme::kit_ref(p))
+                .build(kit)
                 .key(row_key),
         );
     }
-    let list = crate::theme::with_scroll_bar(
-        col()
-            .key("kobo-list")
-            .w_full()
-            .min_h(0.)
-            .grow(1.)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list_inner),
-        p,
-    );
+    let list = col()
+        .key("kobo-list")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list_inner)
+        .scroll_bar(kit);
     body.child(list).child(
         row()
             .key("kobo-pager")

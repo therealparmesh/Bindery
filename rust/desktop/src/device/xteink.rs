@@ -367,32 +367,12 @@ impl State {
     }
 }
 pub(super) fn view(s: &State, p: Palette) -> El {
+    let kit = crate::theme::kit_ref(p);
     let x = &s.devices.xteink;
-    let mut page = card(p).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.)
-            .child(heading("XTEINK X4 · PC Transfer", 17., p).grow(1.))
-            .child(tonal_button(
-                "xteink-panel",
-                if x.expanded {
-                    "Hide X4 controls"
-                } else {
-                    "Open X4 controls"
-                },
-                p,
-                true,
-                |s, _| s.devices.xteink.expanded = !s.devices.xteink.expanded,
-            )),
-    );
-    if !x.expanded {
-        return page.child(muted(
-            "X4 Pro connects through Wireless reader on this page (Calibre Transfer → Search).",
-            p,
-        ));
-    }
-    page = page
+    let mut section_body = col()
+        .w_full()
+        .pt(6.)
+        .gap(10.)
         .child(muted(
             "Open PC Transfer on the X4, then join its hotspot or connect both devices to the same Wi-Fi network.",
             p,
@@ -403,8 +383,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .center_y()
                 .flex_wrap()
                 .child(
-                    col().gap(4.).w(210.).child(field_label("Reader address", p)).child(
-                        text_field(
+                    rune_kit::Field::new()
+                        .label("Reader address")
+                        .control(text_field(
                             &x.address,
                             "xteink-address",
                             "X4 reader address",
@@ -412,12 +393,14 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             p,
                             !s.busy,
                             |s: &mut State| &mut s.devices.xteink.address,
-                        ),
-                    ),
+                        ))
+                        .build(kit)
+                        .w(210.),
                 )
                 .child(
-                    col().gap(4.).w(140.).child(field_label("Destination folder", p)).child(
-                        text_field(
+                    rune_kit::Field::new()
+                        .label("Destination folder")
+                        .control(text_field(
                             &x.directory,
                             "xteink-directory",
                             "X4 destination folder",
@@ -425,8 +408,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             p,
                             !s.busy,
                             |s: &mut State| &mut s.devices.xteink.directory,
-                        ),
-                    ),
+                        ))
+                        .build(kit)
+                        .w(140.),
                 )
                 .child(filled_button(
                     "xteink-connect",
@@ -437,7 +421,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 )),
         );
     if !x.status.is_empty() {
-        page = page.child(row().key("xteink-status").child(muted(&x.status, p)));
+        section_body = section_body.child(row().key("xteink-status").child(muted(&x.status, p)));
     }
     if let Some(st) = &x.state {
         let reader = &st.session.reader;
@@ -465,6 +449,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(
                 row()
                     .gap(6.)
+                    .center_y()
                     .flex_wrap()
                     .child(filled_button(
                         "xteink-send",
@@ -476,18 +461,16 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
                         s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed".into()))
                     }))
-                    .child(button(
+                    .child(crate::ui::segmented_control(
                         "xteink-browse",
-                        if x.browse {
-                            "Show books"
-                        } else {
-                            "Browse files"
-                        },
+                        "X4 view",
+                        &["Books", "Files"],
+                        usize::from(x.browse),
                         p,
                         !s.busy,
-                        |s, _| {
+                        |s, idx, _| {
                             let x = &mut s.devices.xteink;
-                            x.browse = !x.browse;
+                            x.browse = idx == 1;
                             x.selection = None;
                             x.confirm = None;
                         },
@@ -665,15 +648,30 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                 s.devices.xteink.confirm = None;
                             }
                         })
-                        .build(crate::theme::kit_ref(p))
+                        .build(kit)
                         .key(format!("xteink-book-{i}")),
                 );
             }
         }
-        page = page.child(connected.child(browser));
+        section_body = section_body.child(connected.child(browser));
     }
-    page.child(row().key("xteink-pro-hint").child(muted(
-        "X4 Pro uses the wireless connection below. Open Calibre Transfer → Search on the Pro and select this computer.",
+    section_body = section_body.child(row().key("xteink-pro-hint").child(muted(
+        "X4 Pro uses the wireless connection on this page. Open Calibre Transfer → Search on the Pro and select this computer.",
         p,
-    )))
+    )));
+    let panel = rune_kit::Collapsible::new("XTEINK X4 · PC Transfer", x.expanded)
+        .arrow_always()
+        .arrow_end()
+        .on_toggle(|s: &mut State| s.devices.xteink.expanded = !s.devices.xteink.expanded)
+        .child(section_body)
+        .build(kit)
+        .key("xteink-panel");
+    let mut card_box = card(p).child(panel);
+    if !x.expanded {
+        card_box = card_box.child(muted(
+            "X4 Pro connects through Wireless reader on this page (Calibre Transfer → Search).",
+            p,
+        ));
+    }
+    card_box
 }

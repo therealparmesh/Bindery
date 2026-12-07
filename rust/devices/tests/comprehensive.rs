@@ -645,7 +645,7 @@ fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
 }
 
 #[test]
-fn device_audit_nook_color_path_and_unset_pubdate_not_embedded() {
+fn nook_color_path_and_unset_pubdate_not_embedded() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
     bindery_catalogue::create(&lib).unwrap();
@@ -694,7 +694,7 @@ fn device_audit_nook_color_path_and_unset_pubdate_not_embedded() {
 }
 
 #[test]
-fn round1_audit_regressions_reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
+fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     // 1. sanitize_windows_reserved appends '_' to stem before extension, trimming stem spaces
     assert_eq!(folder::sanitize_windows_reserved("CON"), "CON_");
     assert_eq!(folder::sanitize_windows_reserved("CON.epub"), "CON_.epub");

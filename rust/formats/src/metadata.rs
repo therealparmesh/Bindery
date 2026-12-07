@@ -405,25 +405,32 @@ fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: 
     }
 }
 
-pub(crate) fn language(code: &str) -> String {
-    let trimmed = code.trim();
+pub(crate) fn canonical_language_opt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return None;
     }
     if let Some(canonical) = crate::languages::canonical(trimmed) {
-        return canonical.to_owned();
+        return Some(canonical.to_owned());
     }
     let primary = trimmed
         .split(['-', '_', '@'])
-        .next()
-        .unwrap_or(trimmed)
+        .next()?
         .trim()
         .to_ascii_lowercase();
     isolang::Language::from_639_1(&primary)
         .or_else(|| isolang::Language::from_639_3(&primary))
         .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
+        .or_else(|| isolang::Language::from_name_lowercase(&primary))
         .map(|l| l.to_639_3().to_owned())
-        .unwrap_or_else(|| trimmed.to_owned())
+}
+
+pub(crate) fn language(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    canonical_language_opt(trimmed).unwrap_or_else(|| trimmed.to_owned())
 }
 
 pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {

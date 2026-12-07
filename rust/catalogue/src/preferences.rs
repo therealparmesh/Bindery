@@ -61,6 +61,15 @@ pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
     }
 }
 
+/// Acquire an exclusive advisory lock for `path` inside Bindery's state `locks/`
+/// directory (falling back to `<temp_dir>/bindery-locks`), keyed by FNV-1a hash of
+/// the canonicalized path.
+pub fn acquire_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let hash = fnv1a64(canon.as_os_str().as_encoded_bytes());
+    acquire_state_lock(&format!("{prefix}-{hash:016x}.lock"))
+}
+
 pub(crate) fn config_lock(dir: &Path, lock_name: &str) -> io::Result<fs::File> {
     let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let mut key = canon.as_os_str().as_encoded_bytes().to_vec();
@@ -127,7 +136,7 @@ pub fn read_tweaks() -> serde_json::Map<String, serde_json::Value> {
         .unwrap_or_default()
 }
 
-pub fn read_tweaks_in(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
+fn read_tweaks_in(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
     match fs::read(dir.join("tweaks.json")) {
         Ok(bytes) => {
             if bytes.iter().all(u8::is_ascii_whitespace) {

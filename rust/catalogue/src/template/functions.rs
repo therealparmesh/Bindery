@@ -13,6 +13,49 @@ fn fmt_num(v: f64) -> String {
 fn list_joiner(sep: &str) -> &str {
     if sep == "," { ", " } else { sep }
 }
+fn list_filter_by_set(a: &str, b: &str, sep: &str, keep_matches: bool) -> Result<String> {
+    let b_set: std::collections::HashSet<String> = items(b, sep)?
+        .into_iter()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    Ok(items(a, sep)?
+        .into_iter()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .filter(|v| {
+            let low = v.to_lowercase();
+            (b_set.contains(&low) == keep_matches) && seen.insert(low)
+        })
+        .collect::<Vec<_>>()
+        .join(list_joiner(sep)))
+}
+fn match_identifier_in_list(val: &str, id_name: &str) -> Result<bool> {
+    let (want_key, want_val) = match id_name.split_once(':') {
+        Some((k, v)) => (k.trim(), Some(v.trim())),
+        None => (id_name.trim(), None),
+    };
+    let want_re = match want_val {
+        Some(v) if !v.is_empty() => Some(regex(v)?),
+        _ => None,
+    };
+    for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = item.split_once(':')
+            && k.trim().eq_ignore_ascii_case(want_key)
+        {
+            let val_ok = match &want_re {
+                Some(re) => re.is_match(v.trim())?,
+                None => !v.trim().is_empty(),
+            };
+            if val_ok {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 fn eval_group_template(ctx: &Context<'_>, template: &str, value: &str) -> Result<String> {
     if template.is_empty() {
         return Ok(value.to_owned());
@@ -391,7 +434,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             }
         }
         ("list_union", [a, b, sep]) => {
-            let joiner = if *sep == "," { ", " } else { sep };
+            let joiner = list_joiner(sep);
             let mut out: Vec<String> = Vec::new();
             let mut seen: Vec<String> = Vec::new();
             for item in items(a, sep)?
@@ -410,48 +453,10 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             }
             out.join(joiner)
         }
-        ("list_intersection", [a, b, sep]) => {
-            let joiner = if *sep == "," { ", " } else { sep };
-            let b_set: std::collections::HashSet<String> = items(b, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            items(a, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .filter(|v| {
-                    let low = v.to_lowercase();
-                    b_set.contains(&low) && seen.insert(low)
-                })
-                .collect::<Vec<_>>()
-                .join(joiner)
-        }
-        ("list_difference", [a, b, sep]) => {
-            let joiner = if *sep == "," { ", " } else { sep };
-            let b_set: std::collections::HashSet<String> = items(b, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            items(a, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .filter(|v| {
-                    let low = v.to_lowercase();
-                    !b_set.contains(&low) && seen.insert(low)
-                })
-                .collect::<Vec<_>>()
-                .join(joiner)
-        }
+        ("list_intersection", [a, b, sep]) => list_filter_by_set(a, b, sep, true)?,
+        ("list_difference", [a, b, sep]) => list_filter_by_set(a, b, sep, false)?,
         ("list_sort", [s, dir, sep]) => {
-            let joiner = if *sep == "," { ", " } else { sep };
+            let joiner = list_joiner(sep);
             let desc = number(dir).unwrap_or(0.0) != 0.0;
             let mut vals: Vec<&str> = items(s, sep)?
                 .into_iter()
@@ -513,7 +518,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                 .iter()
                 .map(|v| v.trim())
                 .collect::<Vec<_>>()
-                .join(if *sep == "," { ", " } else { sep })
+                .join(list_joiner(sep))
         }
         ("finish_formatting", [s, fmt, prefix, suffix]) => {
             if s.is_empty() {
@@ -662,57 +667,14 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             .collect::<Vec<_>>()
             .join(", "),
         ("identifier_in_list", [val, id_name, found_val, not_found_val]) => {
-            let (want_key, want_val) = match id_name.split_once(':') {
-                Some((k, v)) => (k.trim(), Some(v.trim())),
-                None => (id_name.trim(), None),
-            };
-            let want_re = match want_val {
-                Some(v) if !v.is_empty() => Some(regex(v)?),
-                _ => None,
-            };
-            let mut matched = false;
-            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some((k, v)) = item.split_once(':')
-                    && k.trim().eq_ignore_ascii_case(want_key)
-                {
-                    let val_ok = match &want_re {
-                        Some(re) => re.is_match(v.trim())?,
-                        None => !v.trim().is_empty(),
-                    };
-                    if val_ok {
-                        matched = true;
-                        break;
-                    }
-                }
+            if match_identifier_in_list(val, id_name)? {
+                found_val
+            } else {
+                not_found_val
             }
-            if matched { found_val } else { not_found_val }.to_string()
+            .to_string()
         }
-        ("identifier_in_list", [val, id_name]) => {
-            let (want_key, want_val) = match id_name.split_once(':') {
-                Some((k, v)) => (k.trim(), Some(v.trim())),
-                None => (id_name.trim(), None),
-            };
-            let want_re = match want_val {
-                Some(v) if !v.is_empty() => Some(regex(v)?),
-                _ => None,
-            };
-            let mut matched = false;
-            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some((k, v)) = item.split_once(':')
-                    && k.trim().eq_ignore_ascii_case(want_key)
-                {
-                    let val_ok = match &want_re {
-                        Some(re) => re.is_match(v.trim())?,
-                        None => !v.trim().is_empty(),
-                    };
-                    if val_ok {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            truth(matched)
-        }
+        ("identifier_in_list", [val, id_name]) => truth(match_identifier_in_list(val, id_name)?),
         ("annotation_count", []) => {
             if let Some(n) = ctx
                 .metadata

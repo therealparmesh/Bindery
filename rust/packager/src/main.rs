@@ -216,6 +216,22 @@ fn output_parent(path: &Path) -> Result<&Path, String> {
     })
 }
 
+fn validate_macos_target(target: Option<&str>) -> Result<(), String> {
+    if let Some(t) = target
+        && !matches!(t, "aarch64-apple-darwin" | "x86_64-apple-darwin")
+    {
+        return Err(format!("unsupported macOS target: {t}"));
+    }
+    Ok(())
+}
+
+fn validate_windows_target(target: &str) -> Result<(), String> {
+    if !matches!(target, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") {
+        return Err(format!("unsupported Windows target: {target}"));
+    }
+    Ok(())
+}
+
 fn package_macos(
     rust: &Path,
     root: &Path,
@@ -226,11 +242,7 @@ fn package_macos(
     if !cfg!(target_os = "macos") {
         return Err("macOS app bundles must be built on macOS".into());
     }
-    if let Some(t) = target.as_deref()
-        && !matches!(t, "aarch64-apple-darwin" | "x86_64-apple-darwin")
-    {
-        return Err(format!("unsupported macOS target: {t}"));
-    }
+    validate_macos_target(target.as_deref())?;
     let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Bindery.app"));
     if output.exists() {
         return Err(format!(
@@ -391,12 +403,7 @@ fn package_windows(
     bin_dir: Option<PathBuf>,
     output: Option<PathBuf>,
 ) -> Result<(), String> {
-    if !matches!(
-        target.as_str(),
-        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc"
-    ) {
-        return Err(format!("unsupported Windows target: {target}"));
-    }
+    validate_windows_target(&target)?;
     let name = "Bindery-Standalone-Windows-x64";
     let output = output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Windows/{name}.zip")));
     if output.exists() {
@@ -526,11 +533,7 @@ where
     }
     match cmd.as_str() {
         "macos" => {
-            if let Some(t) = target.as_deref()
-                && !matches!(t, "aarch64-apple-darwin" | "x86_64-apple-darwin")
-            {
-                return Err(format!("unsupported macOS target: {t}"));
-            }
+            validate_macos_target(target.as_deref())?;
             Ok(CliCommand::Macos {
                 target,
                 bin_dir,
@@ -544,12 +547,7 @@ where
         }),
         "windows" => {
             let target = target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into());
-            if !matches!(
-                target.as_str(),
-                "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc"
-            ) {
-                return Err(format!("unsupported Windows target: {target}"));
-            }
+            validate_windows_target(&target)?;
             Ok(CliCommand::Windows {
                 target,
                 bin_dir,

@@ -21,7 +21,7 @@ pub struct ReaderInfo {
 /// Return true when an MTP device matches an entry in `mtp_devices.json`'s `blacklist`.
 /// Supports Calibre's `[vid, pid, serial]` / `[vid, pid]` tuples as well as string
 /// serial numbers, `"device-<serial>"`, `"vid:pid"`, and Windows WPD PNP IDs.
-pub fn is_blacklisted(
+fn is_blacklisted(
     prefs: &serde_json::Value,
     vendor_id: u16,
     product_id: u16,
@@ -299,7 +299,7 @@ impl Reader {
                 .await
         })
     }
-    pub fn restore_covers(&self) -> io::Result<()> {
+    fn restore_covers(&self) -> io::Result<()> {
         if self.is_kindle() {
             block_on(async {
                 for volume in self.device.storages().await.map_err(io::Error::other)? {

@@ -257,10 +257,7 @@ pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
                         "Cancel",
                         p,
                         true,
-                        |s, _| {
-                            s.devices.conversion = None;
-                            s.load_device_settings();
-                        },
+                        |s, _| s.devices.conversion = None,
                     )),
             ),
     )

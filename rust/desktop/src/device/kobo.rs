@@ -2,7 +2,7 @@ pub(super) mod epub;
 use super::{Mounted, State, Update, dialog};
 use crate::{
     theme::Palette,
-    ui::{button, field_label, filled_button, muted, text_field, tonal_button},
+    ui::{button, filled_button, muted, text_field, tonal_button},
 };
 use bindery_devices::{
     folder::{self, Storage},
@@ -171,11 +171,9 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
             );
         if options.letterbox_fs_covers && options.keep_cover_aspect && options.upload_covers {
             controls = controls.child(
-                col()
-                    .key("kobo-cover-letterbox-color")
-                    .gap(4.)
-                    .child(field_label("Letterbox color (#RRGGBB)", p))
-                    .child(
+                rune_kit::Field::new()
+                    .label("Letterbox color (#RRGGBB)")
+                    .control(
                         text_field(
                             &editor.color,
                             "kobo-cover-background",
@@ -192,7 +190,9 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                             },
                         )
                         .w(220.),
-                    ),
+                    )
+                    .build(crate::theme::kit_ref(p))
+                    .key("kobo-cover-letterbox-color"),
             );
         }
     }
@@ -397,6 +397,31 @@ mod tests {
     use rune::{Env, Runtime};
     use std::{env, fs, process::Command};
 
+    fn drain(rt: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.busy && std::time::Instant::now() < deadline {
+            if rt.state.poll_job() {
+                rt.invalidate();
+                rt.frame(1. / 60.);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!rt.state.busy, "Kobo save job timed out");
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing Kobo control {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+    }
+
     #[test]
     fn rune_saves_kobo_cover_preferences_for_both_drivers() {
         // Scope Bindery's configuration directory to this fixture process.
@@ -415,29 +440,6 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             return;
-        }
-        fn drain(rt: &mut Runtime<State>) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while rt.state.busy && std::time::Instant::now() < deadline {
-                if rt.state.poll_job() {
-                    rt.invalidate();
-                    rt.frame(1. / 60.);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(!rt.state.busy, "Kobo save job timed out");
-        }
-        fn click(rt: &mut Runtime<State>, key: &str) {
-            for _ in 0..30 {
-                rt.frame(1. / 60.);
-            }
-            let (x, y) = rt
-                .find(key)
-                .unwrap_or_else(|| panic!("missing Kobo control {key}"));
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(1. / 60.);
         }
         let cfg = std::path::PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
         for legacy in [true, false] {
@@ -546,29 +548,6 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             return;
-        }
-        fn drain(rt: &mut Runtime<State>) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while rt.state.busy && std::time::Instant::now() < deadline {
-                if rt.state.poll_job() {
-                    rt.invalidate();
-                    rt.frame(1. / 60.);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(!rt.state.busy, "Kobo save job timed out");
-        }
-        fn click(rt: &mut Runtime<State>, key: &str) {
-            for _ in 0..30 {
-                rt.frame(1. / 60.);
-            }
-            let (x, y) = rt
-                .find(key)
-                .unwrap_or_else(|| panic!("missing Kobo control {key}"));
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(1. / 60.);
         }
         let cfg = std::path::PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
         let path = cfg.join("device_drivers_KOBOTOUCH.py.json");

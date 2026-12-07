@@ -533,7 +533,6 @@ dependencies = [
  "mime_guess",
  "mtp-rs",
  "nusb",
- "percent-encoding",
  "regex",
  "rusqlite",
  "serde",

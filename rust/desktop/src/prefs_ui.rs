@@ -4,13 +4,13 @@ use crate::{
     State, Update,
     theme::{self, Palette},
     ui::{
-        card, field_label, filled_button, heading, muted, section, segmented_control,
-        subtle_divider, text_field, tonal_button,
+        card, filled_button, heading, muted, section, segmented_control, text_field, tonal_button,
     },
 };
 use bindery_catalogue::preferences as cat_prefs;
 use bindery_providers::preferences::{AMAZON_DOMAINS, MetadataSourcePrefs, SOURCES};
 use rune::{El, TextEdit, col, row};
+use rune_kit::{Divider, Field, NumberField, NumberFieldState};
 use std::path::PathBuf;
 
 pub(crate) struct PrefsState {
@@ -21,7 +21,7 @@ pub(crate) struct PrefsState {
     pub(crate) input_order: TextEdit,
     pub(crate) metadata: MetadataSourcePrefs,
     pub(crate) amazon_domain_open: bool,
-    pub(crate) max_tags: TextEdit,
+    pub(crate) max_tags: NumberFieldState,
     pub(crate) calibre_dir: Option<PathBuf>,
     pub(crate) bindery_dir: Option<PathBuf>,
     pub(crate) migrated_libraries: Vec<PathBuf>,
@@ -52,7 +52,7 @@ impl Default for PrefsState {
                 keep_dups: false,
             },
             amazon_domain_open: false,
-            max_tags: TextEdit::new("20"),
+            max_tags: NumberFieldState::new(Some(20.0)),
             calibre_dir: None,
             bindery_dir: None,
             migrated_libraries: Vec::new(),
@@ -75,12 +75,13 @@ impl PrefsState {
         }
         if let Ok(providers) = bindery_providers::Providers::new() {
             self.metadata = MetadataSourcePrefs::load(&providers);
-            self.max_tags = TextEdit::new(self.metadata.max_tags.to_string());
+            self.max_tags = NumberFieldState::new(Some(f64::from(self.metadata.max_tags)));
         }
     }
 }
 
 pub(crate) fn adding_view(s: &State, p: Palette) -> El {
+    let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let st = &s.tools.prefs;
     let automerge_values = ["ignore", "overwrite", "new record"];
@@ -125,18 +126,17 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         )));
     let card_el = if st.adding.add_formats_to_existing {
         card_el.child(
-            col()
-                .key("pref-automerge-modes")
-                .w_full()
-                .gap(4.)
-                .child(field_label("When auto-merging an existing format", p))
-                .child(mode_row),
+            Field::new()
+                .label("When auto-merging an existing format")
+                .control(mode_row)
+                .build(kit)
+                .key("pref-automerge-modes"),
         )
     } else {
         card_el
     };
     let adding_card = card_el
-        .child(subtle_divider(p))
+        .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Device send behavior", p))
         .child(row().child(crate::theme::switch_control(
             "pref-auto-convert-send",
@@ -254,7 +254,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             );
         }
         migrate_card = migrate_card
-            .child(subtle_divider(p))
+            .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Calibre libraries found", p))
             .child(libs_col);
     }
@@ -313,22 +313,16 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                     p,
                 ))
                 .child(
-                    col()
-                        .key("pref-output-format-box")
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Preferred output format", p))
-                        .child(row().child(output_picker)),
+                    Field::new()
+                        .label("Preferred output format")
+                        .control(row().child(output_picker))
+                        .build(kit)
+                        .key("pref-output-format-box"),
                 )
                 .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label(
-                            "Preferred input format order (comma-separated)",
-                            p,
-                        ))
-                        .child(
+                    Field::new()
+                        .label("Preferred input format order (comma-separated)")
+                        .control(
                             row()
                                 .w_full()
                                 .gap(8.)
@@ -369,9 +363,10 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                                         });
                                     },
                                 )),
-                        ),
+                        )
+                        .build(kit),
                 )
-                .child(subtle_divider(p))
+                .child(Divider::horizontal().build(kit).opacity(0.5))
                 .child(crate::conversion_settings::view(s, p)),
         )
 }
@@ -385,7 +380,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
     for &name in SOURCES {
         let on = m.sources.get(name).copied().unwrap_or(false);
         source_switches = source_switches.child(theme::switch_control(
-            format!("pref-source-{name}"),
+            format!("pref-source-{}", theme::key_slug(name)),
             name,
             on,
             p,
@@ -438,10 +433,10 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         ))
         .child(section("Active metadata & cover sources", p))
         .child(source_switches)
-        .child(subtle_divider(p))
+        .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Amazon store region", p))
         .child(row().child(region_select))
-        .child(subtle_divider(p))
+        .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Result merging", p))
         .child(row().child(crate::theme::switch_control(
             "pref-md-append-comments",
@@ -454,22 +449,27 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             },
         )))
         .child(
-            col()
-                .w_full()
-                .gap(4.)
-                .child(field_label("Maximum tags downloaded per book", p))
-                .child(
-                    text_field(
-                        &s.tools.prefs.max_tags,
-                        "pref-md-max-tags",
-                        "Maximum tags",
-                        "20",
-                        p,
-                        ready,
-                        |s: &mut State| &mut s.tools.prefs.max_tags,
-                    )
-                    .w(120.),
-                ),
+            Field::new()
+                .label("Maximum tags downloaded per book")
+                .control(
+                    NumberField::new(&s.tools.prefs.max_tags)
+                        .label("Maximum tags")
+                        .placeholder("20")
+                        .integer()
+                        .range(0.0..=500.0)
+                        .step(1.0)
+                        .stepper(true)
+                        .width(Some(120.))
+                        .caret_color(p.primary)
+                        .disabled(!ready)
+                        .on_edit(|s: &mut State| &mut s.tools.prefs.max_tags)
+                        .on_focus_change(|s: &mut State, focused, _| {
+                            s.set_input_focus("pref-md-max-tags", focused)
+                        })
+                        .build(kit)
+                        .key("pref-md-max-tags"),
+                )
+                .build(kit),
         )
         .child(
             row().pt(4.).child(filled_button(
@@ -478,7 +478,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                 p,
                 ready,
                 |s, _| {
-                    let max_tags: u32 = match s.tools.prefs.max_tags.text.trim().parse() {
+                    let max_tags: u32 = match s.tools.prefs.max_tags.text().trim().parse() {
                         Ok(n) => n,
                         Err(_) => {
                             s.message =

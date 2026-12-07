@@ -284,7 +284,7 @@ fn scan(
 
 /// Export into the same relative data/ path as calibre. Keep unrelated files in
 /// an existing export and never follow a link into another destination.
-pub fn export_file(dir: &Path, rel: &str, mut reader: impl Read) -> Result<()> {
+fn export_file(dir: &Path, rel: &str, mut reader: impl Read) -> Result<()> {
     let name = rel
         .strip_prefix("data/")
         .ok_or("Invalid export data filename")?;

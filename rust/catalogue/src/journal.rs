@@ -60,9 +60,7 @@ fn duplicate(src: &Path, dst: &Path) -> Result<()> {
 pub(crate) struct LibraryLock(fs::File);
 impl LibraryLock {
     pub(crate) fn take(root: &Path) -> Result<Self> {
-        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let hash = crate::preferences::fnv1a64(canon.as_os_str().as_encoded_bytes());
-        let f = crate::preferences::acquire_state_lock(&format!("lib-{hash:016x}.lock"))?;
+        let f = crate::preferences::acquire_path_lock("lib", root)?;
         Ok(Self(f))
     }
 }

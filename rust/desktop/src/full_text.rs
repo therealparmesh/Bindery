@@ -9,6 +9,7 @@ use crate::{
 };
 use bindery_catalogue::full_text::Results;
 use rune::{El, ScrollSpec, TextEdit, col, row};
+use rune_kit::ScrollBar;
 
 pub struct Pane {
     query: TextEdit,
@@ -190,17 +191,16 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     ),
             );
         }
-        let list = crate::theme::with_scroll_bar(
-            col()
-                .w_full()
-                .grow(1.)
-                .min_h(0.)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list_inner),
-            p,
-        );
+        let list = col()
+            .key("full-text-results-scroll")
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list_inner)
+            .scroll_bar(theme::kit_ref(p));
         content = content.child(list);
         if n > 25 {
             content = content.child(

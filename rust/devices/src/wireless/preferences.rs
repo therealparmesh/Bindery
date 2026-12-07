@@ -5,8 +5,8 @@ pub const FILE: &str = "device_drivers_SMART_DEVICE_APP.py.json";
 pub const IGNORE_FREE_SPACE: usize = 17;
 
 fn set_flag(index: usize, value: bool) -> io::Result<()> {
-    let config =
-        folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+    let config = bindery_catalogue::preferences::config_dir()
+        .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     let _lock = folder::driver_config_lock(&config)?;
     let mut prefs = folder::config_file(FILE)?;
     if prefs.is_null() {
@@ -35,8 +35,8 @@ pub fn set_ignore_free_space(value: bool) -> io::Result<()> {
     set_flag(IGNORE_FREE_SPACE, value)
 }
 pub fn set_connection(password: &str, port: &str, bind: &str) -> io::Result<()> {
-    let config =
-        folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+    let config = bindery_catalogue::preferences::config_dir()
+        .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     let _lock = folder::driver_config_lock(&config)?;
     let mut prefs = folder::config_file(FILE)?;
     if prefs.is_null() {

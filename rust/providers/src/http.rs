@@ -108,7 +108,7 @@ impl Providers {
         Self::with_timeout(Duration::from_secs(30))
     }
 
-    pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
+    fn with_timeout(timeout: Duration) -> Result<Self, String> {
         let cache = env::var_os("BINDERY_CACHE_DIRECTORY")
             .filter(|v| !v.is_empty())
             .or_else(|| env::var_os("CALIBRE_CACHE_DIRECTORY").filter(|v| !v.is_empty()))

@@ -2,7 +2,7 @@
 //! (Kobo `KoboReader.sqlite`, Kindle `My Clippings.txt`, and KOReader `.sdr` sidecars)
 //! and import them into Bindery's Calibre-compatible `annotations` table.
 
-use bindery_catalogue::annotations::{NewAnnotation, add as add_annotation};
+use bindery_catalogue::annotations::{NewAnnotation, add_many};
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
 };
@@ -10,17 +10,17 @@ use rusqlite::OpenFlags;
 use std::{fs, io, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceAnnotation {
-    pub book_title: String,
-    pub book_author: Option<String>,
-    pub format: String,
-    pub source_user: String,
-    pub kind: AnnotationKind,
-    pub text: String,
-    pub note: String,
-    pub color: Option<String>,
-    pub location: String,
-    pub annot_id: Option<String>,
+struct DeviceAnnotation {
+    book_title: String,
+    book_author: Option<String>,
+    format: String,
+    source_user: String,
+    kind: AnnotationKind,
+    text: String,
+    note: String,
+    color: Option<String>,
+    location: String,
+    annot_id: Option<String>,
 }
 
 fn format_from_volume_id(volume_id: &str) -> String {
@@ -48,7 +48,7 @@ fn kobo_color_name(code: Option<i64>) -> Option<String> {
 }
 
 /// Read highlights, notes, and bookmarks from a mounted Kobo reader's `.kobo/KoboReader.sqlite`.
-pub fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     let db_path = device_root.join(".kobo").join("KoboReader.sqlite");
     if !db_path.is_file() {
         return Ok(Vec::new());
@@ -163,7 +163,7 @@ pub fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
 }
 
 /// Read highlights, notes, and bookmarks from a mounted Kindle's `documents/My Clippings.txt`.
-pub fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     let candidates = [
         device_root.join("documents").join("My Clippings.txt"),
         device_root.join("My Clippings.txt"),
@@ -178,10 +178,11 @@ pub fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotat
         .filter_map(|item| {
             let title = item.book_title?;
             let id = format!(
-                "kindle:{}:{}:{}",
+                "kindle:{}:{}:{}:{}",
                 title,
                 item.location,
-                item.text.chars().take(48).collect::<String>()
+                item.text.chars().take(48).collect::<String>(),
+                item.note.chars().take(48).collect::<String>(),
             );
             Some(DeviceAnnotation {
                 book_title: title,
@@ -200,7 +201,7 @@ pub fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotat
 }
 
 /// Scan KOReader `.sdr/metadata.*.lua` sidecars on a mounted reader (bounded depth).
-pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
     let mut out = Vec::new();
     let mut stack = vec![(device_root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -240,8 +241,6 @@ pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnota
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                let (doc_title, doc_author) =
-                    bindery_formats::annotations::extract_koreader_doc_props(&raw);
                 for item in parse_koreader_lua(&raw) {
                     let id = format!(
                         "koreader:{}:{}:{}",
@@ -249,14 +248,10 @@ pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnota
                         item.location,
                         item.text.chars().take(48).collect::<String>()
                     );
-                    let book_title = item
-                        .book_title
-                        .or_else(|| doc_title.clone())
-                        .unwrap_or_else(|| stem.clone());
-                    let book_author = item.book_author.or_else(|| doc_author.clone());
+                    let book_title = item.book_title.unwrap_or_else(|| stem.clone());
                     out.push(DeviceAnnotation {
                         book_title,
-                        book_author,
+                        book_author: item.book_author,
                         format: fmt.clone(),
                         source_user: "koreader".to_owned(),
                         kind: item.kind,
@@ -270,7 +265,7 @@ pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnota
             }
         }
     }
-    Ok(out)
+    out
 }
 
 fn normalize_match(s: &str) -> String {
@@ -328,12 +323,12 @@ pub fn import_from_mounted(
 ) -> bindery_catalogue::Result<(usize, usize)> {
     let mut all = read_kobo(device_root)?;
     all.extend(read_kindle_clippings(device_root)?);
-    all.extend(read_koreader_sidecars(device_root)?);
+    all.extend(read_koreader_sidecars(device_root));
     if all.is_empty() {
         return Ok((0, 0));
     }
     let lib = bindery_catalogue::library::Library::open(library_root)?;
-    let mut imported = 0usize;
+    let mut batch = Vec::with_capacity(all.len());
     let mut unmatched = 0usize;
     for ann in all {
         let needle = normalize_match(&ann.book_title);
@@ -407,24 +402,21 @@ pub fn import_from_mounted(
         } else {
             (String::new(), ann.text.clone())
         };
-        add_annotation(
-            library_root,
-            &NewAnnotation {
-                book_id: book.id,
-                format,
-                annot_type: ann.kind.as_label().to_owned(),
-                highlighted_text: text,
-                notes: ann.note,
-                title,
-                color: ann.color.unwrap_or_else(|| "yellow".to_owned()),
-                location: ann.location,
-                annot_id: ann.annot_id,
-                user: Some(ann.source_user),
-                ..Default::default()
-            },
-        )?;
-        imported += 1;
+        batch.push(NewAnnotation {
+            book_id: book.id,
+            format,
+            annot_type: ann.kind.as_label().to_owned(),
+            highlighted_text: text,
+            notes: ann.note,
+            title,
+            color: ann.color.unwrap_or_else(|| "yellow".to_owned()),
+            location: ann.location,
+            annot_id: ann.annot_id,
+            user: Some(ann.source_user),
+            ..Default::default()
+        });
     }
+    let imported = add_many(library_root, &batch)?;
     Ok((imported, unmatched))
 }
 
@@ -705,5 +697,51 @@ mod tests {
             bindery_catalogue::annotations::list(&lib, Some(jr_id), None, None).unwrap();
         assert_eq!(jr_annots.len(), 1);
         assert_eq!(jr_annots[0].highlighted_text, "Suffix quote.");
+    }
+
+    #[test]
+    fn kindle_multiple_notes_at_same_location_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("dune.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Kindle");
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            concat!(
+                "Dune (Frank Herbert)\n",
+                "- Your Note on Location 185 | Added on Monday, April 1, 2026 10:01:00 AM\n\n",
+                "First margin thought.\n",
+                "==========\n",
+                "Dune (Frank Herbert)\n",
+                "- Your Note on Location 185 | Added on Monday, April 1, 2026 10:02:00 AM\n\n",
+                "Second margin thought.\n",
+                "==========\n",
+            ),
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 2);
+        assert_eq!(unmatched, 0);
+
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_ne!(stored[0].annot_id, stored[1].annot_id);
+        assert!(stored.iter().any(|a| a.notes == "First margin thought."));
+        assert!(stored.iter().any(|a| a.notes == "Second margin thought."));
     }
 }

@@ -2,8 +2,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted, text_field,
-        tonal_button,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted,
+        segmented_control, text_field, tonal_button,
     },
 };
 use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
@@ -463,23 +463,26 @@ pub(super) fn view(s: &State, p: Palette) -> El {
 
     let mut nav_bar = row()
         .gap(6.)
+        .center_y()
         .flex_wrap()
-        .child(button(
+        .child(segmented_control(
             "mtp-view",
-            if browser.catalogue {
-                "Browse folders"
-            } else {
-                "Browse book catalogue"
-            },
+            "MTP browser mode",
+            &["Book catalogue", "Folders"],
+            usize::from(!browser.catalogue),
             p,
             !s.busy,
-            |s, _| {
+            |s, idx, _| {
+                let want_catalogue = idx == 0;
                 let Some(mut next) = s.devices.mtp.live.clone() else {
                     return;
                 };
-                next.catalogue = !next.catalogue;
+                if next.catalogue == want_catalogue {
+                    return;
+                }
+                next.catalogue = want_catalogue;
                 next.path.clear();
-                s.run("Reading storage…", move || next.reload())
+                s.run("Reading storage…", move || next.reload());
             },
         ))
         .child(button("mtp-parent", "Up", p, !s.busy, |s, _| {

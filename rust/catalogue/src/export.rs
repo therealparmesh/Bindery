@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const DEFAULT_TEMPLATE: &str = "{author_sort}/{title}/{title} - {authors}";
+const DEFAULT_TEMPLATE: &str = "{author_sort}/{title}/{title} - {authors}";
 
 #[derive(Clone)]
 pub struct Options {
@@ -569,7 +569,7 @@ impl Destination {
         temp.persist(path)?;
         Ok(())
     }
-    pub fn companions(&self, cover: Option<&[u8]>, opf: Option<&[u8]>) -> Result<()> {
+    fn companions(&self, cover: Option<&[u8]>, opf: Option<&[u8]>) -> Result<()> {
         if let Some(c) = cover {
             self.format("jpg", |p| Ok(fs::write(p, c)?))?
         }

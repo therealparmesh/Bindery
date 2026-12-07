@@ -9,6 +9,7 @@ use crate::{
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
 use rune::{El, ScrollSpec, col, row};
+use rune_kit::ScrollBar;
 use std::{
     collections::VecDeque,
     fs,
@@ -43,6 +44,9 @@ pub enum Choice {
 }
 
 impl Batch {
+    pub(crate) fn set_replace(&mut self, replace: bool) {
+        self.replace = replace;
+    }
     pub fn read(root: &Path, files: Vec<PathBuf>) -> Self {
         let mut batch = Self {
             replace: bindery_catalogue::preferences::replace_duplicate_formats(),
@@ -241,12 +245,13 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 p,
                 ready,
                 |s| {
-                    if let Some(b) = s.duplicate_review.as_mut() {
+                    if let Some(b) = s.duplicate_review.as_ref() {
                         let value = !b.replace;
-                        match bindery_catalogue::preferences::set_replace_duplicate_formats(value) {
-                            Ok(()) => b.replace = value,
-                            Err(e) => s.message = e.to_string(),
-                        }
+                        s.run("Saving duplicate format preference…", move || {
+                            bindery_catalogue::preferences::set_replace_duplicate_formats(value)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::ReplaceDuplicateFormats(value))
+                        });
                     }
                 },
             )));
@@ -308,8 +313,9 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .w_full()
         .h_full()
         .child(top_bar(bar, p))
-        .child(crate::theme::with_scroll_bar(
+        .child(
             col()
+                .key("duplicates-scroll")
                 .w_full()
                 .grow(1.)
                 .min_h(0.)
@@ -324,7 +330,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                         .child(rune::el().grow(1.))
                         .child(content)
                         .child(rune::el().grow(1.)),
-                ),
-            p,
-        ))
+                )
+                .scroll_bar(crate::theme::kit_ref(p)),
+        )
 }

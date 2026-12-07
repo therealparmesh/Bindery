@@ -21,13 +21,9 @@ pub struct Results {
     pub unreadable: usize,
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    crate::preferences::fnv1a64(bytes)
-}
-
 fn index_path(root: &Path) -> Result<PathBuf> {
     let canon = root.canonicalize()?;
-    let hash = fnv1a64(canon.as_os_str().as_encoded_bytes());
+    let hash = crate::preferences::fnv1a64(canon.as_os_str().as_encoded_bytes());
     let base = crate::preferences::bindery_state_dir().join("rune-full-text");
     fs::create_dir_all(&base)?;
     Ok(base.join(format!("{hash:016x}.sqlite")))
@@ -146,8 +142,14 @@ mod tests {
 
     #[test]
     fn fnv1a64_is_deterministic_and_transient_read_error_does_not_evict() {
-        assert_eq!(fnv1a64(b"/tmp/library"), fnv1a64(b"/tmp/library"));
-        assert_ne!(fnv1a64(b"/tmp/library_a"), fnv1a64(b"/tmp/library_b"));
+        assert_eq!(
+            crate::preferences::fnv1a64(b"/tmp/library"),
+            crate::preferences::fnv1a64(b"/tmp/library")
+        );
+        assert_ne!(
+            crate::preferences::fnv1a64(b"/tmp/library_a"),
+            crate::preferences::fnv1a64(b"/tmp/library_b")
+        );
 
         let child = "BINDERY_FTS_TRANSIENT_CHILD";
         if std::env::var_os(child).is_none() {

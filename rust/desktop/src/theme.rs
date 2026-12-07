@@ -7,10 +7,9 @@ use rune::{
     tok::{TextStyle, type_},
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonMetrics, ButtonVariant, BySize, Checkbox, CheckboxColors,
-    ControlSize, DateValue, Divider, FieldMetrics, Keybind, Kit, Loader, PaletteFocus, PaletteSeed,
-    ScrollBar, SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics,
-    TextInput,
+    Badge, BadgeVariant, Button, ButtonMetrics, ButtonVariant, BySize, CheckboxColors, ControlSize,
+    DateValue, Divider, FieldMetrics, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar,
+    SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput,
 };
 use std::sync::OnceLock;
 
@@ -339,16 +338,17 @@ pub fn muted(value: impl Into<String>, p: Palette) -> El {
         .wrap()
 }
 
-pub fn divider(p: Palette) -> El {
-    Divider::horizontal().build(kit_ref(p))
-}
-
-pub fn subtle_divider(p: Palette) -> El {
-    Divider::horizontal().build(kit_ref(p)).opacity(0.5)
-}
-
-pub fn v_divider(p: Palette) -> El {
-    Divider::vertical().build(kit_ref(p)).h(20.)
+/// Sanitize an arbitrary string for safe use as a Rune element key segment (no `/` or spaces).
+pub fn key_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() { "item".into() } else { out }
 }
 
 /// Edge-to-edge native desktop top bar with subtle hairline bottom divider.
@@ -365,7 +365,7 @@ pub fn top_bar(content: El, p: Palette) -> El {
                 .gap(10.)
                 .child(content),
         )
-        .child(divider(p))
+        .child(Divider::horizontal().build(kit_ref(p)))
 }
 
 /// Clean elevated content surface (e.g., data table or primary pane).
@@ -509,24 +509,6 @@ pub fn danger_button(
         .key(key.to_owned())
 }
 
-/// Accessible icon-only checkbox backed by [`rune_kit::Checkbox`].
-pub fn checkbox(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    checked: bool,
-    p: Palette,
-    enabled: bool,
-    on_toggle: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    Checkbox::new(checked)
-        .label(label)
-        .hide_label()
-        .disabled(!enabled)
-        .on_toggle_tx(on_toggle)
-        .build(kit_ref(p))
-        .key(key.into())
-}
-
 /// Accessible toggle switch backed by [`rune_kit::Switch`].
 pub fn switch_control(
     key: impl Into<String>,
@@ -542,16 +524,6 @@ pub fn switch_control(
         .on_toggle(on_toggle)
         .build(kit_ref(p))
         .key(key.into())
-}
-
-/// Native keycap badge row backed by [`rune_kit::Keybind`].
-pub fn keybind<S: AsRef<str>>(keys: &[S], p: Palette) -> El {
-    Keybind::new(keys).build(kit_ref(p))
-}
-
-/// Wrap any scrollable container with Rune Kit's live-driven native scroll bar.
-pub fn with_scroll_bar(viewport: El, p: Palette) -> El {
-    viewport.scroll_bar(kit_ref(p))
 }
 
 /// Parse a Calibre/ISO date (`YYYY-MM-DD…`, `YYYY-MM`, or `YYYY`) into a [`rune_kit::DateValue`].
@@ -575,11 +547,6 @@ pub fn parse_date_value(raw: &str) -> Option<DateValue> {
         return DateValue::parse(&format!("{trimmed}-01-01"));
     }
     None
-}
-
-/// Format a [`rune_kit::DateValue`] as canonical `YYYY-MM-DD`.
-pub fn format_date_value(date: DateValue) -> String {
-    date.to_string()
 }
 
 /// Local calendar date for highlighting "today" in [`rune_kit::DateField`].
@@ -756,7 +723,7 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
     } else {
         (p.surface_container_high, p.on_surface, p.outline_variant)
     };
-    let mut content = row().w_full().center_y().gap(8.);
+    let mut content = row().w_full().center_y().gap(8.).shrink_by(0.);
     if busy {
         content = content.child(Loader::new().size(15.).color(fg).build(k));
     }
@@ -797,7 +764,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn material_design_palettes_meet_wcag_aa_contrast_in_light_and_dark() {
+    fn editorial_indigo_palettes_meet_wcag_aa_contrast_in_light_and_dark() {
         for dark in [false, true] {
             let p = palette(dark);
             let k = kit_ref(p);

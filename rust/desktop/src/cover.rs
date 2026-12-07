@@ -97,8 +97,7 @@ pub fn crop(
     save(&image.crop_imm(x, y, width, height), destination)
 }
 
-/// Automatically trim uniform or near-uniform borders from a cover image,
-/// Crop uniform outer margins from a cover image.
+/// Automatically trim uniform or near-uniform outer margins from a cover image.
 pub fn trim(source: &Path, destination: &Path) -> Result<()> {
     let image = load(source)?;
     let rgb = image.to_rgb8();

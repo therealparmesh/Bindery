@@ -2410,7 +2410,7 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
 }
 
 #[test]
-fn metadata_field_audit_restore_title_sort_search_timestamp_and_series_sort() {
+fn restore_title_sort_search_timestamp_and_series_sort() {
     let (dir, lib) = new_library();
     let txt = dir.path().join("book.txt");
     fs::write(&txt, "body").unwrap();
@@ -3088,7 +3088,7 @@ fn search_pages_quoted_colons_vl_ci_and_user_categories() {
 }
 
 #[test]
-fn normalize_datetime_windows_names_catalog_identifiers_and_low_severity_fixes() {
+fn normalize_datetime_windows_names_and_catalog_identifiers() {
     use bindery_catalogue::{UNDEFINED_DATE, bulk, normalize_datetime, wireless_sync};
 
     // normalize_datetime preserves explicit full midnight timestamps and accepts +0000/-0500
@@ -3292,7 +3292,7 @@ fn conversion_embed_clears_stale_user_metadata_when_library_has_no_custom_column
 }
 
 #[test]
-fn round2_regressions_rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
+fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
     use bindery_catalogue::{bulk, conversion};
 
     // 1. Bug 2: rename_category non-ASCII case-only merge on single-valued series & publisher

@@ -16,13 +16,6 @@ pub enum AnnotationKind {
 }
 
 impl AnnotationKind {
-    pub fn as_calibre_type(self) -> &'static str {
-        match self {
-            Self::Highlight | Self::Underline | Self::Note => "highlight",
-            Self::Bookmark => "bookmark",
-        }
-    }
-
     pub fn as_label(self) -> &'static str {
         match self {
             Self::Highlight => "highlight",
@@ -789,14 +782,6 @@ fn lua_doc_props(root: &LuaValue) -> (Option<String>, Option<String>) {
     (title, author)
 }
 
-/// Extract `(title, authors)` from a KOReader `.sdr/metadata.*.lua` `doc_props` table.
-pub fn extract_koreader_doc_props(raw: &str) -> (Option<String>, Option<String>) {
-    let Some(root) = LuaParser::new(raw).parse_root() else {
-        return (None, None);
-    };
-    lua_doc_props(&root)
-}
-
 fn is_koreader_annotation_entry(val: &LuaValue) -> bool {
     val.get("datetime").and_then(LuaValue::as_str).is_some()
         && (val.get("text").and_then(LuaValue::as_str).is_some()
@@ -1152,7 +1137,7 @@ pub fn to_markdown(book_title: &str, items: &[ExtractedAnnotation]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lopdf::{Dictionary, Object, Stream, dictionary};
+    use lopdf::{Object, Stream, dictionary};
 
     #[test]
     fn extracts_pdf_highlights_and_notes() {
@@ -1194,7 +1179,6 @@ mod tests {
             "Pages" => pages_id,
         });
         doc.trailer.set("Root", catalog_id);
-        let _ = Dictionary::new();
         doc.save(&pdf_path).unwrap();
 
         let anns = extract_pdf_annotations(&pdf_path).unwrap();
@@ -1271,10 +1255,6 @@ return {
         },
     },
 }"#;
-        let (doc_title, doc_author) = extract_koreader_doc_props(lua);
-        assert_eq!(doc_title.as_deref(), Some("Harbour Lantern"));
-        assert_eq!(doc_author.as_deref(), Some("Ada Lovelace"));
-
         let ko = parse_koreader_lua(lua);
         assert_eq!(ko.len(), 2);
         assert_eq!(ko[0].kind, AnnotationKind::Highlight);

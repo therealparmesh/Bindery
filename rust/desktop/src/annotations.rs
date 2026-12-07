@@ -4,13 +4,14 @@ use crate::{
     State, Update, dialog,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading,
-        headline, multiline_field, muted, segmented_control, status_banner, text_field,
-        text_input_control, title_sm, tonal_button, top_bar,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline,
+        multiline_field, muted, segmented_control, status_banner, text_field, text_input_control,
+        title_sm, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::annotations::{Annotation, NewAnnotation};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row};
+use rune_kit::{Field, ScrollBar};
 use std::path::PathBuf;
 
 pub struct Pane {
@@ -353,41 +354,14 @@ impl State {
     }
 }
 
-pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+fn annotations_controls_card(
+    s: &State,
+    pane: &Pane,
+    active_book: Option<&crate::Book>,
+    p: Palette,
+) -> El {
+    let kit = theme::kit_ref(p);
     let ready = !s.busy;
-    let active_book = pane.book_id.or(s.selected).and_then(|id| {
-        s.library
-            .as_ref()
-            .and_then(|lib| lib.books.iter().find(|b| b.id == id))
-    });
-    let page_title = if !pane.scope_all
-        && let Some(b) = active_book
-    {
-        format!("Annotations — {}", b.title)
-    } else {
-        "Annotations".to_owned()
-    };
-
-    let bar = row()
-        .w_full()
-        .center_y()
-        .gap(8.)
-        .child(headline(page_title, p).grow(1.))
-        .child(button(
-            "annotations-close",
-            "Back to library",
-            p,
-            ready,
-            |s, _| {
-                s.annotations = None;
-                if let Some(root) = s.root()
-                    && let Ok(lib) = bindery_catalogue::library::Library::open(&root)
-                {
-                    s.set_library(lib);
-                }
-            },
-        ));
-
     let mut controls = row()
         .w_full()
         .center_y()
@@ -408,9 +382,9 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     }
                 },
             )
-            .leading_icon(theme::kit_ref(p).glyph.search)
+            .leading_icon(kit.glyph.search)
             .on_submit(|s: &mut State, _| s.refresh_annotations())
-            .build(theme::kit_ref(p))
+            .build(kit)
             .key("ann-search")
             .grow(1.)
             .min_w(220.),
@@ -538,152 +512,297 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             |s, tx| s.export_annotations_as("w3c", tx),
         ));
 
-    let mut content = col()
-        .w(960.)
-        .h_full()
-        .min_h(0.)
-        .gap(12.)
-        .child(card(p).padding(16.).gap(10.).child(controls).child(io_row));
+    card(p).padding(16.).gap(10.).child(controls).child(io_row)
+}
 
-    if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, s.busy, p));
+fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette) -> El {
+    let kit = theme::kit_ref(p);
+    let mut meta_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .child(segmented_control(
+            "ann-new-type",
+            "Annotation type",
+            &NEW_TYPES,
+            pane.new_type,
+            p,
+            ready,
+            |s, idx, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.new_type = idx;
+                }
+            },
+        ))
+        .child(segmented_control(
+            "ann-new-color",
+            "Highlight color",
+            &COLORS,
+            pane.new_color,
+            p,
+            ready,
+            |s, idx, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.new_color = idx;
+                }
+            },
+        ));
+    if !book.formats.is_empty() {
+        let fmt_labels: Vec<&str> = book.formats.iter().map(|f| f.name.as_str()).collect();
+        let sel_idx = pane.new_format_idx.min(fmt_labels.len().saturating_sub(1));
+        meta_row = meta_row.child(segmented_control(
+            "ann-new-format",
+            "Format",
+            &fmt_labels,
+            sel_idx,
+            p,
+            ready,
+            |s, idx, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.new_format_idx = idx;
+                }
+            },
+        ));
+    }
+    card(p)
+        .key("ann-add-card")
+        .padding(16.)
+        .gap(8.)
+        .child(heading(
+            format!("Add annotation to “{}”", book.title),
+            15.,
+            p,
+        ))
+        .child(meta_row)
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .child(
+                    text_field(
+                        &pane.new_text,
+                        "ann-new-text",
+                        if pane.new_type == 1 {
+                            "Bookmark title"
+                        } else {
+                            "Highlighted passage"
+                        },
+                        if pane.new_type == 1 {
+                            "Bookmark title…"
+                        } else {
+                            "Highlighted passage or quote…"
+                        },
+                        p,
+                        ready,
+                        |s: &mut State| {
+                            if let Some(a) = s.annotations.as_mut() {
+                                &mut a.new_text
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
+                    )
+                    .grow(2.),
+                )
+                .child(
+                    text_field(
+                        &pane.new_location,
+                        "ann-new-location",
+                        "Location / chapter / page",
+                        "Page, chapter, or location…",
+                        p,
+                        ready,
+                        |s: &mut State| {
+                            if let Some(a) = s.annotations.as_mut() {
+                                &mut a.new_location
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
+                    )
+                    .grow(1.),
+                ),
+        )
+        .child(
+            Field::new()
+                .label("Note")
+                .control(multiline_field(
+                    &pane.new_note,
+                    "ann-new-note",
+                    "Annotation note",
+                    p,
+                    ready,
+                    |s: &mut State| {
+                        if let Some(a) = s.annotations.as_mut() {
+                            &mut a.new_note
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
+                ))
+                .build(kit),
+        )
+        .child(row().child(filled_button(
+            "ann-add-submit",
+            "Save annotation",
+            p,
+            ready
+                && (!pane.new_text.text.trim().is_empty() || !pane.new_note.text.trim().is_empty()),
+            |s, _| s.add_annotation_entry(),
+        )))
+}
+
+fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) -> El {
+    let id = ann.id;
+    let mut item_card = card(p).key(format!("ann-item-{id}")).padding(14.).gap(6.);
+    let mut hdr = row()
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .child(title_sm(ann.book_title.clone(), p).grow(1.))
+        .child(badge(&ann.format, BadgeTone::Primary, p))
+        .child(badge(&ann.annot_type, BadgeTone::Neutral, p));
+    if !ann.location.is_empty() {
+        hdr = hdr.child(badge(&ann.location, BadgeTone::Subtle, p));
+    }
+    item_card = item_card.child(hdr);
+
+    let quote = if !ann.highlighted_text.is_empty() {
+        &ann.highlighted_text
+    } else {
+        &ann.title
+    };
+    if !quote.is_empty() {
+        item_card = item_card.child(
+            col()
+                .w_full()
+                .px(10.)
+                .py(6.)
+                .radius(6.)
+                .fill(p.surface_container_high)
+                .child(muted(format!("“{quote}”"), p)),
+        );
     }
 
-    // Add new annotation card for the active book (works for ANY attached format)
-    if let Some(book) = active_book {
-        let mut add_card = card(p)
-            .key("ann-add-card")
-            .padding(16.)
-            .gap(8.)
-            .child(heading(
-                format!("Add annotation to “{}”", book.title),
-                15.,
-                p,
-            ));
-        let mut meta_row = row()
-            .w_full()
-            .center_y()
-            .gap(8.)
-            .flex_wrap()
-            .child(segmented_control(
-                "ann-new-type",
-                "Annotation type",
-                &NEW_TYPES,
-                pane.new_type,
-                p,
-                ready,
-                |s, idx, _| {
-                    if let Some(a) = s.annotations.as_mut() {
-                        a.new_type = idx;
-                    }
-                },
-            ))
-            .child(segmented_control(
-                "ann-new-color",
-                "Highlight color",
-                &COLORS,
-                pane.new_color,
-                p,
-                ready,
-                |s, idx, _| {
-                    if let Some(a) = s.annotations.as_mut() {
-                        a.new_color = idx;
-                    }
-                },
-            ));
-        if !book.formats.is_empty() {
-            let fmt_labels: Vec<&str> = book.formats.iter().map(|f| f.name.as_str()).collect();
-            let sel_idx = pane.new_format_idx.min(fmt_labels.len().saturating_sub(1));
-            meta_row = meta_row.child(segmented_control(
-                "ann-new-format",
-                "Format",
-                &fmt_labels,
-                sel_idx,
-                p,
-                ready,
-                |s, idx, _| {
-                    if let Some(a) = s.annotations.as_mut() {
-                        a.new_format_idx = idx;
-                    }
-                },
-            ));
-        }
-        add_card = add_card
-            .child(meta_row)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.)
-                    .child(
-                        text_field(
-                            &pane.new_text,
-                            "ann-new-text",
-                            if pane.new_type == 1 {
-                                "Bookmark title"
-                            } else {
-                                "Highlighted passage"
-                            },
-                            if pane.new_type == 1 {
-                                "Bookmark title…"
-                            } else {
-                                "Highlighted passage or quote…"
-                            },
-                            p,
-                            ready,
-                            |s: &mut State| {
-                                if let Some(a) = s.annotations.as_mut() {
-                                    &mut a.new_text
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )
-                        .grow(2.),
-                    )
-                    .child(
-                        text_field(
-                            &pane.new_location,
-                            "ann-new-location",
-                            "Location / chapter / page",
-                            "Page, chapter, or location…",
-                            p,
-                            ready,
-                            |s: &mut State| {
-                                if let Some(a) = s.annotations.as_mut() {
-                                    &mut a.new_location
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )
-                        .grow(1.),
-                    ),
-            )
-            .child(field_label("Note", p))
+    if let Some((edit_id, ref edit_te)) = pane.editing
+        && edit_id == id
+    {
+        item_card
             .child(multiline_field(
-                &pane.new_note,
-                "ann-new-note",
-                "Annotation note",
+                edit_te,
+                format!("ann-edit-note-{id}"),
+                "Edit note",
                 p,
                 ready,
                 |s: &mut State| {
-                    if let Some(a) = s.annotations.as_mut() {
-                        &mut a.new_note
+                    if let Some(a) = s.annotations.as_mut()
+                        && let Some((_, te)) = a.editing.as_mut()
+                    {
+                        te
                     } else {
                         &mut s.scratch_edit
                     }
                 },
             ))
-            .child(row().child(filled_button(
-                "ann-add-submit",
-                "Save annotation",
-                p,
-                ready
-                    && (!pane.new_text.text.trim().is_empty()
-                        || !pane.new_note.text.trim().is_empty()),
-                |s, _| s.add_annotation_entry(),
-            )));
-        content = content.child(add_card);
+            .child(
+                row()
+                    .gap(6.)
+                    .child(filled_button(
+                        &format!("ann-edit-save-{id}"),
+                        "Save note",
+                        p,
+                        ready,
+                        move |s, _| s.save_annotation_edit(id),
+                    ))
+                    .child(button(
+                        &format!("ann-edit-cancel-{id}"),
+                        "Cancel",
+                        p,
+                        ready,
+                        |s, _| {
+                            if let Some(a) = s.annotations.as_mut() {
+                                a.editing = None;
+                            }
+                        },
+                    )),
+            )
+    } else {
+        if !ann.notes.is_empty() {
+            item_card = item_card.child(muted(&ann.notes, p));
+        }
+        let existing_note = ann.notes.clone();
+        item_card.child(
+            row()
+                .gap(6.)
+                .child(button(
+                    &format!("ann-edit-{id}"),
+                    "Edit note",
+                    p,
+                    ready,
+                    move |s, _| {
+                        if let Some(a) = s.annotations.as_mut() {
+                            a.editing = Some((id, TextEdit::new(&existing_note)));
+                        }
+                    },
+                ))
+                .child(danger_button(
+                    &format!("ann-del-{id}"),
+                    "Delete",
+                    p,
+                    ready,
+                    false,
+                    move |s, _| s.delete_annotation_entry(id),
+                )),
+        )
+    }
+}
+
+pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+    let kit = theme::kit_ref(p);
+    let ready = !s.busy;
+    let active_book = pane.book_id.or(s.selected).and_then(|id| {
+        s.library
+            .as_ref()
+            .and_then(|lib| lib.books.iter().find(|b| b.id == id))
+    });
+    let page_title = if !pane.scope_all
+        && let Some(b) = active_book
+    {
+        format!("Annotations — {}", b.title)
+    } else {
+        "Annotations".to_owned()
+    };
+
+    let bar = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(headline(page_title, p).grow(1.))
+        .child(button(
+            "annotations-close",
+            "Back to library",
+            p,
+            ready,
+            |s, _| {
+                s.annotations = None;
+                s.refresh();
+            },
+        ));
+
+    let mut content = col()
+        .w(960.)
+        .h_full()
+        .min_h(0.)
+        .gap(12.)
+        .child(annotations_controls_card(s, pane, active_book, p));
+
+    if !s.message.is_empty() {
+        content = content.child(status_banner(&s.message, s.busy, p));
+    }
+
+    if let Some(book) = active_book {
+        content = content.child(add_annotation_card(pane, book, ready, p));
     }
 
     let mut list = col().w_full().gap(8.).shrink_by(0.);
@@ -694,124 +813,20 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         )));
     } else {
         for ann in &pane.items {
-            let id = ann.id;
-            let mut item_card = card(p).key(format!("ann-item-{id}")).padding(14.).gap(6.);
-            let mut hdr = row()
-                .w_full()
-                .center_y()
-                .gap(6.)
-                .child(title_sm(ann.book_title.clone(), p).grow(1.))
-                .child(badge(&ann.format, BadgeTone::Primary, p))
-                .child(badge(&ann.annot_type, BadgeTone::Neutral, p));
-            if !ann.location.is_empty() {
-                hdr = hdr.child(badge(&ann.location, BadgeTone::Subtle, p));
-            }
-            item_card = item_card.child(hdr);
-
-            let quote = if !ann.highlighted_text.is_empty() {
-                &ann.highlighted_text
-            } else {
-                &ann.title
-            };
-            if !quote.is_empty() {
-                item_card = item_card.child(
-                    col()
-                        .w_full()
-                        .px(10.)
-                        .py(6.)
-                        .radius(6.)
-                        .fill(p.surface_container_high)
-                        .child(muted(format!("“{quote}”"), p)),
-                );
-            }
-
-            if let Some((edit_id, ref edit_te)) = pane.editing
-                && edit_id == id
-            {
-                item_card = item_card
-                    .child(multiline_field(
-                        edit_te,
-                        format!("ann-edit-note-{id}"),
-                        "Edit note",
-                        p,
-                        ready,
-                        |s: &mut State| {
-                            if let Some(a) = s.annotations.as_mut()
-                                && let Some((_, te)) = a.editing.as_mut()
-                            {
-                                te
-                            } else {
-                                &mut s.scratch_edit
-                            }
-                        },
-                    ))
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child(filled_button(
-                                &format!("ann-edit-save-{id}"),
-                                "Save note",
-                                p,
-                                ready,
-                                move |s, _| s.save_annotation_edit(id),
-                            ))
-                            .child(button(
-                                &format!("ann-edit-cancel-{id}"),
-                                "Cancel",
-                                p,
-                                ready,
-                                |s, _| {
-                                    if let Some(a) = s.annotations.as_mut() {
-                                        a.editing = None;
-                                    }
-                                },
-                            )),
-                    );
-            } else {
-                if !ann.notes.is_empty() {
-                    item_card = item_card.child(muted(&ann.notes, p));
-                }
-                let existing_note = ann.notes.clone();
-                item_card = item_card.child(
-                    row()
-                        .gap(6.)
-                        .child(button(
-                            &format!("ann-edit-{id}"),
-                            "Edit note",
-                            p,
-                            ready,
-                            move |s, _| {
-                                if let Some(a) = s.annotations.as_mut() {
-                                    a.editing = Some((id, TextEdit::new(&existing_note)));
-                                }
-                            },
-                        ))
-                        .child(danger_button(
-                            &format!("ann-del-{id}"),
-                            "Delete",
-                            p,
-                            ready,
-                            false,
-                            move |s, _| s.delete_annotation_entry(id),
-                        )),
-                );
-            }
-            list = list.child(item_card);
+            list = list.child(annotation_item_card(pane, ann, ready, p));
         }
     }
 
-    let scroll = theme::with_scroll_bar(
-        col()
-            .key("ann-scroll")
-            .w_full()
-            .min_h(0.)
-            .grow(1.)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list),
-        p,
-    );
+    let scroll = col()
+        .key("ann-scroll")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list)
+        .scroll_bar(kit);
 
     col()
         .key("annotations-pane")

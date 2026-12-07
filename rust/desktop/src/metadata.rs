@@ -5,12 +5,13 @@ use crate::{
     cover, dialog,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, divider, field_label, filled_button,
-        heading, headline, multiline_field, muted, section, segmented_control, status_banner,
-        subtle_divider, text_field, tonal_button, top_bar,
+        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading,
+        headline, multiline_field, muted, section, segmented_control, status_banner, text_field,
+        tonal_button, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
+use rune_kit::{Card, Collapsible, Divider, Field, ScrollBar};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -1451,8 +1452,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
             })
             .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
                 if let Some(ed) = s.editor.as_mut() {
-                    ed.fields[10] =
-                        TextEdit::new(date.map(theme::format_date_value).unwrap_or_default());
+                    ed.fields[10] = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
                 }
             });
         if let Some(today) = theme::local_today_date() {
@@ -1488,30 +1488,6 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
         && let Some(picker) = value_picker_combobox(editor, key, label, p, ready, overlays)
     {
         header = header.child(picker);
-    }
-    if key == "tags" && !editor.catalog.tags.is_empty() {
-        header = header.child(
-            rune_kit::Button::new(if editor.tag_manager_open {
-                "Close tags"
-            } else {
-                "Manage tags"
-            })
-            .variant(if editor.tag_manager_open {
-                rune_kit::ButtonVariant::Neutral
-            } else {
-                rune_kit::ButtonVariant::Outline
-            })
-            .control_size(rune_kit::ControlSize::Small)
-            .pressed(editor.tag_manager_open)
-            .disabled(!ready)
-            .on_press(|s: &mut State| {
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.tag_manager_open = !ed.tag_manager_open;
-                }
-            })
-            .build(theme::kit_ref(p))
-            .key("toggle-tag-manager"),
-        );
     }
     if key == "title_sort" {
         header = header.child(button(
@@ -1594,7 +1570,8 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
     if let Some(tray) = suggestion_tray(editor, key, p, ready) {
         box_col = box_col.child(tray);
     }
-    if key == "tags" && editor.tag_manager_open && !editor.catalog.tags.is_empty() {
+    if key == "tags" && !editor.catalog.tags.is_empty() {
+        let kit = theme::kit_ref(p);
         let mut tag_chips = row().w_full().gap(5.).flex_wrap();
         for (idx, (tag, count)) in editor.catalog.tags.iter().enumerate() {
             let active = editor.has_tag(tag);
@@ -1608,21 +1585,32 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
                             ed.toggle_tag(&t);
                         }
                     })
-                    .build(theme::kit_ref(p))
+                    .build(kit)
                     .key(format!("tag-mgr-{idx}")),
             );
         }
+        let drawer = col()
+            .key("tag-manager-drawer")
+            .w_full()
+            .padding(10.)
+            .gap(6.)
+            .radius(10.)
+            .fill(p.surface_container)
+            .border(1., p.outline_variant)
+            .child(muted("Click tags to add or remove from this book:", p))
+            .child(tag_chips);
         box_col = box_col.child(
-            col()
-                .key("tag-manager-drawer")
-                .w_full()
-                .padding(10.)
-                .gap(6.)
-                .radius(10.)
-                .fill(p.surface_container)
-                .border(1., p.outline_variant)
-                .child(muted("Click tags to add or remove from this book:", p))
-                .child(tag_chips),
+            Collapsible::new("Manage tags", editor.tag_manager_open)
+                .arrow_always()
+                .disabled(!ready)
+                .on_toggle(|s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        ed.tag_manager_open = !ed.tag_manager_open;
+                    }
+                })
+                .child(drawer)
+                .build(kit)
+                .key("toggle-tag-manager"),
         );
     }
     box_col
@@ -1682,108 +1670,110 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
         )
 }
 
-pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El>) -> El {
-    let ready = !s.busy;
+fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
+    if editor.lookup_diff.is_empty() && editor.lookup_prev_cover.is_none() {
+        return None;
+    }
+    let kit = theme::kit_ref(p);
+    let mut diff_card = Card::new()
+        .accent(p.primary)
+        .title("Downloaded metadata changes (click to toggle)", None);
+    for (i, (key, label, before, after)) in editor.lookup_diff.iter().enumerate() {
+        let current = editor.value(key);
+        let using_new = current == after;
+        let k = key.clone();
+        let b_val = before.clone();
+        let a_val = after.clone();
+        let short = |s: &str| {
+            if s.is_empty() {
+                "(empty)".to_owned()
+            } else if s.chars().count() > 48 {
+                let prefix: String = s.chars().take(48).collect();
+                format!("{prefix}…")
+            } else {
+                s.to_owned()
+            }
+        };
+        diff_card = diff_card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(theme::switch_control(
+                    format!("lookup-diff-toggle-{i}"),
+                    format!("Use downloaded {label}"),
+                    using_new,
+                    p,
+                    ready,
+                    move |s| {
+                        if let Some(ed) = s.editor.as_mut() {
+                            let target = if ed.value(&k) == a_val {
+                                b_val.clone()
+                            } else {
+                                a_val.clone()
+                            };
+                            ed.set_field_text(&k, target);
+                        }
+                    },
+                ))
+                .child(
+                    muted(format!("{} → {}", short(before), short(after)), p)
+                        .truncate()
+                        .grow(1.),
+                ),
+        );
+    }
+    if let (Some(prev), Some(downloaded)) =
+        (&editor.lookup_prev_cover, &editor.lookup_downloaded_cover)
+    {
+        let prev_path = prev.clone();
+        let dl_path = downloaded.clone();
+        let using_downloaded = editor.cover_path.as_ref() == Some(downloaded);
+        diff_card = diff_card.child(row().child(theme::switch_control(
+            "lookup-diff-cover",
+            "Use downloaded cover",
+            using_downloaded,
+            p,
+            ready,
+            move |s| {
+                let currently_downloaded = s
+                    .editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.cover_path.as_ref() == Some(&dl_path));
+                let target = if currently_downloaded {
+                    prev_path.clone()
+                } else {
+                    Some(dl_path.clone())
+                };
+                s.set_cover_draft(target);
+            },
+        )));
+    }
+    Some(
+        diff_card
+            .action(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.lookup_diff.clear();
+                    ed.lookup_prev_cover = None;
+                    ed.lookup_downloaded_cover = None;
+                }
+            }))
+            .build(kit)
+            .fill(p.secondary_container.alpha(0.55))
+            .border(1., p.outline_variant)
+            .key("lookup-diff-box"),
+    )
+}
+
+fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
     let mut fields = card(p)
         .w_full()
         .min_w(0.)
         .shrink_by(0.)
         .padding(20.)
         .gap(12.);
-    if !editor.lookup_diff.is_empty() || editor.lookup_prev_cover.is_some() {
-        let mut diff_box = col()
-            .key("lookup-diff-box")
-            .w_full()
-            .padding(12.)
-            .gap(8.)
-            .radius(10.)
-            .fill(p.secondary_container.alpha(0.55))
-            .border(1., p.outline_variant)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(section("Downloaded metadata changes (click to toggle)", p).grow(1.))
-                    .child(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
-                        if let Some(ed) = s.editor.as_mut() {
-                            ed.lookup_diff.clear();
-                            ed.lookup_prev_cover = None;
-                            ed.lookup_downloaded_cover = None;
-                        }
-                    })),
-            );
-        for (i, (key, label, before, after)) in editor.lookup_diff.iter().enumerate() {
-            let current = editor.value(key);
-            let using_new = current == after;
-            let k = key.clone();
-            let b_val = before.clone();
-            let a_val = after.clone();
-            let short = |s: &str| {
-                if s.is_empty() {
-                    "(empty)".to_owned()
-                } else if s.chars().count() > 48 {
-                    let prefix: String = s.chars().take(48).collect();
-                    format!("{prefix}…")
-                } else {
-                    s.to_owned()
-                }
-            };
-            diff_box = diff_box.child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(theme::switch_control(
-                        format!("lookup-diff-toggle-{i}"),
-                        format!("Use downloaded {label}"),
-                        using_new,
-                        p,
-                        ready,
-                        move |s| {
-                            if let Some(ed) = s.editor.as_mut() {
-                                let target = if ed.value(&k) == a_val {
-                                    b_val.clone()
-                                } else {
-                                    a_val.clone()
-                                };
-                                ed.set_field_text(&k, target);
-                            }
-                        },
-                    ))
-                    .child(
-                        muted(format!("{} → {}", short(before), short(after)), p)
-                            .truncate()
-                            .grow(1.),
-                    ),
-            );
-        }
-        if let (Some(prev), Some(downloaded)) =
-            (&editor.lookup_prev_cover, &editor.lookup_downloaded_cover)
-        {
-            let prev_path = prev.clone();
-            let dl_path = downloaded.clone();
-            let using_downloaded = editor.cover_path.as_ref() == Some(downloaded);
-            diff_box = diff_box.child(row().child(theme::switch_control(
-                "lookup-diff-cover",
-                "Use downloaded cover",
-                using_downloaded,
-                p,
-                ready,
-                move |s| {
-                    let currently_downloaded = s
-                        .editor
-                        .as_ref()
-                        .is_some_and(|ed| ed.cover_path.as_ref() == Some(&dl_path));
-                    let target = if currently_downloaded {
-                        prev_path.clone()
-                    } else {
-                        Some(dl_path.clone())
-                    };
-                    s.set_cover_draft(target);
-                },
-            )));
-        }
+    if let Some(diff_box) = lookup_diff_card(editor, p, ready) {
         fields = fields.child(diff_box);
     }
     fields = fields
@@ -1842,12 +1832,12 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
         )
         .child(labeled_field(editor, 4, p, ready, overlays))
         .child(rating_picker(editor, p, ready))
-        .child(subtle_divider(p))
+        .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(labeled_field(editor, 9, p, ready, overlays));
 
     if !editor.custom.is_empty() {
         fields = fields
-            .child(divider(p).key("custom-cols-divider"))
+            .child(Divider::horizontal().build(kit).key("custom-cols-divider"))
             .child(section("Custom columns", p).key("custom-cols-heading"));
         for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
             let key_focus = key.clone();
@@ -1897,7 +1887,11 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
             fields = fields.child(custom_box);
         }
     }
+    fields
+}
 
+fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
+    let kit = theme::kit_ref(p);
     let mut art = card(p)
         .key("cover-drop-target")
         .w_full()
@@ -2020,7 +2014,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
             .key("metadata-editions")
             .w_full()
             .gap(8.)
-            .child(subtle_divider(p))
+            .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Matching editions", p));
         for (index, edition) in editions.iter().enumerate() {
             let description = ["title", "authors", "publisher", "pubdate"]
@@ -2045,7 +2039,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
             .key("metadata-kindle-editions")
             .w_full()
             .gap(8.)
-            .child(subtle_divider(p))
+            .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Kindle editions", p));
         for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
             let selected = path.clone();
@@ -2118,11 +2112,9 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                         ),
                 )
                 .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Crop (x, y, width, height in px)", p))
-                        .child(
+                    Field::new()
+                        .label("Crop (x, y, width, height in px)")
+                        .control(
                             row()
                                 .w_full()
                                 .gap(6.)
@@ -2149,7 +2141,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                                 .child(button("crop", "Crop", p, ready, |s, _| {
                                     s.change_cover("crop")
                                 })),
-                        ),
+                        )
+                        .build(kit),
                 )
                 .child(
                     row().w_full().pt(2.).child(
@@ -2187,7 +2180,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .key("metadata-from-format")
                 .w_full()
                 .gap(8.)
-                .child(subtle_divider(p))
+                .child(Divider::horizontal().build(kit).opacity(0.5))
                 .child(heading("From book format", 15., p))
                 .child(fmt_picker)
                 .child(
@@ -2209,12 +2202,12 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 ),
         );
     }
-    art = art.child(
+    art.child(
         col()
             .key("metadata-download-section")
             .w_full()
             .gap(12.)
-            .child(subtle_divider(p))
+            .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(heading("Download metadata", 15., p))
             .child(muted(
                 "Look up bibliographic fields and covers from configured sources before saving.",
@@ -2257,8 +2250,10 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     .grow(1.),
                 ),
             ),
-    );
+    )
+}
 
+fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
     let title_preview = editor.fields[0].text.trim();
     let has_prev = s.adjacent_book_id(editor.book_id, -1).is_some();
     let has_next = s.adjacent_book_id(editor.book_id, 1).is_some();
@@ -2305,22 +2300,29 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
             s.message = "Reverted unsaved changes.".into();
         }));
     }
-    bar = bar
-        .child(button("cancel", "Cancel", p, ready, |s, _| {
-            if let Some(ed) = s.editor.as_mut()
-                && ed.is_dirty()
-                && !ed.confirm_discard
-            {
-                ed.confirm_discard = true;
-                return;
-            }
-            s.editor = None;
-            s.pending_edit_book = None;
-            s.message.clear();
-        }))
-        .child(filled_button("save", "Save changes", p, ready, |s, _| {
-            s.save_metadata()
-        }));
+    bar.child(button("cancel", "Cancel", p, ready, |s, _| {
+        if let Some(ed) = s.editor.as_mut()
+            && ed.is_dirty()
+            && !ed.confirm_discard
+        {
+            ed.confirm_discard = true;
+            return;
+        }
+        s.editor = None;
+        s.pending_edit_book = None;
+        s.message.clear();
+    }))
+    .child(filled_button("save", "Save changes", p, ready, |s, _| {
+        s.save_metadata()
+    }))
+}
+
+pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
+    let ready = !s.busy;
+    let fields = metadata_fields_card(editor, p, ready, overlays);
+    let art = cover_art_card(editor, p, ready);
+    let bar = metadata_top_bar(s, editor, p, ready);
 
     let mut root = col()
         .key("screen-metadata")
@@ -2362,21 +2364,10 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .px(16.)
                 .pt(12.)
                 .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(10.)
-                        .padding(12.)
-                        .radius(10.)
-                        .fill(p.error_container)
-                        .border(1., p.error.alpha(0.35))
-                        .child(
-                            rune::text("Discard unsaved metadata and cover changes?")
-                                .font(rune::tok::TextStyle::new(13., 580.))
-                                .color(p.on_error_container)
-                                .grow(1.),
-                        )
-                        .child(danger_button(
+                    Card::new()
+                        .accent(p.error)
+                        .title("Discard unsaved metadata and cover changes?", None)
+                        .action(danger_button(
                             "metadata-discard-yes",
                             "Discard changes",
                             p,
@@ -2388,7 +2379,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                                 s.message.clear();
                             },
                         ))
-                        .child(button(
+                        .action(button(
                             "metadata-discard-no",
                             "Keep editing",
                             p,
@@ -2398,7 +2389,10 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                                     ed.confirm_discard = false;
                                 }
                             },
-                        )),
+                        ))
+                        .build(kit)
+                        .fill(p.error_container)
+                        .border(1., p.error.alpha(0.35)),
                 ),
         );
     }
@@ -2409,7 +2403,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
             .min_h(0.)
             .padding(16.)
             .gap(16.)
-            .child(crate::theme::with_scroll_bar(
+            .child(
                 col()
                     .key("metadata-fields-scroll")
                     .grow(1.)
@@ -2418,10 +2412,10 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
-                    .child(fields),
-                p,
-            ))
-            .child(crate::theme::with_scroll_bar(
+                    .child(fields)
+                    .scroll_bar(kit),
+            )
+            .child(
                 col()
                     .key("metadata-cover-scroll")
                     .w(340.)
@@ -2429,9 +2423,9 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
-                    .child(art),
-                p,
-            )),
+                    .child(art)
+                    .scroll_bar(kit),
+            ),
     );
     if !s.message.is_empty() {
         root = root.child(

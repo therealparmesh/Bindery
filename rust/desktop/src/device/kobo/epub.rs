@@ -123,36 +123,35 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 |o| &mut o.override_kobo_replace_existing,
             )),
     );
-    controls = controls
-        .child(field_label("Send formats, in priority order", p))
-        .child(
-            text_field(
-                &e.formats,
-                "kobo-format-order",
-                "Send formats, in order",
-                "kepub, epub, pdf",
-                p,
-                !s.busy,
-                |s: &mut State| {
-                    if let Some(ed) = s.devices.kobo_epub.as_mut() {
-                        &mut ed.formats
-                    } else {
-                        &mut s.scratch_edit
-                    }
-                },
+    let kit = crate::theme::kit_ref(p);
+    controls = controls.child(
+        rune_kit::Field::new()
+            .label("Send formats, in priority order")
+            .control(
+                text_field(
+                    &e.formats,
+                    "kobo-format-order",
+                    "Send formats, in order",
+                    "kepub, epub, pdf",
+                    p,
+                    !s.busy,
+                    |s: &mut State| {
+                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                            &mut ed.formats
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
+                )
+                .w(340.),
             )
-            .w(340.),
-        );
+            .build(kit),
+    );
     if opts.kepubify {
         controls = controls.child(
-            col()
-                .key("kobo-kepubify-options")
-                .gap(6.)
-                .child(field_label(
-                    "Conversion template (leave empty to convert all)",
-                    p,
-                ))
-                .child(text_field(
+            rune_kit::Field::new()
+                .label("Conversion template (leave empty to convert all)")
+                .control(text_field(
                     &e.condition,
                     "kobo-convert-condition",
                     "Conversion template (empty converts all)",
@@ -166,7 +165,9 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                             &mut s.scratch_edit
                         }
                     },
-                )),
+                ))
+                .build(kit)
+                .key("kobo-kepubify-options"),
         );
     }
     controls = controls.child(toggle(
@@ -180,37 +181,46 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
         controls = controls.child(
             col()
                 .key("kobo-css-options")
-                .gap(6.)
-                .child(field_label("Stylesheet for all Kobo readers", p))
-                .child(crate::ui::multiline_field(
-                    &e.css,
-                    "kobo-css-all",
-                    "Stylesheet for all Kobo readers",
-                    p,
-                    !s.busy,
-                    |s: &mut State| {
-                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
-                            &mut ed.css
-                        } else {
-                            &mut s.scratch_edit
-                        }
-                    },
-                ))
-                .child(field_label("Stylesheet for this model", p))
-                .child(crate::ui::multiline_field(
-                    &e.device_css,
-                    "kobo-css-device",
-                    "Stylesheet for this model",
-                    p,
-                    !s.busy,
-                    |s: &mut State| {
-                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
-                            &mut ed.device_css
-                        } else {
-                            &mut s.scratch_edit
-                        }
-                    },
-                )),
+                .w_full()
+                .gap(8.)
+                .child(
+                    rune_kit::Field::new()
+                        .label("Stylesheet for all Kobo readers")
+                        .control(crate::ui::multiline_field(
+                            &e.css,
+                            "kobo-css-all",
+                            "Stylesheet for all Kobo readers",
+                            p,
+                            !s.busy,
+                            |s: &mut State| {
+                                if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                                    &mut ed.css
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        ))
+                        .build(kit),
+                )
+                .child(
+                    rune_kit::Field::new()
+                        .label("Stylesheet for this model")
+                        .control(crate::ui::multiline_field(
+                            &e.device_css,
+                            "kobo-css-device",
+                            "Stylesheet for this model",
+                            p,
+                            !s.busy,
+                            |s: &mut State| {
+                                if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                                    &mut ed.device_css
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        ))
+                        .build(kit),
+                ),
         );
     }
     controls.child(

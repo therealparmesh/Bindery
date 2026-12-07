@@ -69,7 +69,10 @@ enum Update {
     KoboEpubSaved,
     KoboVisibilitySaved,
     WirelessStorageCheck(bool),
+    WirelessAutostart(bool),
     AutoConvertChanged(bool),
+    ReplaceDuplicateFormats(bool),
+    BulkSrPreview(Vec<(i64, String, String)>),
     XteinkMatch(Option<i64>),
     FolderFilesFound(PathBuf, Vec<PathBuf>),
     Notice(String),
@@ -118,6 +121,7 @@ struct State {
     export_editor: Option<export_settings::Editor>,
     scratch_edit: TextEdit,
     scratch_date: rune_kit::DateFieldState,
+    scratch_number: rune_kit::NumberFieldState,
     scratch_combo: rune_kit::ComboboxState,
     query: TextEdit,
     focused_inputs: BTreeSet<String>,
@@ -143,6 +147,9 @@ struct State {
     drop_hover_library: bool,
     theme_override: Option<bool>,
     active_virtual_library: Option<String>,
+    all_categories: bindery_catalogue::library::Categories,
+    scoped_categories: Option<(String, bindery_catalogue::library::Categories)>,
+    on_device_book_ids: BTreeSet<i64>,
     pending_edit_book: Option<i64>,
     editor: Option<metadata::Editor>,
     page: usize,
@@ -194,6 +201,7 @@ impl Default for State {
             export_editor: None,
             scratch_edit: TextEdit::new(""),
             scratch_date: rune_kit::DateFieldState::empty(),
+            scratch_number: rune_kit::NumberFieldState::empty(),
             scratch_combo: rune_kit::ComboboxState::default(),
             query: TextEdit::new(""),
             focused_inputs: BTreeSet::new(),
@@ -229,6 +237,9 @@ impl Default for State {
             drop_hover_library: false,
             theme_override: None,
             active_virtual_library: None,
+            all_categories: Default::default(),
+            scoped_categories: None,
+            on_device_book_ids: BTreeSet::new(),
             pending_edit_book: None,
             editor: None,
             page: 0,
@@ -276,6 +287,8 @@ impl State {
     }
 
     fn set_library(&mut self, lib: Library) {
+        let all_indices: Vec<usize> = (0..lib.books.len()).collect();
+        let cats = lib.categories(&all_indices);
         if self.root().as_deref() != Some(&lib.root) {
             self.full_text = None;
             self.annotations = None;
@@ -323,8 +336,6 @@ impl State {
                 .filter(|c| c.kind != "composite")
                 .map(|c| c.key.as_str())
                 .collect();
-            let all_indices: Vec<usize> = (0..lib.books.len()).collect();
-            let cats = lib.categories(&all_indices);
             self.tag_filters.retain(|(field, value), _| {
                 if field.starts_with('#') && !valid_custom.contains(field.as_str()) {
                     return false;
@@ -350,6 +361,10 @@ impl State {
                 .retain(|k, _| valid_editable_custom.contains(k.as_str()));
             self.tools
                 .bulk
+                .custom_dates
+                .retain(|k, _| valid_editable_custom.contains(k.as_str()));
+            self.tools
+                .bulk
                 .custom_clears
                 .retain(|k| valid_editable_custom.contains(k.as_str()));
             if self.tools.bulk.sr_field.starts_with('#')
@@ -367,9 +382,12 @@ impl State {
                 self.tools.bulk.sr_dest = None;
             }
         }
+        self.all_categories = cats;
+        self.scoped_categories = None;
         self.library = Some(lib);
         self.grid_covers.clear();
         self.library_device_connections();
+        self.refresh_on_device_ids();
         self.tools.check_report = None;
         if self.tools_visible {
             self.refresh_trash();
@@ -437,10 +455,8 @@ impl State {
             })
             .collect();
         for (id, path) in page_ids {
-            if let Ok(bytes) = std::fs::read(path) {
-                self.grid_covers
-                    .insert(id, cache.load_scaled(bytes, 140., 2.));
-            }
+            self.grid_covers
+                .insert(id, cache.file_scaled(&path, 140., 2.));
         }
     }
 
@@ -582,9 +598,20 @@ impl State {
                 self.devices.ignore_reader_space = ignore;
                 self.message.clear();
             }
+            Ok(Update::WirelessAutostart(desired)) => self.apply_wireless_autostart(desired),
             Ok(Update::AutoConvertChanged(enabled)) => {
                 self.devices.auto_convert = enabled;
                 self.tools.prefs.auto_convert = enabled;
+                self.message.clear();
+            }
+            Ok(Update::ReplaceDuplicateFormats(value)) => {
+                if let Some(batch) = self.duplicate_review.as_mut() {
+                    batch.set_replace(value);
+                }
+                self.message.clear();
+            }
+            Ok(Update::BulkSrPreview(rows)) => {
+                self.tools.bulk.sr_preview = rows;
                 self.message.clear();
             }
             Ok(Update::XteinkMatch(Some(id))) => {
@@ -1155,7 +1182,36 @@ impl State {
         })
     }
 
+    pub(crate) fn all_categories(&self) -> &bindery_catalogue::library::Categories {
+        &self.all_categories
+    }
+
+    pub(crate) fn scoped_categories(&self) -> &bindery_catalogue::library::Categories {
+        if let (Some(vl), Some((cached_vl, cats))) =
+            (&self.active_virtual_library, &self.scoped_categories)
+            && vl == cached_vl
+        {
+            return cats;
+        }
+        &self.all_categories
+    }
+
+    pub(crate) fn refresh_on_device_ids(&mut self) {
+        self.on_device_book_ids.clear();
+        if !self.devices.is_connected() {
+            return;
+        }
+        if let Some(lib) = &self.library {
+            for book in &lib.books {
+                if self.devices.book_on_device(book) {
+                    self.on_device_book_ids.insert(book.id);
+                }
+            }
+        }
+    }
+
     pub(crate) fn sync_on_device_filter(&mut self) {
+        self.refresh_on_device_ids();
         if self.on_device_only {
             if !self.devices.is_connected() {
                 self.on_device_only = false;
@@ -1184,6 +1240,13 @@ impl State {
     fn filter(&mut self) {
         let Some(lib) = &self.library else { return };
         let base = self.virtual_library_indices();
+        if let Some(vl) = &self.active_virtual_library {
+            if self.scoped_categories.as_ref().is_none_or(|(k, _)| k != vl) {
+                self.scoped_categories = Some((vl.clone(), lib.categories(&base)));
+            }
+        } else {
+            self.scoped_categories = None;
+        }
         let user_query = lib.search(&self.query.text);
         let mut include_queries = Vec::new();
         let mut exclude_queries = Vec::new();
@@ -2097,7 +2160,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
             if !s.busy && s.can_leave_editor() {
                 s.leave_transient_screens();
                 s.open_tools();
-                s.tools.open_preferences_tab();
+                s.tools.select_preferences_tab();
             }
         },
     ),

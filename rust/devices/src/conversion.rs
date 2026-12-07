@@ -125,8 +125,8 @@ pub fn auto_confirm() -> io::Result<bool> {
         .is_some_and(|v| v.iter().any(|key| key == SKIP)))
 }
 pub fn set_auto_confirm(enabled: bool) -> io::Result<()> {
-    let dir =
-        folder::config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+    let dir = bindery_catalogue::preferences::config_dir()
+        .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
     bindery_catalogue::preferences::edit_gui(&dir, |settings| {
         let entry = settings
             .entry("questions_to_auto_skip")
@@ -210,7 +210,7 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let dir = folder::config_dir().unwrap();
+        let dir = bindery_catalogue::preferences::config_dir().unwrap();
         std::fs::write(dir.join("gui.json"), r#"{"other_key": 42}"#).unwrap();
         set_auto_confirm(true).unwrap();
         assert!(!dir.join(".bindery-gui-prefs.lock").exists());

@@ -2066,9 +2066,7 @@ fn kfx_dynamic_symbol_table_base_and_small_unrelated_entities() {
 
 #[test]
 fn koreader_lua_utf8_byte_escapes_and_modern_bookmarks() {
-    use bindery_formats::annotations::{
-        AnnotationKind, extract_koreader_doc_props, parse_koreader_lua,
-    };
+    use bindery_formats::annotations::{AnnotationKind, parse_koreader_lua};
 
     let lua = r#"return {
     ["doc_props"] = {
@@ -2098,12 +2096,10 @@ fn koreader_lua_utf8_byte_escapes_and_modern_bookmarks() {
         },
     },
 }"#;
-    let (title, author) = extract_koreader_doc_props(lua);
-    assert_eq!(title.as_deref(), Some("Café d'été"));
-    assert_eq!(author.as_deref(), Some("René"));
-
     let anns = parse_koreader_lua(lua);
     assert_eq!(anns.len(), 4, "all 4 entries should be extracted: {anns:?}");
+    assert_eq!(anns[0].book_title.as_deref(), Some("Café d'été"));
+    assert_eq!(anns[0].book_author.as_deref(), Some("René"));
 
     assert_eq!(anns[0].kind, AnnotationKind::Bookmark);
     assert_eq!(anns[0].text, "Preview line with é and é");
@@ -2431,7 +2427,7 @@ fn language_normalization_bibliographic_codes_case_and_regions() {
 }
 
 #[test]
-fn round3_epub3_series_only_odt_pubdate_trim_and_pdf_xmp_series_validation() {
+fn epub3_series_only_odt_pubdate_trim_and_pdf_xmp_series_validation() {
     let dir = tempfile::tempdir().unwrap();
 
     // 1. EPUB 3 series-only edit carries over legacy calibre:series_index.

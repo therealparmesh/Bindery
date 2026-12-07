@@ -33,7 +33,7 @@ impl Visibility {
         Ok(serde_json::from_value(crate::folder::config_file(Self::FILE)?).unwrap_or_default())
     }
     pub fn save(self) -> io::Result<()> {
-        let dir = crate::folder::config_dir()
+        let dir = bindery_catalogue::preferences::config_dir()
             .ok_or_else(|| io::Error::other("Missing reader settings directory"))?;
         let _lock = crate::folder::driver_config_lock(&dir)?;
         let mut config = crate::folder::config_file(Self::FILE)?;

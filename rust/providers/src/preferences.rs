@@ -3,9 +3,9 @@ use crate::Providers;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub const SOURCES: &[&str] = &[
@@ -147,6 +147,54 @@ fn write_calibre_set(items: &BTreeSet<String>) -> Value {
     })
 }
 
+fn bindery_state_dir() -> PathBuf {
+    env::var_os("BINDERY_CONFIG_DIRECTORY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::config_dir().map(|p| p.join("bindery")))
+        .unwrap_or_else(|| env::temp_dir().join("bindery-state"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Acquire an advisory lock for a config file inside Bindery's state `locks/` directory
+/// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of `~/.config/calibre`.
+pub(crate) fn acquire_config_lock(path: &Path) -> std::io::Result<fs::File> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| {
+        match (
+            path.parent().and_then(|p| p.canonicalize().ok()),
+            path.file_name(),
+        ) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        }
+    });
+    let hash = fnv1a64(canonical.as_os_str().as_encoded_bytes());
+    let filename = format!("prov-{hash:016x}.lock");
+    let open_in = |dir: PathBuf| -> std::io::Result<fs::File> {
+        fs::create_dir_all(&dir)?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(&filename))?;
+        f.lock()?;
+        Ok(f)
+    };
+    match open_in(bindery_state_dir().join("locks")) {
+        Ok(f) => Ok(f),
+        Err(_) => open_in(env::temp_dir().join("bindery-locks")),
+    }
+}
+
 fn edit_json_object(
     path: &Path,
     change: impl FnOnce(&mut Map<String, Value>),
@@ -155,19 +203,7 @@ fn edit_json_object(
         .parent()
         .ok_or_else(|| "Missing configuration directory".to_owned())?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let lock_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| format!(".bindery-{n}.lock"))
-        .unwrap_or_else(|| ".bindery-prefs.lock".into());
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(lock_name))
-        .map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
+    let _lock = acquire_config_lock(path).map_err(|e| e.to_string())?;
     let mut obj: Map<String, Value> = match fs::read(path) {
         Ok(bytes) if std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) => Map::new(),
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -227,6 +263,20 @@ mod tests {
 
         let reloaded = MetadataSourcePrefs::load(&providers);
         assert_eq!(reloaded, prefs);
+
+        // Lock files must live in Bindery's state dir, never inside the config dir.
+        for dir_to_check in [
+            providers.config.clone(),
+            providers.config.join("metadata_sources"),
+        ] {
+            for entry in fs::read_dir(&dir_to_check).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.ends_with(".lock"),
+                    "unexpected lock file in config dir: {name}"
+                );
+            }
+        }
 
         // Verify Calibre set encoding in customize.py.json
         let raw: Value =

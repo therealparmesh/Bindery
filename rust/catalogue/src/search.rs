@@ -497,17 +497,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                     }
                     "b" => {
                         let wanted = val_lower.trim_start_matches('_');
-                        if !matches!(
-                            wanted,
-                            "true"
-                                | "false"
-                                | "yes"
-                                | "no"
-                                | "checked"
-                                | "unchecked"
-                                | "blank"
-                                | "empty"
-                        ) {
+                        if !is_bool_query_word(wanted) {
                             return Err(format!("Invalid boolean template query: {val}"));
                         }
                         TemplateMatch::Bool(wanted.to_owned())
@@ -536,7 +526,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         if template_str.trim_start().starts_with("python:") {
             return Err("Python templates are not supported".into());
         }
-        if let Some(prog) = template_str.strip_prefix("program:") {
+        if let Some(prog) = template_str.trim_start().strip_prefix("program:") {
             crate::template::validate_program(prog).map_err(|e| e.to_string())?;
         }
         return Ok(Search::Term(Term {
@@ -725,10 +715,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         }
     } else if matches!(kind, Kind::Bool) {
         let wanted = normalized.trim_start_matches('_');
-        if !matches!(
-            wanted,
-            "true" | "false" | "yes" | "no" | "checked" | "unchecked" | "blank" | "empty"
-        ) {
+        if !is_bool_query_word(wanted) {
             return Err(format!("Invalid boolean query: {raw}"));
         }
         Test::Bool {
@@ -750,6 +737,13 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         }
     };
     Ok(as_term(canonical, test))
+}
+
+fn is_bool_query_word(s: &str) -> bool {
+    matches!(
+        s,
+        "true" | "false" | "yes" | "no" | "checked" | "unchecked" | "blank" | "empty"
+    )
 }
 
 enum Node {
@@ -885,14 +879,14 @@ impl<'a> Parser<'a> {
         Some(left)
     }
     fn term(&mut self) -> Option<Node> {
-        let token = self.tokens.get(self.pos)?;
-        if matches!(token, Token::RParen | Token::Or | Token::And) {
-            return None;
-        }
-        self.pos += 1;
-        match token {
-            Token::Not => Some(Node::Not(Box::new(self.term()?))),
+        match self.tokens.get(self.pos)? {
+            Token::And | Token::Or | Token::RParen => None,
+            Token::Not => {
+                self.pos += 1;
+                Some(Node::Not(Box::new(self.term()?)))
+            }
             Token::LParen => {
+                self.pos += 1;
                 let inner = self.or()?;
                 if !matches!(self.peek(), Some(Token::RParen)) {
                     return None;
@@ -901,6 +895,7 @@ impl<'a> Parser<'a> {
                 Some(inner)
             }
             Token::Word { text, colon_pos } => {
+                self.pos += 1;
                 let (field, needle) = match colon_pos {
                     Some(i) => (&text[..*i], &text[*i + 1..]),
                     None => ("", text.as_str()),
@@ -910,7 +905,6 @@ impl<'a> Parser<'a> {
                 }
                 Some(Node::Term(field.to_lowercase(), needle.into()))
             }
-            Token::And | Token::Or | Token::RParen => None,
         }
     }
 }

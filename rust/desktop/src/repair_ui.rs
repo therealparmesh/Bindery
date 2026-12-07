@@ -8,6 +8,7 @@ use crate::{
 };
 use bindery_repair::{Mode, Preview};
 use rune::{El, Image, ScrollSpec, SurfaceFit, TextEdit, col, el, row};
+use rune_kit::ScrollBar;
 use std::{
     path::PathBuf,
     sync::{
@@ -220,9 +221,11 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         return card(p)
             .child(heading("Repair settings", 17., p))
             .child(muted(status, p))
-            .child(super::input(
+            .child(super::tool_field(
+                "tools-google-api-key",
                 "Google Books API key",
                 &settings.key,
+                ready,
                 |s| {
                     if let Some(st) = s.tools.repair.settings.as_mut() {
                         &mut st.key
@@ -490,8 +493,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         panel = panel.child(results);
     }
-    crate::theme::with_scroll_bar(
-        outer.child(panel.child(button(
+    outer
+        .child(panel.child(button(
             "repair-close",
             "Back to maintenance",
             p,
@@ -501,9 +504,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 s.tools.repair.reset(has_checked);
                 s.tools.tab = Tab::Library;
             },
-        ))),
-        p,
-    )
+        )))
+        .scroll_bar(crate::theme::kit_ref(p))
 }
 
 #[cfg(test)]

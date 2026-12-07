@@ -870,6 +870,16 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     rt.state.tools.bulk.sr_search = TextEdit::new("Alpha");
     rt.state.tools.bulk.sr_replace = TextEdit::new("Omega");
     click(&mut rt, "bulk-sr-preview");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.state.busy && std::time::Instant::now() < deadline {
+        if rt.state.poll_job() {
+            rt.invalidate();
+            rt.frame(0.5);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!rt.state.busy);
     assert!(!rt.state.tools.bulk.sr_preview.is_empty());
 }
 
@@ -953,14 +963,14 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
     click(&mut rt, "detail-publisher");
     assert_eq!(rt.state.matches.len(), 1);
     assert!(rt.state.query.text.contains("publisher:"));
-    click(&mut rt, "clear-search");
+    click(&mut rt, "search/action");
     assert_eq!(rt.state.matches.len(), 2);
 
     // Quick Saved Searches bar in main workspace
     click(&mut rt, "toggle-saved-searches");
-    click(&mut rt, "quick-ss-Orbit Books");
+    click(&mut rt, "quick-ss-0");
     assert_eq!(rt.state.matches.len(), 1);
-    click(&mut rt, "clear-search");
+    click(&mut rt, "search/action");
     assert_eq!(rt.state.matches.len(), 2);
 
     // Description expand toggle + Open folder button exist

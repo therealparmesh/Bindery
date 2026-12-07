@@ -72,7 +72,7 @@ impl Settings {
     pub fn save(&self) -> io::Result<()> {
         let _: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&self.per_device_css).map_err(io::Error::other)?;
-        let dir = folder::config_dir()
+        let dir = bindery_catalogue::preferences::config_dir()
             .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
         let _lock = folder::driver_config_lock(&dir)?;
         let mut v = folder::config_file(Self::FILE)?;
@@ -169,6 +169,7 @@ fn inject_css_in_place(source: &Path, dest: &Path, extra_css: &str) -> io::Resul
     }
     let mut writer = ZipWriter::new(File::create(dest)?);
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let safe_css = (!has_css).then(|| bindery_formats::sanitize_extra_css(extra_css));
     let mut modified = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
@@ -195,11 +196,11 @@ fn inject_css_in_place(source: &Path, dest: &Path, extra_css: &str) -> io::Resul
             if let Ok(text) = std::str::from_utf8(&data)
                 && let Some(pos) = find_ascii_case_insensitive(text, "</head>")
             {
-                let safe_css = bindery_formats::sanitize_extra_css(extra_css);
+                let safe_css = safe_css.as_deref().unwrap_or_default();
                 let mut updated = String::with_capacity(text.len() + safe_css.len() + 48);
                 updated.push_str(&text[..pos]);
                 updated.push_str("\n<style type=\"text/css\">\n");
-                updated.push_str(&safe_css);
+                updated.push_str(safe_css);
                 updated.push_str("\n</style>\n");
                 updated.push_str(&text[pos..]);
                 writer

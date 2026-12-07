@@ -220,7 +220,7 @@ impl Preferences {
     pub fn save(&self, legacy: bool) -> std::io::Result<()> {
         use std::io::Error;
         let name = Self::filename(legacy);
-        let dir = crate::folder::config_dir()
+        let dir = bindery_catalogue::preferences::config_dir()
             .ok_or_else(|| Error::other("No Bindery settings directory"))?;
         let _lock = crate::folder::driver_config_lock(&dir)?;
         let mut settings = crate::folder::config_file(name)?;

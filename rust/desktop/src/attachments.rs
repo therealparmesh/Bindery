@@ -3,12 +3,13 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        button, danger_button, divider, elevated_card, field_label, filled_button, heading, muted,
-        section, text_field, tonal_button,
+        button, danger_button, elevated_card, filled_button, heading, muted, section, text_field,
+        tonal_button,
     },
 };
 use bindery_catalogue::data_files::{BookData, Entry};
 use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, row};
+use rune_kit::{Divider, Field, ScrollBar};
 use std::path::{Path, PathBuf};
 
 pub struct Pane {
@@ -69,8 +70,10 @@ impl State {
     }
 }
 pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+    let kit = crate::theme::kit_ref(p);
     let ready = !s.busy;
     let outer = elevated_card(p)
+        .key("attachments-scroll")
         .w_full()
         .grow(1.)
         .min_w(0.)
@@ -96,7 +99,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             "Companion files stored inside this book's data/ folder.",
             p,
         ))
-        .child(divider(p));
+        .child(Divider::horizontal().build(kit));
 
     if pane.entries.is_empty() {
         el = el.child(muted("No data files attached.", p));
@@ -125,23 +128,27 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     }
 
     el = el
-        .child(divider(p))
-        .child(field_label("File name or relative path", p))
-        .child(text_field(
-            &pane.name,
-            "data-name",
-            "File name or relative path",
-            "Optional name when adding or renaming…",
-            p,
-            ready,
-            |s: &mut State| {
-                if let Some(p) = s.attachments.as_mut() {
-                    &mut p.name
-                } else {
-                    &mut s.scratch_edit
-                }
-            },
-        ))
+        .child(Divider::horizontal().build(kit))
+        .child(
+            Field::new()
+                .label("File name or relative path")
+                .control(text_field(
+                    &pane.name,
+                    "data-name",
+                    "File name or relative path",
+                    "Optional name when adding or renaming…",
+                    p,
+                    ready,
+                    |s: &mut State| {
+                        if let Some(p) = s.attachments.as_mut() {
+                            &mut p.name
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    },
+                ))
+                .build(kit),
+        )
         .child(crate::theme::switch_control(
             "data-replace",
             "Replace existing files",
@@ -266,7 +273,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             },
         ));
     }
-    crate::theme::with_scroll_bar(outer.child(el), p)
+    outer.child(el).scroll_bar(kit)
 }
 
 pub enum FormatChange {

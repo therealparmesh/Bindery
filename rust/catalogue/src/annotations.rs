@@ -20,8 +20,8 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const DEFAULT_USER_TYPE: &str = "local";
-pub const DEFAULT_USER: &str = "viewer";
+const DEFAULT_USER_TYPE: &str = "local";
+const DEFAULT_USER: &str = "viewer";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
@@ -131,11 +131,8 @@ fn is_removed(raw_data: &Value) -> bool {
     }
 }
 
-fn parse_timestamp_epoch(value: &Value) -> Option<f64> {
-    if let Some(n) = value.as_f64().filter(|v| v.is_finite()) {
-        return Some(n);
-    }
-    let s = value.as_str()?.trim();
+fn parse_timestamp_str_epoch(raw: &str) -> Option<f64> {
+    let s = raw.trim();
     if s.is_empty() {
         return None;
     }
@@ -144,9 +141,44 @@ fn parse_timestamp_epoch(value: &Value) -> Option<f64> {
     } else {
         s.to_owned()
     };
-    chrono::DateTime::parse_from_rfc3339(&iso)
-        .ok()
-        .map(|dt| dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9)
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+        return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+        "%B %d, %Y %I:%M:%S %p",
+        "%B %d, %Y %H:%M:%S",
+        "%d %B %Y %H:%M:%S",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            let utc = dt.and_utc();
+            return Some(utc.timestamp() as f64 + f64::from(utc.timestamp_subsec_nanos()) / 1e9);
+        }
+    }
+    let without_weekday = s.split_once(',').and_then(|(head, rest)| {
+        let h = head.trim();
+        (!h.is_empty() && h.bytes().all(|b| b.is_ascii_alphabetic())).then(|| rest.trim())
+    });
+    for candidate in std::iter::once(s).chain(without_weekday) {
+        for fmt in ["%Y-%m-%d", "%B %d, %Y", "%b %d, %Y"] {
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(candidate, fmt)
+                && let Some(dt) = d.and_hms_opt(0, 0, 0)
+            {
+                return Some(dt.and_utc().timestamp() as f64);
+            }
+        }
+    }
+    None
+}
+
+fn parse_timestamp_epoch(value: &Value) -> Option<f64> {
+    if let Some(n) = value.as_f64().filter(|v| v.is_finite()) {
+        return Some(n);
+    }
+    parse_timestamp_str_epoch(value.as_str()?)
 }
 
 fn build_searchable_text(text: &str, notes: &str, title: &str) -> String {
@@ -443,8 +475,15 @@ pub fn search(
     Ok(out)
 }
 
-/// Insert or update an annotation for any format on `item.book_id`.
-pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
+struct UpsertKey {
+    format: String,
+    user_type: String,
+    user: String,
+    db_annot_type: &'static str,
+    annot_id: String,
+}
+
+fn upsert_in_tx(tx: &rusqlite::Transaction<'_>, item: &NewAnnotation) -> Result<UpsertKey> {
     let searchable = build_searchable_text(&item.highlighted_text, &item.notes, &item.title);
     if searchable.is_empty() {
         return Err("Enter highlighted text, bookmark title, or a note.".into());
@@ -483,10 +522,6 @@ pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
     let data = build_annot_data(item, &annot_id, kind, epoch);
     let data_str = serde_json::to_string(&data)?;
 
-    crate::journal::recover(root)?;
-    let _lock = crate::journal::LibraryLock::take(root)?;
-    let mut db = crate::connect(root)?;
-    let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -510,6 +545,22 @@ pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
         "INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (?1)",
         [item.book_id],
     )?;
+    Ok(UpsertKey {
+        format,
+        user_type,
+        user,
+        db_annot_type,
+        annot_id,
+    })
+}
+
+/// Insert or update an annotation for any format on `item.book_id`.
+pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
+    crate::journal::recover(root)?;
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut db = crate::connect(root)?;
+    let tx = db.transaction()?;
+    let key = upsert_in_tx(&tx, item)?;
     let saved = tx.query_row(
         "SELECT a.id, a.book, COALESCE(b.title, ''), a.format, a.user_type, a.user,
                 a.timestamp, a.annot_id, a.annot_type, a.annot_data
@@ -519,16 +570,33 @@ pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
            AND a.annot_type = ?5 AND a.annot_id = ?6",
         params![
             item.book_id,
-            user_type,
-            user,
-            format,
-            db_annot_type,
-            annot_id
+            key.user_type,
+            key.user,
+            key.format,
+            key.db_annot_type,
+            key.annot_id
         ],
         row_to_annotation,
     )?;
     tx.commit()?;
     Ok(saved)
+}
+
+/// Insert or update a batch of annotations in a single journal check, library lock,
+/// and SQLite transaction.
+pub fn add_many(root: &Path, items: &[NewAnnotation]) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    crate::journal::recover(root)?;
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut db = crate::connect(root)?;
+    let tx = db.transaction()?;
+    for item in items {
+        upsert_in_tx(&tx, item)?;
+    }
+    tx.commit()?;
+    Ok(items.len())
 }
 
 /// Update an existing annotation's note and/or color.
@@ -545,16 +613,14 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
         )
         .optional()?
         .ok_or("Annotation not found")?;
+    let now = now_epoch();
     let mut data: Value = serde_json::from_str(&raw_str).unwrap_or_else(|_| json!({}));
     if let Some(obj) = data.as_object_mut() {
         obj.insert("notes".into(), Value::String(notes.trim().to_owned()));
         if let Some(c) = color.map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert("style".into(), json!({ "kind": "color", "which": c }));
         }
-        obj.insert(
-            "timestamp".into(),
-            Value::String(iso_from_epoch(now_epoch())),
-        );
+        obj.insert("timestamp".into(), Value::String(iso_from_epoch(now)));
     }
     let text = data["highlighted_text"].as_str().unwrap_or_default();
     let title = data["title"].as_str().unwrap_or_default();
@@ -562,7 +628,7 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
     let data_str = serde_json::to_string(&data)?;
     tx.execute(
         "UPDATE annotations SET timestamp = ?1, annot_data = ?2, searchable_text = ?3 WHERE id = ?4",
-        params![now_epoch(), data_str, searchable, id],
+        params![now, data_str, searchable, id],
     )?;
     tx.execute(
         "INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (?1)",
@@ -817,7 +883,8 @@ pub fn export_markdown(root: &Path, book_id: Option<i64>) -> Result<String> {
     Ok(to_markdown(&title, &extracted))
 }
 
-/// Export a book's annotations as W3C Web Annotation JSON-LD via `ebook-rs`.
+/// Export a book's annotations as W3C Web Annotation JSON-LD via native
+/// `bindery_formats::annotations::to_w3c_json`.
 pub fn export_w3c_json(root: &Path, book_id: i64) -> Result<String> {
     let items = list(root, Some(book_id), None, None)?;
     let extracted: Vec<ExtractedAnnotation> = items.iter().map(Annotation::to_extracted).collect();
@@ -983,7 +1050,7 @@ fn import_extracted(
         }
     }
     let mut used_bookmark_ids = std::collections::HashSet::<String>::new();
-    let mut count = 0usize;
+    let mut batch = Vec::with_capacity(items.len());
     for item in items {
         let (title, text) = if item.kind == AnnotationKind::Bookmark {
             (item.text.clone(), String::new())
@@ -1019,35 +1086,35 @@ fn import_extracted(
             }
             (candidate.clone(), candidate)
         } else {
-            let id_text = if title.is_empty() { &text } else { &title };
             let sid = format!(
                 "{}:{}:{}:{}",
                 item.kind.as_label(),
                 item.location,
-                id_text.chars().take(64).collect::<String>(),
+                text.chars().take(64).collect::<String>(),
                 item.note.chars().take(64).collect::<String>()
             );
             (title, sid)
         };
-        add(
-            root,
-            &NewAnnotation {
-                book_id,
-                format: format.to_owned(),
-                annot_type: item.kind.as_label().to_owned(),
-                highlighted_text: text,
-                notes: item.note.clone(),
-                title: final_title,
-                color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
-                location: item.location.clone(),
-                annot_id: Some(stable_id),
-                user: Some(user.to_owned()),
-                ..Default::default()
-            },
-        )?;
-        count += 1;
+        let timestamp = item
+            .timestamp
+            .as_deref()
+            .and_then(parse_timestamp_str_epoch);
+        batch.push(NewAnnotation {
+            book_id,
+            format: format.to_owned(),
+            annot_type: item.kind.as_label().to_owned(),
+            highlighted_text: text,
+            notes: item.note.clone(),
+            title: final_title,
+            color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
+            location: item.location.clone(),
+            annot_id: Some(stable_id),
+            timestamp,
+            user: Some(user.to_owned()),
+            ..Default::default()
+        });
     }
-    Ok(count)
+    add_many(root, &batch)
 }
 
 /// Import annotations from a file (`.pdf`, `.json`/`.calibre-annotations`, Kindle `.txt`,
@@ -1085,8 +1152,8 @@ pub fn import_from_file(
     }
 }
 
-/// Scan any attached PDF formats (or companion `.sdr/*.lua` sidecars) on `book_id`
-/// and import their embedded annotations into `metadata.db`.
+/// Scan any attached PDF formats on `book_id` and import their embedded annotations
+/// into `metadata.db`.
 pub fn import_book_embedded(root: &Path, book_id: i64) -> Result<usize> {
     let lib = crate::library::Library::open(root)?;
     let book = lib
@@ -1268,7 +1335,7 @@ mod tests {
                 color: None,
                 location: String::new(),
                 author: None,
-                timestamp: None,
+                timestamp: Some("2026-04-01T12:30:00Z".into()),
                 book_title: None,
                 book_author: None,
             },
@@ -1279,7 +1346,7 @@ mod tests {
                 color: None,
                 location: String::new(),
                 author: None,
-                timestamp: None,
+                timestamp: Some("2026-04-02 14:22:00".into()),
                 book_title: None,
                 book_author: None,
             },
@@ -1291,6 +1358,16 @@ mod tests {
         let bookmarks = list(&src_lib, Some(src_id), None, Some("bookmark")).unwrap();
         assert_eq!(bookmarks.len(), 2);
         assert_ne!(bookmarks[0].annot_id, bookmarks[1].annot_id);
+        let ch1 = bookmarks.iter().find(|b| b.title == "Chapter 1").unwrap();
+        let ch2 = bookmarks.iter().find(|b| b.title == "Chapter 2").unwrap();
+        assert_eq!(
+            ch1.raw_data["timestamp"].as_str(),
+            Some("2026-04-01T12:30:00+00:00")
+        );
+        assert_eq!(
+            ch2.raw_data["timestamp"].as_str(),
+            Some("2026-04-02T14:22:00+00:00")
+        );
 
         // Insert legacy `"note"` and `"underline"` rows into src_db and copy to dst_db.
         {

@@ -1,7 +1,7 @@
 //! The optional key is shared with calibre's Ebook Metadata Repair preferences.
 use serde_json::{Map, Value};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Error, ErrorKind, Write},
     path::Path,
 };
@@ -32,13 +32,7 @@ fn save(path: &Path, key: &str) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| Error::other("Invalid edition repair settings path"))?;
     fs::create_dir_all(dir)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("json.lock"))?;
-    lock.lock()?;
+    let _lock = crate::preferences::acquire_config_lock(path)?;
     let mut prefs = read(path)?;
     prefs.insert("google_key".into(), key.trim().into());
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -57,6 +51,10 @@ mod tests {
         let path = dir.path().join("plugins/ebook_metadata_repair.json");
         save(&path, " fixture ").unwrap();
         assert_eq!(read(&path).unwrap()["google_key"], "fixture");
+        assert!(
+            !path.with_extension("json.lock").exists(),
+            "repair settings lock must not pollute plugins dir"
+        );
         fs::write(
             &path,
             br#"{"google_key":"fixture","other":{"example":true}}"#,

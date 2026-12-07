@@ -4,12 +4,13 @@ use crate::{
     metadata::{apply_completion_value, apply_completion_value_with_sep, completion_suggestions},
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, elevated_card, field_label, filled_button, heading, muted,
-        section, segmented_control, segmented_tabs, subtle_divider, text_field, tonal_button,
+        BadgeTone, badge, button, card, field_label, filled_button, heading, muted, section,
+        segmented_control, segmented_tabs, text_field, tonal_button,
     },
 };
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
 use rune::{El, TextEdit, col, row};
+use rune_kit::{Card, DateField, DateFieldState, Divider, Field, NumberField, NumberFieldState};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -31,13 +32,13 @@ pub(crate) struct BulkState {
     pub(crate) series: TextEdit,
     pub(crate) clear_series: bool,
     pub(crate) auto_number_series: bool,
-    pub(crate) series_start: TextEdit,
-    pub(crate) series_step: TextEdit,
+    pub(crate) series_start: NumberFieldState,
+    pub(crate) series_step: NumberFieldState,
     pub(crate) rating: Option<u8>,
     pub(crate) languages: TextEdit,
     pub(crate) clear_languages: bool,
     pub(crate) pubdate: TextEdit,
-    pub(crate) pubdate_field: rune_kit::DateFieldState,
+    pub(crate) pubdate_field: DateFieldState,
     pub(crate) clear_pubdate: bool,
     pub(crate) clear_comments: bool,
     pub(crate) add_tags: TextEdit,
@@ -49,6 +50,7 @@ pub(crate) struct BulkState {
     pub(crate) cover: Option<CoverAction>,
     pub(crate) cover_select_open: bool,
     pub(crate) custom_values: BTreeMap<String, TextEdit>,
+    pub(crate) custom_dates: BTreeMap<String, DateFieldState>,
     pub(crate) custom_clears: BTreeSet<String>,
     pub(crate) pick_combos: BTreeMap<String, rune_kit::ComboboxState>,
     pub(crate) focused_field: Option<String>,
@@ -79,13 +81,13 @@ impl Default for BulkState {
             series: TextEdit::new(""),
             clear_series: false,
             auto_number_series: false,
-            series_start: TextEdit::new("1"),
-            series_step: TextEdit::new("1"),
+            series_start: NumberFieldState::new(Some(1.0)),
+            series_step: NumberFieldState::new(Some(1.0)),
             rating: None,
             languages: TextEdit::new(""),
             clear_languages: false,
             pubdate: TextEdit::new(""),
-            pubdate_field: rune_kit::DateFieldState::empty(),
+            pubdate_field: DateFieldState::empty(),
             clear_pubdate: false,
             clear_comments: false,
             add_tags: TextEdit::new(""),
@@ -97,6 +99,7 @@ impl Default for BulkState {
             cover: None,
             cover_select_open: false,
             custom_values: BTreeMap::new(),
+            custom_dates: BTreeMap::new(),
             custom_clears: BTreeSet::new(),
             pick_combos: BTreeMap::new(),
             focused_field: None,
@@ -129,6 +132,15 @@ impl BulkState {
                 self.custom_values
                     .entry(c.key.clone())
                     .or_insert_with(|| TextEdit::new(""));
+                if c.kind == "datetime" {
+                    let parsed = self
+                        .custom_values
+                        .get(&c.key)
+                        .and_then(|te| theme::parse_date_value(&te.text));
+                    self.custom_dates
+                        .entry(c.key.clone())
+                        .or_insert_with(|| DateFieldState::new(parsed));
+                }
             }
         }
     }
@@ -169,7 +181,7 @@ impl BulkState {
             if self.auto_number_series {
                 let start = self
                     .series_start
-                    .text
+                    .text()
                     .trim()
                     .parse::<f64>()
                     .ok()
@@ -177,7 +189,7 @@ impl BulkState {
                     .unwrap_or(1.0);
                 let step = self
                     .series_step
-                    .text
+                    .text()
                     .trim()
                     .parse::<f64>()
                     .ok()
@@ -352,13 +364,11 @@ impl State {
             regex: self.tools.bulk.sr_regex,
             case_sensitive: self.tools.bulk.sr_case_sensitive,
         };
-        match bulk::preview_search_replace(&root, &ids, &sr, 6) {
-            Ok(rows) => {
-                self.tools.bulk.sr_preview = rows;
-                self.message.clear();
-            }
-            Err(e) => self.message = e.to_string(),
-        }
+        self.run("Previewing search & replace…", move || {
+            let rows =
+                bulk::preview_search_replace(&root, &ids, &sr, 6).map_err(|e| e.to_string())?;
+            Ok(Update::BulkSrPreview(rows))
+        });
     }
 
     pub(crate) fn preview_bulk_edit(&mut self) {
@@ -396,38 +406,6 @@ impl State {
             Ok(Update::Catalogue(crate::Library::open(&root)?, msg))
         });
     }
-}
-
-fn labeled_input(
-    key: &'static str,
-    label: &'static str,
-    placeholder: &'static str,
-    edit: &TextEdit,
-    p: Palette,
-    ready: bool,
-    accessor: fn(&mut State) -> &mut TextEdit,
-) -> El {
-    col()
-        .w_full()
-        .min_w(0.)
-        .gap(4.)
-        .child(
-            row()
-                .w_full()
-                .min_h(32.)
-                .center_y()
-                .child(field_label(label, p)),
-        )
-        .child(text_field(
-            edit,
-            key,
-            label,
-            placeholder,
-            p,
-            ready,
-            accessor,
-        ))
-        .grow(1.)
 }
 
 struct PickerField<'a> {
@@ -570,6 +548,847 @@ fn bulk_field_with_picker(
     box_col
 }
 
+fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
+    let ready = !s.busy;
+    let bulk = &s.tools.bulk;
+
+    let rating_selected = match bulk.rating {
+        None => 0,
+        Some(0) => 1,
+        Some(star) => usize::from(star).clamp(1, 5) + 1,
+    };
+    let rating_row = row().child(segmented_control(
+        "bulk-rating",
+        "Bulk rating",
+        &["Keep", "Clear", "★", "★★", "★★★", "★★★★", "★★★★★"],
+        rating_selected,
+        p,
+        ready,
+        |s, idx, _| {
+            s.tools.bulk.rating = match idx {
+                0 => None,
+                1 => Some(0),
+                n => Some((n - 1) as u8),
+            };
+        },
+    ));
+
+    let case_options = ["Keep case", "Title Case", "Sentence case", "UPPER", "lower"];
+    let case_current = match bulk.title_case {
+        None => "Keep case",
+        Some(TitleCase::Title) => "Title Case",
+        Some(TitleCase::Sentence) => "Sentence case",
+        Some(TitleCase::Upper) => "UPPER",
+        Some(TitleCase::Lower) => "lower",
+    };
+    let case_row = row().child(
+        rune_kit::Select::new("bulk-case", &case_options)
+            .label("Change title case")
+            .current(Some(case_current))
+            .appearance(rune_kit::SelectAppearance::Field)
+            .width(200.)
+            .open(bulk.case_select_open)
+            .disabled(!ready)
+            .on_toggle(|s: &mut State| {
+                s.tools.bulk.case_select_open = !s.tools.bulk.case_select_open
+            })
+            .on_close(|s: &mut State| s.tools.bulk.case_select_open = false)
+            .on_choose(|s: &mut State, picked: &str, _| {
+                s.tools.bulk.case_select_open = false;
+                s.tools.bulk.title_case = match picked {
+                    "Title Case" => Some(TitleCase::Title),
+                    "Sentence case" => Some(TitleCase::Sentence),
+                    "UPPER" => Some(TitleCase::Upper),
+                    "lower" => Some(TitleCase::Lower),
+                    _ => None,
+                };
+            })
+            .build(kit, overlays),
+    );
+
+    let cover_options = [
+        "Keep covers",
+        "Generate covers",
+        "From ebook",
+        "Trim borders",
+        "Remove covers",
+    ];
+    let cover_current = match bulk.cover {
+        None => "Keep covers",
+        Some(CoverAction::Generate) => "Generate covers",
+        Some(CoverAction::FromEbook) => "From ebook",
+        Some(CoverAction::Trim) => "Trim borders",
+        Some(CoverAction::Remove) => "Remove covers",
+    };
+    let cover_row = row().child(
+        rune_kit::Select::new("bulk-cover", &cover_options)
+            .label("Cover action")
+            .current(Some(cover_current))
+            .appearance(rune_kit::SelectAppearance::Field)
+            .width(200.)
+            .open(bulk.cover_select_open)
+            .disabled(!ready)
+            .on_toggle(|s: &mut State| {
+                s.tools.bulk.cover_select_open = !s.tools.bulk.cover_select_open
+            })
+            .on_close(|s: &mut State| s.tools.bulk.cover_select_open = false)
+            .on_choose(|s: &mut State, picked: &str, _| {
+                s.tools.bulk.cover_select_open = false;
+                s.tools.bulk.cover = match picked {
+                    "Generate covers" => Some(CoverAction::Generate),
+                    "From ebook" => Some(CoverAction::FromEbook),
+                    "Trim borders" => Some(CoverAction::Trim),
+                    "Remove covers" => Some(CoverAction::Remove),
+                    _ => None,
+                };
+            })
+            .build(kit, overlays),
+    );
+
+    let mut pubdate_picker = DateField::new(&bulk.pubdate_field)
+        .key("bulk-input-pubdate")
+        .label("Publication date")
+        .width(None)
+        .disabled(!ready || bulk.clear_pubdate)
+        .on_edit(|s: &mut State| &mut s.tools.bulk.pubdate_field)
+        .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
+            s.tools.bulk.pubdate = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
+        });
+    if let Some(today) = theme::local_today_date() {
+        pubdate_picker = pubdate_picker.today(today);
+    }
+    let pubdate_col = Field::new()
+        .label("Publication date")
+        .control(pubdate_picker.build(kit, overlays))
+        .build(kit)
+        .grow(1.)
+        .min_w(0.);
+
+    let mut tab_body = col()
+        .key("bulk-tab-basic")
+        .w_full()
+        .gap(12.)
+        .child(muted(
+            "Only non-empty fields and enabled options will be modified across targeted books.",
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(
+                    bulk_field_with_picker(
+                        s,
+                        PickerField {
+                            key: "authors",
+                            label: "Authors (separate with &)",
+                            placeholder: "Leave blank to keep existing",
+                            edit: &bulk.authors,
+                            accessor: |s| &mut s.tools.bulk.authors,
+                        },
+                        p,
+                        overlays,
+                    )
+                    .grow(1.),
+                )
+                .child(
+                    Field::new()
+                        .label("Author sort")
+                        .control(text_field(
+                            &bulk.author_sort,
+                            "bulk-input-author-sort",
+                            "Author sort",
+                            "Leave blank to keep",
+                            p,
+                            ready && !bulk.auto_author_sort,
+                            |s| &mut s.tools.bulk.author_sort,
+                        ))
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(
+                    bulk_field_with_picker(
+                        s,
+                        PickerField {
+                            key: "publisher",
+                            label: "Publisher",
+                            placeholder: "Pick or enter publisher",
+                            edit: &bulk.publisher,
+                            accessor: |s| &mut s.tools.bulk.publisher,
+                        },
+                        p,
+                        overlays,
+                    )
+                    .grow(1.),
+                )
+                .child(
+                    bulk_field_with_picker(
+                        s,
+                        PickerField {
+                            key: "series",
+                            label: "Series",
+                            placeholder: "Pick or enter series",
+                            edit: &bulk.series,
+                            accessor: |s| &mut s.tools.bulk.series,
+                        },
+                        p,
+                        overlays,
+                    )
+                    .grow(1.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(14.)
+                .flex_wrap()
+                .child(theme::switch_control(
+                    "bulk-autonumber-series",
+                    "Auto-number series",
+                    bulk.auto_number_series,
+                    p,
+                    ready && !bulk.clear_series,
+                    |s| s.tools.bulk.auto_number_series = !s.tools.bulk.auto_number_series,
+                ))
+                .child(theme::switch_control(
+                    "bulk-auto-author-sort",
+                    "Auto-set author sort",
+                    bulk.auto_author_sort,
+                    p,
+                    ready,
+                    |s| s.tools.bulk.auto_author_sort = !s.tools.bulk.auto_author_sort,
+                ))
+                .child(theme::switch_control(
+                    "bulk-auto-title-sort",
+                    "Auto-set title sort",
+                    bulk.auto_title_sort,
+                    p,
+                    ready,
+                    |s| s.tools.bulk.auto_title_sort = !s.tools.bulk.auto_title_sort,
+                ))
+                .child(theme::switch_control(
+                    "bulk-swap-title-author",
+                    "Swap title & author",
+                    bulk.swap_title_author,
+                    p,
+                    ready,
+                    |s| s.tools.bulk.swap_title_author = !s.tools.bulk.swap_title_author,
+                )),
+        );
+    if bulk.auto_number_series && !bulk.clear_series {
+        tab_body = tab_body.child(
+            row()
+                .key("bulk-series-numbering-row")
+                .w_full()
+                .gap(12.)
+                .child(
+                    Field::new()
+                        .label("Start numbering at")
+                        .control(
+                            NumberField::new(&bulk.series_start)
+                                .label("Start numbering at")
+                                .placeholder("1")
+                                .min(0.0)
+                                .step(1.0)
+                                .stepper(true)
+                                .width(None)
+                                .caret_color(p.primary)
+                                .disabled(!ready)
+                                .on_edit(|s: &mut State| &mut s.tools.bulk.series_start)
+                                .on_focus_change(|s: &mut State, focused, _| {
+                                    s.set_input_focus("bulk-series-start", focused)
+                                })
+                                .build(kit)
+                                .key("bulk-series-start"),
+                        )
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
+                )
+                .child(
+                    Field::new()
+                        .label("Increment by")
+                        .control(
+                            NumberField::new(&bulk.series_step)
+                                .label("Increment by")
+                                .placeholder("1")
+                                .min(0.0)
+                                .step(1.0)
+                                .stepper(true)
+                                .width(None)
+                                .caret_color(p.primary)
+                                .disabled(!ready)
+                                .on_edit(|s: &mut State| &mut s.tools.bulk.series_step)
+                                .on_focus_change(|s: &mut State, focused, _| {
+                                    s.set_input_focus("bulk-series-step", focused)
+                                })
+                                .build(kit)
+                                .key("bulk-series-step"),
+                        )
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
+                ),
+        );
+    }
+    tab_body
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(
+                    bulk_field_with_picker(
+                        s,
+                        PickerField {
+                            key: "add_tags",
+                            label: "Add tags (comma-separated)",
+                            placeholder: "e.g. Favorites, Read",
+                            edit: &bulk.add_tags,
+                            accessor: |s| &mut s.tools.bulk.add_tags,
+                        },
+                        p,
+                        overlays,
+                    )
+                    .grow(1.),
+                )
+                .child(
+                    bulk_field_with_picker(
+                        s,
+                        PickerField {
+                            key: "remove_tags",
+                            label: "Remove tags (comma-separated)",
+                            placeholder: "e.g. Draft, Unread",
+                            edit: &bulk.remove_tags,
+                            accessor: |s| &mut s.tools.bulk.remove_tags,
+                        },
+                        p,
+                        overlays,
+                    )
+                    .grow(1.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(
+                    bulk_field_with_picker(
+                        s,
+                        PickerField {
+                            key: "languages",
+                            label: "Languages",
+                            placeholder: "e.g. eng, fra",
+                            edit: &bulk.languages,
+                            accessor: |s| &mut s.tools.bulk.languages,
+                        },
+                        p,
+                        overlays,
+                    )
+                    .grow(1.),
+                )
+                .child(pubdate_col),
+        )
+        .child(
+            Field::new()
+                .label("Clear existing fields")
+                .control(
+                    row()
+                        .w_full()
+                        .gap(12.)
+                        .flex_wrap()
+                        .child(
+                            rune_kit::Checkbox::new(bulk.clear_series)
+                                .label("Clear series")
+                                .disabled(!ready)
+                                .on_toggle(|s: &mut State| {
+                                    s.tools.bulk.clear_series = !s.tools.bulk.clear_series
+                                })
+                                .build(kit)
+                                .key("bulk-clear-series"),
+                        )
+                        .child(
+                            rune_kit::Checkbox::new(bulk.clear_publisher)
+                                .label("Clear publisher")
+                                .disabled(!ready)
+                                .on_toggle(|s: &mut State| {
+                                    s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher
+                                })
+                                .build(kit)
+                                .key("bulk-clear-publisher"),
+                        )
+                        .child(
+                            rune_kit::Checkbox::new(bulk.clear_tags)
+                                .label("Clear tags")
+                                .disabled(!ready)
+                                .on_toggle(|s: &mut State| {
+                                    s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags
+                                })
+                                .build(kit)
+                                .key("bulk-clear-tags"),
+                        )
+                        .child(
+                            rune_kit::Checkbox::new(bulk.clear_languages)
+                                .label("Clear languages")
+                                .disabled(!ready)
+                                .on_toggle(|s: &mut State| {
+                                    s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages
+                                })
+                                .build(kit)
+                                .key("bulk-clear-languages"),
+                        )
+                        .child(
+                            rune_kit::Checkbox::new(bulk.clear_pubdate)
+                                .label("Clear pubdate")
+                                .disabled(!ready)
+                                .on_toggle(|s: &mut State| {
+                                    s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate
+                                })
+                                .build(kit)
+                                .key("bulk-clear-pubdate"),
+                        )
+                        .child(
+                            rune_kit::Checkbox::new(bulk.clear_comments)
+                                .label("Clear description")
+                                .disabled(!ready)
+                                .on_toggle(|s: &mut State| {
+                                    s.tools.bulk.clear_comments = !s.tools.bulk.clear_comments
+                                })
+                                .build(kit)
+                                .key("bulk-clear-comments"),
+                        ),
+                )
+                .build(kit),
+        )
+        .child(Field::new().label("Rating").control(rating_row).build(kit))
+        .child(
+            Field::new()
+                .label("Change title case")
+                .control(case_row)
+                .build(kit),
+        )
+        .child(Field::new().label("Covers").control(cover_row).build(kit))
+}
+
+fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
+    let ready = !s.busy;
+    let bulk = &s.tools.bulk;
+    let mut tab_body = col().key("bulk-tab-custom").w_full().gap(12.);
+    let cols: Vec<_> = s
+        .library
+        .as_ref()
+        .map(|l| {
+            l.custom_columns
+                .iter()
+                .filter(|c| c.editable)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if cols.is_empty() {
+        return tab_body
+            .child(muted("This library has no editable custom columns yet.", p))
+            .child(row().child(tonal_button(
+                "bulk-goto-custom-cols",
+                "Create custom column…",
+                p,
+                ready,
+                |s, _| s.tools.open_columns_tab(),
+            )));
+    }
+    tab_body = tab_body.child(muted(
+        "Set or clear multiple custom columns at once across targeted books.",
+        p,
+    ));
+    for col_info in cols {
+        let key = col_info.key.clone();
+        let clearing = bulk.custom_clears.contains(&key);
+        let te = bulk.custom_values.get(&key).unwrap_or(&s.scratch_edit);
+        let k_clear = key.clone();
+        let mut hdr = row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .child(field_label(&format!("{} ({})", col_info.name, col_info.key), p).grow(1.))
+            .child(badge(&col_info.kind, BadgeTone::Subtle, p))
+            .child(
+                rune_kit::Checkbox::new(clearing)
+                    .label("Clear")
+                    .disabled(!ready)
+                    .on_toggle(move |s: &mut State| {
+                        if !s.tools.bulk.custom_clears.remove(&k_clear) {
+                            s.tools.bulk.custom_clears.insert(k_clear.clone());
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("bulk-custom-clear-{key}")),
+            );
+        if col_info.kind == "datetime" && !clearing {
+            let k_today = key.clone();
+            hdr = hdr.child(
+                rune_kit::Button::new("Today")
+                    .variant(rune_kit::ButtonVariant::Outline)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .disabled(!ready)
+                    .on_press(move |s: &mut State| {
+                        let today = bindery_catalogue::local_today();
+                        let parsed = theme::parse_date_value(&today);
+                        s.tools
+                            .bulk
+                            .custom_values
+                            .insert(k_today.clone(), TextEdit::new(today));
+                        s.tools
+                            .bulk
+                            .custom_dates
+                            .insert(k_today.clone(), DateFieldState::new(parsed));
+                    })
+                    .build(kit)
+                    .key(format!("bulk-custom-today-{key}")),
+            );
+        }
+        let mut col_box = col()
+            .key(format!("bulk-custom-row-{key}"))
+            .w_full()
+            .gap(4.)
+            .child(hdr);
+        if !clearing {
+            if col_info.kind == "bool" {
+                let cur = te.text.trim().to_ascii_lowercase();
+                let sel = match cur.as_str() {
+                    "true" => 1,
+                    "false" => 2,
+                    _ => 0,
+                };
+                let k_set = key.clone();
+                col_box = col_box.child(row().child(segmented_control(
+                    format!("bulk-custom-bool-{key}"),
+                    &col_info.name,
+                    &["Keep", "Yes", "No"],
+                    sel,
+                    p,
+                    ready,
+                    move |s, idx, _| {
+                        let val = match idx {
+                            1 => "true",
+                            2 => "false",
+                            _ => "",
+                        };
+                        s.tools
+                            .bulk
+                            .custom_values
+                            .insert(k_set.clone(), TextEdit::new(val));
+                    },
+                )));
+            } else if col_info.kind == "datetime" {
+                let date_state = bulk.custom_dates.get(&key).unwrap_or(&s.scratch_date);
+                let k_edit = key.clone();
+                let k_change = key.clone();
+                let mut picker = DateField::new(date_state)
+                    .key(format!("bulk-custom-input-{key}"))
+                    .label(&col_info.name)
+                    .width(None)
+                    .disabled(!ready)
+                    .on_edit(move |s: &mut State| {
+                        s.tools
+                            .bulk
+                            .custom_dates
+                            .entry(k_edit.clone())
+                            .or_insert_with(DateFieldState::empty)
+                    })
+                    .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
+                        s.tools.bulk.custom_values.insert(
+                            k_change.clone(),
+                            TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default()),
+                        );
+                    });
+                if let Some(today) = theme::local_today_date() {
+                    picker = picker.today(today);
+                }
+                col_box = col_box.child(picker.build(kit, overlays));
+            } else {
+                let k_acc = key.clone();
+                col_box = col_box.child(text_field(
+                    te,
+                    format!("bulk-custom-input-{key}"),
+                    &col_info.name,
+                    "Leave blank to keep existing",
+                    p,
+                    ready,
+                    move |s: &mut State| {
+                        s.tools
+                            .bulk
+                            .custom_values
+                            .entry(k_acc.clone())
+                            .or_insert_with(|| TextEdit::new(""))
+                    },
+                ));
+                let existing_vals = s
+                    .library
+                    .as_ref()
+                    .map(|l| l.completion_values(&key))
+                    .unwrap_or_default();
+                if !existing_vals.is_empty() {
+                    let mut chips = row().w_full().gap(4.).flex_wrap();
+                    for (i, val) in existing_vals.into_iter().take(10).enumerate() {
+                        let k_pick = key.clone();
+                        let v_pick = val.clone();
+                        let multi = col_info.multiple;
+                        let is_names = col_info.separator == " & ";
+                        chips = chips.child(
+                            rune_kit::Button::new(&val)
+                                .variant(rune_kit::ButtonVariant::Outline)
+                                .control_size(rune_kit::ControlSize::Small)
+                                .disabled(!ready)
+                                .on_press(move |s: &mut State| {
+                                    let cur = s
+                                        .tools
+                                        .bulk
+                                        .custom_values
+                                        .get(&k_pick)
+                                        .map(|t| t.text.clone())
+                                        .unwrap_or_default();
+                                    let next = apply_completion_value_with_sep(
+                                        &k_pick, &cur, &v_pick, multi, is_names,
+                                    );
+                                    s.tools
+                                        .bulk
+                                        .custom_values
+                                        .insert(k_pick.clone(), TextEdit::new(next));
+                                })
+                                .build(kit)
+                                .key(format!("bulk-custom-pick-{key}-{i}")),
+                        );
+                    }
+                    col_box = col_box.child(chips);
+                }
+            }
+        }
+        tab_body = tab_body.child(col_box);
+    }
+    tab_body
+}
+
+fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
+    let ready = !s.busy;
+    let bulk = &s.tools.bulk;
+    let mut sr_fields: Vec<(String, String)> = [
+        ("title", "Title"),
+        ("title_sort", "Title sort"),
+        ("authors", "Authors"),
+        ("author_sort", "Author sort"),
+        ("series", "Series"),
+        ("publisher", "Publisher"),
+        ("tags", "Tags"),
+        ("identifiers", "Identifiers"),
+        ("comments", "Description"),
+    ]
+    .into_iter()
+    .map(|(k, l)| (k.to_owned(), l.to_owned()))
+    .collect();
+    if let Some(lib) = &s.library {
+        for c in &lib.custom_columns {
+            if c.kind != "composite" {
+                sr_fields.push((c.key.clone(), c.name.clone()));
+            }
+        }
+    }
+    let field_options: Vec<rune_kit::ComboboxOption> = sr_fields
+        .iter()
+        .map(|(k, lbl)| rune_kit::ComboboxOption::new(k.clone(), lbl.clone()))
+        .collect();
+    let mut dest_options = vec![rune_kit::ComboboxOption::new("__same__", "Same as search")];
+    dest_options.extend(field_options.iter().cloned());
+    let field_picker = rune_kit::Combobox::new(
+        "bulk-sr-field",
+        &bulk.sr_field_combo,
+        &field_options,
+        |s: &mut State| &mut s.tools.bulk.sr_field_combo,
+    )
+    .label("Search field")
+    .current(Some(bulk.sr_field.as_str()))
+    .search_placeholder("Filter fields…")
+    .width(240.)
+    .disabled(!ready)
+    .on_choose(|s: &mut State, picked: &str, _| {
+        s.tools.bulk.sr_field = picked.to_owned();
+        s.tools.bulk.sr_preview.clear();
+    })
+    .build(kit, overlays);
+    let dest_current = bulk.sr_dest.as_deref().unwrap_or("__same__");
+    let dest_picker = rune_kit::Combobox::new(
+        "bulk-sr-dest",
+        &bulk.sr_dest_combo,
+        &dest_options,
+        |s: &mut State| &mut s.tools.bulk.sr_dest_combo,
+    )
+    .label("Destination field")
+    .current(Some(dest_current))
+    .search_placeholder("Filter destination…")
+    .width(240.)
+    .disabled(!ready)
+    .on_choose(|s: &mut State, picked: &str, _| {
+        s.tools.bulk.sr_dest = if picked == "__same__" {
+            None
+        } else {
+            Some(picked.to_owned())
+        };
+        s.tools.bulk.sr_preview.clear();
+    })
+    .build(kit, overlays);
+    let mode_idx = match bulk.sr_mode {
+        ReplaceMode::Replace => 0,
+        ReplaceMode::Prepend => 1,
+        ReplaceMode::Append => 2,
+    };
+    let mode_ctrl = row().child(segmented_control(
+        "bulk-sr-mode",
+        "Write mode",
+        &["Replace", "Prepend", "Append"],
+        mode_idx,
+        p,
+        ready,
+        |s, idx, _| {
+            s.tools.bulk.sr_mode = match idx {
+                1 => ReplaceMode::Prepend,
+                2 => ReplaceMode::Append,
+                _ => ReplaceMode::Replace,
+            };
+            s.tools.bulk.sr_preview.clear();
+        },
+    ));
+    let mut tab_body = col()
+        .key("bulk-tab-sr")
+        .w_full()
+        .gap(12.)
+        .child(muted(
+            "Search and replace text (literal or regular expression) in place or into another destination field.",
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(16.)
+                .flex_wrap()
+                .child(
+                    Field::new()
+                        .label("Search field")
+                        .control(field_picker)
+                        .build(kit)
+                        .w(240.),
+                )
+                .child(
+                    Field::new()
+                        .label("Destination field")
+                        .control(dest_picker)
+                        .build(kit)
+                        .w(240.),
+                )
+                .child(
+                    Field::new()
+                        .label("Write mode")
+                        .control(mode_ctrl)
+                        .build(kit)
+                        .w(240.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .child(
+                    Field::new()
+                        .label("Search for")
+                        .control(text_field(
+                            &bulk.sr_search,
+                            "bulk-sr-search",
+                            "Search for",
+                            "Pattern or text",
+                            p,
+                            ready,
+                            |s| &mut s.tools.bulk.sr_search,
+                        ))
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
+                )
+                .child(
+                    Field::new()
+                        .label("Replace with")
+                        .control(text_field(
+                            &bulk.sr_replace,
+                            "bulk-sr-replace",
+                            "Replace with",
+                            "Replacement text",
+                            p,
+                            ready,
+                            |s| &mut s.tools.bulk.sr_replace,
+                        ))
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(14.)
+                .center_y()
+                .flex_wrap()
+                .child(theme::switch_control(
+                    "bulk-sr-regex",
+                    "Regular expression",
+                    bulk.sr_regex,
+                    p,
+                    ready,
+                    |s| s.tools.bulk.sr_regex = !s.tools.bulk.sr_regex,
+                ))
+                .child(theme::switch_control(
+                    "bulk-sr-case",
+                    "Case sensitive",
+                    bulk.sr_case_sensitive,
+                    p,
+                    ready,
+                    |s| s.tools.bulk.sr_case_sensitive = !s.tools.bulk.sr_case_sensitive,
+                ))
+                .child(tonal_button(
+                    "bulk-sr-preview",
+                    "Preview matches",
+                    p,
+                    ready && !bulk.sr_search.text.is_empty() && has_targets,
+                    |s, _| s.preview_bulk_sr(),
+                )),
+        );
+    if !bulk.sr_preview.is_empty() {
+        let mut prev = col()
+            .key("bulk-sr-preview-list")
+            .w_full()
+            .padding(12.)
+            .gap(6.)
+            .radius(10.)
+            .fill(p.surface_container)
+            .border(1., p.outline_variant)
+            .child(section("Preview (first books)", p));
+        for (id, before, after) in &bulk.sr_preview {
+            let line = if before == after {
+                format!("#{id}: {before} (unchanged)")
+            } else {
+                format!("#{id}: {before}  →  {after}")
+            };
+            prev = prev.child(muted(line, p));
+        }
+        tab_body = tab_body.child(prev);
+    }
+    tab_body
+}
+
 pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
@@ -577,31 +1396,24 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let (target_ids, scope_label) = s.bulk_target_ids();
 
     if let Some((ids, _, summary)) = &bulk.confirm {
-        return elevated_card(p)
-            .key("bulk-confirm-card")
-            .w_full()
-            .padding(20.)
-            .gap(12.)
-            .child(heading("Confirm bulk metadata update", 18., p))
-            .child(muted(
-                format!("Apply to {} books: {summary}?", ids.len()),
+        return Card::new()
+            .accent(p.primary)
+            .title("Confirm bulk metadata update", None)
+            .description(format!("Apply to {} books: {summary}?", ids.len()))
+            .action(filled_button(
+                "apply-bulk",
+                "Apply changes",
                 p,
+                ready,
+                |s, _| s.apply_bulk_edit(),
             ))
-            .child(
-                row()
-                    .gap(8.)
-                    .pt(4.)
-                    .child(filled_button(
-                        "apply-bulk",
-                        "Apply changes",
-                        p,
-                        ready,
-                        |s, _| s.apply_bulk_edit(),
-                    ))
-                    .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
-                        s.tools.bulk.confirm = None
-                    })),
-            );
+            .action(button("cancel-bulk", "Cancel", p, ready, |s, _| {
+                s.tools.bulk.confirm = None
+            }))
+            .build(kit)
+            .fill(p.surface_container)
+            .border(1., p.outline_variant)
+            .key("bulk-confirm-card");
     }
 
     let custom_count = s.library.as_ref().map_or(0, |l| {
@@ -640,7 +1452,13 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         },
     ));
 
-    let mut content = card(p)
+    let tab_body = match bulk.tab {
+        BulkTab::Basic => basic_tab_view(s, p, overlays),
+        BulkTab::Custom => custom_tab_view(s, p, overlays),
+        BulkTab::SearchReplace => search_replace_tab_view(s, !target_ids.is_empty(), p, overlays),
+    };
+
+    card(p)
         .key("bulk-editor-card")
         .padding(18.)
         .gap(12.)
@@ -653,805 +1471,22 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .child(badge(scope_label, BadgeTone::Neutral, p)),
         )
         .child(tabs)
-        .child(subtle_divider(p));
-
-    let mut tab_body = col()
-        .key(match bulk.tab {
-            BulkTab::Basic => "bulk-tab-basic",
-            BulkTab::Custom => "bulk-tab-custom",
-            BulkTab::SearchReplace => "bulk-tab-sr",
-        })
-        .w_full()
-        .gap(12.);
-
-    match bulk.tab {
-        BulkTab::Basic => {
-            let rating_selected = match bulk.rating {
-                None => 0,
-                Some(0) => 1,
-                Some(star) => usize::from(star).clamp(1, 5) + 1,
-            };
-            let rating_row = row().child(segmented_control(
-                "bulk-rating",
-                "Bulk rating",
-                &["Keep", "Clear", "★", "★★", "★★★", "★★★★", "★★★★★"],
-                rating_selected,
-                p,
-                ready,
-                |s, idx, _| {
-                    s.tools.bulk.rating = match idx {
-                        0 => None,
-                        1 => Some(0),
-                        n => Some((n - 1) as u8),
-                    };
-                },
-            ));
-
-            let case_options = ["Keep case", "Title Case", "Sentence case", "UPPER", "lower"];
-            let case_current = match bulk.title_case {
-                None => "Keep case",
-                Some(TitleCase::Title) => "Title Case",
-                Some(TitleCase::Sentence) => "Sentence case",
-                Some(TitleCase::Upper) => "UPPER",
-                Some(TitleCase::Lower) => "lower",
-            };
-            let case_row = row().child(
-                rune_kit::Select::new("bulk-case", &case_options)
-                    .label("Change title case")
-                    .current(Some(case_current))
-                    .appearance(rune_kit::SelectAppearance::Field)
-                    .width(200.)
-                    .open(bulk.case_select_open)
-                    .disabled(!ready)
-                    .on_toggle(|s: &mut State| {
-                        s.tools.bulk.case_select_open = !s.tools.bulk.case_select_open
-                    })
-                    .on_close(|s: &mut State| s.tools.bulk.case_select_open = false)
-                    .on_choose(|s: &mut State, picked: &str, _| {
-                        s.tools.bulk.case_select_open = false;
-                        s.tools.bulk.title_case = match picked {
-                            "Title Case" => Some(TitleCase::Title),
-                            "Sentence case" => Some(TitleCase::Sentence),
-                            "UPPER" => Some(TitleCase::Upper),
-                            "lower" => Some(TitleCase::Lower),
-                            _ => None,
-                        };
-                    })
-                    .build(kit, overlays),
-            );
-
-            let cover_options = [
-                "Keep covers",
-                "Generate covers",
-                "From ebook",
-                "Trim borders",
-                "Remove covers",
-            ];
-            let cover_current = match bulk.cover {
-                None => "Keep covers",
-                Some(CoverAction::Generate) => "Generate covers",
-                Some(CoverAction::FromEbook) => "From ebook",
-                Some(CoverAction::Trim) => "Trim borders",
-                Some(CoverAction::Remove) => "Remove covers",
-            };
-            let cover_row = row().child(
-                rune_kit::Select::new("bulk-cover", &cover_options)
-                    .label("Cover action")
-                    .current(Some(cover_current))
-                    .appearance(rune_kit::SelectAppearance::Field)
-                    .width(200.)
-                    .open(bulk.cover_select_open)
-                    .disabled(!ready)
-                    .on_toggle(|s: &mut State| {
-                        s.tools.bulk.cover_select_open = !s.tools.bulk.cover_select_open
-                    })
-                    .on_close(|s: &mut State| s.tools.bulk.cover_select_open = false)
-                    .on_choose(|s: &mut State, picked: &str, _| {
-                        s.tools.bulk.cover_select_open = false;
-                        s.tools.bulk.cover = match picked {
-                            "Generate covers" => Some(CoverAction::Generate),
-                            "From ebook" => Some(CoverAction::FromEbook),
-                            "Trim borders" => Some(CoverAction::Trim),
-                            "Remove covers" => Some(CoverAction::Remove),
-                            _ => None,
-                        };
-                    })
-                    .build(kit, overlays),
-            );
-
-            let mut pubdate_picker = rune_kit::DateField::new(&bulk.pubdate_field)
-                .key("bulk-input-pubdate")
-                .label("Publication date")
-                .width(None)
-                .disabled(!ready || bulk.clear_pubdate)
-                .on_edit(|s: &mut State| &mut s.tools.bulk.pubdate_field)
-                .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
-                    s.tools.bulk.pubdate =
-                        TextEdit::new(date.map(theme::format_date_value).unwrap_or_default());
-                });
-            if let Some(today) = theme::local_today_date() {
-                pubdate_picker = pubdate_picker.today(today);
-            }
-            let pubdate_col = col()
-                .w_full()
-                .min_w(0.)
-                .gap(4.)
-                .child(
-                    row()
-                        .w_full()
-                        .min_h(32.)
-                        .center_y()
-                        .child(field_label("Publication date", p)),
-                )
-                .child(pubdate_picker.build(kit, overlays))
-                .grow(1.);
-
-            tab_body = tab_body
-                .child(muted(
-                    "Only non-empty fields and enabled options will be modified across targeted books.",
+        .child(Divider::horizontal().build(kit).opacity(0.5))
+        .child(tab_body)
+        .child(Divider::horizontal().build(kit).opacity(0.5))
+        .child(
+            row()
+                .gap(8.)
+                .pt(2.)
+                .child(filled_button(
+                    "preview-bulk",
+                    "Review bulk update…",
                     p,
+                    ready && !target_ids.is_empty(),
+                    |s, _| s.preview_bulk_edit(),
                 ))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .child(
-                            bulk_field_with_picker(
-                                s,
-                                PickerField {
-                                    key: "authors",
-                                    label: "Authors (separate with &)",
-                                    placeholder: "Leave blank to keep existing",
-                                    edit: &bulk.authors,
-                                    accessor: |s| &mut s.tools.bulk.authors,
-                                },
-                                p,
-                                overlays,
-                            )
-                            .grow(1.),
-                        )
-                        .child(labeled_input(
-                            "bulk-input-author-sort",
-                            "Author sort",
-                            "Leave blank to keep",
-                            &bulk.author_sort,
-                            p,
-                            ready && !bulk.auto_author_sort,
-                            |s| &mut s.tools.bulk.author_sort,
-                        )),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .child(
-                            bulk_field_with_picker(
-                                s,
-                                PickerField {
-                                    key: "publisher",
-                                    label: "Publisher",
-                                    placeholder: "Pick or enter publisher",
-                                    edit: &bulk.publisher,
-                                    accessor: |s| &mut s.tools.bulk.publisher,
-                                },
-                                p,
-                                overlays,
-                            )
-                            .grow(1.),
-                        )
-                        .child(
-                            bulk_field_with_picker(
-                                s,
-                                PickerField {
-                                    key: "series",
-                                    label: "Series",
-                                    placeholder: "Pick or enter series",
-                                    edit: &bulk.series,
-                                    accessor: |s| &mut s.tools.bulk.series,
-                                },
-                                p,
-                                overlays,
-                            )
-                            .grow(1.),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(14.)
-                        .flex_wrap()
-                        .child(theme::switch_control(
-                            "bulk-autonumber-series",
-                            "Auto-number series",
-                            bulk.auto_number_series,
-                            p,
-                            ready && !bulk.clear_series,
-                            |s| {
-                                s.tools.bulk.auto_number_series = !s.tools.bulk.auto_number_series
-                            },
-                        ))
-                        .child(theme::switch_control(
-                            "bulk-auto-author-sort",
-                            "Auto-set author sort",
-                            bulk.auto_author_sort,
-                            p,
-                            ready,
-                            |s| s.tools.bulk.auto_author_sort = !s.tools.bulk.auto_author_sort,
-                        ))
-                        .child(theme::switch_control(
-                            "bulk-auto-title-sort",
-                            "Auto-set title sort",
-                            bulk.auto_title_sort,
-                            p,
-                            ready,
-                            |s| s.tools.bulk.auto_title_sort = !s.tools.bulk.auto_title_sort,
-                        ))
-                        .child(theme::switch_control(
-                            "bulk-swap-title-author",
-                            "Swap title & author",
-                            bulk.swap_title_author,
-                            p,
-                            ready,
-                            |s| {
-                                s.tools.bulk.swap_title_author = !s.tools.bulk.swap_title_author
-                            },
-                        )),
-                );
-            if bulk.auto_number_series && !bulk.clear_series {
-                tab_body = tab_body.child(
-                    row()
-                        .key("bulk-series-numbering-row")
-                        .w_full()
-                        .gap(12.)
-                        .child(labeled_input(
-                            "bulk-series-start",
-                            "Start numbering at",
-                            "1",
-                            &bulk.series_start,
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.series_start,
-                        ))
-                        .child(labeled_input(
-                            "bulk-series-step",
-                            "Increment by",
-                            "1",
-                            &bulk.series_step,
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.series_step,
-                        )),
-                );
-            }
-            tab_body = tab_body
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .child(
-                            bulk_field_with_picker(
-                                s,
-                                PickerField {
-                                    key: "add_tags",
-                                    label: "Add tags (comma-separated)",
-                                    placeholder: "e.g. Favorites, Read",
-                                    edit: &bulk.add_tags,
-                                    accessor: |s| &mut s.tools.bulk.add_tags,
-                                },
-                                p,
-                                overlays,
-                            )
-                            .grow(1.),
-                        )
-                        .child(
-                            bulk_field_with_picker(
-                                s,
-                                PickerField {
-                                    key: "remove_tags",
-                                    label: "Remove tags (comma-separated)",
-                                    placeholder: "e.g. Draft, Unread",
-                                    edit: &bulk.remove_tags,
-                                    accessor: |s| &mut s.tools.bulk.remove_tags,
-                                },
-                                p,
-                                overlays,
-                            )
-                            .grow(1.),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .child(
-                            bulk_field_with_picker(
-                                s,
-                                PickerField {
-                                    key: "languages",
-                                    label: "Languages",
-                                    placeholder: "e.g. eng, fra",
-                                    edit: &bulk.languages,
-                                    accessor: |s| &mut s.tools.bulk.languages,
-                                },
-                                p,
-                                overlays,
-                            )
-                            .grow(1.),
-                        )
-                        .child(pubdate_col),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Clear existing fields", p))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(12.)
-                                .flex_wrap()
-                                .child(
-                                    rune_kit::Checkbox::new(bulk.clear_series)
-                                        .label("Clear series")
-                                        .disabled(!ready)
-                                        .on_toggle(|s: &mut State| {
-                                            s.tools.bulk.clear_series = !s.tools.bulk.clear_series
-                                        })
-                                        .build(kit)
-                                        .key("bulk-clear-series"),
-                                )
-                                .child(
-                                    rune_kit::Checkbox::new(bulk.clear_publisher)
-                                        .label("Clear publisher")
-                                        .disabled(!ready)
-                                        .on_toggle(|s: &mut State| {
-                                            s.tools.bulk.clear_publisher =
-                                                !s.tools.bulk.clear_publisher
-                                        })
-                                        .build(kit)
-                                        .key("bulk-clear-publisher"),
-                                )
-                                .child(
-                                    rune_kit::Checkbox::new(bulk.clear_tags)
-                                        .label("Clear tags")
-                                        .disabled(!ready)
-                                        .on_toggle(|s: &mut State| {
-                                            s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags
-                                        })
-                                        .build(kit)
-                                        .key("bulk-clear-tags"),
-                                )
-                                .child(
-                                    rune_kit::Checkbox::new(bulk.clear_languages)
-                                        .label("Clear languages")
-                                        .disabled(!ready)
-                                        .on_toggle(|s: &mut State| {
-                                            s.tools.bulk.clear_languages =
-                                                !s.tools.bulk.clear_languages
-                                        })
-                                        .build(kit)
-                                        .key("bulk-clear-languages"),
-                                )
-                                .child(
-                                    rune_kit::Checkbox::new(bulk.clear_pubdate)
-                                        .label("Clear pubdate")
-                                        .disabled(!ready)
-                                        .on_toggle(|s: &mut State| {
-                                            s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate
-                                        })
-                                        .build(kit)
-                                        .key("bulk-clear-pubdate"),
-                                )
-                                .child(
-                                    rune_kit::Checkbox::new(bulk.clear_comments)
-                                        .label("Clear description")
-                                        .disabled(!ready)
-                                        .on_toggle(|s: &mut State| {
-                                            s.tools.bulk.clear_comments =
-                                                !s.tools.bulk.clear_comments
-                                        })
-                                        .build(kit)
-                                        .key("bulk-clear-comments"),
-                                ),
-                        ),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Rating", p))
-                        .child(rating_row),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Change title case", p))
-                        .child(case_row),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.)
-                        .child(field_label("Covers", p))
-                        .child(cover_row),
-                );
-        }
-        BulkTab::Custom => {
-            let cols: Vec<_> = s
-                .library
-                .as_ref()
-                .map(|l| {
-                    l.custom_columns
-                        .iter()
-                        .filter(|c| c.editable)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if cols.is_empty() {
-                tab_body = tab_body
-                    .child(muted("This library has no editable custom columns yet.", p))
-                    .child(row().child(tonal_button(
-                        "bulk-goto-custom-cols",
-                        "Create custom column…",
-                        p,
-                        ready,
-                        |s, _| s.tools.open_columns_tab(),
-                    )));
-            } else {
-                tab_body = tab_body.child(muted(
-                    "Set or clear multiple custom columns at once across targeted books.",
-                    p,
-                ));
-                for col_info in cols {
-                    let key = col_info.key.clone();
-                    let clearing = bulk.custom_clears.contains(&key);
-                    let empty_te = TextEdit::new("");
-                    let te = bulk.custom_values.get(&key).unwrap_or(&empty_te);
-                    let k_clear = key.clone();
-                    let mut hdr = row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.)
-                        .child(
-                            field_label(&format!("{} ({})", col_info.name, col_info.key), p)
-                                .grow(1.),
-                        )
-                        .child(badge(&col_info.kind, BadgeTone::Subtle, p))
-                        .child(
-                            rune_kit::Checkbox::new(clearing)
-                                .label("Clear")
-                                .disabled(!ready)
-                                .on_toggle(move |s: &mut State| {
-                                    if !s.tools.bulk.custom_clears.remove(&k_clear) {
-                                        s.tools.bulk.custom_clears.insert(k_clear.clone());
-                                    }
-                                })
-                                .build(kit)
-                                .key(format!("bulk-custom-clear-{key}")),
-                        );
-                    if col_info.kind == "datetime" && !clearing {
-                        let k_today = key.clone();
-                        hdr = hdr.child(
-                            rune_kit::Button::new("Today")
-                                .variant(rune_kit::ButtonVariant::Outline)
-                                .control_size(rune_kit::ControlSize::Small)
-                                .disabled(!ready)
-                                .on_press(move |s: &mut State| {
-                                    s.tools.bulk.custom_values.insert(
-                                        k_today.clone(),
-                                        TextEdit::new(bindery_catalogue::local_today()),
-                                    );
-                                })
-                                .build(kit)
-                                .key(format!("bulk-custom-today-{key}")),
-                        );
-                    }
-                    let mut col_box = col()
-                        .key(format!("bulk-custom-row-{key}"))
-                        .w_full()
-                        .gap(4.)
-                        .child(hdr);
-                    if !clearing {
-                        if col_info.kind == "bool" {
-                            let cur = te.text.trim().to_ascii_lowercase();
-                            let sel = match cur.as_str() {
-                                "true" => 1,
-                                "false" => 2,
-                                _ => 0,
-                            };
-                            let k_set = key.clone();
-                            col_box = col_box.child(row().child(segmented_control(
-                                format!("bulk-custom-bool-{key}"),
-                                &col_info.name,
-                                &["Keep", "Yes", "No"],
-                                sel,
-                                p,
-                                ready,
-                                move |s, idx, _| {
-                                    let val = match idx {
-                                        1 => "true",
-                                        2 => "false",
-                                        _ => "",
-                                    };
-                                    s.tools
-                                        .bulk
-                                        .custom_values
-                                        .insert(k_set.clone(), TextEdit::new(val));
-                                },
-                            )));
-                        } else {
-                            let k_acc = key.clone();
-                            col_box = col_box.child(text_field(
-                                te,
-                                format!("bulk-custom-input-{key}"),
-                                &col_info.name,
-                                "Leave blank to keep existing",
-                                p,
-                                ready,
-                                move |s: &mut State| {
-                                    s.tools
-                                        .bulk
-                                        .custom_values
-                                        .entry(k_acc.clone())
-                                        .or_insert_with(|| TextEdit::new(""))
-                                },
-                            ));
-                            let existing_vals = s
-                                .library
-                                .as_ref()
-                                .map(|l| l.completion_values(&key))
-                                .unwrap_or_default();
-                            if !existing_vals.is_empty() {
-                                let mut chips = row().w_full().gap(4.).flex_wrap();
-                                for (i, val) in existing_vals.into_iter().take(10).enumerate() {
-                                    let k_pick = key.clone();
-                                    let v_pick = val.clone();
-                                    let multi = col_info.multiple;
-                                    let is_names = col_info.separator == " & ";
-                                    chips = chips.child(
-                                        rune_kit::Button::new(&val)
-                                            .variant(rune_kit::ButtonVariant::Outline)
-                                            .control_size(rune_kit::ControlSize::Small)
-                                            .disabled(!ready)
-                                            .on_press(move |s: &mut State| {
-                                                let cur = s
-                                                    .tools
-                                                    .bulk
-                                                    .custom_values
-                                                    .get(&k_pick)
-                                                    .map(|t| t.text.clone())
-                                                    .unwrap_or_default();
-                                                let next = apply_completion_value_with_sep(
-                                                    &k_pick, &cur, &v_pick, multi, is_names,
-                                                );
-                                                s.tools
-                                                    .bulk
-                                                    .custom_values
-                                                    .insert(k_pick.clone(), TextEdit::new(next));
-                                            })
-                                            .build(kit)
-                                            .key(format!("bulk-custom-pick-{key}-{i}")),
-                                    );
-                                }
-                                col_box = col_box.child(chips);
-                            }
-                        }
-                    }
-                    tab_body = tab_body.child(col_box);
-                }
-            }
-        }
-        BulkTab::SearchReplace => {
-            let mut sr_fields: Vec<(String, String)> = [
-                ("title", "Title"),
-                ("title_sort", "Title sort"),
-                ("authors", "Authors"),
-                ("author_sort", "Author sort"),
-                ("series", "Series"),
-                ("publisher", "Publisher"),
-                ("tags", "Tags"),
-                ("identifiers", "Identifiers"),
-                ("comments", "Description"),
-            ]
-            .into_iter()
-            .map(|(k, l)| (k.to_owned(), l.to_owned()))
-            .collect();
-            if let Some(lib) = &s.library {
-                for c in &lib.custom_columns {
-                    if c.kind != "composite" {
-                        sr_fields.push((c.key.clone(), c.name.clone()));
-                    }
-                }
-            }
-            let field_options: Vec<rune_kit::ComboboxOption> = sr_fields
-                .iter()
-                .map(|(k, lbl)| rune_kit::ComboboxOption::new(k.clone(), lbl.clone()))
-                .collect();
-            let mut dest_options =
-                vec![rune_kit::ComboboxOption::new("__same__", "Same as search")];
-            dest_options.extend(field_options.iter().cloned());
-            let field_picker = rune_kit::Combobox::new(
-                "bulk-sr-field",
-                &bulk.sr_field_combo,
-                &field_options,
-                |s: &mut State| &mut s.tools.bulk.sr_field_combo,
-            )
-            .label("Search field")
-            .current(Some(bulk.sr_field.as_str()))
-            .search_placeholder("Filter fields…")
-            .width(240.)
-            .disabled(!ready)
-            .on_choose(|s: &mut State, picked: &str, _| {
-                s.tools.bulk.sr_field = picked.to_owned();
-                s.tools.bulk.sr_preview.clear();
-            })
-            .build(kit, overlays);
-            let dest_current = bulk.sr_dest.as_deref().unwrap_or("__same__");
-            let dest_picker = rune_kit::Combobox::new(
-                "bulk-sr-dest",
-                &bulk.sr_dest_combo,
-                &dest_options,
-                |s: &mut State| &mut s.tools.bulk.sr_dest_combo,
-            )
-            .label("Destination field")
-            .current(Some(dest_current))
-            .search_placeholder("Filter destination…")
-            .width(240.)
-            .disabled(!ready)
-            .on_choose(|s: &mut State, picked: &str, _| {
-                s.tools.bulk.sr_dest = if picked == "__same__" {
-                    None
-                } else {
-                    Some(picked.to_owned())
-                };
-                s.tools.bulk.sr_preview.clear();
-            })
-            .build(kit, overlays);
-            let mode_idx = match bulk.sr_mode {
-                ReplaceMode::Replace => 0,
-                ReplaceMode::Prepend => 1,
-                ReplaceMode::Append => 2,
-            };
-            let mode_ctrl = row().child(segmented_control(
-                "bulk-sr-mode",
-                "Write mode",
-                &["Replace", "Prepend", "Append"],
-                mode_idx,
-                p,
-                ready,
-                |s, idx, _| {
-                    s.tools.bulk.sr_mode = match idx {
-                        1 => ReplaceMode::Prepend,
-                        2 => ReplaceMode::Append,
-                        _ => ReplaceMode::Replace,
-                    };
-                    s.tools.bulk.sr_preview.clear();
-                },
-            ));
-            tab_body = tab_body
-                .child(muted(
-                    "Search and replace text (literal or regular expression) in place or into another destination field.",
-                    p,
-                ))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(16.)
-                        .flex_wrap()
-                        .child(
-                            col()
-                                .gap(4.)
-                                .child(field_label("Search field", p))
-                                .child(field_picker),
-                        )
-                        .child(
-                            col()
-                                .gap(4.)
-                                .child(field_label("Destination field", p))
-                                .child(dest_picker),
-                        )
-                        .child(
-                            col()
-                                .gap(4.)
-                                .child(field_label("Write mode", p))
-                                .child(mode_ctrl),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .child(labeled_input(
-                            "bulk-sr-search",
-                            "Search for",
-                            "Pattern or text",
-                            &bulk.sr_search,
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.sr_search,
-                        ))
-                        .child(labeled_input(
-                            "bulk-sr-replace",
-                            "Replace with",
-                            "Replacement text",
-                            &bulk.sr_replace,
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.sr_replace,
-                        )),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(14.)
-                        .center_y()
-                        .flex_wrap()
-                        .child(theme::switch_control(
-                            "bulk-sr-regex",
-                            "Regular expression",
-                            bulk.sr_regex,
-                            p,
-                            ready,
-                            |s| s.tools.bulk.sr_regex = !s.tools.bulk.sr_regex,
-                        ))
-                        .child(theme::switch_control(
-                            "bulk-sr-case",
-                            "Case sensitive",
-                            bulk.sr_case_sensitive,
-                            p,
-                            ready,
-                            |s| {
-                                s.tools.bulk.sr_case_sensitive = !s.tools.bulk.sr_case_sensitive
-                            },
-                        ))
-                        .child(tonal_button(
-                            "bulk-sr-preview",
-                            "Preview matches",
-                            p,
-                            ready && !bulk.sr_search.text.is_empty() && !target_ids.is_empty(),
-                            |s, _| s.preview_bulk_sr(),
-                        )),
-                );
-            if !bulk.sr_preview.is_empty() {
-                let mut prev = col()
-                    .key("bulk-sr-preview-list")
-                    .w_full()
-                    .padding(12.)
-                    .gap(6.)
-                    .radius(10.)
-                    .fill(p.surface_container)
-                    .border(1., p.outline_variant)
-                    .child(section("Preview (first books)", p));
-                for (id, before, after) in &bulk.sr_preview {
-                    let line = if before == after {
-                        format!("#{id}: {before} (unchanged)")
-                    } else {
-                        format!("#{id}: {before}  →  {after}")
-                    };
-                    prev = prev.child(muted(line, p));
-                }
-                tab_body = tab_body.child(prev);
-            }
-        }
-    }
-
-    content = content.child(tab_body);
-
-    content.child(subtle_divider(p)).child(
-        row()
-            .gap(8.)
-            .pt(2.)
-            .child(filled_button(
-                "preview-bulk",
-                "Review bulk update…",
-                p,
-                ready && !target_ids.is_empty(),
-                |s, _| s.preview_bulk_edit(),
-            ))
-            .child(button("reset-bulk", "Reset form", p, ready, |s, _| {
-                s.tools.bulk.reset_fields();
-            })),
-    )
+                .child(button("reset-bulk", "Reset form", p, ready, |s, _| {
+                    s.tools.bulk.reset_fields();
+                })),
+        )
 }
