@@ -132,7 +132,6 @@ pub fn palette(dark: bool) -> Palette {
 struct CachedKits {
     base: Kit,
     tonal: Kit,
-    selected: Kit,
     danger_tonal: Kit,
     danger_solid: Kit,
     badge_neutral: Kit,
@@ -254,10 +253,6 @@ fn build_kits(dark: bool) -> CachedKits {
     let mut tonal = base.clone();
     tonal.c.text_base = p.on_secondary_container;
 
-    let mut selected = base.clone();
-    selected.c.bg_button_neutral = p.primary_container;
-    selected.c.text_base = p.on_primary_container;
-
     let mut danger_tonal = base.clone();
     danger_tonal.c.bg_button_neutral = p.error_container;
     danger_tonal.c.danger.fg = p.on_error_container;
@@ -276,7 +271,6 @@ fn build_kits(dark: bool) -> CachedKits {
     CachedKits {
         base,
         tonal,
-        selected,
         danger_tonal,
         danger_solid,
         badge_neutral,
@@ -509,56 +503,6 @@ pub fn danger_button(
     Button::new(label)
         .variant(variant)
         .control_size(size)
-        .disabled(!enabled)
-        .on_press_tx(action)
-        .build(k)
-        .key(key.to_owned())
-}
-
-/// Navigation Pill for top bar and section tabs backed by [`rune_kit::Button`].
-pub fn nav_button(
-    key: &str,
-    label: &str,
-    active: bool,
-    p: Palette,
-    enabled: bool,
-    action: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    let kits = cached_kits(p.dark);
-    let (k, variant) = if active {
-        (&kits.selected, ButtonVariant::Neutral)
-    } else {
-        (&kits.base, ButtonVariant::GhostMuted)
-    };
-    Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Large)
-        .pressed(active)
-        .disabled(!enabled)
-        .on_press_tx(action)
-        .build(k)
-        .key(key.to_owned())
-}
-
-/// Choice / Filter / Toggle Chip backed by [`rune_kit::Button`].
-pub fn chip_button(
-    key: &str,
-    label: &str,
-    selected: bool,
-    p: Palette,
-    enabled: bool,
-    action: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    let kits = cached_kits(p.dark);
-    let (k, variant) = if selected {
-        (&kits.selected, ButtonVariant::Neutral)
-    } else {
-        (&kits.base, ButtonVariant::Outline)
-    };
-    Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Regular)
-        .pressed(selected)
         .disabled(!enabled)
         .on_press_tx(action)
         .build(k)

@@ -146,8 +146,5 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     }
 
     bindery_formats::convert_with_options(source, dest, &opts)?;
-    if can_embed(dest) {
-        edit_metadata(&m, dest, cover.as_deref())?;
-    }
     Ok(())
 }

@@ -3,9 +3,8 @@ use crate::{
     State, Update,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, chip_button, danger_button, elevated_card, field_label,
-        filled_button, heading, headline, muted, section, segmented_control, text_field,
-        tonal_button,
+        BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
+        heading, headline, muted, section, segmented_control, text_field, tonal_button,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
@@ -1359,16 +1358,22 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     for (i, (val, count)) in items.iter().take(60).enumerate() {
                         let picked = val.clone();
                         let active = s.tools.cat_old.text.trim().eq_ignore_ascii_case(val);
-                        chips = chips.child(chip_button(
-                            &format!("cat-val-{i}"),
-                            &format!("{val} ({count})"),
-                            active,
-                            p,
-                            ready,
-                            move |s, _| {
-                                s.tools.cat_old = TextEdit::new(&picked);
-                            },
-                        ));
+                        chips = chips.child(
+                            rune_kit::Button::new(format!("{val} ({count})"))
+                                .variant(if active {
+                                    rune_kit::ButtonVariant::Neutral
+                                } else {
+                                    rune_kit::ButtonVariant::Outline
+                                })
+                                .control_size(rune_kit::ControlSize::Small)
+                                .pressed(active)
+                                .disabled(!ready)
+                                .on_press(move |s: &mut State| {
+                                    s.tools.cat_old = TextEdit::new(&picked);
+                                })
+                                .build(theme::kit_ref(p))
+                                .key(format!("cat-val-{i}")),
+                        );
                     }
                     panel = panel.child(
                         card(p)
@@ -1448,19 +1453,25 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .w_full()
                             .center_y()
                             .gap(8.)
-                            .child(chip_button(
-                                &format!("open-vl-{name}"),
-                                name,
-                                active,
-                                p,
-                                ready,
-                                move |s, _| {
-                                    s.active_virtual_library = Some(apply_name.clone());
-                                    s.tools_visible = false;
-                                    s.page = 0;
-                                    s.filter();
-                                },
-                            ))
+                            .child(
+                                rune_kit::Button::new(name)
+                                    .variant(if active {
+                                        rune_kit::ButtonVariant::Neutral
+                                    } else {
+                                        rune_kit::ButtonVariant::Outline
+                                    })
+                                    .control_size(rune_kit::ControlSize::Small)
+                                    .pressed(active)
+                                    .disabled(!ready)
+                                    .on_press(move |s: &mut State| {
+                                        s.active_virtual_library = Some(apply_name.clone());
+                                        s.tools_visible = false;
+                                        s.page = 0;
+                                        s.filter();
+                                    })
+                                    .build(theme::kit_ref(p))
+                                    .key(format!("open-vl-{name}")),
+                            )
                             .child(muted(query, p).truncate().grow(1.))
                             .child(button(
                                 &format!("edit-vl-{name}"),

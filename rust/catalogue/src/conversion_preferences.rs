@@ -151,7 +151,10 @@ impl Defaults {
     pub fn validate(&self) -> Result<()> {
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
-            bindery_formats::apply_search_replace("", &[(pat.clone(), String::new())])?;
+            if !pat.is_empty() {
+                regex::Regex::new(pat)
+                    .map_err(|e| format!("Invalid search/replace regex {pat:?}: {e}"))?;
+            }
         }
         Ok(())
     }

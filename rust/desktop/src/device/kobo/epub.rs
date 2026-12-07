@@ -97,19 +97,12 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     let opts = &e.options;
     let toggle =
         |key: &str, label: &str, on: bool, active: bool, field: fn(&mut Settings) -> &mut bool| {
-            chip_button(
-                key,
-                &format!("{label}: {}", if on { "On" } else { "Off" }),
-                on,
-                p,
-                !s.busy && active,
-                move |s, _| {
-                    if let Some(e) = &mut s.devices.kobo_epub {
-                        let v = field(&mut e.options);
-                        *v = !*v;
-                    }
-                },
-            )
+            crate::theme::switch_control(key, label, on, p, !s.busy && active, move |s| {
+                if let Some(e) = &mut s.devices.kobo_epub {
+                    let v = field(&mut e.options);
+                    *v = !*v;
+                }
+            })
         };
     let mut controls = col().key("kobo-epub-editor").gap(6.).child(
         row()

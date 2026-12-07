@@ -727,14 +727,18 @@ fn kobo_elipsa_2e_dimensions_and_color_png_covers_and_kepub_modify_css() {
                 sent.path
             );
 
-            // Verify modify_css ran on the .kepub file (including lossy non-UTF-8 kobo_extra.css + per_device_css)
+            // Verify modify_css ran via ebook-rs extra_css (including lossy non-UTF-8 kobo_extra.css + per_device_css)
             let mut archive = ZipArchive::new(File::open(dev.join(&sent.path)).unwrap()).unwrap();
             let mut css = String::new();
-            archive
-                .by_name("OEBPS/style.css")
-                .unwrap()
-                .read_to_string(&mut css)
-                .unwrap();
+            for i in 0..archive.len() {
+                let mut f = archive.by_index(i).unwrap();
+                let name = f.name().unwrap().into_owned();
+                if name.ends_with(".css") || name.ends_with(".xhtml") || name.ends_with(".html") {
+                    let mut s = String::new();
+                    f.read_to_string(&mut s).unwrap();
+                    css.push_str(&s);
+                }
+            }
             assert!(css.contains("margin: 0;"), "missing kobo_extra.css: {css}");
             assert!(
                 css.contains("line-height: 1.5;"),

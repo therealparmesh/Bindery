@@ -579,7 +579,7 @@ mod tests {
                 scale: 1.,
             },
         );
-        click(&mut rt, "all-tools");
+        click(&mut rt, "primary-nav/segment2");
         click(&mut rt, "edition-repair");
         click(&mut rt, "repair-mode/segment1");
         assert_eq!(rt.state.tools.repair.mode, Mode::Wipe);
@@ -672,7 +672,7 @@ mod tests {
                 scale: 1.,
             },
         );
-        click(&mut rt, "all-tools");
+        click(&mut rt, "primary-nav/segment2");
         click(&mut rt, "edition-repair");
         let prefs = config.join("plugins/ebook_metadata_repair.json");
         let value = || {

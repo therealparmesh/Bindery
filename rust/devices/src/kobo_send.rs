@@ -4,10 +4,8 @@ use crate::kobo_covers::{self, image_id, screen, version_info};
 use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
-    fs,
-    io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    fs, io,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -120,10 +118,12 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
 pub(super) struct Copy {
     pub dir: tempfile::TempDir,
     pub kepub: bool,
+    pub metadata: Option<Value>,
+    output_kepub: bool,
 }
 impl Copy {
     pub(crate) fn file(&self) -> PathBuf {
-        self.dir.path().join(if self.kepub {
+        self.dir.path().join(if self.output_kepub {
             "send.kepub"
         } else {
             "send.epub"
@@ -162,91 +162,40 @@ pub(super) fn prepare(
     if bindery_formats::epub_has_encrypted_content(source).map_err(io::Error::other)? {
         return Ok(None);
     }
+    let pb_metadata = if convert && book.plugboards.get("kepub").is_some() {
+        Some(book.plugboarded("KOBOTOUCH", "kepub")?)
+    } else {
+        None
+    };
+    let meta = pb_metadata.as_ref().unwrap_or(&book.metadata);
+    let title = meta["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let author = meta["authors"].as_array().and_then(|arr| {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!joined.is_empty()).then(|| joined.join(" & "))
+    });
     let new = Copy {
         dir: tempfile::tempdir()?,
         kepub: convert,
+        metadata: pb_metadata,
+        output_kepub: convert || book.format == "kepub",
     };
-    if convert {
-        bindery_formats::kepubify_epub(source, &new.file()).map_err(io::Error::other)?;
-        if !css.trim().is_empty() {
-            let styled = new.dir.path().join("styled.kepub");
-            if append_styles(&new.file(), &styled, &css)? {
-                fs::rename(&styled, new.file())?;
-            }
-        }
-    } else if !append_styles(source, &new.file(), &css)? {
-        return Ok(None);
-    }
+    let opts = bindery_formats::ConvertOptions {
+        extra_css: (!css.trim().is_empty()).then_some(css),
+        title,
+        author,
+        ..Default::default()
+    };
+    bindery_formats::convert_with_options(source, &new.file(), &opts).map_err(io::Error::other)?;
     Ok(Some(new))
-}
-fn append_styles(src: &Path, dest: &Path, css: &str) -> io::Result<bool> {
-    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
-    let mut input = ZipArchive::new(fs::File::open(src)?)?;
-    if input.index_for_name("META-INF/signatures.xml").is_some() {
-        return Ok(false);
-    }
-    fn xml(z: &mut ZipArchive<fs::File>, name: &str) -> io::Result<String> {
-        let mut buf = Vec::new();
-        z.by_name(name)?.read_to_end(&mut buf)?;
-        bindery_formats::decode_xml_text(&buf, name).map_err(io::Error::other)
-    }
-    let container = xml(&mut input, "META-INF/container.xml")?;
-    let c = bindery_formats::xml::Document::parse(&container).map_err(io::Error::other)?;
-    let opf = c
-        .descendants()
-        .find(|n| n.has_tag_name("rootfile"))
-        .and_then(|n| n.attribute("full-path"))
-        .ok_or_else(|| io::Error::other("EPUB has no rootfile"))?;
-    let text = xml(&mut input, opf)?;
-    let doc = bindery_formats::xml::Document::parse(&text).map_err(io::Error::other)?;
-    let mut selected = HashSet::new();
-    for node in doc.descendants().filter(|n| {
-        n.has_tag_name("item")
-            && n.parent().is_some_and(|p| p.has_tag_name("manifest"))
-            && matches!(
-                n.attribute("media-type"),
-                Some("text/css" | "text/x-oeb1-css")
-            )
-    }) {
-        let Some(href) = node.attribute("href") else {
-            continue;
-        };
-        let mut path = Path::new(opf).parent().unwrap_or(Path::new("")).to_owned();
-        let decoded = percent_encoding::percent_decode_str(href)
-            .decode_utf8()
-            .map_err(io::Error::other)?;
-        for c in Path::new(decoded.as_ref()).components() {
-            match c {
-                Component::Normal(s) => path.push(s),
-                Component::ParentDir if path.pop() => (),
-                Component::CurDir => (),
-                _ => return Err(io::Error::other("Invalid EPUB stylesheet path")),
-            }
-        }
-        selected.insert(path.to_string_lossy().replace('\\', "/"));
-    }
-    if selected.is_empty() {
-        return Ok(false);
-    }
-    let mut out = ZipWriter::new(fs::File::create(dest)?);
-    for i in 0..input.len() {
-        let mut entry = input.by_index(i)?;
-        let name = entry.name()?.into_owned();
-        if selected.contains(&name) {
-            let mut old_bytes = Vec::new();
-            entry.read_to_end(&mut old_bytes)?;
-            let options = SimpleFileOptions::default().compression_method(entry.compression());
-            out.start_file(name, options)?;
-            out.write_all(&old_bytes)?;
-            out.write_all(b"\n\n")?;
-            out.write_all(css.as_bytes())?;
-            out.write_all(b"\n")?;
-        } else {
-            out.raw_copy_file(entry)?;
-        }
-    }
-    out.finish()?.sync_all()?;
-    Ok(true)
 }
 
 pub(super) fn after_send(

@@ -646,17 +646,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             }
             for (i, b) in st.books.iter().enumerate() {
                 let selected = x.selection == Some(i);
-                browser = browser.child(chip_button(
-                    &format!("xteink-book-{i}"),
-                    &format!("{} · {}", b.title, b.authors.join(", ")),
-                    selected,
-                    p,
-                    !s.busy && !selected,
-                    move |s, _| {
-                        s.devices.xteink.selection = Some(i);
-                        s.devices.xteink.confirm = None;
-                    },
-                ));
+                browser = browser.child(
+                    rune_kit::SidebarRow::new(&b.title)
+                        .detail(b.authors.join(", "))
+                        .selected(selected)
+                        .on_select(move |s: &mut State, _| {
+                            if !s.busy {
+                                s.devices.xteink.selection = Some(i);
+                                s.devices.xteink.confirm = None;
+                            }
+                        })
+                        .build(crate::theme::kit_ref(p))
+                        .key(format!("xteink-book-{i}")),
+                );
             }
         }
         page = page.child(connected.child(browser));

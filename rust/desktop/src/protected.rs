@@ -2,7 +2,7 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, chip_button, filled_button, heading, headline, muted,
+        BadgeTone, badge, button, card, filled_button, heading, headline, muted, segmented_control,
         tonal_button,
     },
 };
@@ -233,24 +233,21 @@ pub fn view(s: &State, p: Palette) -> El {
         return body;
     }
 
-    let policies = [
-        "Duplicates: Skip",
-        "Duplicates: Add missing EPUB",
-        "Duplicates: Create new book",
-    ];
+    let policies = ["Skip duplicates", "Add missing EPUB", "Create new book"];
     body = body.child(
         row()
             .key("kobo-controls")
             .gap(8.)
             .center_y()
             .flex_wrap()
-            .child(chip_button(
+            .child(segmented_control(
                 "kobo-duplicates",
-                policies[pane.duplicates],
-                pane.duplicates != 0,
+                "Duplicate handling",
+                &policies,
+                pane.duplicates,
                 p,
                 ready,
-                |s, _| s.protected.duplicates = (s.protected.duplicates + 1) % 3,
+                |s, idx, _| s.protected.duplicates = idx,
             ))
             .child(button(
                 "kobo-select-all",
@@ -300,25 +297,20 @@ pub fn view(s: &State, p: Palette) -> El {
         } else {
             format!(" — {}", book.author)
         };
-        let label = format!(
-            "{}{}{}{}",
-            if selected { "✓ " } else { "" },
-            book.title,
-            author,
-            status
+        let label = format!("{}{}{}", book.title, author, status);
+        let row_key = format!("kobo-book-{id}");
+        list_inner = list_inner.child(
+            rune_kit::Checkbox::new(selected)
+                .label(&label)
+                .disabled(!(ready && book.downloaded))
+                .on_toggle(move |s: &mut State| {
+                    if !s.protected.selected.remove(&id) {
+                        s.protected.selected.insert(id.clone());
+                    }
+                })
+                .build(crate::theme::kit_ref(p))
+                .key(row_key),
         );
-        list_inner = list_inner.child(chip_button(
-            &format!("kobo-book-{id}"),
-            &label,
-            selected,
-            p,
-            ready && book.downloaded,
-            move |s, _| {
-                if !s.protected.selected.remove(&id) {
-                    s.protected.selected.insert(id.clone());
-                }
-            },
-        ));
     }
     let list = crate::theme::with_scroll_bar(
         col()

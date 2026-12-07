@@ -1668,21 +1668,9 @@ pub fn send_mounted(
                 name.truncate(name.len() - 5);
             }
             name.push_str(".kepub.epub");
-            // Always re-embed library/plugboard metadata into the kepubified copy
-            // because ebook-rs's KEPUB export rebuilds the OPF from core fields only.
-            let pb_format = if book.plugboards.get("kepub").is_some() {
-                "kepub"
-            } else {
-                "epub"
-            };
-            let mut kepub_book = book.clone();
-            kepub_book.file = copy.file();
-            kepub_book.format = "kepub".into();
-            let pb = kepub_book.prepared_for_format(&profile.config, pb_format)?;
-            if pb.path != copy.file() {
-                fs::copy(&pb.path, copy.file())?;
-            }
-            prepared.metadata = pb.metadata;
+        }
+        if let Some(meta) = &copy.metadata {
+            prepared.metadata = meta.clone();
         }
         book.file = copy.file();
     }

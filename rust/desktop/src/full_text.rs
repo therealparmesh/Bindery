@@ -3,7 +3,7 @@ use crate::{
     State, Update,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, chip_button, filled_button, headline, muted, status_banner,
+        BadgeTone, badge, button, card, filled_button, headline, muted, status_banner,
         text_input_control, title_sm, top_bar,
     },
 };
@@ -95,17 +95,13 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     .grow(1.)
                     .min_w(0.),
                 )
-                .child(chip_button(
+                .child(theme::switch_control(
                     "book-text-stem",
-                    if pane.stemming {
-                        "Word forms: On"
-                    } else {
-                        "Word forms: Off"
-                    },
+                    "Word forms",
                     pane.stemming,
                     p,
                     ready,
-                    |s, _| {
+                    |s| {
                         if let Some(ft) = &mut s.full_text {
                             ft.stemming = !ft.stemming;
                             ft.result = None;

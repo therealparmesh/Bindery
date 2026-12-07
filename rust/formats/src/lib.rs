@@ -217,22 +217,6 @@ fn python_replacement_to_rust(replacement: &str) -> String {
     out
 }
 
-/// Apply ordered regex search/replace pairs (supporting Python `\1`/`\g<name>` backreferences
-/// and literal `$` characters) to an HTML fragment.
-pub fn apply_search_replace(html: &str, pairs: &[(String, String)]) -> Result<String, String> {
-    let mut current = html.to_owned();
-    for (pattern, replacement) in pairs {
-        if pattern.is_empty() {
-            continue;
-        }
-        let re = regex::Regex::new(pattern)
-            .map_err(|e| format!("Invalid search/replace regex {pattern:?}: {e}"))?;
-        let rust_rep = python_replacement_to_rust(replacement);
-        current = re.replace_all(&current, rust_rep.as_str()).into_owned();
-    }
-    Ok(current)
-}
-
 /// Convert to a sibling temporary file and replace the destination only after
 /// the entire book has been encoded and flushed.
 pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
@@ -293,8 +277,11 @@ pub fn convert_with_options(
                 .map_err(|e| e.to_string())?;
         pipeline.add(transform);
     }
-    if !pipeline.is_empty() {
-        pipeline.run(&mut book).map_err(|e| e.to_string())?;
+    if output == "oeb" {
+        if !pipeline.is_empty() {
+            pipeline.run(&mut book).map_err(|e| e.to_string())?;
+        }
+        return export_oeb_atomic(&book, destination);
     }
     let conv_opts = ConversionOptions {
         title: opts.title.clone(),
@@ -304,32 +291,9 @@ pub fn convert_with_options(
         optimize_epub: opts.optimize_epub,
         ..ConversionOptions::default()
     };
-    if output == "oeb" {
-        let has_overrides = conv_opts.title.is_some()
-            || conv_opts.author.is_some()
-            || conv_opts.cover_image.is_some()
-            || conv_opts.extra_css.is_some();
-        if has_overrides {
-            let staged_epub = book
-                .export_format_bytes_with_options("epub", &conv_opts)
-                .map_err(|e| e.to_string())?;
-            let updated = Book::from_bytes(&staged_epub).map_err(|e| e.to_string())?;
-            return export_oeb_atomic(&updated, destination);
-        }
-        return export_oeb_atomic(&book, destination);
-    }
     let bytes = book
-        .export_format_bytes_with_options(ebook_rs_export_format(output), &conv_opts)
+        .export_format_bytes_with_pipeline(ebook_rs_export_format(output), &conv_opts, &pipeline)
         .map_err(|e| e.to_string())?;
-    write_atomic(destination, &bytes)
-}
-
-/// Convert an EPUB to Kobo KEPUB via `ebook-rs` and write atomically.
-pub fn kepubify_epub(source: &Path, destination: &Path) -> Result<(), String> {
-    metadata::check_epub_content(source)?;
-    let book =
-        Book::from_file(source).map_err(|e| format!("Could not open {}: {e}", source.display()))?;
-    let bytes = book.export_kepub_bytes().map_err(|e| e.to_string())?;
     write_atomic(destination, &bytes)
 }
 

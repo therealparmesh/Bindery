@@ -2,7 +2,7 @@ pub(super) mod epub;
 use super::{Mounted, State, Update, dialog};
 use crate::{
     theme::Palette,
-    ui::{button, chip_button, field_label, filled_button, muted, text_field, tonal_button},
+    ui::{button, field_label, filled_button, muted, text_field, tonal_button},
 };
 use bindery_devices::{
     folder::{self, Storage},
@@ -103,19 +103,12 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                   checked: bool,
                   active: bool,
                   field: fn(&mut Preferences) -> &mut bool| {
-        chip_button(
-            key,
-            &format!("{label}: {}", if checked { "On" } else { "Off" }),
-            checked,
-            p,
-            !s.busy && active,
-            move |s, _| {
-                if let Some(e) = &mut s.devices.kobo_cover {
-                    let setting = field(&mut e.options);
-                    *setting = !*setting;
-                }
-            },
-        )
+        crate::theme::switch_control(key, label, checked, p, !s.busy && active, move |s| {
+            if let Some(e) = &mut s.devices.kobo_cover {
+                let setting = field(&mut e.options);
+                *setting = !*setting;
+            }
+        })
     };
     let mut controls = col().key("kobo-cover-editor").gap(6.).child(
         row()
@@ -282,13 +275,13 @@ fn visibility(s: &State, p: Palette) -> El {
             options.show_recommendations,
         ),
     ] {
-        panel = panel.child(chip_button(
+        panel = panel.child(crate::theme::switch_control(
             key,
-            &format!("{label}: {}", if enabled { "On" } else { "Off" }),
+            label,
             enabled,
             p,
             !s.busy,
-            move |s, _| {
+            move |s| {
                 let Some(vis) = s.devices.kobo_visibility.as_mut() else {
                     return;
                 };

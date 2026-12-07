@@ -4,9 +4,8 @@ use crate::{
     metadata::{apply_completion_value, completion_suggestions},
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, chip_button, elevated_card, field_label, filled_button,
-        heading, muted, section, segmented_control, segmented_tabs, subtle_divider, text_field,
-        tonal_button,
+        BadgeTone, badge, button, card, elevated_card, field_label, filled_button, heading, muted,
+        section, segmented_control, segmented_tabs, subtle_divider, text_field, tonal_button,
     },
 };
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
@@ -538,22 +537,23 @@ fn bulk_field_with_picker(
             let mut chips = row().w_full().gap(5.).flex_wrap();
             for (i, val) in ranked.into_iter().enumerate() {
                 let picked = val.clone();
-                chips = chips.child(chip_button(
-                    &format!("bulk-pick-{key}-{i}"),
-                    &val,
-                    false,
-                    p,
-                    ready,
-                    move |s, _| {
-                        let current = accessor(s).text.clone();
-                        let updated =
-                            apply_completion_value(completion_key, &current, &picked, false);
-                        *accessor(s) = TextEdit::new(updated);
-                        if !multi && s.tools.bulk.focused_field.as_deref() == Some(key) {
-                            s.tools.bulk.focused_field = None;
-                        }
-                    },
-                ));
+                chips = chips.child(
+                    rune_kit::Button::new(&val)
+                        .variant(rune_kit::ButtonVariant::Outline)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .disabled(!ready)
+                        .on_press(move |s: &mut State| {
+                            let current = accessor(s).text.clone();
+                            let updated =
+                                apply_completion_value(completion_key, &current, &picked, false);
+                            *accessor(s) = TextEdit::new(updated);
+                            if !multi && s.tools.bulk.focused_field.as_deref() == Some(key) {
+                                s.tools.bulk.focused_field = None;
+                            }
+                        })
+                        .build(theme::kit_ref(p))
+                        .key(format!("bulk-pick-{key}-{i}")),
+                );
             }
             box_col = box_col.child(
                 col()
@@ -988,62 +988,71 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                         .child(
                             row()
                                 .w_full()
-                                .gap(6.)
+                                .gap(12.)
                                 .flex_wrap()
-                                .child(chip_button(
-                                    "bulk-clear-series",
-                                    "Clear series",
-                                    bulk.clear_series,
-                                    p,
-                                    ready,
-                                    |s, _| s.tools.bulk.clear_series = !s.tools.bulk.clear_series,
-                                ))
-                                .child(chip_button(
-                                    "bulk-clear-publisher",
-                                    "Clear publisher",
-                                    bulk.clear_publisher,
-                                    p,
-                                    ready,
-                                    |s, _| {
-                                        s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher
-                                    },
-                                ))
-                                .child(chip_button(
-                                    "bulk-clear-tags",
-                                    "Clear tags",
-                                    bulk.clear_tags,
-                                    p,
-                                    ready,
-                                    |s, _| s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags,
-                                ))
-                                .child(chip_button(
-                                    "bulk-clear-languages",
-                                    "Clear languages",
-                                    bulk.clear_languages,
-                                    p,
-                                    ready,
-                                    |s, _| {
-                                        s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages
-                                    },
-                                ))
-                                .child(chip_button(
-                                    "bulk-clear-pubdate",
-                                    "Clear pubdate",
-                                    bulk.clear_pubdate,
-                                    p,
-                                    ready,
-                                    |s, _| s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate,
-                                ))
-                                .child(chip_button(
-                                    "bulk-clear-comments",
-                                    "Clear description",
-                                    bulk.clear_comments,
-                                    p,
-                                    ready,
-                                    |s, _| {
-                                        s.tools.bulk.clear_comments = !s.tools.bulk.clear_comments
-                                    },
-                                )),
+                                .child(
+                                    rune_kit::Checkbox::new(bulk.clear_series)
+                                        .label("Clear series")
+                                        .disabled(!ready)
+                                        .on_toggle(|s: &mut State| {
+                                            s.tools.bulk.clear_series = !s.tools.bulk.clear_series
+                                        })
+                                        .build(kit)
+                                        .key("bulk-clear-series"),
+                                )
+                                .child(
+                                    rune_kit::Checkbox::new(bulk.clear_publisher)
+                                        .label("Clear publisher")
+                                        .disabled(!ready)
+                                        .on_toggle(|s: &mut State| {
+                                            s.tools.bulk.clear_publisher =
+                                                !s.tools.bulk.clear_publisher
+                                        })
+                                        .build(kit)
+                                        .key("bulk-clear-publisher"),
+                                )
+                                .child(
+                                    rune_kit::Checkbox::new(bulk.clear_tags)
+                                        .label("Clear tags")
+                                        .disabled(!ready)
+                                        .on_toggle(|s: &mut State| {
+                                            s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags
+                                        })
+                                        .build(kit)
+                                        .key("bulk-clear-tags"),
+                                )
+                                .child(
+                                    rune_kit::Checkbox::new(bulk.clear_languages)
+                                        .label("Clear languages")
+                                        .disabled(!ready)
+                                        .on_toggle(|s: &mut State| {
+                                            s.tools.bulk.clear_languages =
+                                                !s.tools.bulk.clear_languages
+                                        })
+                                        .build(kit)
+                                        .key("bulk-clear-languages"),
+                                )
+                                .child(
+                                    rune_kit::Checkbox::new(bulk.clear_pubdate)
+                                        .label("Clear pubdate")
+                                        .disabled(!ready)
+                                        .on_toggle(|s: &mut State| {
+                                            s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate
+                                        })
+                                        .build(kit)
+                                        .key("bulk-clear-pubdate"),
+                                )
+                                .child(
+                                    rune_kit::Checkbox::new(bulk.clear_comments)
+                                        .label("Clear description")
+                                        .disabled(!ready)
+                                        .on_toggle(|s: &mut State| {
+                                            s.tools.bulk.clear_comments =
+                                                !s.tools.bulk.clear_comments
+                                        })
+                                        .build(kit)
+                                        .key("bulk-clear-comments"),
+                                ),
                         ),
                 )
                 .child(
@@ -1110,33 +1119,34 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .grow(1.),
                         )
                         .child(badge(&col_info.kind, BadgeTone::Subtle, p))
-                        .child(chip_button(
-                            &format!("bulk-custom-clear-{key}"),
-                            if clearing { "Clearing" } else { "Clear" },
-                            clearing,
-                            p,
-                            ready,
-                            move |s, _| {
-                                if !s.tools.bulk.custom_clears.remove(&k_clear) {
-                                    s.tools.bulk.custom_clears.insert(k_clear.clone());
-                                }
-                            },
-                        ));
+                        .child(
+                            rune_kit::Checkbox::new(clearing)
+                                .label("Clear")
+                                .disabled(!ready)
+                                .on_toggle(move |s: &mut State| {
+                                    if !s.tools.bulk.custom_clears.remove(&k_clear) {
+                                        s.tools.bulk.custom_clears.insert(k_clear.clone());
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("bulk-custom-clear-{key}")),
+                        );
                     if col_info.kind == "datetime" && !clearing {
                         let k_today = key.clone();
-                        hdr = hdr.child(chip_button(
-                            &format!("bulk-custom-today-{key}"),
-                            "Today",
-                            false,
-                            p,
-                            ready,
-                            move |s, _| {
-                                s.tools.bulk.custom_values.insert(
-                                    k_today.clone(),
-                                    TextEdit::new(bindery_catalogue::local_today()),
-                                );
-                            },
-                        ));
+                        hdr = hdr.child(
+                            rune_kit::Button::new("Today")
+                                .variant(rune_kit::ButtonVariant::Outline)
+                                .control_size(rune_kit::ControlSize::Small)
+                                .disabled(!ready)
+                                .on_press(move |s: &mut State| {
+                                    s.tools.bulk.custom_values.insert(
+                                        k_today.clone(),
+                                        TextEdit::new(bindery_catalogue::local_today()),
+                                    );
+                                })
+                                .build(kit)
+                                .key(format!("bulk-custom-today-{key}")),
+                        );
                     }
                     let mut col_box = col()
                         .key(format!("bulk-custom-row-{key}"))
@@ -1199,29 +1209,30 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                     let k_pick = key.clone();
                                     let v_pick = val.clone();
                                     let multi = col_info.multiple;
-                                    chips = chips.child(chip_button(
-                                        &format!("bulk-custom-pick-{key}-{i}"),
-                                        &val,
-                                        false,
-                                        p,
-                                        ready,
-                                        move |s, _| {
-                                            let cur = s
-                                                .tools
-                                                .bulk
-                                                .custom_values
-                                                .get(&k_pick)
-                                                .map(|t| t.text.clone())
-                                                .unwrap_or_default();
-                                            let next = apply_completion_value(
-                                                &k_pick, &cur, &v_pick, multi,
-                                            );
-                                            s.tools
-                                                .bulk
-                                                .custom_values
-                                                .insert(k_pick.clone(), TextEdit::new(next));
-                                        },
-                                    ));
+                                    chips = chips.child(
+                                        rune_kit::Button::new(&val)
+                                            .variant(rune_kit::ButtonVariant::Outline)
+                                            .control_size(rune_kit::ControlSize::Small)
+                                            .disabled(!ready)
+                                            .on_press(move |s: &mut State| {
+                                                let cur = s
+                                                    .tools
+                                                    .bulk
+                                                    .custom_values
+                                                    .get(&k_pick)
+                                                    .map(|t| t.text.clone())
+                                                    .unwrap_or_default();
+                                                let next = apply_completion_value(
+                                                    &k_pick, &cur, &v_pick, multi,
+                                                );
+                                                s.tools
+                                                    .bulk
+                                                    .custom_values
+                                                    .insert(k_pick.clone(), TextEdit::new(next));
+                                            })
+                                            .build(kit)
+                                            .key(format!("bulk-custom-pick-{key}-{i}")),
+                                    );
                                 }
                                 col_box = col_box.child(chips);
                             }

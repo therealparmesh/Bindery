@@ -2,8 +2,8 @@ use crate::{
     State, Update,
     theme::Palette,
     ui::{
-        button, card, chip_button, danger_button, field_label, filled_button, heading, headline,
-        muted, section, status_banner, text_field, tonal_button, top_bar,
+        button, card, danger_button, field_label, filled_button, heading, headline, muted, section,
+        status_banner, text_field, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{export::Options, plugboard};
@@ -280,15 +280,15 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                 &mut o.asciiize
             }),
         ];
-        let mut toggles = row().w_full().gap(6.).flex_wrap();
+        let mut toggles = row().w_full().gap(12.).flex_wrap();
         for (i, (label, value, field)) in flags.into_iter().enumerate() {
-            toggles = toggles.child(chip_button(
-                &format!("export-flag-{i}"),
-                &format!("{label}: {}", if value { "On" } else { "Off" }),
+            toggles = toggles.child(crate::theme::switch_control(
+                format!("export-flag-{i}"),
+                label,
                 value,
                 p,
                 true,
-                move |s, _| {
+                move |s| {
                     if let Some(ed) = s.export_editor.as_mut() {
                         let v = field(&mut ed.prefs);
                         *v = !*v;
@@ -382,21 +382,21 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                     "{fmt} → {dev} ({count} rule{})",
                     if *count == 1 { "" } else { "s" }
                 );
-                saved_row = saved_row.child(chip_button(
-                    &format!("existing-plugboard-{i}"),
-                    &label,
-                    false,
-                    p,
-                    true,
-                    move |s, _| {
-                        if let Some(ed) = s.export_editor.as_mut() {
-                            ed.target = [TextEdit::new(&f), TextEdit::new(&d)];
-                            if let Err(err) = ed.load_rules() {
-                                ed.message = err.to_string();
+                saved_row = saved_row.child(
+                    rune_kit::Button::new(&label)
+                        .variant(rune_kit::ButtonVariant::Outline)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            if let Some(ed) = s.export_editor.as_mut() {
+                                ed.target = [TextEdit::new(&f), TextEdit::new(&d)];
+                                if let Err(err) = ed.load_rules() {
+                                    ed.message = err.to_string();
+                                }
                             }
-                        }
-                    },
-                ));
+                        })
+                        .build(crate::theme::kit_ref(p))
+                        .key(format!("existing-plugboard-{i}")),
+                );
             }
             plugboard_card = plugboard_card
                 .child(section("Saved plugboards in this library", p))

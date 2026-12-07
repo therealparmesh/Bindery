@@ -5,9 +5,9 @@ use crate::{
     cover, dialog,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, chip_button, danger_button, divider, field_label,
-        filled_button, heading, headline, multiline_field, muted, section, segmented_control,
-        status_banner, subtle_divider, text_field, tonal_button, top_bar,
+        BadgeTone, badge, button, card, danger_button, divider, field_label, filled_button,
+        heading, headline, multiline_field, muted, section, segmented_control, status_banner,
+        subtle_divider, text_field, tonal_button, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -1236,14 +1236,15 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
     for (idx, val) in suggestions.into_iter().enumerate() {
         let key_owned = key.to_owned();
         let val_owned = val.clone();
-        chips = chips.child(chip_button(
-            &format!("pick-{key}-{idx}"),
-            &val,
-            false,
-            p,
-            ready,
-            move |s, _| s.pick_metadata_suggestion(&key_owned, &val_owned),
-        ));
+        chips = chips.child(
+            rune_kit::Button::new(&val)
+                .variant(rune_kit::ButtonVariant::Outline)
+                .control_size(rune_kit::ControlSize::Small)
+                .disabled(!ready)
+                .on_press(move |s: &mut State| s.pick_metadata_suggestion(&key_owned, &val_owned))
+                .build(theme::kit_ref(p))
+                .key(format!("pick-{key}-{idx}")),
+        );
     }
     Some(
         col()
@@ -1393,22 +1394,28 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
         header = header.child(picker);
     }
     if key == "tags" && !editor.catalog.tags.is_empty() {
-        header = header.child(chip_button(
-            "toggle-tag-manager",
-            if editor.tag_manager_open {
+        header = header.child(
+            rune_kit::Button::new(if editor.tag_manager_open {
                 "Close tags"
             } else {
                 "Manage tags"
-            },
-            editor.tag_manager_open,
-            p,
-            ready,
-            |s, _| {
+            })
+            .variant(if editor.tag_manager_open {
+                rune_kit::ButtonVariant::Neutral
+            } else {
+                rune_kit::ButtonVariant::Outline
+            })
+            .control_size(rune_kit::ControlSize::Small)
+            .pressed(editor.tag_manager_open)
+            .disabled(!ready)
+            .on_press(|s: &mut State| {
                 if let Some(ed) = s.editor.as_mut() {
                     ed.tag_manager_open = !ed.tag_manager_open;
                 }
-            },
-        ));
+            })
+            .build(theme::kit_ref(p))
+            .key("toggle-tag-manager"),
+        );
     }
     if key == "title_sort" {
         header = header.child(button(
@@ -1495,18 +1502,18 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
         for (idx, (tag, count)) in editor.catalog.tags.iter().enumerate() {
             let active = editor.has_tag(tag);
             let t = tag.clone();
-            tag_chips = tag_chips.child(chip_button(
-                &format!("tag-mgr-{idx}"),
-                &format!("{tag} ({count})"),
-                active,
-                p,
-                ready,
-                move |s, _| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        ed.toggle_tag(&t);
-                    }
-                },
-            ));
+            tag_chips = tag_chips.child(
+                rune_kit::Checkbox::new(active)
+                    .label(format!("{tag} ({count})"))
+                    .disabled(!ready)
+                    .on_toggle(move |s: &mut State| {
+                        if let Some(ed) = s.editor.as_mut() {
+                            ed.toggle_tag(&t);
+                        }
+                    })
+                    .build(theme::kit_ref(p))
+                    .key(format!("tag-mgr-{idx}")),
+            );
         }
         box_col = box_col.child(
             col()
@@ -1629,16 +1636,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     .w_full()
                     .center_y()
                     .gap(8.)
-                    .child(chip_button(
-                        &format!("lookup-diff-toggle-{i}"),
-                        &format!(
-                            "{label}: {}",
-                            if using_new { "Downloaded" } else { "Original" }
-                        ),
+                    .child(theme::switch_control(
+                        format!("lookup-diff-toggle-{i}"),
+                        format!("Use downloaded {label}"),
                         using_new,
                         p,
                         ready,
-                        move |s, _| {
+                        move |s| {
                             if let Some(ed) = s.editor.as_mut() {
                                 let target = if ed.value(&k) == a_val {
                                     b_val.clone()
@@ -1659,17 +1663,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
         if let Some(prev) = &editor.lookup_prev_cover {
             let prev_path = prev.clone();
             let kept = editor.cover_path == prev_path;
-            diff_box = diff_box.child(row().child(chip_button(
+            diff_box = diff_box.child(row().child(theme::switch_control(
                 "lookup-diff-cover",
-                if kept {
-                    "Cover: Original"
-                } else {
-                    "Cover: Downloaded (click to keep original)"
-                },
+                "Use downloaded cover",
                 !kept,
                 p,
                 ready,
-                move |s, _| {
+                move |s| {
                     s.set_cover_draft(prev_path.clone());
                 },
             )));
@@ -2052,21 +2052,26 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
         );
     }
     if !editor.book_formats.is_empty() {
-        let mut fmt_chips = row().w_full().gap(5.).flex_wrap();
-        for (idx, (fmt_name, _)) in editor.book_formats.iter().enumerate() {
-            fmt_chips = fmt_chips.child(chip_button(
-                &format!("meta-fmt-{idx}"),
-                fmt_name,
-                editor.selected_format == idx,
-                p,
-                ready,
-                move |s, _| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        ed.selected_format = idx;
-                    }
-                },
-            ));
-        }
+        let fmt_labels: Vec<&str> = editor
+            .book_formats
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let fmt_picker = segmented_control(
+            "meta-formats",
+            "Source format",
+            &fmt_labels,
+            editor
+                .selected_format
+                .min(fmt_labels.len().saturating_sub(1)),
+            p,
+            ready,
+            |s, idx, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.selected_format = idx;
+                }
+            },
+        );
         art = art.child(
             col()
                 .key("metadata-from-format")
@@ -2074,7 +2079,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .gap(8.)
                 .child(subtle_divider(p))
                 .child(heading("From book format", 15., p))
-                .child(fmt_chips)
+                .child(fmt_picker)
                 .child(
                     row()
                         .w_full()

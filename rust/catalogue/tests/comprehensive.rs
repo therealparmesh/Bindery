@@ -2327,30 +2327,29 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
                 parsed.authors
             );
         }
-        if matches!(ext, "epub" | "kepub" | "htmlz" | "txtz") {
-            assert_eq!(
-                parsed.series.as_deref(),
-                Some("Analytical Engines"),
-                "{ext}"
-            );
-            assert_eq!(parsed.series_index, Some(3.0), "{ext}");
-            assert_eq!(parsed.publisher.as_deref(), Some("Bindery Press"), "{ext}");
-            assert!(parsed.tags.iter().any(|t| t == "Computing"), "{ext}");
-            let archive = bindery_formats::ebook_rs::EpubArchive::open(&dest).unwrap();
-            let opf_name = archive
-                .list_files()
-                .into_iter()
-                .find(|n| n.ends_with(".opf"))
-                .unwrap_or_else(|| panic!("{ext} has no .opf entry"));
-            let opf_text = archive.read_string(&opf_name).unwrap();
-            assert!(
-                opf_text.contains("calibre:user_metadata")
-                    && opf_text.contains("#shelf")
-                    && opf_text.contains("Favorites"),
-                "{ext} missing custom column in OPF: {opf_text}"
-            );
-        }
     }
+
+    // Explicit embed writes full Calibre metadata & custom columns into writable outputs.
+    let epub_dest = dir.path().join("out.epub");
+    bindery_catalogue::conversion::embed(&lib, id, &epub_dest).unwrap();
+    let embedded = bindery_formats::read_metadata(&epub_dest).unwrap();
+    assert_eq!(embedded.series.as_deref(), Some("Analytical Engines"));
+    assert_eq!(embedded.series_index, Some(3.0));
+    assert_eq!(embedded.publisher.as_deref(), Some("Bindery Press"));
+    assert!(embedded.tags.iter().any(|t| t == "Computing"));
+    let archive = bindery_formats::ebook_rs::EpubArchive::open(&epub_dest).unwrap();
+    let opf_name = archive
+        .list_files()
+        .into_iter()
+        .find(|n| n.ends_with(".opf"))
+        .expect("epub has no .opf entry");
+    let opf_text = archive.read_string(&opf_name).unwrap();
+    assert!(
+        opf_text.contains("calibre:user_metadata")
+            && opf_text.contains("#shelf")
+            && opf_text.contains("Favorites"),
+        "epub missing custom column in OPF: {opf_text}"
+    );
 
     // Source format and library metadata must remain completely untouched.
     assert_eq!(fs::read(&src).unwrap(), src_bytes_before);

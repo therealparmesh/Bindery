@@ -1,8 +1,8 @@
 use bindery_formats::{
-    ConvertOptions, INPUT_FORMATS, MetadataTarget, OUTPUT_FORMATS, WRITABLE_METADATA,
-    apply_search_replace, convert, convert_with_options, cover, decode_xml_text, edit_epub,
-    edit_library_metadata, edit_metadata, kepubify_epub, languages, read_metadata,
-    read_opf_metadata, searchable_text, split_authors, split_identifier_pairs,
+    ConvertOptions, INPUT_FORMATS, MetadataTarget, OUTPUT_FORMATS, WRITABLE_METADATA, convert,
+    convert_with_options, cover, decode_xml_text, edit_epub, edit_library_metadata, edit_metadata,
+    languages, read_metadata, read_opf_metadata, searchable_text, split_authors,
+    split_identifier_pairs,
 };
 use std::{
     collections::BTreeMap,
@@ -250,27 +250,46 @@ fn convert_with_options_runs_transform_pipeline_and_conversion_options() {
 }
 
 #[test]
-fn apply_search_replace_supports_python_backrefs_and_literal_dollars() {
-    let html = "<p>Price is 100 and brass lantern glows</p>";
-    let out = apply_search_replace(
-        html,
-        &[
-            (r"Price is (\d+)".into(), r"Cost: $\1".into()),
-            (r"(?P<adj>brass) (lantern)".into(), r"\2 \g<adj>".into()),
-        ],
+fn convert_with_options_supports_python_backrefs_and_literal_dollars() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    let out = dir.path().join("replaced.txt");
+    sample_epub(&src);
+    convert_with_options(
+        &src,
+        &out,
+        &ConvertOptions {
+            search_replace: vec![
+                (r"(?P<adj>brass) (lantern)".into(), r"$\2 \g<adj>".into()),
+                (r"(harbour)".into(), r"\1!".into()),
+            ],
+            ..Default::default()
+        },
     )
     .unwrap();
-    assert_eq!(out, "<p>Cost: $100 and lantern brass glows</p>");
-    assert!(apply_search_replace(html, &[("[unclosed".into(), "x".into())]).is_err());
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(text.contains("$lantern brass"), "got: {text}");
+    assert!(text.contains("harbour!"), "got: {text}");
+    assert!(
+        convert_with_options(
+            &src,
+            &dir.path().join("bad.txt"),
+            &ConvertOptions {
+                search_replace: vec![("[unclosed".into(), "x".into())],
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
 }
 
 #[test]
-fn kepubify_epub_emits_kobo_spans_and_roundtrips_cleanly() {
+fn convert_to_kepub_emits_kobo_spans_and_roundtrips_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("book.epub");
     let kepub = dir.path().join("book.kepub.epub");
     sample_epub(&src);
-    kepubify_epub(&src, &kepub).unwrap();
+    convert(&src, &kepub).unwrap();
 
     let mut z = ZipArchive::new(fs::File::open(&kepub).unwrap()).unwrap();
     let mut found_span = false;
@@ -287,7 +306,7 @@ fn kepubify_epub_emits_kobo_spans_and_roundtrips_cleanly() {
     }
     assert!(
         found_span,
-        "expected koboSpan markup in kepubify_epub output"
+        "expected koboSpan markup in KEPUB conversion output"
     );
     let text = searchable_text(&kepub).unwrap();
     assert!(text.contains("brass lantern"));
@@ -718,5 +737,5 @@ fn encrypted_epub_is_refused_cleanly_by_converter() {
         err.to_lowercase().contains("drm") || err.to_lowercase().contains("encrypt"),
         "unexpected error: {err}"
     );
-    assert!(kepubify_epub(&epub, &dir.path().join("out.kepub")).is_err());
+    assert!(convert(&epub, &dir.path().join("out.kepub")).is_err());
 }

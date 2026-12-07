@@ -2,13 +2,13 @@ use crate::{
     PAGE_SIZE, State, dialog,
     theme::{self, Palette},
 };
-use rune::{Color, Cx, El, ScrollSpec, col, el, row, text, tok::TextStyle};
+use rune::{Cx, El, ScrollSpec, col, el, row, text, tok::TextStyle};
 
 pub(crate) use crate::theme::{
-    BadgeTone, badge, button, card, chip_button, danger_button, display, divider, elevated_card,
-    field_label, filled_button, heading, headline, multiline_field, muted, nav_button, section,
-    segmented_control, segmented_tabs, status_banner, subtle_divider, surface_card, text_field,
-    text_input_control, title_sm, tonal_button, top_bar, v_divider,
+    BadgeTone, badge, button, card, danger_button, display, divider, elevated_card, field_label,
+    filled_button, heading, headline, multiline_field, muted, section, segmented_control,
+    segmented_tabs, status_banner, subtle_divider, surface_card, text_field, text_input_control,
+    title_sm, tonal_button, top_bar, v_divider,
 };
 
 fn mount_overlays(
@@ -105,48 +105,37 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(heading("Bindery", 18., p));
 
-    let nav_group = row()
-        .center_y()
-        .gap(2.)
-        .padding(3.)
-        .radius(20.)
-        .fill(p.surface_container)
-        .border(1., p.outline_variant.alpha(0.6))
-        .child(nav_button(
-            "library",
-            "Library",
-            in_library,
-            p,
-            ready,
-            |s, _| {
+    let nav_idx = if s.devices.visible {
+        1
+    } else if s.tools_visible {
+        2
+    } else {
+        0
+    };
+    let nav_group = segmented_tabs(
+        "primary-nav",
+        "Primary navigation",
+        &["Library", "Devices", "Library tools"],
+        nav_idx,
+        p,
+        ready,
+        |s, idx, _| match idx {
+            0 => {
                 s.tools_visible = false;
                 s.devices.visible = false;
                 s.protected = Default::default();
-            },
-        ))
-        .child(nav_button(
-            "devices",
-            "Devices",
-            s.devices.visible,
-            p,
-            ready,
-            |s, _| {
+            }
+            1 => {
                 s.tools_visible = false;
                 s.protected = Default::default();
                 s.show_devices();
-            },
-        ))
-        .child(nav_button(
-            "all-tools",
-            "Library tools",
-            s.tools_visible,
-            p,
-            ready,
-            |s, _| {
+            }
+            _ => {
                 s.protected = Default::default();
                 s.open_tools();
-            },
-        ));
+            }
+        },
+    );
 
     let mut bar = row()
         .w_full()
@@ -729,54 +718,26 @@ fn tag_browser_section(
             } else {
                 val.clone()
             };
-            let (prefix, fill, fg) = match state {
-                Some(true) => ("+ ", p.primary_container, p.on_primary_container),
-                Some(false) => ("− ", p.error_container, p.on_error_container),
-                None => ("", Color::TRANSPARENT, p.on_surface_variant),
+            let prefix = match state {
+                Some(true) => "+ ",
+                Some(false) => "− ",
+                None => "",
             };
             let f_owned = field.to_owned();
             let v_owned = val.clone();
             let f_ctx = field.to_owned();
             let v_ctx = val.clone();
             items_col = items_col.child(
-                row()
-                    .key(format!("tb-item-{field}-{idx}"))
-                    .role("button")
-                    .label(format!("{display} ({count})"))
-                    .focusable(true)
-                    .focus_highlight(p.primary)
-                    .w_full()
-                    .center_y()
-                    .px(10.)
-                    .py(4.)
-                    .gap(6.)
-                    .radius(8.)
-                    .fill(fill)
-                    .hover(if state.is_some() {
-                        fill
-                    } else {
-                        p.surface_container_high
-                    })
-                    .child(
-                        text(format!("{prefix}{display}"))
-                            .font(TextStyle::new(
-                                12.,
-                                if state.is_some() { 600. } else { 460. },
-                            ))
-                            .color(fg)
-                            .truncate()
-                            .grow(1.),
-                    )
-                    .child(
-                        text(format!("{count}"))
-                            .font(TextStyle::new(11., 500.))
-                            .color(fg.alpha(0.75)),
-                    )
-                    .on_press(move |s: &mut State| {
+                rune_kit::SidebarRow::new(format!("{prefix}{display}"))
+                    .detail(format!("{count}"))
+                    .selected(state.is_some())
+                    .on_select(move |s: &mut State, _| {
                         if !s.busy {
                             s.toggle_tag_filter(&f_owned, &v_owned);
                         }
                     })
+                    .build(kit)
+                    .key(format!("tb-item-{field}-{idx}"))
                     .on_secondary_press(move |s: &mut State, press, tx| {
                         if s.busy {
                             return;
@@ -824,18 +785,20 @@ fn tag_browser_section(
             } else {
                 format!("Show all ({})", filtered.len())
             };
-            items_col = items_col.child(row().px(8.).pt(2.).child(chip_button(
-                &format!("tb-more-{field}"),
-                &more_label,
-                false,
-                p,
-                true,
-                move |s, _| {
-                    if !s.tag_browser_show_all.remove(&f_more) {
-                        s.tag_browser_show_all.insert(f_more.clone());
-                    }
-                },
-            )));
+            items_col = items_col.child(
+                row().px(8.).pt(2.).child(
+                    rune_kit::Button::new(&more_label)
+                        .variant(rune_kit::ButtonVariant::Outline)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            if !s.tag_browser_show_all.remove(&f_more) {
+                                s.tag_browser_show_all.insert(f_more.clone());
+                            }
+                        })
+                        .build(kit)
+                        .key(format!("tb-more-{field}")),
+                ),
+            );
         }
         section_ctrl = section_ctrl.child(items_col);
     }
@@ -852,17 +815,18 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         .gap(6.)
         .child(section("Tag browser", p).grow(1.));
     if !s.tag_filters.is_empty() {
-        header = header.child(chip_button(
-            "tb-clear-filters",
-            &format!("Clear ({})", s.tag_filters.len()),
-            true,
-            p,
-            !s.busy,
-            |s, _| {
-                s.tag_filters.clear();
-                s.filter();
-            },
-        ));
+        header = header.child(
+            rune_kit::Button::new(format!("Clear ({})", s.tag_filters.len()))
+                .variant(rune_kit::ButtonVariant::Neutral)
+                .control_size(rune_kit::ControlSize::Small)
+                .disabled(s.busy)
+                .on_press(|s: &mut State| {
+                    s.tag_filters.clear();
+                    s.filter();
+                })
+                .build(theme::kit_ref(p))
+                .key("tb-clear-filters"),
+        );
     }
 
     let controls = row()
@@ -1614,14 +1578,20 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
         .py(10.)
         .gap(8.)
         .fill(p.surface_container_low)
-        .child(chip_button(
-            "toggle-tag-browser",
-            &tb_label,
-            s.tag_browser_open || !s.tag_filters.is_empty(),
-            p,
-            !s.busy,
-            |s, _| s.tag_browser_open = !s.tag_browser_open,
-        ))
+        .child(
+            rune_kit::Button::new(&tb_label)
+                .variant(if s.tag_browser_open || !s.tag_filters.is_empty() {
+                    rune_kit::ButtonVariant::Neutral
+                } else {
+                    rune_kit::ButtonVariant::Outline
+                })
+                .control_size(rune_kit::ControlSize::Regular)
+                .pressed(s.tag_browser_open || !s.tag_filters.is_empty())
+                .disabled(s.busy)
+                .on_press(|s: &mut State| s.tag_browser_open = !s.tag_browser_open)
+                .build(kit)
+                .key("toggle-tag-browser"),
+        )
         .child(
             text_input_control(
                 &s.query,
@@ -1653,27 +1623,39 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
             }));
     }
     if !lib.saved_searches.is_empty() {
-        filter_bar = filter_bar.child(chip_button(
-            "toggle-saved-searches",
-            "Saved…",
-            s.saved_searches_open,
-            p,
-            !s.busy,
-            |s, _| s.saved_searches_open = !s.saved_searches_open,
-        ));
+        filter_bar = filter_bar.child(
+            rune_kit::Button::new("Saved…")
+                .variant(if s.saved_searches_open {
+                    rune_kit::ButtonVariant::Neutral
+                } else {
+                    rune_kit::ButtonVariant::Outline
+                })
+                .control_size(rune_kit::ControlSize::Regular)
+                .pressed(s.saved_searches_open)
+                .disabled(s.busy)
+                .on_press(|s: &mut State| s.saved_searches_open = !s.saved_searches_open)
+                .build(kit)
+                .key("toggle-saved-searches"),
+        );
     }
     if device_connected {
-        filter_bar = filter_bar.child(chip_button(
-            "filter-on-device",
-            "On device",
-            s.on_device_only,
-            p,
-            !s.busy,
-            |s, _| {
-                s.on_device_only = !s.on_device_only;
-                s.filter();
-            },
-        ));
+        filter_bar = filter_bar.child(
+            rune_kit::Button::new("On device")
+                .variant(if s.on_device_only {
+                    rune_kit::ButtonVariant::Neutral
+                } else {
+                    rune_kit::ButtonVariant::Outline
+                })
+                .control_size(rune_kit::ControlSize::Regular)
+                .pressed(s.on_device_only)
+                .disabled(s.busy)
+                .on_press(|s: &mut State| {
+                    s.on_device_only = !s.on_device_only;
+                    s.filter();
+                })
+                .build(kit)
+                .key("filter-on-device"),
+        );
     }
     let sort_select = rune_kit::Select::new("sort-library", &sort_labels)
         .label("Sort books by")
@@ -1745,14 +1727,20 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                 s.message.clear();
             },
         ))
-        .child(chip_button(
-            "toggle-details-pane",
-            "Details",
-            s.details_visible,
-            p,
-            !s.busy,
-            |s, _| s.details_visible = !s.details_visible,
-        ));
+        .child(
+            rune_kit::Button::new("Details")
+                .variant(if s.details_visible {
+                    rune_kit::ButtonVariant::Neutral
+                } else {
+                    rune_kit::ButtonVariant::Outline
+                })
+                .control_size(rune_kit::ControlSize::Regular)
+                .pressed(s.details_visible)
+                .disabled(s.busy)
+                .on_press(|s: &mut State| s.details_visible = !s.details_visible)
+                .build(kit)
+                .key("toggle-details-pane"),
+        );
 
     let footer = row()
         .key("catalogue-footer")
@@ -1829,19 +1817,25 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
         for (name, expr) in &lib.saved_searches {
             let apply = expr.clone();
             let active = s.query.text.trim() == expr.trim();
-            ss_row = ss_row.child(chip_button(
-                &format!("quick-ss-{name}"),
-                name,
-                active,
-                p,
-                !s.busy,
-                move |s, _| {
-                    s.query = rune::TextEdit::new(&apply);
-                    s.page = 0;
-                    s.saved_searches_open = false;
-                    s.filter();
-                },
-            ));
+            ss_row = ss_row.child(
+                rune_kit::Button::new(name)
+                    .variant(if active {
+                        rune_kit::ButtonVariant::Neutral
+                    } else {
+                        rune_kit::ButtonVariant::Outline
+                    })
+                    .control_size(rune_kit::ControlSize::Small)
+                    .pressed(active)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| {
+                        s.query = rune::TextEdit::new(&apply);
+                        s.page = 0;
+                        s.saved_searches_open = false;
+                        s.filter();
+                    })
+                    .build(kit)
+                    .key(format!("quick-ss-{name}")),
+            );
         }
         card_box = card_box
             .child(ss_row)
@@ -1849,47 +1843,49 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
     }
 
     if !lib.virtual_libraries.is_empty() || s.active_virtual_library.is_some() {
-        let mut vl_row = row()
+        let vl_names: Vec<String> = lib.virtual_libraries.keys().cloned().collect();
+        let mut vl_labels: Vec<&str> = Vec::with_capacity(vl_names.len() + 1);
+        vl_labels.push("All books");
+        for name in &vl_names {
+            vl_labels.push(name.as_str());
+        }
+        let active_vl_idx = s
+            .active_virtual_library
+            .as_deref()
+            .and_then(|active| vl_names.iter().position(|n| n == active).map(|i| i + 1))
+            .unwrap_or(0);
+        let vl_names_pick = vl_names.clone();
+        let vl_row = row()
             .key("vl-bar")
             .w_full()
             .center_y()
             .px(14.)
             .py(6.)
-            .gap(6.)
+            .gap(8.)
             .flex_wrap()
             .fill(p.surface_container_low)
             .child(muted("Virtual library:", p))
-            .child(chip_button(
-                "vl-all",
-                "All books",
-                s.active_virtual_library.is_none(),
+            .child(segmented_tabs(
+                "vl-tabs",
+                "Virtual library",
+                &vl_labels,
+                active_vl_idx,
                 p,
                 !s.busy,
-                |s, _| {
-                    s.active_virtual_library = None;
+                move |s, idx, _| {
+                    s.active_virtual_library = if idx == 0 {
+                        None
+                    } else {
+                        vl_names_pick.get(idx - 1).cloned()
+                    };
                     s.filter();
                 },
-            ));
-        for name in lib.virtual_libraries.keys() {
-            let active = s.active_virtual_library.as_deref() == Some(name.as_str());
-            let vl_name = name.clone();
-            vl_row = vl_row.child(chip_button(
-                &format!("vl-tab-{name}"),
-                name,
-                active,
-                p,
-                !s.busy,
-                move |s, _| {
-                    s.active_virtual_library = Some(vl_name.clone());
-                    s.filter();
-                },
-            ));
-        }
-        vl_row = vl_row.child(button("vl-manage", "Manage…", p, !s.busy, |s, _| {
-            let q = s.query.text.clone();
-            s.open_tools();
-            s.tools.open_virtual_libraries_tab(&q);
-        }));
+            ))
+            .child(button("vl-manage", "Manage…", p, !s.busy, |s, _| {
+                let q = s.query.text.clone();
+                s.open_tools();
+                s.tools.open_virtual_libraries_tab(&q);
+            }));
         card_box = card_box
             .child(vl_row)
             .child(subtle_divider(p).key("div-after-vl"));
@@ -2209,6 +2205,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
             .wrap(),
     );
 
+    let kit = theme::kit_ref(p);
     if book.authors.is_empty() {
         hero_meta = hero_meta.child(muted("Unknown author", p));
     } else {
@@ -2216,26 +2213,14 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         for (i, author) in book.authors.iter().enumerate() {
             let a = author.clone();
             authors_row = authors_row.child(
-                row()
+                rune_kit::Button::new(author)
+                    .variant(rune_kit::ButtonVariant::GhostMuted)
+                    .control_size(rune_kit::ControlSize::Mini)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| s.filter_by_field("authors", &a))
+                    .build(kit)
                     .key(format!("detail-author-{i}"))
-                    .role("button")
-                    .label(format!("Filter by author {author}"))
-                    .focusable(true)
-                    .focus_highlight(p.primary)
-                    .px(6.)
-                    .py(2.)
-                    .radius(6.)
-                    .hover(p.surface_container_high)
-                    .child(
-                        text(author)
-                            .font(TextStyle::new(12.5, 520.))
-                            .color(p.on_surface_variant),
-                    )
-                    .on_press(move |s: &mut State| {
-                        if !s.busy {
-                            s.filter_by_field("authors", &a);
-                        }
-                    }),
+                    .label(format!("Filter by author {author}")),
             );
         }
         hero_meta = hero_meta.child(authors_row);
@@ -2244,52 +2229,27 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     if let (Some(series_raw), Some(series_label)) = (&book.series, format_series_label(book)) {
         let sr = series_raw.clone();
         hero_meta = hero_meta.child(
-            row()
+            rune_kit::Button::new(series_label)
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Mini)
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
+                .build(kit)
                 .key("detail-series")
-                .role("button")
-                .label(format!("Filter by series {series_raw}"))
-                .focusable(true)
-                .focus_highlight(p.primary)
-                .px(6.)
-                .py(2.)
-                .radius(6.)
-                .hover(p.surface_container_high)
-                .child(
-                    text(series_label)
-                        .font(TextStyle::new(12.5, 580.))
-                        .color(p.primary)
-                        .wrap(),
-                )
-                .on_press(move |s: &mut State| {
-                    if !s.busy {
-                        s.filter_by_field("series", &sr);
-                    }
-                }),
+                .label(format!("Filter by series {series_raw}")),
         );
     }
     if let Some(pub_name) = book.extra.get("publisher").and_then(|v| v.first()) {
         let pn = pub_name.clone();
         hero_meta = hero_meta.child(
-            row()
+            rune_kit::Button::new(pub_name)
+                .variant(rune_kit::ButtonVariant::GhostMuted)
+                .control_size(rune_kit::ControlSize::Mini)
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
+                .build(kit)
                 .key("detail-publisher")
-                .role("button")
-                .label(format!("Filter by publisher {pub_name}"))
-                .focusable(true)
-                .focus_highlight(p.primary)
-                .px(6.)
-                .py(2.)
-                .radius(6.)
-                .hover(p.surface_container_high)
-                .child(
-                    text(pub_name)
-                        .font(TextStyle::new(12., 480.))
-                        .color(p.on_surface_variant),
-                )
-                .on_press(move |s: &mut State| {
-                    if !s.busy {
-                        s.filter_by_field("publisher", &pn);
-                    }
-                }),
+                .label(format!("Filter by publisher {pub_name}")),
         );
     }
     if let Some(stars) = format_rating_stars(book) {
@@ -2305,27 +2265,14 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         for (i, tag) in book.tags.iter().take(limit).enumerate() {
             let t = tag.clone();
             tags = tags.child(
-                row()
+                rune_kit::Button::new(tag)
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .control_size(rune_kit::ControlSize::Mini)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| s.filter_by_field("tags", &t))
+                    .build(kit)
                     .key(format!("detail-tag-{i}"))
-                    .role("button")
-                    .label(format!("Filter by tag {tag}"))
-                    .focusable(true)
-                    .focus_highlight(p.primary)
-                    .px(8.)
-                    .py(2.)
-                    .radius(6.)
-                    .fill(p.surface_container_high)
-                    .hover(p.secondary_container)
-                    .child(
-                        text(tag)
-                            .font(TextStyle::new(11.5, 580.))
-                            .color(p.on_surface_variant),
-                    )
-                    .on_press(move |s: &mut State| {
-                        if !s.busy {
-                            s.filter_by_field("tags", &t);
-                        }
-                    }),
+                    .label(format!("Filter by tag {tag}")),
             );
         }
         if book.tags.len() > 8 {
@@ -2334,14 +2281,14 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
             } else {
                 format!("+{} more", book.tags.len() - 8)
             };
-            tags = tags.child(chip_button(
-                "detail-tags-toggle",
-                &more_label,
-                false,
-                p,
-                true,
-                |s, _| s.details_tags_expanded = !s.details_tags_expanded,
-            ));
+            tags = tags.child(
+                rune_kit::Button::new(&more_label)
+                    .variant(rune_kit::ButtonVariant::Outline)
+                    .control_size(rune_kit::ControlSize::Mini)
+                    .on_press(|s: &mut State| s.details_tags_expanded = !s.details_tags_expanded)
+                    .build(kit)
+                    .key("detail-tags-toggle"),
+            );
         }
         hero_meta = hero_meta.child(tags);
     }
@@ -2479,18 +2426,22 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
                     .wrap(),
             );
             if long {
-                meta_box = meta_box.child(row().key("detail-desc-toggle").child(chip_button(
-                    "toggle-detail-desc",
-                    if s.details_description_expanded {
-                        "Show less"
-                    } else {
-                        "Show full description"
-                    },
-                    false,
-                    p,
-                    true,
-                    |s, _| s.details_description_expanded = !s.details_description_expanded,
-                )));
+                meta_box = meta_box.child(
+                    row().key("detail-desc-toggle").child(
+                        rune_kit::Button::new(if s.details_description_expanded {
+                            "Show less"
+                        } else {
+                            "Show full description"
+                        })
+                        .variant(rune_kit::ButtonVariant::Outline)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(|s: &mut State| {
+                            s.details_description_expanded = !s.details_description_expanded
+                        })
+                        .build(kit)
+                        .key("toggle-detail-desc"),
+                    ),
+                );
             }
         }
         panel = panel.child(meta_box);
@@ -2501,17 +2452,16 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         .child(section("Formats & conversion", p));
     if !book.formats.is_empty() {
         let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
-        let mut formats = row().w_full().gap(6.).flex_wrap();
-        for (i, f) in book.formats.iter().enumerate() {
-            formats = formats.child(chip_button(
-                &format!("format-{i}"),
-                &f.name,
-                i == fmt_idx,
-                p,
-                !s.busy,
-                move |s, _| s.format = i,
-            ));
-        }
+        let fmt_labels: Vec<&str> = book.formats.iter().map(|f| f.name.as_str()).collect();
+        let formats = segmented_control(
+            "detail-formats",
+            "Book format",
+            &fmt_labels,
+            fmt_idx,
+            p,
+            !s.busy,
+            |s, idx, _| s.format = idx,
+        );
         let selected_fmt = book
             .formats
             .get(fmt_idx)

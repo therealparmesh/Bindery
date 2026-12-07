@@ -3,8 +3,8 @@ use crate::{
     Library, State, Update,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, chip_button, elevated_card, filled_button, heading,
-        headline, muted, status_banner, tonal_button, top_bar,
+        BadgeTone, badge, button, card, elevated_card, filled_button, heading, headline, muted,
+        status_banner, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
@@ -233,17 +233,13 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 "Updating keeps existing library metadata and fills in a missing cover. Any replaced formats can be restored from Library tools.",
                 p,
             ))
-            .child(row().child(chip_button(
+            .child(row().child(crate::theme::switch_control(
                 "duplicate-replace",
-                if batch.replace {
-                    "Replace existing formats: On"
-                } else {
-                    "Replace existing formats: Off"
-                },
+                "Replace existing formats",
                 batch.replace,
                 p,
                 ready,
-                |s, _| {
+                |s| {
                     if let Some(b) = s.duplicate_review.as_mut() {
                         let value = !b.replace;
                         match bindery_catalogue::preferences::set_replace_duplicate_formats(value) {

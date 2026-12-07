@@ -587,7 +587,9 @@ fn leaving_import_purchased_via_top_nav_clears_key_selection() {
     rt.invalidate();
     rt.frame(1. / 60.);
 
-    let (x, y) = rt.find("devices").expect("missing devices nav button");
+    let (x, y) = rt
+        .find("primary-nav/segment1")
+        .expect("missing devices nav tab");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1. / 60.);
@@ -814,11 +816,11 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
         rt.frame(0.5);
     };
 
-    // Virtual library pill scopes both book list and Tag Browser
-    click(&mut rt, "vl-tab-Sci-Fi");
+    // Virtual library tab scopes both book list and Tag Browser
+    click(&mut rt, "vl-tabs/segment1");
     assert_eq!(rt.state.matches.len(), 2);
     assert_eq!(rt.state.virtual_library_indices().len(), 2);
-    click(&mut rt, "vl-all");
+    click(&mut rt, "vl-tabs/segment0");
     assert_eq!(rt.state.matches.len(), 3);
 
     // Tag Browser include -> exclude -> clear cycle

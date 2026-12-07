@@ -3,8 +3,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        button, chip_button, danger_button, divider, elevated_card, field_label, filled_button,
-        heading, muted, section, text_field, tonal_button,
+        button, danger_button, divider, elevated_card, field_label, filled_button, heading, muted,
+        section, text_field, tonal_button,
     },
 };
 use bindery_catalogue::data_files::{BookData, Entry};
@@ -105,20 +105,22 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         for (i, file) in pane.entries.iter().enumerate() {
             let name = file.name.clone();
             let active = pane.selected.as_deref() == Some(file.name.as_str());
-            el = el.child(chip_button(
-                &format!("data-row-{i}"),
-                &format!("{} ({} bytes)", file.name, file.size),
-                active,
-                p,
-                ready,
-                move |s, _| {
-                    if let Some(a) = s.attachments.as_mut() {
-                        a.selected = Some(name.clone());
-                        a.name = TextEdit::new(name.as_str());
-                        a.confirm = false;
-                    }
-                },
-            ));
+            el = el.child(
+                rune_kit::SidebarRow::new(&file.name)
+                    .detail(format!("{} bytes", file.size))
+                    .selected(active)
+                    .on_select(move |s: &mut State, _| {
+                        if !s.busy
+                            && let Some(a) = s.attachments.as_mut()
+                        {
+                            a.selected = Some(name.clone());
+                            a.name = TextEdit::new(name.as_str());
+                            a.confirm = false;
+                        }
+                    })
+                    .build(crate::theme::kit_ref(p))
+                    .key(format!("data-row-{i}")),
+            );
         }
     }
 
@@ -140,17 +142,13 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 }
             },
         ))
-        .child(chip_button(
+        .child(crate::theme::switch_control(
             "data-replace",
-            if pane.replace {
-                "Replace existing files: On"
-            } else {
-                "Replace existing files: Off"
-            },
+            "Replace existing files",
             pane.replace,
             p,
             ready,
-            |s, _| {
+            |s| {
                 if let Some(a) = s.attachments.as_mut() {
                     a.replace = !a.replace;
                 }

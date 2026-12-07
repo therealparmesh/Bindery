@@ -41,9 +41,9 @@ Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also 
 
 ## Conversion & Library Capabilities
 
-- **Conversion (`convert` / `convert_with_options`):** Runs `ebook-rs`'s `TransformPipeline` (`SmartTypographyTransform`, `StripEmptyParagraphsTransform`, `RegexReplaceTransform` with Python-style `\1` / `\g<name>` backreferences) and `ConversionOptions` (`title`, `author`, `cover_image`, `extra_css`, `optimize_epub`), writing atomically via a sibling temp file.
-- **Metadata safety on conversion:** `bindery-catalogue::conversion::convert` passes Bindery's library title, authors, and cover into `ebook-rs` and then immediately runs `edit_library_metadata` on all writable outputs so Bindery's edited metadata (series, tags, rating, identifiers, pubdate, comments, custom columns, and cover) is never overwritten or lost.
-- **Kobo KEPUB on send (`kepubify_epub`):** Uses `ebook-rs`'s `Book::export_kepub_bytes()`, with `bindery-devices` re-embedding library/plugboard metadata and optional `kobo_extra.css` / per-model stylesheets.
+- **Conversion (`convert` / `convert_with_options`):** Runs `ebook-rs`'s `export_format_bytes_with_pipeline` with `TransformPipeline` (`SmartTypographyTransform`, `StripEmptyParagraphsTransform`, `RegexReplaceTransform` with Python-style `\1` / `\g<name>` backreferences) and `ConversionOptions` (`title`, `author`, `cover_image`, `extra_css`, `optimize_epub`) in a single pass, writing atomically via a sibling temp file.
+- **Metadata on conversion:** `bindery-catalogue::conversion::convert` passes Bindery's library title, authors, and cover directly into `ebook-rs::ConversionOptions` without a post-conversion rewrite pass; explicit **Embed metadata** and **Save to disk** / **Save a copy** write full Calibre metadata via `edit_library_metadata`.
+- **Kobo KEPUB & CSS on send:** Uses `convert_with_options` (via `ebook-rs`'s KEPUB export and native `extra_css`) in a single pass without manual ZIP rewriting.
 - **Full-text extraction (`searchable_text`):** Uses `ebook-rs::Book::from_file` across ebooks and PDFs.
 - **PalmDOC & KFX helpers:** Delegates PalmDOC decompression (`ebook_rs::mobi::decompress_palmdoc`) and KFX Ion parsing (`ebook_rs::kfx::ion`) directly to `ebook-rs`.
 - **Cover generation:** `cover::generate` renders crisp 1200 × 1600 title-and-author covers with Unicode shaping using the bundled Inter font ([Inter license](assets/Inter-LICENSE.txt)) and system fallback fonts.

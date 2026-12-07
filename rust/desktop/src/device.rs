@@ -6,8 +6,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, chip_button, danger_button, elevated_card, field_label,
-        filled_button, heading, headline, muted, text_field, tonal_button,
+        BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
+        heading, headline, muted, text_field, tonal_button,
     },
 };
 use bindery_devices::{
@@ -945,31 +945,23 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         )
         .child(
             row()
-                .gap(6.)
+                .gap(14.)
                 .flex_wrap()
-                .child(chip_button(
+                .child(crate::theme::switch_control(
                     "wireless-autostart",
-                    if d.wireless_autostart {
-                        "Start at launch: On"
-                    } else {
-                        "Start at launch: Off"
-                    },
+                    "Start at launch",
                     d.wireless_autostart,
                     p,
                     !s.busy,
-                    |s, _| s.toggle_wireless_startup(),
+                    |s| s.toggle_wireless_startup(),
                 ))
-                .child(chip_button(
+                .child(crate::theme::switch_control(
                     "wireless-storage-check",
-                    if d.ignore_reader_space {
-                        "Check available storage before sending: Off"
-                    } else {
-                        "Check available storage before sending: On"
-                    },
+                    "Check available storage before sending",
                     !d.ignore_reader_space,
                     p,
                     !s.busy,
-                    |s, _| {
+                    |s| {
                         let ignore = !s.devices.ignore_reader_space;
                         s.run("Saving wireless storage setting…", move || {
                             bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
@@ -1131,17 +1123,17 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     continue;
                 }
                 let selected = d.selected == Some(i);
-                wireless_card = wireless_card.child(chip_button(
-                    &format!("reader-book-{i}"),
-                    &format!("{} · {}", b.title, b.authors.join(", ")),
-                    selected,
-                    p,
-                    !selected,
-                    move |s, _| {
-                        s.devices.selected = Some(i);
-                        s.devices.confirm_delete = false;
-                    },
-                ));
+                wireless_card = wireless_card.child(
+                    rune_kit::SidebarRow::new(&b.title)
+                        .detail(b.authors.join(", "))
+                        .selected(selected)
+                        .on_select(move |s: &mut State, _| {
+                            s.devices.selected = Some(i);
+                            s.devices.confirm_delete = false;
+                        })
+                        .build(crate::theme::kit_ref(p))
+                        .key(format!("reader-book-{i}")),
+                );
             }
         } else {
             wireless_card = wireless_card.child(muted(
@@ -1444,17 +1436,13 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     },
                 ));
             if ed.prefs.supports_subdirs {
-                box_el = box_el.child(row().child(chip_button(
+                box_el = box_el.child(row().child(crate::theme::switch_control(
                     "driver-use-subdirs",
-                    if ed.prefs.use_subdirs {
-                        "Use sub-directories: On"
-                    } else {
-                        "Use sub-directories: Off"
-                    },
+                    "Use sub-directories",
                     ed.prefs.use_subdirs,
                     p,
                     !s.busy,
-                    |s, _| {
+                    |s| {
                         if let Some(ed) = s.devices.driver_editor.as_mut() {
                             ed.prefs.use_subdirs = !ed.prefs.use_subdirs;
                         }
@@ -1535,14 +1523,14 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 format!(" · {}", b.collections.join(", "))
             };
             let chosen = d.mounted_selected == Some(i);
-            folder_card = folder_card.child(chip_button(
-                &format!("mounted-book-{i}"),
-                &format!("{} · {}{groups}", b.title, b.path),
-                chosen,
-                p,
-                !chosen,
-                move |s, _| s.devices.mounted_selected = Some(i),
-            ));
+            folder_card = folder_card.child(
+                rune_kit::SidebarRow::new(&b.title)
+                    .detail(format!("{}{groups}", b.path))
+                    .selected(chosen)
+                    .on_select(move |s: &mut State, _| s.devices.mounted_selected = Some(i))
+                    .build(crate::theme::kit_ref(p))
+                    .key(format!("mounted-book-{i}")),
+            );
         }
     }
     let mut inventory = card(p).child(row().child(button(
