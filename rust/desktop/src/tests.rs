@@ -992,6 +992,14 @@ fn metadata_editor_extracts_embedded_metadata_and_sets_pubdate_today() {
     };
 
     click(&mut rt, "extract-meta-format");
+    for _ in 0..400 {
+        if rt.state.poll_job() {
+            rt.invalidate();
+            rt.frame(0.5);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_ne!(
         rt.state.editor.as_ref().unwrap().value("title"),
         "Overwritten Title"

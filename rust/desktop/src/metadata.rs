@@ -862,25 +862,13 @@ impl State {
     }
 
     pub(crate) fn extract_from_format(&mut self, cover_only: bool) {
-        let Some((fmt_name, path)) = self
-            .editor
-            .as_ref()
-            .and_then(|e| e.book_formats.get(e.selected_format).cloned())
-        else {
+        let Some((book_id, fmt_name, path)) = self.editor.as_ref().and_then(|e| {
+            let (fmt, path) = e.book_formats.get(e.selected_format)?.clone();
+            Some((e.book_id, fmt, path))
+        }) else {
             return;
         };
-        let meta = match bindery_formats::read_metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                self.message = format!("Could not read metadata from {fmt_name}: {e}");
-                return;
-            }
-        };
         if cover_only {
-            let Some(bytes) = meta.cover else {
-                self.message = format!("No embedded cover found inside {fmt_name}.");
-                return;
-            };
             let Some(to) = self.editor.as_mut().map(Editor::output) else {
                 return;
             };
@@ -891,21 +879,44 @@ impl State {
                     return;
                 }
             };
-            match image::load_from_memory(&bytes)
-                .map_err(|e| format!("Invalid embedded cover: {e}"))
-                .and_then(|img| img.to_rgb8().save(&to).map_err(|e| e.to_string()))
-            {
-                Ok(()) => {
-                    self.set_cover_draft(Some(to));
-                    self.message = format!("Extracted cover from {fmt_name}. Review and save.");
-                }
-                Err(e) => self.message = e,
-            }
+            self.run("Extracting cover from format…", move || {
+                let meta = bindery_formats::read_metadata(&path)
+                    .map_err(|e| format!("Could not read metadata from {fmt_name}: {e}"))?;
+                let bytes = meta
+                    .cover
+                    .ok_or_else(|| format!("No embedded cover found inside {fmt_name}."))?;
+                image::load_from_memory(&bytes)
+                    .map_err(|e| format!("Invalid embedded cover: {e}"))?
+                    .to_rgb8()
+                    .save(&to)
+                    .map_err(|e| e.to_string())?;
+                Ok(Update::CoverDraftReady(
+                    book_id,
+                    to,
+                    format!("Extracted cover from {fmt_name}. Review and save."),
+                ))
+            });
             return;
         }
+        self.run("Reading embedded metadata…", move || {
+            let meta = bindery_formats::read_metadata(&path)
+                .map_err(|e| format!("Could not read metadata from {fmt_name}: {e}"))?;
+            Ok(Update::ExtractedMetadata(book_id, fmt_name, Box::new(meta)))
+        });
+    }
+
+    pub(crate) fn apply_extracted_metadata(
+        &mut self,
+        book_id: i64,
+        fmt_name: String,
+        meta: bindery_formats::BookMetadata,
+    ) {
         let Some(e) = self.editor.as_mut() else {
             return;
         };
+        if e.book_id != book_id {
+            return;
+        }
         if !meta.title.trim().is_empty() {
             e.set_field_text("title", meta.title.trim().to_owned());
         }
@@ -960,8 +971,19 @@ impl State {
         self.message = format!("Loaded embedded metadata from {fmt_name}. Review and save.");
     }
 
+    pub(crate) fn apply_cover_draft(&mut self, book_id: i64, path: PathBuf, message: String) {
+        if self.editor.as_ref().is_none_or(|e| e.book_id != book_id) {
+            return;
+        }
+        self.set_cover_draft(Some(path));
+        if !message.is_empty() {
+            self.message = message;
+        }
+    }
+
     fn change_cover(&mut self, operation: &str) {
         let Some(e) = &mut self.editor else { return };
+        let book_id = e.book_id;
         let to = match e.output() {
             Ok(p) => p,
             Err(err) => {
@@ -969,32 +991,50 @@ impl State {
                 return;
             }
         };
-        let res = if operation == "generate" {
-            cover::generate(e.value("title"), e.value("authors"), &to)
-        } else if let Some(ref from) = e.cover_path {
-            match operation {
-                "crop" => {
-                    let parsed = e
-                        .crop_box
-                        .text
-                        .split(',')
-                        .map(|v| v.trim().parse::<u32>())
-                        .collect::<std::result::Result<Vec<_>, _>>();
-                    match parsed.as_deref() {
-                        Ok([x, y, w, h]) => cover::crop(from, &to, *x, *y, *w, *h),
-                        _ => Err("Enter x, y, width and height in pixels.".into()),
-                    }
-                }
-                "rotate-left" => cover::rotate(from, &to, false),
-                "trim" => cover::trim(from, &to),
-                _ => cover::rotate(from, &to, true),
-            }
-        } else {
+        if operation == "generate" {
+            let title = e.value("title").to_owned();
+            let authors = e.value("authors").to_owned();
+            self.run("Generating cover…", move || {
+                cover::generate(&title, &authors, &to)?;
+                Ok(Update::CoverDraftReady(book_id, to, String::new()))
+            });
+            return;
+        }
+        let Some(from) = e.cover_path.clone() else {
             return;
         };
-        match res {
-            Ok(()) => self.set_cover_draft(Some(to)),
-            Err(e) => self.message = e,
+        match operation {
+            "crop" => {
+                let parsed = e
+                    .crop_box
+                    .text
+                    .split(',')
+                    .map(|v| v.trim().parse::<u32>())
+                    .collect::<std::result::Result<Vec<_>, _>>();
+                let [x, y, w, h] = match parsed.as_deref() {
+                    Ok([x, y, w, h]) => [*x, *y, *w, *h],
+                    _ => {
+                        self.message = "Enter x, y, width and height in pixels.".into();
+                        return;
+                    }
+                };
+                self.run("Cropping cover…", move || {
+                    cover::crop(&from, &to, x, y, w, h)?;
+                    Ok(Update::CoverDraftReady(book_id, to, String::new()))
+                });
+            }
+            "rotate-left" => self.run("Rotating cover…", move || {
+                cover::rotate(&from, &to, false)?;
+                Ok(Update::CoverDraftReady(book_id, to, String::new()))
+            }),
+            "trim" => self.run("Trimming cover borders…", move || {
+                cover::trim(&from, &to)?;
+                Ok(Update::CoverDraftReady(book_id, to, String::new()))
+            }),
+            _ => self.run("Rotating cover…", move || {
+                cover::rotate(&from, &to, true)?;
+                Ok(Update::CoverDraftReady(book_id, to, String::new()))
+            }),
         }
     }
 

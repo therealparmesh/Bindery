@@ -68,6 +68,8 @@ enum Update {
     FolderFilesFound(PathBuf, Vec<PathBuf>),
     Notice(String),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
+    ExtractedMetadata(i64, String, Box<bindery_formats::BookMetadata>),
+    CoverDraftReady(i64, PathBuf, String),
 }
 
 struct State {
@@ -541,6 +543,12 @@ impl State {
             Ok(Update::FullText(results)) => self.text_results(results),
             Ok(Update::Lookup(book_id, query, result)) => {
                 self.received_lookup(book_id, query, result)
+            }
+            Ok(Update::ExtractedMetadata(book_id, fmt_name, meta)) => {
+                self.apply_extracted_metadata(book_id, fmt_name, *meta)
+            }
+            Ok(Update::CoverDraftReady(book_id, path, msg)) => {
+                self.apply_cover_draft(book_id, path, msg)
             }
             Ok(Update::Repair(path, result)) => self.received_repair(path, result),
             Ok(Update::RepairKeySaved(cleared)) => self.on_repair_key_saved(cleared),

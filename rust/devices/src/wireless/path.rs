@@ -2,13 +2,15 @@
 use crate::TransferBook;
 use std::io;
 
-/// The formatter produces ASCII components before the length calculation.
+/// Shorten a path component from the middle while respecting UTF-8 char boundaries.
 fn shortened(s: &str, delta: usize) -> String {
     let keep = s.len().saturating_sub(delta) / 2;
-    if keep == 0 {
+    let head = s.floor_char_boundary(keep);
+    let tail = s.ceil_char_boundary(s.len().saturating_sub(keep));
+    if head == 0 || tail >= s.len() || head >= tail {
         s.to_owned()
     } else {
-        format!("{}{}", &s[..keep], &s[s.len() - keep..])
+        format!("{}{}", &s[..head], &s[tail..])
     }
 }
 fn shorten(parts: &mut [String], limit: usize, extension: bool) -> io::Result<()> {
@@ -220,5 +222,13 @@ mod tests {
         assert!(!parts[0].ends_with('.'));
         assert!(!parts[0].ends_with(' '));
         assert!(!parts[0].is_empty());
+    }
+
+    #[test]
+    fn shortened_handles_multibyte_utf8_without_panicking() {
+        let s = "日本語タイトルの長いブック名テスト";
+        let out = shortened(s, 7);
+        assert!(out.len() < s.len());
+        assert!(out.is_char_boundary(out.len()));
     }
 }

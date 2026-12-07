@@ -1,5 +1,4 @@
 //! The optional key is shared with calibre's Ebook Metadata Repair preferences.
-use fs2::FileExt;
 use serde_json::{Map, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -39,7 +38,7 @@ fn save(path: &Path, key: &str) -> std::io::Result<()> {
         .create(true)
         .truncate(false)
         .open(path.with_extension("json.lock"))?;
-    lock.lock_exclusive()?;
+    lock.lock()?;
     let mut prefs = read(path)?;
     prefs.insert("google_key".into(), key.trim().into());
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;

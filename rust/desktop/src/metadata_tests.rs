@@ -106,8 +106,19 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let previous_dir = original_cover.parent().unwrap().to_path_buf();
     check_preview(original.preview.as_ref().unwrap());
 
+    let wait_job = |state: &mut State| {
+        for _ in 0..400 {
+            if state.poll_job() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Background metadata job timed out");
+    };
+
     // Cancel via the rendered control after rotating the original cover and editing a field.
     state.change_cover("rotate");
+    wait_job(&mut state);
     edit_field(&mut state, "title", "Canceled title");
     let draft = state.editor.as_ref().unwrap().cover_path.clone().unwrap();
     assert_eq!(cover::dimensions(&draft).unwrap(), (42, 30));
@@ -220,6 +231,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert_eq!(e.crop_box.text, "0, 0, 80, 110");
     e.crop_box = TextEdit::new("10, 20, 35, 50");
     state.change_cover("crop");
+    wait_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     assert!(
         changes
@@ -262,6 +274,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let old_preview = state.cover.clone().unwrap();
     check_preview(&old_preview);
     state.change_cover("rotate");
+    wait_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());

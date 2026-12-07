@@ -260,7 +260,7 @@ fn date_sort(s: &str) -> (i64, String) {
                 .iter()
                 .find_map(|fmt| NaiveDate::parse_from_str(trimmed, fmt).ok())
                 .or_else(|| {
-                    if trimmed.len() == 7 && trimmed.as_bytes()[4] == b'-' {
+                    if trimmed.len() == 7 && trimmed.is_ascii() && trimmed.as_bytes()[4] == b'-' {
                         let y: i32 = trimmed[..4].parse().ok()?;
                         let m: u32 = trimmed[5..7].parse().ok()?;
                         NaiveDate::from_ymd_opt(y, m, 1)
