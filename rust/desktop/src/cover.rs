@@ -14,7 +14,7 @@ fn decoder(path: &Path) -> Result<impl ImageDecoder> {
         .map_err(|e| format!("Could not read the cover image: {e}"))
 }
 
-fn load(path: &Path) -> Result<DynamicImage> {
+pub fn load(path: &Path) -> Result<DynamicImage> {
     let mut decoder = decoder(path)?;
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;

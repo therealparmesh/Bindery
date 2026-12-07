@@ -169,7 +169,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
                 }
             } else {
                 let stored = if key == "authors" {
-                    crate::edit::split_authors(value).join(" & ")
+                    crate::edit::join_authors(&crate::edit::split_authors(value))
                 } else {
                     value.clone()
                 };

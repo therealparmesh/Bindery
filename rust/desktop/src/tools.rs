@@ -123,6 +123,7 @@ impl State {
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
         self.devices.visible = false;
+        self.devices.clear_conversion();
         self.conversion_editor = None;
         self.tools.bulk.confirm = None;
         self.tools.recover_folder = None;
@@ -754,7 +755,7 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                     ready,
                                     move |s, _| {
                                         s.selected_books = ids.iter().copied().collect();
-                                        s.selected = ids.first().copied();
+                                        s.select(ids.first().copied());
                                         s.tools_visible = false;
                                         s.confirming_merge = true;
                                         s.confirming_bulk_removal = false;

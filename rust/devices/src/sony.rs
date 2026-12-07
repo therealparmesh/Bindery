@@ -601,11 +601,13 @@ fn reconnect_xml(
     );
     let sid = if storage == Storage::Main {
         0
+    } else if let Some(id) = parent
+        .children()
+        .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse().ok()))
+    {
+        id
     } else {
-        parent
-            .children()
-            .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse().ok()))
-            .unwrap_or(next)
+        reserve(&mut next)?
     };
     let mut edits = Edits::new();
     let mut lists = index::Xml {
@@ -617,26 +619,28 @@ fn reconnect_xml(
     };
     let new = lists.reconcile(plan, None, &mut edits)?;
     append(&raw, &mut edits, parent, new)?;
-    if next != before {
-        if storage == Storage::Main {
-            set_attr(
-                &raw,
-                &mut edits,
-                doc.root_element(),
-                "nextID",
-                &next.to_string(),
-            );
-        } else {
-            let (path, s) = master.ok_or_else(|| {
-                io::Error::other("Select the Sony main volume to allocate storage-card record IDs")
-            })?;
-            let d = Document::parse(&s).map_err(io::Error::other)?;
-            let mut bump = Edits::new();
-            set_attr(&s, &mut bump, d.root_element(), "nextID", &next.to_string());
-            write_at(&path, finish(s, bump)?.as_bytes())?;
-        }
-    }
     if !edits.is_empty() {
+        if next != before {
+            if storage == Storage::Main {
+                set_attr(
+                    &raw,
+                    &mut edits,
+                    doc.root_element(),
+                    "nextID",
+                    &next.to_string(),
+                );
+            } else {
+                let (path, s) = master.ok_or_else(|| {
+                    io::Error::other(
+                        "Select the Sony main volume to allocate storage-card record IDs",
+                    )
+                })?;
+                let d = Document::parse(&s).map_err(io::Error::other)?;
+                let mut bump = Edits::new();
+                set_attr(&s, &mut bump, d.root_element(), "nextID", &next.to_string());
+                write_at(&path, finish(s, bump)?.as_bytes())?;
+            }
+        }
         write_at(&target, finish(raw, edits)?.as_bytes())?;
     }
     Ok(())
@@ -691,4 +695,62 @@ pub(crate) fn reconnect(
         crate::folder::save_json(&cache, &rows)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_xml_reserves_distinct_sourceid_and_playlist_id_on_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("Main");
+        let card = dir.path().join("Card");
+        fs::create_dir_all(main.join("database/cache")).unwrap();
+        fs::create_dir_all(card.join("Sony Reader/database")).unwrap();
+        fs::write(
+            main.join("database/cache/media.xml"),
+            r#"<cache xmlns="http://www.kinoma.com/FskCache/1" nextID="10"><records/></cache>"#,
+        )
+        .unwrap();
+        // Storage card cache.xml has a book record without a `sourceid` attribute yet.
+        fs::write(
+            card.join("Sony Reader/database/cache.xml"),
+            r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><text id="5" path="book.epub" title="Book" author="Auth"/></cache>"#,
+        )
+        .unwrap();
+
+        let mut profile = crate::DRIVERS
+            .iter()
+            .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "PRS505"))
+            .unwrap()
+            .profile
+            .clone()
+            .unwrap();
+        profile.main_storage = Some(main.clone());
+
+        let mut plan = Plan {
+            order: BTreeMap::new(),
+            remove: BTreeMap::new(),
+            titles: BTreeMap::new(),
+        };
+        plan.order.insert("SciFi".into(), vec!["book.epub".into()]);
+        reconnect_xml(&card, &profile, Storage::CardA, &plan).unwrap();
+
+        let raw = fs::read_to_string(card.join("Sony Reader/database/cache.xml")).unwrap();
+        let doc = Document::parse(&raw).unwrap();
+        let playlist = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "playlist" && n.attribute("title") == Some("SciFi"))
+            .expect("SciFi playlist created");
+        let pid: u64 = playlist.attribute("id").unwrap().parse().unwrap();
+        let sid: u64 = playlist.attribute("sourceid").unwrap().parse().unwrap();
+        assert_ne!(pid, sid, "playlist id and sourceid must not collide");
+        assert_eq!(sid, 10);
+        assert_eq!(pid, 11);
+
+        let master_raw = fs::read_to_string(main.join("database/cache/media.xml")).unwrap();
+        let master_doc = Document::parse(&master_raw).unwrap();
+        assert_eq!(master_doc.root_element().attribute("nextID"), Some("12"));
+    }
 }

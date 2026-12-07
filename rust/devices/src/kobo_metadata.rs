@@ -58,8 +58,15 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> io::Result<Self> {
-        let mut raw = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
-        if raw.is_null() {
+        Self::load_for_device("KOBOTOUCH")
+    }
+
+    pub(crate) fn load_for_device(device: &str) -> io::Result<Self> {
+        let mut raw = folder::config_file(&format!("device_drivers_{device}.py.json"))?;
+        if raw.is_null() && device != "KOBOTOUCH" {
+            raw = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
+        }
+        if raw.is_null() && device != "KOBO" {
             raw = folder::config_file("device_drivers_KOBO.py.json")?;
         }
         if raw.is_null() {
@@ -352,13 +359,234 @@ fn clean_pubdate(raw: Option<&str>) -> Option<String> {
     Some(s.replace(' ', "T"))
 }
 
+const ISO639_2_TO_1: &[(&str, &str)] = &[
+    ("aar", "aa"),
+    ("abk", "ab"),
+    ("afr", "af"),
+    ("aka", "ak"),
+    ("amh", "am"),
+    ("ara", "ar"),
+    ("arg", "an"),
+    ("asm", "as"),
+    ("ava", "av"),
+    ("ave", "ae"),
+    ("aym", "ay"),
+    ("aze", "az"),
+    ("bak", "ba"),
+    ("bam", "bm"),
+    ("bel", "be"),
+    ("ben", "bn"),
+    ("bis", "bi"),
+    ("bod", "bo"),
+    ("bos", "bs"),
+    ("bre", "br"),
+    ("bul", "bg"),
+    ("cat", "ca"),
+    ("ces", "cs"),
+    ("cha", "ch"),
+    ("che", "ce"),
+    ("chu", "cu"),
+    ("chv", "cv"),
+    ("cor", "kw"),
+    ("cos", "co"),
+    ("cre", "cr"),
+    ("cym", "cy"),
+    ("dan", "da"),
+    ("deu", "de"),
+    ("div", "dv"),
+    ("dzo", "dz"),
+    ("ell", "el"),
+    ("eng", "en"),
+    ("epo", "eo"),
+    ("est", "et"),
+    ("eus", "eu"),
+    ("ewe", "ee"),
+    ("fao", "fo"),
+    ("fas", "fa"),
+    ("fij", "fj"),
+    ("fin", "fi"),
+    ("fra", "fr"),
+    ("fry", "fy"),
+    ("ful", "ff"),
+    ("gla", "gd"),
+    ("gle", "ga"),
+    ("glg", "gl"),
+    ("glv", "gv"),
+    ("grn", "gn"),
+    ("guj", "gu"),
+    ("hat", "ht"),
+    ("hau", "ha"),
+    ("hbs", "sh"),
+    ("heb", "he"),
+    ("her", "hz"),
+    ("hin", "hi"),
+    ("hmo", "ho"),
+    ("hrv", "hr"),
+    ("hun", "hu"),
+    ("hye", "hy"),
+    ("ibo", "ig"),
+    ("ido", "io"),
+    ("iii", "ii"),
+    ("iku", "iu"),
+    ("ile", "ie"),
+    ("ina", "ia"),
+    ("ind", "id"),
+    ("ipk", "ik"),
+    ("isl", "is"),
+    ("ita", "it"),
+    ("jav", "jv"),
+    ("jpn", "ja"),
+    ("kal", "kl"),
+    ("kan", "kn"),
+    ("kas", "ks"),
+    ("kat", "ka"),
+    ("kau", "kr"),
+    ("kaz", "kk"),
+    ("khm", "km"),
+    ("kik", "ki"),
+    ("kin", "rw"),
+    ("kir", "ky"),
+    ("kom", "kv"),
+    ("kon", "kg"),
+    ("kor", "ko"),
+    ("kua", "kj"),
+    ("kur", "ku"),
+    ("lao", "lo"),
+    ("lat", "la"),
+    ("lav", "lv"),
+    ("lim", "li"),
+    ("lin", "ln"),
+    ("lit", "lt"),
+    ("ltz", "lb"),
+    ("lub", "lu"),
+    ("lug", "lg"),
+    ("mah", "mh"),
+    ("mal", "ml"),
+    ("mar", "mr"),
+    ("mkd", "mk"),
+    ("mlg", "mg"),
+    ("mlt", "mt"),
+    ("mon", "mn"),
+    ("mri", "mi"),
+    ("msa", "ms"),
+    ("mya", "my"),
+    ("nau", "na"),
+    ("nav", "nv"),
+    ("nbl", "nr"),
+    ("nde", "nd"),
+    ("ndo", "ng"),
+    ("nep", "ne"),
+    ("nld", "nl"),
+    ("nno", "nn"),
+    ("nob", "nb"),
+    ("nor", "no"),
+    ("nya", "ny"),
+    ("oci", "oc"),
+    ("oji", "oj"),
+    ("ori", "or"),
+    ("orm", "om"),
+    ("oss", "os"),
+    ("pan", "pa"),
+    ("pli", "pi"),
+    ("pol", "pl"),
+    ("por", "pt"),
+    ("pus", "ps"),
+    ("que", "qu"),
+    ("roh", "rm"),
+    ("ron", "ro"),
+    ("run", "rn"),
+    ("rus", "ru"),
+    ("sag", "sg"),
+    ("san", "sa"),
+    ("sin", "si"),
+    ("slk", "sk"),
+    ("slv", "sl"),
+    ("sme", "se"),
+    ("smo", "sm"),
+    ("sna", "sn"),
+    ("snd", "sd"),
+    ("som", "so"),
+    ("sot", "st"),
+    ("spa", "es"),
+    ("sqi", "sq"),
+    ("srd", "sc"),
+    ("srp", "sr"),
+    ("ssw", "ss"),
+    ("sun", "su"),
+    ("swa", "sw"),
+    ("swe", "sv"),
+    ("tah", "ty"),
+    ("tam", "ta"),
+    ("tat", "tt"),
+    ("tel", "te"),
+    ("tgk", "tg"),
+    ("tgl", "tl"),
+    ("tha", "th"),
+    ("tir", "ti"),
+    ("ton", "to"),
+    ("tsn", "tn"),
+    ("tso", "ts"),
+    ("tuk", "tk"),
+    ("tur", "tr"),
+    ("twi", "tw"),
+    ("uig", "ug"),
+    ("ukr", "uk"),
+    ("urd", "ur"),
+    ("uzb", "uz"),
+    ("ven", "ve"),
+    ("vie", "vi"),
+    ("vol", "vo"),
+    ("wln", "wa"),
+    ("wol", "wo"),
+    ("xho", "xh"),
+    ("yid", "yi"),
+    ("yor", "yo"),
+    ("zha", "za"),
+    ("zho", "zh"),
+    ("zul", "zu"),
+];
+
+fn kobo_language_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(canon) = bindery_formats::languages::canonical(trimmed) {
+        if let Ok(idx) = ISO639_2_TO_1.binary_search_by_key(&canon, |(k, _)| *k) {
+            return ISO639_2_TO_1[idx].1.to_owned();
+        }
+        return canon.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn sql_values_equal(a: &Sql, b: &Sql) -> bool {
+    match (a, b) {
+        (Sql::Null, Sql::Null) => true,
+        (Sql::Integer(x), Sql::Integer(y)) => x == y,
+        (Sql::Real(x), Sql::Real(y)) => (x - y).abs() < 1e-9,
+        (Sql::Integer(x), Sql::Real(y)) | (Sql::Real(y), Sql::Integer(x)) => {
+            (*x as f64 - y).abs() < 1e-9
+        }
+        (Sql::Text(x), Sql::Text(y)) => x == y,
+        (Sql::Blob(x), Sql::Blob(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// Synchronize library metadata into `.kobo/KoboReader.sqlite` for matched `DeviceBook`s.
 pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<SyncReport> {
+    sync_for_device(root, library, books, "KOBOTOUCH")
+}
+
+pub(crate) fn sync_for_device(
+    root: &Path,
+    library: &Path,
+    books: &[DeviceBook],
+    device: &str,
+) -> io::Result<SyncReport> {
     let db_path = root.join(".kobo/KoboReader.sqlite");
     if !db_path.is_file() {
         return Ok(SyncReport::default());
     }
-    let settings = Settings::load()?;
+    let settings = Settings::load_for_device(device)?;
     if !settings.update_device_metadata {
         return Ok(SyncReport::default());
     }
@@ -373,23 +601,22 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
     )
     .map_err(io::Error::other)?;
     let stored = bindery_catalogue::template::Stored::read(&lib_db).map_err(io::Error::other)?;
+    let plugboards = bindery_catalogue::plugboard::read(&lib_db).map_err(io::Error::other)?;
     let cols = content_columns(&kobo_db).map_err(io::Error::other)?;
     if !cols.contains_key("contentid") || !cols.contains_key("bookid") {
         return Ok(SyncReport::default());
     }
     let col = |name: &str| cols.get(&name.to_ascii_lowercase()).cloned();
 
-    let tx = kobo_db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
     let mut report = SyncReport::default();
+    let mut pending_writes: Vec<(String, Vec<(String, Sql)>)> = Vec::new();
 
     for book in books {
-        let Some((_, meta)) = resolve_library_book(&lib_db, library, book)? else {
+        let Some((_, raw_meta)) = resolve_library_book(&lib_db, library, book)? else {
             report.skipped += 1;
             continue;
         };
-        let Some(content_id) = find_content_id(&tx, book).map_err(io::Error::other)? else {
+        let Some(content_id) = find_content_id(&kobo_db, book).map_err(io::Error::other)? else {
             report.skipped += 1;
             continue;
         };
@@ -397,6 +624,21 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
 
         let is_purchased_kepub =
             !content_id.starts_with("file:///mnt/") && !content_id.starts_with("/mnt/");
+        let protected_store = book.kobo.as_ref().is_some_and(|k| !k.allows_shelves)
+            || (is_purchased_kepub && !settings.update_purchased_kepubs);
+        if protected_store {
+            continue;
+        }
+
+        let meta = bindery_catalogue::plugboard::apply_with_stored(
+            &raw_meta,
+            &plugboards,
+            "device_db",
+            device,
+            Some(&stored),
+        )
+        .map_err(io::Error::other)?
+        .into_owned();
         let mut updates: Vec<(String, Sql)> = Vec::new();
 
         // 1. Series metadata
@@ -408,7 +650,7 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let series_index = meta["series_index"].as_f64();
-            let current_series: Option<String> = tx
+            let current_series: Option<String> = kobo_db
                 .query_row(
                     &format!(
                         "SELECT \"{series_col}\" FROM content WHERE ContentID = ? AND BookID IS NULL"
@@ -455,7 +697,7 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
                 ));
             }
             if let Some(id_col) = col("SeriesID") {
-                let current_id: Option<String> = tx
+                let current_id: Option<String> = kobo_db
                     .query_row(
                         &format!(
                             "SELECT \"{id_col}\" FROM content WHERE ContentID = ? AND BookID IS NULL"
@@ -532,9 +774,7 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
         }
 
         // 4. Core metadata
-        if settings.update_core_metadata
-            && (!is_purchased_kepub || settings.update_purchased_kepubs)
-        {
+        if settings.update_core_metadata {
             if let Some(title_col) = col("Title")
                 && let Some(title) = meta["title"].as_str().filter(|s| !s.is_empty())
             {
@@ -587,17 +827,52 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
                     .and_then(|a| a.first())
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                updates.push((
-                    lang_col,
-                    lang.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
-                ));
+                    .filter(|s| !s.is_empty())
+                    .map(kobo_language_code);
+                updates.push((lang_col, lang.map_or(Sql::Null, Sql::Text)));
             }
         }
 
         if updates.is_empty() {
             continue;
         }
+        let select_cols: Vec<String> = updates.iter().map(|(c, _)| format!("\"{c}\"")).collect();
+        let select_sql = format!(
+            "SELECT {} FROM content WHERE ContentID = ? AND BookID IS NULL",
+            select_cols.join(", ")
+        );
+        let existing: Option<Vec<Sql>> = kobo_db
+            .query_row(&select_sql, [&content_id], |r| {
+                (0..updates.len())
+                    .map(|i| r.get::<_, Sql>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .optional()
+            .map_err(io::Error::other)?;
+        let changed_updates: Vec<(String, Sql)> = if let Some(existing) = existing {
+            updates
+                .into_iter()
+                .zip(existing)
+                .filter_map(|((c, desired), current)| {
+                    (!sql_values_equal(&current, &desired)).then_some((c, desired))
+                })
+                .collect()
+        } else {
+            updates
+        };
+        if !changed_updates.is_empty() {
+            pending_writes.push((content_id, changed_updates));
+        }
+    }
+
+    if pending_writes.is_empty() {
+        return Ok(report);
+    }
+
+    let tx = kobo_db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    for (content_id, updates) in pending_writes {
         let assignments: Vec<String> = updates
             .iter()
             .enumerate()

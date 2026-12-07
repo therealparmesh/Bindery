@@ -554,14 +554,27 @@ pub fn with_scroll_bar(viewport: El, p: Palette) -> El {
     viewport.scroll_bar(kit_ref(p))
 }
 
-/// Parse a Calibre/ISO date prefix (`YYYY-MM-DD…`) into a [`rune_kit::DateValue`].
+/// Parse a Calibre/ISO date (`YYYY-MM-DD…`, `YYYY-MM`, or `YYYY`) into a [`rune_kit::DateValue`].
 pub fn parse_date_value(raw: &str) -> Option<DateValue> {
     let trimmed = raw.trim();
-    let prefix = trimmed.get(..10)?;
-    if prefix.starts_with("0101-") {
+    if trimmed.is_empty() || trimmed == "0101" || trimmed.starts_with("0101-") {
         return None;
     }
-    DateValue::parse(prefix)
+    if let Some(prefix) = trimmed.get(..10)
+        && let Some(date) = DateValue::parse(prefix)
+    {
+        return Some(date);
+    }
+    if trimmed.len() == 7
+        && trimmed.as_bytes()[4] == b'-'
+        && let Some(date) = DateValue::parse(&format!("{trimmed}-01"))
+    {
+        return Some(date);
+    }
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return DateValue::parse(&format!("{trimmed}-01-01"));
+    }
+    None
 }
 
 /// Format a [`rune_kit::DateValue`] as canonical `YYYY-MM-DD`.
@@ -655,9 +668,12 @@ pub fn text_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
+    let key = key.into();
+    let focus_key = key.clone();
     text_input_control(edit, label, placeholder, p, enabled, on_edit)
+        .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused))
         .build(kit_ref(p))
-        .key(key.into())
+        .key(key)
 }
 
 /// Multi-line Outlined Text Area backed directly by [`rune_kit::TextArea`].
@@ -669,17 +685,20 @@ pub fn multiline_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
+    let key = key.into();
+    let focus_key = key.clone();
     let mut area = TextArea::new(edit)
         .width(None)
         .rows(3)
         .caret_color(p.primary)
         .label(label)
         .disabled(!enabled)
-        .on_edit(on_edit);
+        .on_edit(on_edit)
+        .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused));
     if edit.is_secure() {
         area = area.secure();
     }
-    area.build(kit_ref(p)).key(key.into())
+    area.build(kit_ref(p)).key(key)
 }
 
 /// Classify status text for semantic banner styling and screen-reader priority.

@@ -22,6 +22,7 @@ struct Book {
     added: Option<String>,
     modified: f64,
     fields: BTreeMap<String, String>,
+    identifiers: BTreeMap<String, String>,
     custom: BTreeMap<String, Value>,
 }
 fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
@@ -55,11 +56,19 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                     .find(|a| a.name() == "scheme")
                     .map(|a| a.value())
                     .unwrap_or_default();
+                let attr_id = node.attribute("id");
                 let v = node.text().unwrap_or_default().trim();
                 if scheme.eq_ignore_ascii_case("calibre") {
-                    record = Some(v.parse::<i64>()?);
+                    if attr_id == Some("calibre_id") {
+                        record = Some(v.parse::<i64>()?);
+                    } else if record.is_none()
+                        && let Ok(parsed) = v.parse::<i64>()
+                    {
+                        record = Some(parsed);
+                    }
                 }
                 if scheme.eq_ignore_ascii_case("uuid")
+                    && (attr_id == Some("uuid_id") || uuid.is_none())
                     && let Ok(parsed) = uuid::Uuid::parse_str(v.trim_start_matches("urn:uuid:"))
                 {
                     uuid = Some(parsed.to_string());
@@ -83,7 +92,10 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     if record != Some(id) {
         return Err(format!("OPF book ID {record:?} differs from the folder ID {id}").into());
     }
-    let (fields, _) = Import::from(bindery_formats::read_opf_metadata(&path)?).into_edit();
+    let opf_meta = bindery_formats::read_opf_metadata(&path)?;
+    let identifiers = opf_meta.identifiers.clone();
+    let (mut fields, _) = Import::from(opf_meta).into_edit();
+    fields.remove("identifiers");
     Ok(Book {
         id,
         dir,
@@ -91,6 +103,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
         added,
         modified,
         fields,
+        identifiers,
         custom,
     })
 }
@@ -277,6 +290,9 @@ fn restore_book(
         .entry("authors".into())
         .or_insert_with(|| "Unknown".into());
     metadata::apply(db, book.id, &fields)?;
+    if !book.identifiers.is_empty() {
+        metadata::replace_identifiers(db, book.id, &book.identifiers)?;
+    }
     let added = book.added.as_deref().map(|s| s.replace('T', " "));
     db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,added,book.modified,book.id])?;
     for col in columns {
@@ -296,9 +312,9 @@ fn restore_book(
                 .and_then(|x| x.to_str())
                 .filter(|ext| {
                     !ext.is_empty()
-                        && path
-                            .file_name()
-                            .is_some_and(|f| f != "cover.jpg" && f != "metadata.opf")
+                        && path.file_name().is_some_and(|f| {
+                            f != "cover.jpg" && f != "metadata.opf" && f != "metadata.json"
+                        })
                 })
                 .map(str::to_lowercase)
         } else {
@@ -419,12 +435,23 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     };
     add_columns(stage.path(), &books, &prefs, &mut report)?;
     let mut db = crate::connect(stage.path())?;
-    if let Some(prefs) = prefs.as_object() {
+    {
         let tx = db.transaction()?;
-        for (k, v) in prefs {
+        if let Some(prefs_map) = prefs.as_object() {
+            for (k, v) in prefs_map {
+                tx.execute(
+                    "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
+                    params![k, v.to_string()],
+                )?;
+            }
+        }
+        let rebuilt = rebuild_field_metadata(&tx, prefs.get("field_metadata"))?;
+        if prefs.get("field_metadata").is_some()
+            || rebuilt.as_object().is_some_and(|m| !m.is_empty())
+        {
             tx.execute(
-                "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
-                params![k, v.to_string()],
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES('field_metadata',?)",
+                [rebuilt.to_string()],
             )?;
         }
         tx.commit()?;
@@ -469,6 +496,18 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     Ok(report)
 }
 
+fn rebuild_field_metadata(db: &Connection, existing: Option<&Value>) -> Result<Value> {
+    let mut fields = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    fields.retain(|k, _| !k.starts_with('#'));
+    for col in custom::columns(db)? {
+        fields.insert(col.key.clone(), col.field_metadata());
+    }
+    Ok(Value::Object(fields))
+}
+
 fn settings(db: &Connection) -> Result<Value> {
     let mut prefs = serde_json::Map::new();
     let mut q = db.prepare("SELECT key,val FROM preferences")?;
@@ -476,15 +515,9 @@ fn settings(db: &Connection) -> Result<Value> {
         let (k, v) = pair?;
         prefs.insert(k, serde_json::from_str(&v)?);
     }
-    let mut fields = prefs
-        .remove("field_metadata")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    fields.retain(|k, _| !k.starts_with('#'));
-    for col in custom::columns(db)? {
-        fields.insert(col.key.clone(), col.opf(Value::Null, Value::Null));
-    }
-    prefs.insert("field_metadata".into(), fields.into());
+    let existing = prefs.remove("field_metadata");
+    let fields = rebuild_field_metadata(db, existing.as_ref())?;
+    prefs.insert("field_metadata".into(), fields);
     Ok(prefs.into())
 }
 
@@ -537,6 +570,11 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
             )?;
         }
     }
+    let rebuilt = rebuild_field_metadata(&tx, preferences.get("field_metadata"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO preferences(key,val) VALUES('field_metadata',?)",
+        [rebuilt.to_string()],
+    )?;
     tx.commit()?;
     drop(out);
     let mut file = tempfile::NamedTempFile::new_in(&dest)?;

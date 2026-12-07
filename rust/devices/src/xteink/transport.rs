@@ -284,19 +284,14 @@ impl Reader {
         let route = format!("/list?dir={}", quote(&join(directory, ""), false));
         let data = self.response("GET", &route, 12)?;
         let values: Vec<Value> = serde_json::from_slice(&data).map_err(io::Error::other)?;
-        values
+        Ok(values
             .into_iter()
-            .map(|v| {
-                let name = v["name"]
-                    .as_str()
-                    .filter(|s| valid_name(s))
-                    .ok_or_else(|| {
-                        io::Error::other("The reader returned an unrecognized directory entry.")
-                    })?;
+            .filter_map(|v| {
+                let name = v["name"].as_str().filter(|s| valid_name(s))?;
                 let folder = match v["type"].as_str() {
                     Some("dir") => true,
                     Some("file") => false,
-                    _ => return Err(io::Error::other("Unrecognized directory entry type.")),
+                    _ => return None,
                 };
                 let size = v["size"].as_u64().or_else(|| {
                     v["size"]
@@ -304,13 +299,13 @@ impl Reader {
                         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|s| s.parse().ok())
                 });
-                Ok(Entry {
+                Some(Entry {
                     name: name.to_owned(),
                     folder,
                     size,
                 })
             })
-            .collect()
+            .collect())
     }
     pub fn lookup(&self, directory: &str, name: &str) -> io::Result<Option<Entry>> {
         Ok(self
@@ -344,6 +339,56 @@ impl Reader {
         }
         Ok(hash.finalize().into())
     }
+    fn post_upload(&self, path: &str, file: &mut File, size: u64) -> io::Result<()> {
+        file.rewind()?;
+        let boundary = uuid::Uuid::new_v4().simple().to_string();
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{path}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+        let length = size + head.len() as u64 + tail.len() as u64;
+        let mut body = io::Cursor::new(head)
+            .chain(file)
+            .chain(io::Cursor::new(tail));
+        checked(
+            agent(90)
+                .post(self.url("/edit"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("Content-Length", length.to_string())
+                .send(ureq::SendBody::from_reader(&mut body)),
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            io::Error::other(format!(
+                "Transfer to {path} failed. Check the reader before retrying. {e}"
+            ))
+        })
+    }
+    fn verify_upload(
+        &self,
+        dir: &str,
+        name: &str,
+        path: &str,
+        size: u64,
+        digest: &[u8; 32],
+    ) -> io::Result<bool> {
+        for delay in [0, 300, 800] {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay))
+            }
+            if let Some(entry) = self.lookup(dir, name)?
+                && !entry.folder
+                && entry.size.is_none_or(|s| s == size)
+            {
+                return Ok(self.download(path, Some(size), &mut io::sink())? == *digest);
+            }
+        }
+        Ok(false)
+    }
     pub fn upload(&self, directory: &str, name: &str, source: &Path) -> io::Result<u64> {
         let dir = folder_path(directory)?;
         if !valid_name(name) || name.contains('"') {
@@ -372,7 +417,8 @@ impl Reader {
             digest.update(&buf[..n]);
         }
         let digest: [u8; 32] = digest.finalize().into();
-        if let Some(existing) = self.lookup(&dir, name)? {
+        let existing = self.lookup(&dir, name)?;
+        if let Some(ref existing) = existing {
             if existing.folder {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -385,43 +431,31 @@ impl Reader {
             {
                 return Ok(size);
             }
-            self.delete(&dir, &existing)?;
         }
-        file.rewind()?;
-        let boundary = uuid::Uuid::new_v4().simple().to_string();
-        let head=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{path}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
-        let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
-        let length = size + head.len() as u64 + tail.len() as u64;
-        let mut body = io::Cursor::new(head)
-            .chain(file)
-            .chain(io::Cursor::new(tail));
-        checked(
-            agent(90)
-                .post(self.url("/edit"))
-                .header(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .header("Content-Length", length.to_string())
-                .send(ureq::SendBody::from_reader(&mut body)),
-        )
-        .map_err(|e| {
-            io::Error::other(format!(
-                "Transfer to {path} failed. Check the reader before retrying. {e}"
-            ))
-        })?;
-        for delay in [0, 300, 800] {
-            if delay > 0 {
-                std::thread::sleep(Duration::from_millis(delay))
-            }
-            if let Some(entry) = self.lookup(&dir, name)?
-                && !entry.folder
-                && entry.size.is_none_or(|s| s == size)
+        // Upload in-place without pre-deleting so a failed or interrupted upload
+        // never destroys the existing copy on the reader.
+        self.post_upload(&path, &mut file, size)?;
+        if self.verify_upload(&dir, name, &path, size, &digest)? {
+            if let Some(ref old) = existing
+                && old.name != name
+                && let Some(stale) = self
+                    .files(&dir)?
+                    .into_iter()
+                    .find(|e| e.name == old.name && !e.folder)
             {
-                if self.download(&path, Some(size), &mut io::sink())? == digest {
-                    return Ok(size);
-                }
-                break;
+                let _ = self.delete(&dir, &stale);
+            }
+            return Ok(size);
+        }
+        // Fallback for firmware builds whose /edit appends rather than truncates existing files.
+        if existing.is_some()
+            && let Some(current) = self.lookup(&dir, name)?
+            && !current.folder
+        {
+            self.delete(&dir, &current)?;
+            self.post_upload(&path, &mut file, size)?;
+            if self.verify_upload(&dir, name, &path, size, &digest)? {
+                return Ok(size);
             }
         }
         Err(io::Error::other(format!(

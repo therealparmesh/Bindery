@@ -24,10 +24,27 @@ impl std::error::Error for PeerRejected {}
 
 // A complete response before the first content byte leaves framing synchronized.
 #[derive(Debug)]
-pub(super) struct TransferRefused(String);
+pub(super) struct TransferRefused {
+    message: String,
+    pub(super) partial: bool,
+}
+impl TransferRefused {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            partial: false,
+        }
+    }
+    fn partial(message: String) -> Self {
+        Self {
+            message,
+            partial: true,
+        }
+    }
+}
 impl std::fmt::Display for TransferRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for TransferRefused {}
@@ -196,13 +213,14 @@ impl Peer {
             .unwrap_or("Wireless reader")
             .into();
         peer.cover_height = info["coverHeight"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
+            .as_f64()
+            .filter(|&v| v.is_finite() && v >= 1.0)
+            .map(|v| v.round().clamp(1.0, 2048.0) as u32)
             .unwrap_or(160);
         peer.cover_width = info["coverWidth"]
             .as_f64()
-            .filter(|&v| v > 0.0)
-            .map(|v| v as u32);
+            .filter(|&v| v.is_finite() && v >= 1.0)
+            .map(|v| v.round().clamp(1.0, 2048.0) as u32);
         peer.path_lengths = info["extensionPathLengths"]
             .as_object()
             .into_iter()
@@ -313,7 +331,7 @@ impl Peer {
         self.input.read_exact(&mut frame)?;
         let (code, body): (u8, Value) = serde_json::from_slice(&frame)?;
         if code == 20 && awaiting_transfer {
-            return Err(io::Error::other(TransferRefused(
+            return Err(io::Error::other(TransferRefused::new(
                 body["message"]
                     .as_str()
                     .unwrap_or("Reader declined this book")
@@ -511,7 +529,7 @@ impl Peer {
         let mut metadata = book
             .plugboarded("SMART_DEVICE_APP", &book.format)
             .unwrap_or_else(|_| book.metadata.clone());
-        if let Ok(Some(cover)) = crate::covers::thumbnail(
+        if let Ok(Some(cover)) = crate::covers::thumbnail_fit(
             &book.file,
             self.cover_width,
             self.cover_height,
@@ -657,15 +675,38 @@ impl Peer {
         self.check_space(total_bytes)?;
         let total = batch.len();
         let mut uploaded = Vec::with_capacity(total);
+        let mut refused = None;
         for (pos, (book, path, prepared, size)) in batch.into_iter().enumerate() {
-            let meta = self.send_payload(&book, path, &prepared.path, size, (pos, total))?;
-            if let Some(lpath) = meta["lpath"].as_str() {
-                cache.books.insert(lpath.to_owned(), meta.clone());
+            match self.send_payload(&book, path, &prepared.path, size, (pos, total)) {
+                Ok(meta) => {
+                    if let Some(lpath) = meta["lpath"].as_str() {
+                        cache.books.insert(lpath.to_owned(), meta.clone());
+                    }
+                    uploaded.push(meta);
+                }
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|inner| inner.is::<TransferRefused>()) =>
+                {
+                    refused = Some(e);
+                    break;
+                }
+                Err(e) => return Err(e),
             }
-            uploaded.push(meta);
         }
-        self.send_metadata(&uploaded, cache.books.values())?;
-        let _ = cache.persist();
+        if !uploaded.is_empty() {
+            self.send_metadata(&uploaded, cache.books.values())?;
+            let _ = cache.persist();
+        }
+        if let Some(err) = refused {
+            if !uploaded.is_empty() {
+                return Err(io::Error::new(
+                    err.kind(),
+                    TransferRefused::partial(err.to_string()),
+                ));
+            }
+            return Err(err);
+        }
         Ok(cache.device_books())
     }
     pub(super) fn refresh_formats(
@@ -689,12 +730,29 @@ impl Peer {
         self.check_space(bytes)?;
         let total = batch.len();
         let mut refreshed = Vec::with_capacity(total);
+        let mut refused = None;
         for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
-            let meta = self.send_payload(&book, path, &copy.path, len, (position, total))?;
-            inventory[index] = meta.clone();
-            refreshed.push(meta);
+            match self.send_payload(&book, path, &copy.path, len, (position, total)) {
+                Ok(meta) => {
+                    inventory[index] = meta.clone();
+                    refreshed.push(meta);
+                }
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|inner| inner.is::<TransferRefused>()) =>
+                {
+                    refused = Some(e);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        self.send_metadata(&refreshed, inventory.iter())?;
+        if !refreshed.is_empty() {
+            self.send_metadata(&refreshed, inventory.iter())?;
+        }
+        if let Some(err) = refused {
+            return Err(err);
+        }
         Ok(())
     }
     fn check_space(&mut self, len: u64) -> io::Result<()> {
@@ -709,7 +767,7 @@ impl Peer {
             if available < len.saturating_add(2 * 1024 * 1024) {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
-                    TransferRefused("There is insufficient free space in main memory".into()),
+                    TransferRefused::new("There is insufficient free space in main memory".into()),
                 ));
             }
         }

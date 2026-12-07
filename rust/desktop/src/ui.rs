@@ -133,6 +133,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             0 => {
                 s.tools_visible = false;
                 s.devices.visible = false;
+                s.devices.clear_conversion();
                 s.protected = Default::default();
             }
             1 => {
@@ -394,13 +395,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_key_preview(|s: &mut State, k, tx| {
             // Let Rune's modal stack (Dialog, Menu, Preview) own keys while an overlay is open,
             // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
-            if s.popup_menu.is_some() || s.shortcuts_open || s.cover_lightbox {
+            if s.popup_menu.is_some()
+                || s.shortcuts_open
+                || s.cover_lightbox
+                || s.convert_target_combo.is_open()
+                || s.bulk_convert_combo.is_open()
+                || s.sort_select_open
+            {
                 return false;
             }
             if s.busy
                 || s.tools_visible
                 || s.devices.visible
                 || s.protected.visible
+                || s.annotations.is_some()
+                || s.editor.is_some()
+                || s.full_text.is_some()
+                || s.export_editor.is_some()
+                || s.duplicate_review.is_some()
                 || s.library.is_none()
             {
                 return false;
@@ -411,7 +423,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 tx.focus("search", true);
                 return true;
             }
-            if s.search_focused {
+            if s.has_focused_library_input() {
                 return false;
             }
             if (k.mods.cmd || k.mods.ctrl)
@@ -478,7 +490,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => {
                     if s.book().is_some_and(|b| !b.formats.is_empty()) {
-                        s.conversion_visible = !s.conversion_visible;
+                        if !s.details_visible {
+                            s.details_visible = true;
+                            s.conversion_visible = true;
+                        } else {
+                            s.conversion_visible = !s.conversion_visible;
+                        }
                         return true;
                     }
                     false
@@ -507,6 +524,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         return true;
                     }
                     if s.selected.is_some() {
+                        s.details_visible = true;
                         s.confirming_removal = true;
                         return true;
                     }
@@ -882,6 +900,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         |s: &mut State| &mut s.tag_browser_filter,
     )
     .leading_icon(kit.glyph.search)
+    .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("tb-filter", focused))
     .build(kit)
     .key("tb-filter");
 
@@ -1590,7 +1609,12 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                     "format" => 5,
                     _ => return,
                 };
-                s.set_sort(col_idx, dir == rune_kit::SortDir::Descending);
+                let desc = if col_idx != s.order && matches!(col_idx, 3 | 4) {
+                    true
+                } else {
+                    dir == rune_kit::SortDir::Descending
+                };
+                s.set_sort(col_idx, desc);
             })
             .on_select(|s: &mut State, row_id: &str, tx: &mut rune::Tx| {
                 if s.busy {
@@ -1679,7 +1703,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                 |s: &mut State| &mut s.query,
             )
             .leading_icon(theme::kit_ref(p).glyph.search)
-            .on_focus_change(|s: &mut State, focused, _| s.search_focused = focused)
+            .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("search", focused))
             .on_change(|s: &mut State, _| s.filter())
             .build(theme::kit_ref(p))
             .key("search")
@@ -1749,7 +1773,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                 .iter()
                 .position(|&l| l == picked)
             {
-                s.set_sort(idx, false);
+                s.set_sort(idx, matches!(idx, 3 | 4));
             }
         })
         .build(kit, overlays);
@@ -2157,7 +2181,10 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
                     s.bulk_convert_and_add(ext);
                 }
             })
-            .build(kit, overlays);
+            .build(kit, overlays)
+            .on_focus_within_change(|s: &mut State, focused, _| {
+                s.set_input_focus("bulk-convert-target", focused)
+            });
             bulk_bar = bulk_bar.child(
                 row()
                     .key("bulk-convert-bar")
@@ -2629,7 +2656,10 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
                     s.attach_conversion(ext, exists);
                 }
             })
-            .build(kit, overlays);
+            .build(kit, overlays)
+            .on_focus_within_change(|s: &mut State, focused, _| {
+                s.set_input_focus("convert-target", focused)
+            });
             panel = panel.child(
                 surface_card(p)
                     .key("conversion-panel")

@@ -100,6 +100,45 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
+const YJ_MAX_SYMBOL_ID: usize = 851;
+
+fn resolve_local_symbol(doc_symbols: &[String], sym_id: u32) -> Option<&str> {
+    let idx = (sym_id as usize).checked_sub(YJ_MAX_SYMBOL_ID + 1)?;
+    doc_symbols.get(idx).map(String::as_str)
+}
+
+fn read_entity_payload(
+    file: &mut File,
+    begin: u64,
+    size: u64,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let at = |e: std::io::Error| e.to_string();
+    file.seek(SeekFrom::Start(begin)).map_err(at)?;
+    let mut en = [0; 10];
+    file.read_exact(&mut en).map_err(at)?;
+    let skip = u32::from_le_bytes(en[6..10].try_into().unwrap()) as u64;
+    if &en[..4] != b"ENTY" || !(10..=size).contains(&skip) {
+        return Err("Invalid Kindle metadata entity".into());
+    }
+    let n = size - skip;
+    if n > limit {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(begin + skip)).map_err(at)?;
+    let mut data = vec![0; n as usize];
+    file.read_exact(&mut data).map_err(at)?;
+    Ok(Some(data))
+}
+
+fn is_valid_image(data: &[u8]) -> bool {
+    image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .is_some()
+}
+
 fn record(path: &Path, want_image: bool) -> Result<Record, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -110,81 +149,174 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
         return Err("Expected readable Kindle CONT metadata".into());
     }
     let header = u32::from_le_bytes(h[6..10].try_into().unwrap()) as u64;
-    if !(22..=len).contains(&header) {
+    if !(18..=len).contains(&header) {
         return Err("Invalid Kindle container header".into());
     }
-    let mut off = 18;
+    let info_off = u32::from_le_bytes(h[10..14].try_into().unwrap()) as u64;
+    let info_len = u32::from_le_bytes(h[14..18].try_into().unwrap()) as u64;
+
+    let mut index_table: Option<(u64, u64)> = None;
+    let mut doc_symbols: Vec<String> = Vec::new();
+    if (4..=METADATA_LIMIT).contains(&info_len)
+        && info_off.checked_add(info_len).is_some_and(|e| e <= len)
+    {
+        file.seek(SeekFrom::Start(info_off)).map_err(at)?;
+        let mut info_bytes = vec![0u8; info_len as usize];
+        file.read_exact(&mut info_bytes).map_err(at)?;
+        if info_bytes.starts_with(&ION_BVM)
+            && let Ok(values) = decode_stream(&info_bytes)
+            && let Some(info) = values.first()
+        {
+            if let (Some(idx_off), Some(idx_len)) = (
+                info.get_field(413).and_then(|v| v.as_u64()),
+                info.get_field(414).and_then(|v| v.as_u64()),
+            ) {
+                index_table = Some((idx_off, idx_len));
+            }
+            if let (Some(sym_off), Some(sym_len)) = (
+                info.get_field(415).and_then(|v| v.as_u64()),
+                info.get_field(416).and_then(|v| v.as_u64()),
+            ) && (4..=METADATA_LIMIT).contains(&sym_len)
+                && sym_off.checked_add(sym_len).is_some_and(|e| e <= len)
+            {
+                file.seek(SeekFrom::Start(sym_off)).map_err(at)?;
+                let mut sym_bytes = vec![0u8; sym_len as usize];
+                file.read_exact(&mut sym_bytes).map_err(at)?;
+                if sym_bytes.starts_with(&ION_BVM)
+                    && let Ok(sym_vals) = decode_stream(&sym_bytes)
+                {
+                    for sv in sym_vals {
+                        if let Some(list) = sv.get_field(7).and_then(|f| f.as_list()) {
+                            for item in list {
+                                if let Some(s) = item.as_str() {
+                                    doc_symbols.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
+    if let Some((idx_off, idx_len)) = index_table {
+        if idx_off.checked_add(idx_len).is_none_or(|e| e > len) {
+            return Err("Invalid Kindle entity directory bounds".into());
+        }
+        let count = idx_len / 24;
+        file.seek(SeekFrom::Start(idx_off)).map_err(at)?;
+        for _ in 0..count {
+            let mut directory = [0; 24];
+            file.read_exact(&mut directory).map_err(at)?;
+            let entity_id = u32::from_le_bytes(directory[0..4].try_into().unwrap());
+            let kind = u32::from_le_bytes(directory[4..8].try_into().unwrap());
+            let begin = header
+                .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
+                .ok_or("Invalid Kindle entity offset")?;
+            let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
+            if size < 10 || begin.checked_add(size).is_none_or(|n| n > len) {
+                return Err("Invalid Kindle entity boundary".into());
+            }
+            entries.push((entity_id, kind, begin, size));
+        }
+    } else {
+        let mut off = 18u64;
+        loop {
+            if off == header && !entries.is_empty() {
+                break;
+            }
+            if off + 4 > header {
+                return Err("Missing Kindle entity directory terminator".into());
+            }
+            file.seek(SeekFrom::Start(off)).map_err(at)?;
+            let mut directory = [0; 24];
+            file.read_exact(&mut directory[..4]).map_err(at)?;
+            if directory[..4] == ION_BVM {
+                break;
+            }
+            if off + 24 > header {
+                return Err("Incomplete Kindle entity directory".into());
+            }
+            file.read_exact(&mut directory[4..]).map_err(at)?;
+            off += 24;
+            let entity_id = u32::from_le_bytes(directory[0..4].try_into().unwrap());
+            let kind = u32::from_le_bytes(directory[4..8].try_into().unwrap());
+            let begin = header
+                .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
+                .ok_or("Invalid Kindle entity offset")?;
+            let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
+            if size < 10 || begin.checked_add(size).is_none_or(|n| n > len) {
+                return Err("Invalid Kindle entity boundary".into());
+            }
+            entries.push((entity_id, kind, begin, size));
+        }
+    }
+
     let mut result = Record::default();
     let mut fallback = BTreeMap::new();
     let mut metadata_bytes = 0u64;
-    let mut image_seen = false;
-    loop {
-        if off + 4 > header {
-            return Err("Missing Kindle entity directory terminator".into());
-        }
-        file.seek(SeekFrom::Start(off)).map_err(at)?;
-        let mut directory = [0; 24];
-        file.read_exact(&mut directory[..4]).map_err(at)?;
-        if directory[..4] == ION_BVM {
-            break;
-        }
-        if off + 24 > header {
-            return Err("Incomplete Kindle entity directory".into());
-        }
-        file.read_exact(&mut directory[4..]).map_err(at)?;
-        off += 24;
-        let kind = u32::from_le_bytes(directory[4..8].try_into().unwrap());
-        let begin = header
-            .checked_add(u64::from_le_bytes(directory[8..16].try_into().unwrap()))
-            .ok_or("Invalid Kindle entity offset")?;
-        let size = u64::from_le_bytes(directory[16..24].try_into().unwrap());
-        if size < 10 || begin.checked_add(size).is_none_or(|n| n > len) {
-            return Err("Invalid Kindle entity boundary".into());
-        }
-        if kind != 490 && kind != 258 && !(kind == 417 && want_image && !image_seen) {
+    let mut cover_sym_id: Option<u32> = None;
+    let mut ext_by_id: BTreeMap<u32, String> = BTreeMap::new();
+    let mut ext_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_media: Vec<(u32, u64, u64)> = Vec::new();
+
+    for (entity_id, kind, begin, size) in entries {
+        if kind == 417 {
+            if want_image {
+                raw_media.push((entity_id, begin, size));
+            }
             continue;
         }
-        file.seek(SeekFrom::Start(begin)).map_err(at)?;
-        let mut en = [0; 10];
-        file.read_exact(&mut en).map_err(at)?;
-        let skip = u32::from_le_bytes(en[6..10].try_into().unwrap()) as u64;
-        if &en[..4] != b"ENTY" || !(10..=size).contains(&skip) {
-            return Err("Invalid Kindle metadata entity".into());
-        }
-        let n = size - skip;
-        if kind == 417 {
-            if n > IMAGE_LIMIT {
-                continue;
-            }
-        } else {
-            metadata_bytes = metadata_bytes
-                .checked_add(n)
-                .ok_or("Invalid Kindle metadata size")?;
-            if metadata_bytes > METADATA_LIMIT {
-                return Err("Kindle bibliographic metadata is too large".into());
-            }
-        }
-        file.seek(SeekFrom::Start(begin + skip)).map_err(at)?;
-        let mut data = vec![0; n as usize];
-        file.read_exact(&mut data).map_err(at)?;
-        if kind == 417 {
-            if image::ImageReader::new(Cursor::new(&data))
-                .with_guessed_format()
-                .ok()
-                .and_then(|r| r.into_dimensions().ok())
-                .is_some()
-            {
-                result.image = Some(data);
-                image_seen = true;
-            }
+        if kind != 490 && kind != 258 && !(kind == 164 && want_image) {
             continue;
+        }
+        let Some(data) = read_entity_payload(&mut file, begin, size, METADATA_LIMIT)? else {
+            return Err("Kindle bibliographic metadata is too large".into());
+        };
+        metadata_bytes = metadata_bytes
+            .checked_add(data.len() as u64)
+            .ok_or("Invalid Kindle metadata size")?;
+        if metadata_bytes > METADATA_LIMIT {
+            return Err("Kindle bibliographic metadata is too large".into());
         }
         if !data.starts_with(&ION_BVM) {
+            if kind == 164 {
+                continue;
+            }
             return Err("Missing Ion metadata marker".into());
         }
         let fields = decode_stream(&data)?;
         for v in fields {
-            if kind == 258 {
+            if kind == 164 {
+                let loc = v
+                    .get_field(165)
+                    .and_then(|f| {
+                        f.as_str().map(str::to_owned).or_else(|| {
+                            f.as_symbol()
+                                .and_then(|s| u32::try_from(s).ok())
+                                .and_then(|s| resolve_local_symbol(&doc_symbols, s))
+                                .map(str::to_owned)
+                        })
+                    })
+                    .filter(|s| !s.is_empty());
+                if let Some(loc) = loc {
+                    ext_by_id.insert(entity_id, loc.clone());
+                    if let Some(sym_name) = resolve_local_symbol(&doc_symbols, entity_id) {
+                        ext_by_name.insert(sym_name.to_owned(), loc.clone());
+                    }
+                    if let Some(res_name) = v.get_field(175).and_then(|f| {
+                        f.as_str().map(str::to_owned).or_else(|| {
+                            f.as_symbol()
+                                .and_then(|s| u32::try_from(s).ok())
+                                .and_then(|s| resolve_local_symbol(&doc_symbols, s))
+                                .map(str::to_owned)
+                        })
+                    }) {
+                        ext_by_name.insert(res_name, loc);
+                    }
+                }
+            } else if kind == 258 {
                 fallback.clear();
                 for (key, name) in [
                     (10, "languages"),
@@ -197,26 +329,54 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                         fallback.insert(name.to_owned(), vec![clean(val)]);
                     }
                 }
+                if let Some(cov) = v.get_field(422) {
+                    if let Some(s) = cov.as_str() {
+                        fallback.insert("cover_image".to_owned(), vec![clean(s)]);
+                    } else if let Some(sym) = cov.as_symbol().and_then(|s| u32::try_from(s).ok()) {
+                        cover_sym_id = Some(sym);
+                    }
+                }
             } else {
+                if let Some(cov) = v.get_field(422) {
+                    if let Some(s) = cov.as_str() {
+                        result
+                            .values
+                            .entry("cover_image".to_owned())
+                            .or_default()
+                            .push(clean(s));
+                    } else if let Some(sym) = cov.as_symbol().and_then(|s| u32::try_from(s).ok()) {
+                        cover_sym_id = Some(sym);
+                    }
+                }
                 for group in v
                     .get_field(491)
                     .and_then(|v| v.as_list())
                     .unwrap_or_default()
                 {
-                    for pair in group
-                        .get_field(258)
-                        .and_then(|v| v.as_list())
-                        .unwrap_or_default()
-                    {
-                        if let (Some(k), Some(val)) = (
-                            pair.get_field(492).and_then(|v| v.as_str()),
-                            pair.get_field(307).and_then(|v| v.as_str()),
-                        ) {
-                            result
-                                .values
-                                .entry(k.to_owned())
-                                .or_default()
-                                .push(clean(val));
+                    let (pairs, key_sym, val_sym) =
+                        if let Some(list) = group.get_field(258).and_then(|v| v.as_list()) {
+                            (list, 492, 307)
+                        } else if let Some(list) = group.get_field(492).and_then(|v| v.as_list()) {
+                            (list, 493, 494)
+                        } else {
+                            continue;
+                        };
+                    for pair in pairs {
+                        if let Some(k) = pair.get_field(key_sym).and_then(|v| v.as_str())
+                            && let Some(val_field) = pair.get_field(val_sym)
+                        {
+                            if let Some(val) = val_field.as_str() {
+                                result
+                                    .values
+                                    .entry(k.to_owned())
+                                    .or_default()
+                                    .push(clean(val));
+                            } else if k == "cover_image"
+                                && let Some(sym) =
+                                    val_field.as_symbol().and_then(|s| u32::try_from(s).ok())
+                            {
+                                cover_sym_id = Some(sym);
+                            }
                         }
                     }
                 }
@@ -225,6 +385,51 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
     }
     for (k, v) in fallback {
         result.values.entry(k).or_insert(v);
+    }
+
+    if want_image && !raw_media.is_empty() {
+        let cover_name = result.first("cover_image").map(str::to_owned);
+        let has_explicit_cover = cover_name.is_some() || cover_sym_id.is_some();
+        if has_explicit_cover {
+            let target_location = cover_name
+                .as_deref()
+                .and_then(|n| ext_by_name.get(n))
+                .or_else(|| {
+                    cover_sym_id.and_then(|id| {
+                        ext_by_id.get(&id).or_else(|| {
+                            resolve_local_symbol(&doc_symbols, id).and_then(|n| ext_by_name.get(n))
+                        })
+                    })
+                })
+                .map(String::as_str);
+            for (ent_id, begin, size) in &raw_media {
+                let sym_name = resolve_local_symbol(&doc_symbols, *ent_id);
+                let matched = match target_location {
+                    Some(loc) => sym_name == Some(loc),
+                    None => {
+                        cover_name.as_deref().is_some_and(|n| sym_name == Some(n))
+                            || cover_sym_id == Some(*ent_id)
+                    }
+                };
+                if matched
+                    && let Ok(Some(data)) =
+                        read_entity_payload(&mut file, *begin, *size, IMAGE_LIMIT)
+                    && is_valid_image(&data)
+                {
+                    result.image = Some(data);
+                    break;
+                }
+            }
+        } else {
+            for (_, begin, size) in &raw_media {
+                if let Ok(Some(data)) = read_entity_payload(&mut file, *begin, *size, IMAGE_LIMIT)
+                    && is_valid_image(&data)
+                {
+                    result.image = Some(data);
+                    break;
+                }
+            }
+        }
     }
     Ok(result)
 }

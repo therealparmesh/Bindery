@@ -217,9 +217,7 @@ fn prepare(
         .map(|s| bindery_catalogue::split_authors(s))
         .unwrap_or_else(|| plan::strings(&origin.fields["authors"]));
     let author_sort = bindery_catalogue::sort_authors(root, &authors).map_err(err)?;
-    if plan::previous(&origin.fields, "author_sort") != author_sort
-        || changes.contains_key("authors")
-    {
+    if plan::previous(&origin.fields, "author_sort") != author_sort {
         changes.insert("author_sort".into(), author_sort);
     }
     let artwork = covers::choose(

@@ -187,6 +187,7 @@ impl Mobi {
             && let Some(exth) = first.get(pos..).filter(|v| v.starts_with(b"EXTH"))
         {
             let mut at = 12;
+            let mut asin_504 = String::new();
             for _ in 0..word(exth, 8).unwrap_or_default() {
                 let (Some(kind), Some(length)) = (word(exth, at), word(exth, at + 4)) else {
                     break;
@@ -201,11 +202,15 @@ impl Mobi {
                 if let Some(v) = std::str::from_utf8(value).ok().filter(|v| v.is_ascii()) {
                     match kind {
                         113 => book.asin = v.into(),
+                        504 if asin_504.is_empty() => asin_504 = v.into(),
                         501 => book.cde = v.into(),
                         _ => (),
                     }
                 }
                 at = end;
+            }
+            if book.asin.is_empty() {
+                book.asin = asin_504;
             }
         }
         Ok(Some(book))
@@ -326,4 +331,68 @@ pub(crate) fn upload(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_mobi_with_exth(records_in: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut header = vec![0u8; 94];
+        header[..4].copy_from_slice(b"TEST");
+        header[60..68].copy_from_slice(b"BOOKMOBI");
+        header[76..78].copy_from_slice(&2u16.to_be_bytes());
+        let rec0_start: u32 = 94;
+        let mut exth = Vec::new();
+        exth.extend_from_slice(b"EXTH");
+        let mut body = Vec::new();
+        for (kind, val) in records_in {
+            body.extend_from_slice(&kind.to_be_bytes());
+            body.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+            body.extend_from_slice(val);
+        }
+        let exth_len = (12 + body.len()) as u32;
+        exth.extend_from_slice(&exth_len.to_be_bytes());
+        exth.extend_from_slice(&(records_in.len() as u32).to_be_bytes());
+        exth.extend_from_slice(&body);
+
+        let mobi_hdr_len: u32 = 232;
+        let mut rec0 = vec![0u8; 16 + mobi_hdr_len as usize];
+        rec0[4..8].copy_from_slice(&1024u32.to_be_bytes());
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&mobi_hdr_len.to_be_bytes());
+        rec0[0x68..0x6c].copy_from_slice(&6u32.to_be_bytes());
+        rec0[0x80..0x84].copy_from_slice(&0x40u32.to_be_bytes());
+        rec0.extend_from_slice(&exth);
+
+        let rec0_end = rec0_start + rec0.len() as u32;
+        header[78..82].copy_from_slice(&rec0_start.to_be_bytes());
+        header[86..90].copy_from_slice(&rec0_end.to_be_bytes());
+        let mut out = header;
+        out.extend_from_slice(&rec0);
+        out
+    }
+
+    #[test]
+    fn mobi_read_falls_back_to_exth_504_asin_and_prefers_113() {
+        let dir = tempfile::tempdir().unwrap();
+        let only_504 = dir.path().join("only504.azw3");
+        fs::write(
+            &only_504,
+            build_mobi_with_exth(&[(504, b"B00ASIN504"), (501, b"EBOK")]),
+        )
+        .unwrap();
+        let m = Mobi::read(&only_504).unwrap().unwrap();
+        assert_eq!(m.asin, "B00ASIN504");
+        assert_eq!(m.cde, "EBOK");
+
+        let both = dir.path().join("both.azw3");
+        fs::write(
+            &both,
+            build_mobi_with_exth(&[(504, b"B00FALLBACK"), (113, b"B00PRIMARY"), (501, b"EBOK")]),
+        )
+        .unwrap();
+        let m2 = Mobi::read(&both).unwrap().unwrap();
+        assert_eq!(m2.asin, "B00PRIMARY");
+    }
 }

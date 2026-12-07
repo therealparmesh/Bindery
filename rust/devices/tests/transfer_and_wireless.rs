@@ -664,3 +664,320 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
     stop.store(true, std::sync::atomic::Ordering::Release);
     handle.join().unwrap();
 }
+
+#[test]
+fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
+    let child = "BINDERY_TRANSFER_WIRELESS_REFUSAL_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    fs::write(
+        cfg.join(wireless::preferences::FILE),
+        serde_json::to_vec(&json!({
+            "extra_customization": [
+                false, "", "", "", false, "9090", false, "",
+                "", "", false, "", true, "75", false, "", "", true
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+
+    let mut f1 = BTreeMap::new();
+    f1.insert("title".into(), "First Accepted".into());
+    f1.insert("authors".into(), "Alice".into());
+    let id1 = add_txt_book(&lib, dir.path(), "a.txt", "accepted body", f1);
+
+    let mut f2 = BTreeMap::new();
+    f2.insert("title".into(), "Second Refused".into());
+    f2.insert("authors".into(), "Bob".into());
+    let id2 = add_txt_book(&lib, dir.path(), "b.txt", "refused body", f2);
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "TestLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+    let observed_opcodes: Arc<Mutex<Vec<(u8, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_client = observed_opcodes.clone();
+
+    let client = thread::spawn(move || {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut send_count = 0usize;
+        loop {
+            let (code, body) = read_wireless_frame(&mut reader);
+            observed_client.lock().unwrap().push((code, body.clone()));
+            match code {
+                9 => write_wireless_frame(
+                    reader.get_mut(),
+                    0,
+                    json!({
+                        "versionOK": true,
+                        "canStreamBooks": true,
+                        "canStreamMetadata": true,
+                        "canReceiveBookBinary": true,
+                        "canDeleteMultipleBooks": true,
+                        "maxBookContentPacketLen": 65536,
+                        "deviceName": "Refusing Reader",
+                        "acceptedExtensions": ["txt"],
+                        "canUseCachedMetadata": false,
+                        "canSendOkToSendbook": true,
+                        "canAcceptLibraryInfo": false
+                    }),
+                ),
+                3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
+                1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                6 => write_wireless_frame(reader.get_mut(), 0, json!({"count": 0})),
+                8 => {
+                    send_count += 1;
+                    if send_count == 1 {
+                        let len = body["length"].as_u64().unwrap() as usize;
+                        write_wireless_frame(reader.get_mut(), 0, json!({}));
+                        let mut payload = vec![0u8; len];
+                        reader.read_exact(&mut payload).unwrap();
+                    } else {
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            20,
+                            json!({"message": "Disk full on second book"}),
+                        );
+                    }
+                }
+                7 | 16 => {}
+                12 => {
+                    if body["ejecting"] == true {
+                        break;
+                    }
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                other => panic!("unexpected opcode {other}: {body}"),
+            }
+        }
+    });
+
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Connected { .. } => {}
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    let b1 = TransferBook::from_wireless_library(&lib, id1, &["txt".into()]).unwrap();
+    let b2 = TransferBook::from_wireless_library(&lib, id2, &["txt".into()]).unwrap();
+    let err = server.connection.send_batch(vec![b1, b2]).unwrap_err();
+    assert!(err.to_string().contains("Disk full"), "{err}");
+
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Books(books) => {
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].title, "First Accepted");
+        }
+        other => panic!("expected Event::Books for partial batch, got {other:?}"),
+    }
+
+    server.connection.eject().unwrap();
+    client.join().unwrap();
+
+    let ops = observed_opcodes.lock().unwrap();
+    assert!(
+        ops.iter().any(|(c, b)| *c == 7 && b["count"] == 1),
+        "expected SEND_BOOKLISTS for the 1 uploaded book before refusal"
+    );
+}
+
+#[test]
+fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_null_authors() {
+    let child = "BINDERY_TRANSFER_XTEINK_SAFETY_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_null_authors",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([(
+        "/Untitled Note.txt".to_owned(),
+        b"ORIGINAL SAFE CONTENT".to_vec(),
+    )])));
+    let fail_post = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let server_files = files.clone();
+    let server_fail = fail_post.clone();
+    let server_stop = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let target = parts[1];
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+            if method == "GET" && target == "/status" {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-SAFE"}"#,
+                );
+            } else if method == "GET" && target.starts_with("/list") {
+                let mut list: Vec<Value> = vec![
+                    json!({"name": "../escape", "type": "file", "size": 10}),
+                    json!({"name": "weird", "type": "symlink", "size": 0}),
+                    json!({"type": "file"}),
+                ];
+                for (name, data) in server_files.lock().unwrap().iter() {
+                    list.push(json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()}));
+                }
+                let payload = serde_json::to_vec(&list).unwrap();
+                respond(&mut stream, "200 OK", &payload);
+            } else if method == "POST" && target == "/edit" {
+                if server_fail.load(std::sync::atomic::Ordering::Acquire) {
+                    respond(&mut stream, "500 Internal Server Error", b"fail");
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&body);
+                let fname_start = text.find("filename=\"").unwrap() + 10;
+                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+                let remote_path = text[fname_start..fname_end].to_owned();
+                let data_start = text.find("\r\n\r\n").unwrap() + 4;
+                let data_end = text.rfind("\r\n--").unwrap();
+                server_files
+                    .lock()
+                    .unwrap()
+                    .insert(remote_path, body[data_start..data_end].to_vec());
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "DELETE" && target.starts_with("/edit?path=") {
+                let raw = target.strip_prefix("/edit?path=").unwrap();
+                let decoded = percent_encoding::percent_decode_str(raw)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                server_files.lock().unwrap().remove(&decoded);
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" {
+                let decoded = percent_encoding::percent_decode_str(target)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
+                    respond(&mut stream, "200 OK", &data);
+                } else {
+                    respond(&mut stream, "404 Not Found", b"");
+                }
+            }
+        }
+    });
+
+    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let listed = session.books().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "/Untitled Note.txt");
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("updated.txt");
+    fs::write(&src, "NEW REPLACEMENT CONTENT").unwrap();
+    let book = TransferBook {
+        file: src,
+        metadata: json!({"title": "Untitled Note", "authors": null, "uuid": "u-1"}),
+        format: "txt".into(),
+        plugboards: Value::Null,
+        stored: Default::default(),
+        template_fields: Default::default(),
+    };
+    assert!(session.send("/", &book).is_err());
+    assert_eq!(
+        files.lock().unwrap().get("/Untitled Note.txt").unwrap(),
+        b"ORIGINAL SAFE CONTENT",
+        "existing book on reader must survive a failed re-upload"
+    );
+
+    fail_post.store(false, std::sync::atomic::Ordering::Release);
+    let uploaded = session.send("/", &book).unwrap();
+    assert_eq!(uploaded, "/Untitled Note.txt");
+    assert_eq!(
+        files.lock().unwrap().get("/Untitled Note.txt").unwrap(),
+        b"NEW REPLACEMENT CONTENT"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    handle.join().unwrap();
+}

@@ -110,7 +110,13 @@ impl State {
         };
         let pane = &mut self.tools.repair;
         let mode = pane.mode;
-        let ids: Vec<i64> = match pane.scope {
+        let effective_scope =
+            if pane.scope == RepairScope::Checked && self.selected_books.is_empty() {
+                RepairScope::Selected
+            } else {
+                pane.scope
+            };
+        let ids: Vec<i64> = match effective_scope {
             RepairScope::Matching => self.matches.iter().map(|&i| library.books[i].id).collect(),
             RepairScope::Checked => library
                 .books

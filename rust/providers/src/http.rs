@@ -135,6 +135,8 @@ impl Providers {
         fs::create_dir_all(&self.cache).map_err(|e| e.to_string())?;
         let conn = Connection::open(self.cache.join("retailer-retry-after.sqlite"))
             .map_err(|e| e.to_string())?;
+        conn.busy_timeout(Duration::from_secs(10))
+            .map_err(|e| e.to_string())?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS cooldown(origin TEXT PRIMARY KEY, status INTEGER, until REAL);
             CREATE TABLE IF NOT EXISTS provider_pacing(engine TEXT PRIMARY KEY, last REAL);
             CREATE TABLE IF NOT EXISTS provider_covers(source TEXT, identifier TEXT, url TEXT, PRIMARY KEY(source, identifier));
@@ -372,5 +374,49 @@ mod tests {
             resolve_config_dir(None, Some(OsString::new()), Some(base.path().to_path_buf()),),
             Some(expected_default),
         );
+    }
+
+    struct DummyWire;
+    impl Wire for DummyWire {
+        fn get(&self, _url: &Url) -> Result<Reply, String> {
+            Err("offline".into())
+        }
+        fn form(&self, _url: &Url, _body: &str) -> Result<Reply, String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn sqlite_db_sets_busy_timeout_and_waits_for_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let providers = Providers {
+            wire: Arc::new(DummyWire),
+            cache: dir.path().join("cache"),
+            config: dir.path().join("config"),
+            now: Arc::new(SystemTime::now),
+            sleep: Arc::new(|_| {}),
+        };
+        let conn = providers.db().unwrap();
+        let timeout_ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 10_000);
+
+        // Hold an IMMEDIATE write lock on one connection and release it after 150ms;
+        // a concurrent pace_search must wait instead of failing immediately with SQLITE_BUSY.
+        let mut locker = providers.db().unwrap();
+        let tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO provider_pacing VALUES(?1, ?2)",
+            params!["google", 0.0_f64],
+        )
+        .unwrap();
+
+        let handle = std::thread::spawn(move || providers.pace_search("google"));
+        std::thread::sleep(Duration::from_millis(150));
+        tx.commit().unwrap();
+        handle.join().unwrap().unwrap();
     }
 }

@@ -206,9 +206,30 @@ fn check_pe32_plus(binary: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<(), String> {
+fn output_parent(path: &Path) -> Result<&Path, String> {
+    if path.file_name().is_none() {
+        return Err("invalid output path".into());
+    }
+    Ok(match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    })
+}
+
+fn package_macos(
+    rust: &Path,
+    root: &Path,
+    target: Option<String>,
+    bin_dir: Option<PathBuf>,
+    output: Option<PathBuf>,
+) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("macOS app bundles must be built on macOS".into());
+    }
+    if let Some(t) = target.as_deref()
+        && !matches!(t, "aarch64-apple-darwin" | "x86_64-apple-darwin")
+    {
+        return Err(format!("unsupported macOS target: {t}"));
     }
     let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Bindery.app"));
     if output.exists() {
@@ -217,7 +238,7 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
             output.display()
         ));
     }
-    let parent = output.parent().ok_or("invalid output path")?;
+    let parent = output_parent(&output)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let app_name = output.file_name().ok_or("invalid output bundle name")?;
@@ -227,7 +248,10 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
     fs::create_dir_all(&mac).map_err(|e| e.to_string())?;
     fs::create_dir_all(&resources).map_err(|e| e.to_string())?;
 
-    let built = build_desktop(rust, None, false)?;
+    let built = match bin_dir {
+        Some(dir) => dir.join("bindery"),
+        None => build_desktop(rust, target.as_deref(), false)?,
+    };
     let desktop = mac.join("bindery");
     fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -242,7 +266,11 @@ fn package_macos(rust: &Path, root: &Path, output: Option<PathBuf>) -> Result<()
             .arg(&desktop),
         "codesign binary",
     )?;
-    notices::write_notices(rust, &resources.join("Third-party notices.txt"), None)?;
+    notices::write_notices(
+        rust,
+        &resources.join("Third-party notices.txt"),
+        target.as_deref(),
+    )?;
     fs::copy(root.join("LICENSE"), resources.join("LICENSE")).map_err(|e| e.to_string())?;
     fs::copy(
         rust.join("formats/assets/Inter-LICENSE.txt"),
@@ -325,7 +353,7 @@ fn package_linux(
     let folder = format!("bindery-standalone-linux-{arch}");
     let archive =
         output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Linux/{folder}.tar.gz")));
-    let parent = archive.parent().ok_or("invalid output archive path")?;
+    let parent = output_parent(&archive)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let binary = match bin_dir {
@@ -360,6 +388,7 @@ fn package_windows(
     rust: &Path,
     root: &Path,
     target: String,
+    bin_dir: Option<PathBuf>,
     output: Option<PathBuf>,
 ) -> Result<(), String> {
     if !matches!(
@@ -376,13 +405,16 @@ fn package_windows(
             output.display()
         ));
     }
-    let parent = output.parent().ok_or("invalid output path")?;
+    let parent = output_parent(&output)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let stage = scratch.path().join(name);
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
 
-    let exe = build_desktop(rust, Some(&target), true)?;
+    let exe = match bin_dir {
+        Some(dir) => dir.join("bindery.exe"),
+        None => build_desktop(rust, Some(&target), true)?,
+    };
     check_pe32_plus(&exe)?;
     fs::copy(&exe, stage.join("bindery.exe")).map_err(|e| e.to_string())?;
     notices::write_notices(rust, &stage.join("Third-party notices.txt"), Some(&target))?;
@@ -443,8 +475,30 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut args = env::args().skip(1);
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Macos {
+        target: Option<String>,
+        bin_dir: Option<PathBuf>,
+        output: Option<PathBuf>,
+    },
+    Linux {
+        target: Option<String>,
+        bin_dir: Option<PathBuf>,
+        output: Option<PathBuf>,
+    },
+    Windows {
+        target: String,
+        bin_dir: Option<PathBuf>,
+        output: Option<PathBuf>,
+    },
+}
+
+fn parse_args<I>(args: I) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
     let Some(cmd) = args.next() else {
         return Err(
             "usage: bindery-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH]"
@@ -470,20 +524,64 @@ fn run() -> Result<(), String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let rust = rust_dir();
-    let root = repo_root(&rust);
     match cmd.as_str() {
-        "macos" => package_macos(&rust, &root, output),
-        "linux" => package_linux(&rust, &root, target, bin_dir, output),
-        "windows" => package_windows(
-            &rust,
-            &root,
-            target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into()),
+        "macos" => {
+            if let Some(t) = target.as_deref()
+                && !matches!(t, "aarch64-apple-darwin" | "x86_64-apple-darwin")
+            {
+                return Err(format!("unsupported macOS target: {t}"));
+            }
+            Ok(CliCommand::Macos {
+                target,
+                bin_dir,
+                output,
+            })
+        }
+        "linux" => Ok(CliCommand::Linux {
+            target,
+            bin_dir,
             output,
-        ),
+        }),
+        "windows" => {
+            let target = target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into());
+            if !matches!(
+                target.as_str(),
+                "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc"
+            ) {
+                return Err(format!("unsupported Windows target: {target}"));
+            }
+            Ok(CliCommand::Windows {
+                target,
+                bin_dir,
+                output,
+            })
+        }
         other => Err(format!(
             "unknown subcommand '{other}'; expected macos, linux, or windows"
         )),
+    }
+}
+
+fn run() -> Result<(), String> {
+    let command = parse_args(env::args().skip(1))?;
+    let rust = rust_dir();
+    let root = repo_root(&rust);
+    match command {
+        CliCommand::Macos {
+            target,
+            bin_dir,
+            output,
+        } => package_macos(&rust, &root, target, bin_dir, output),
+        CliCommand::Linux {
+            target,
+            bin_dir,
+            output,
+        } => package_linux(&rust, &root, target, bin_dir, output),
+        CliCommand::Windows {
+            target,
+            bin_dir,
+            output,
+        } => package_windows(&rust, &root, target, bin_dir, output),
     }
 }
 
@@ -519,5 +617,89 @@ mod tests {
         bytes[0x58..0x5a].copy_from_slice(&0x010bu16.to_le_bytes());
         fs::write(&exe, &bytes).unwrap();
         assert!(check_pe32_plus(&exe).is_err());
+    }
+
+    #[test]
+    fn output_parent_normalizes_bare_relative_filenames_to_dot() {
+        assert_eq!(
+            output_parent(Path::new("Bindery.app")).unwrap(),
+            Path::new(".")
+        );
+        assert_eq!(
+            output_parent(Path::new("out.tar.gz")).unwrap(),
+            Path::new(".")
+        );
+        assert_eq!(output_parent(Path::new("out.zip")).unwrap(), Path::new("."));
+        assert_eq!(
+            output_parent(Path::new("dist/out.tar.gz")).unwrap(),
+            Path::new("dist")
+        );
+        assert!(output_parent(Path::new("")).is_err());
+        assert!(output_parent(Path::new("/")).is_err());
+        assert!(output_parent(Path::new("..")).is_err());
+    }
+
+    #[test]
+    fn parse_args_honors_target_and_bin_dir_across_all_platforms() {
+        let mac = parse_args(
+            [
+                "macos",
+                "--target",
+                "aarch64-apple-darwin",
+                "--bin-dir",
+                "prebuilt",
+                "--output",
+                "Bindery.app",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            mac,
+            CliCommand::Macos {
+                target: Some("aarch64-apple-darwin".into()),
+                bin_dir: Some(PathBuf::from("prebuilt")),
+                output: Some(PathBuf::from("Bindery.app")),
+            }
+        );
+
+        let win = parse_args(
+            [
+                "windows",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "--bin-dir",
+                "win-bin",
+                "--output",
+                "out.zip",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            win,
+            CliCommand::Windows {
+                target: "x86_64-pc-windows-msvc".into(),
+                bin_dir: Some(PathBuf::from("win-bin")),
+                output: Some(PathBuf::from("out.zip")),
+            }
+        );
+
+        // Unsupported target triple fails clearly instead of being silently ignored.
+        let bad_mac = parse_args(
+            ["macos", "--target", "x86_64-unknown-linux-gnu"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert!(bad_mac.unwrap_err().contains("unsupported macOS target"));
+
+        let bad_win = parse_args(
+            ["windows", "--target", "aarch64-unknown-linux-gnu"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert!(bad_win.unwrap_err().contains("unsupported Windows target"));
     }
 }

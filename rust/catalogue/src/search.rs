@@ -322,12 +322,15 @@ impl Search {
                             .ok_or_else(|| format!("No such saved search: {name}"))?;
                         (name, q)
                     } else {
+                        let name = raw.strip_prefix('=').unwrap_or(&raw).to_lowercase();
                         let q = fields
                             .virtual_libraries
-                            .get(&raw)
+                            .iter()
+                            .find(|(k, _)| k.to_lowercase() == name)
+                            .map(|(_, s)| s)
                             .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| format!("No such virtual library: {raw}"))?;
-                        (raw, q)
+                            .ok_or_else(|| format!("No such virtual library: {name}"))?;
+                        (name, q)
                     };
                     let reference = format!("{field}:{name}");
                     if stack.contains(&reference) || stack.len() >= 32 || *budget == 0 {
@@ -411,18 +414,37 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         if !expand {
             return Err(format!("Recursive user category: {key}"));
         }
-        if normalized.chars().count() < 2 {
+        let (sub, raw_q) = raw.strip_prefix('.').map_or((false, raw), |s| (true, s));
+        if raw_q.is_empty() {
             return Ok(Search::None);
         }
-        let (sub, q) = normalized
-            .strip_prefix('.')
-            .map_or((false, normalized.as_str()), |s| (true, s));
-        let prefix = format!("{key}.");
+        let q = raw_q.to_lowercase();
+        let value_matcher = if matches!(q.as_str(), "true" | "false") {
+            None
+        } else {
+            Some(Text::new(raw_q, f.sensitive, f.primary)?)
+        };
+        let prefix = format!("{}.", key.to_lowercase());
         let mut members = Vec::new();
         for (category, values) in &f.categories {
-            if category == key || (sub && category.starts_with(&prefix)) {
+            if category == key || (sub && category.to_lowercase().starts_with(&prefix)) {
                 for (value, col, _) in values {
-                    members.push(compile_field(col, &format!("={value}"), f, false)?);
+                    if let Some(ref m) = value_matcher
+                        && !m.test(value)
+                    {
+                        continue;
+                    }
+                    let col_canon = self::canonical(col);
+                    if value.starts_with('.')
+                        && matches!(f.types.get(col_canon), Some(Kind::Text | Kind::Multiple))
+                    {
+                        members.push(Search::Term(Term {
+                            field: col_canon.to_owned(),
+                            test: Test::Text(Text::exact(value, f.sensitive)),
+                        }));
+                    } else {
+                        members.push(compile_field(col, &format!("={value}"), f, false)?);
+                    }
                 }
             }
         }
@@ -570,6 +592,18 @@ enum Node {
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
 }
+enum Token {
+    And,
+    Or,
+    Not,
+    LParen,
+    RParen,
+    Word {
+        text: String,
+        colon_pos: Option<usize>,
+    },
+}
+
 fn parse(query: &str) -> Result<Node, String> {
     if query.trim().is_empty() {
         return Ok(Node::All);
@@ -578,18 +612,32 @@ fn parse(query: &str) -> Result<Node, String> {
     let mut word = String::new();
     let mut quoted = false;
     let mut literal = false;
-    let finish = |word: &mut String, literal: bool, tokens: &mut Vec<String>| {
+    let mut colon_pos: Option<usize> = None;
+    let finish = |word: &mut String,
+                  literal: bool,
+                  colon_pos: &mut Option<usize>,
+                  tokens: &mut Vec<Token>| {
         if !word.is_empty() {
             let lower = word.to_lowercase();
-            if !literal && matches!(lower.as_str(), "and" | "or" | "not") {
-                tokens.push(lower);
-            } else if literal && matches!(lower.as_str(), "and" | "or" | "not" | "(" | ")") {
-                tokens.push(format!("\0{word}"));
+            if !literal {
+                match lower.as_str() {
+                    "and" => tokens.push(Token::And),
+                    "or" => tokens.push(Token::Or),
+                    "not" => tokens.push(Token::Not),
+                    _ => tokens.push(Token::Word {
+                        text: std::mem::take(word),
+                        colon_pos: colon_pos.take(),
+                    }),
+                }
             } else {
-                tokens.push(std::mem::take(word));
+                tokens.push(Token::Word {
+                    text: std::mem::take(word),
+                    colon_pos: colon_pos.take(),
+                });
             }
             word.clear();
         }
+        *colon_pos = None;
     };
     let mut chars = query.chars().peekable();
     while let Some(c) = chars.next() {
@@ -606,18 +654,28 @@ fn parse(query: &str) -> Result<Node, String> {
                 literal = true;
             }
             '(' | ')' if !quoted => {
-                finish(&mut word, literal, &mut tokens);
+                finish(&mut word, literal, &mut colon_pos, &mut tokens);
                 literal = false;
-                tokens.push(c.to_string());
+                tokens.push(if c == '(' {
+                    Token::LParen
+                } else {
+                    Token::RParen
+                });
             }
             c if c.is_whitespace() && !quoted => {
-                finish(&mut word, literal, &mut tokens);
+                finish(&mut word, literal, &mut colon_pos, &mut tokens);
                 literal = false;
+            }
+            ':' if !quoted => {
+                if colon_pos.is_none() {
+                    colon_pos = Some(word.len());
+                }
+                word.push(':');
             }
             c => word.push(c),
         }
     }
-    finish(&mut word, literal, &mut tokens);
+    finish(&mut word, literal, &mut colon_pos, &mut tokens);
     if quoted || tokens.len() > 256 {
         return Err("Invalid search expression".into());
     }
@@ -632,16 +690,16 @@ fn parse(query: &str) -> Result<Node, String> {
     Ok(node)
 }
 struct Parser<'a> {
-    tokens: &'a [String],
+    tokens: &'a [Token],
     pos: usize,
 }
-impl Parser<'_> {
-    fn peek(&self) -> Option<&str> {
-        self.tokens.get(self.pos).map(String::as_str)
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
     }
     fn or(&mut self) -> Option<Node> {
         let mut left = self.and()?;
-        while self.peek() == Some("or") {
+        while matches!(self.peek(), Some(Token::Or)) {
             self.pos += 1;
             let right = self.and()?;
             left = Node::Or(Box::new(left), Box::new(right));
@@ -650,8 +708,8 @@ impl Parser<'_> {
     }
     fn and(&mut self) -> Option<Node> {
         let mut left = self.term()?;
-        while !matches!(self.peek(), None | Some("or" | ")")) {
-            if self.peek() == Some("and") {
+        while !matches!(self.peek(), None | Some(Token::Or | Token::RParen)) {
+            if matches!(self.peek(), Some(Token::And)) {
                 self.pos += 1;
             }
             let right = self.term()?;
@@ -661,28 +719,31 @@ impl Parser<'_> {
     }
     fn term(&mut self) -> Option<Node> {
         let token = self.tokens.get(self.pos)?;
-        if matches!(&token[..], ")" | "or" | "and") {
+        if matches!(token, Token::RParen | Token::Or | Token::And) {
             return None;
         }
         self.pos += 1;
-        match token.as_str() {
-            "not" => Some(Node::Not(Box::new(self.term()?))),
-            "(" => {
+        match token {
+            Token::Not => Some(Node::Not(Box::new(self.term()?))),
+            Token::LParen => {
                 let inner = self.or()?;
-                if self.peek() != Some(")") {
+                if !matches!(self.peek(), Some(Token::RParen)) {
                     return None;
                 }
                 self.pos += 1;
                 Some(inner)
             }
-            term => {
-                let term = term.strip_prefix('\0').unwrap_or(term);
-                let (field, needle) = term.split_once(':').unwrap_or(("", term));
+            Token::Word { text, colon_pos } => {
+                let (field, needle) = match colon_pos {
+                    Some(i) => (&text[..*i], &text[*i + 1..]),
+                    None => ("", text.as_str()),
+                };
                 if needle.is_empty() {
                     return None;
                 }
                 Some(Node::Term(field.to_lowercase(), needle.into()))
             }
+            Token::And | Token::Or | Token::RParen => None,
         }
     }
 }

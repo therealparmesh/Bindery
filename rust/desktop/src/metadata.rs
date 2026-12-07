@@ -124,6 +124,7 @@ pub(crate) struct Editor {
     last_lookup: Option<(LookupQuery, std::time::Instant, Downloaded)>,
     lookup_diff: Vec<(String, String, String, String)>,
     lookup_prev_cover: Option<Option<PathBuf>>,
+    lookup_downloaded_cover: Option<PathBuf>,
     pub(crate) confirm_discard: bool,
     drop_hover_cover: bool,
 }
@@ -153,6 +154,7 @@ pub(crate) struct Downloaded {
     cover: Option<PathBuf>,
     notices: Vec<String>,
     kindle_editions: Vec<(String, PathBuf)>,
+    from_edition_choice: bool,
 }
 
 fn details(book: &Book) -> Values {
@@ -589,6 +591,7 @@ impl Editor {
             last_lookup: None,
             lookup_diff: Vec::new(),
             lookup_prev_cover: None,
+            lookup_downloaded_cover: None,
             confirm_discard: false,
             drop_hover_cover: false,
             scratch: None,
@@ -634,12 +637,18 @@ impl Editor {
         self.cover_dims = self
             .cover_path
             .as_deref()
-            .and_then(|p| image::image_dimensions(p).ok());
+            .and_then(|p| cover::dimensions(p).ok());
         self.editions = None;
         self.kindle_editions.clear();
         self.lookup_diff.clear();
         self.lookup_prev_cover = None;
-        self.crop_box = TextEdit::new("");
+        self.lookup_downloaded_cover = None;
+        self.confirm_discard = false;
+        let crop_box = self
+            .cover_dims
+            .map(|(w, h)| format!("0, 0, {w}, {h}"))
+            .unwrap_or_default();
+        self.crop_box = TextEdit::new(crop_box);
     }
 
     fn scratch_dir(&mut self) -> Result<&Path> {
@@ -900,11 +909,23 @@ impl State {
     }
 
     pub(crate) fn copy_cover_to_clipboard(&mut self, tx: &mut rune::Tx) {
-        let Some(img) = self.editor.as_ref().and_then(|e| e.preview.clone()) else {
+        let Some(path) = self.editor.as_ref().and_then(|e| e.cover_path.clone()) else {
             self.message = "No cover image loaded to copy.".into();
             return;
         };
-        tx.copy_image(&img);
+        let decoded = match cover::load(&path) {
+            Ok(img) => img.to_rgba8(),
+            Err(err) => {
+                self.message = err;
+                return;
+            }
+        };
+        let (w, h) = decoded.dimensions();
+        let Some(clip_img) = rune::ClipboardImage::from_rgba(w, h, decoded.as_raw()) else {
+            self.message = "Could not encode cover image for clipboard.".into();
+            return;
+        };
+        tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
         self.message = "Copied cover image to clipboard.".into();
     }
 
@@ -1025,8 +1046,13 @@ impl State {
         if let Some(r) = meta.rating {
             e.set_field_text("rating", (r / 2.0).to_string());
         }
-        if let Some(pd) = meta.pubdate.filter(|s| !s.trim().is_empty()) {
-            e.set_field_text("pubdate", bindery_catalogue::display_date(&pd));
+        if let Some(pd) = meta.pubdate.filter(|s| !s.trim().is_empty())
+            && let Ok(normalized) = bindery_catalogue::normalize_pubdate(&pd)
+        {
+            let display = bindery_catalogue::display_date(&normalized);
+            if !display.is_empty() {
+                e.set_field_text("pubdate", display);
+            }
         }
         if let Some(c) = meta.comments.filter(|s| !s.trim().is_empty()) {
             e.set_field_text("comments", c);
@@ -1133,6 +1159,7 @@ impl State {
             let book = providers.finish_edition(&provider_query(&query), book, true)?;
             let mut result = stage_download(book, &dir)?;
             result.preferences = providers.desktop_apply_preferences();
+            result.from_edition_choice = true;
             Ok(Update::Lookup(book_id, query, result))
         });
     }
@@ -1151,7 +1178,7 @@ impl State {
             && when.elapsed().as_secs() < 120
         {
             let result = result.clone();
-            self.apply_lookup(result);
+            self.apply_lookup(query, result);
             return;
         }
         let dir = match e.output() {
@@ -1173,16 +1200,16 @@ impl State {
         if e.book_id != book_id {
             return;
         }
-        e.last_lookup = Some((query, std::time::Instant::now(), result.clone()));
-        self.apply_lookup(result);
+        if !result.from_edition_choice {
+            e.last_lookup = Some((query.clone(), std::time::Instant::now(), result.clone()));
+        }
+        self.apply_lookup(query, result);
     }
 
-    fn apply_lookup(&mut self, result: Downloaded) {
+    fn apply_lookup(&mut self, query: LookupQuery, result: Downloaded) {
         let Some(e) = &mut self.editor else { return };
         if !result.choices.is_empty() {
-            if let Some((query, _, _)) = &e.last_lookup {
-                e.editions = Some((query.clone(), result.choices));
-            }
+            e.editions = Some((query, result.choices));
             self.message = "Choose an edition to review its metadata and cover.".into();
             return;
         }
@@ -1239,6 +1266,13 @@ impl State {
                         comment_html(&field.text),
                         comment_html(value)
                     ));
+                } else if *key == "pubdate" {
+                    if let Ok(normalized) = bindery_catalogue::normalize_pubdate(value) {
+                        let display = bindery_catalogue::display_date(&normalized);
+                        if !display.is_empty() {
+                            *field = TextEdit::new(&display);
+                        }
+                    }
                 } else {
                     *field = TextEdit::new(value);
                 }
@@ -1257,11 +1291,15 @@ impl State {
             }
         }
         e.kindle_editions = result.kindle_editions;
-        if let Some(image) = result.cover {
+        if !result.preferences.ignored.contains("cover")
+            && let Some(image) = result.cover
+        {
             e.lookup_prev_cover = Some(prev_cover);
-            self.set_cover_draft(Some(image))
+            e.lookup_downloaded_cover = Some(image.clone());
+            self.set_cover_draft(Some(image));
         } else {
             e.lookup_prev_cover = None;
+            e.lookup_downloaded_cover = None;
         }
         self.message = if result.notices.is_empty() {
             "Review the downloaded metadata and cover, then save.".into()
@@ -1670,6 +1708,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                         if let Some(ed) = s.editor.as_mut() {
                             ed.lookup_diff.clear();
                             ed.lookup_prev_cover = None;
+                            ed.lookup_downloaded_cover = None;
                         }
                     })),
             );
@@ -1718,17 +1757,29 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     ),
             );
         }
-        if let Some(prev) = &editor.lookup_prev_cover {
+        if let (Some(prev), Some(downloaded)) =
+            (&editor.lookup_prev_cover, &editor.lookup_downloaded_cover)
+        {
             let prev_path = prev.clone();
-            let kept = editor.cover_path == prev_path;
+            let dl_path = downloaded.clone();
+            let using_downloaded = editor.cover_path.as_ref() == Some(downloaded);
             diff_box = diff_box.child(row().child(theme::switch_control(
                 "lookup-diff-cover",
                 "Use downloaded cover",
-                !kept,
+                using_downloaded,
                 p,
                 ready,
                 move |s| {
-                    s.set_cover_draft(prev_path.clone());
+                    let currently_downloaded = s
+                        .editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.cover_path.as_ref() == Some(&dl_path));
+                    let target = if currently_downloaded {
+                        prev_path.clone()
+                    } else {
+                        Some(dl_path.clone())
+                    };
+                    s.set_cover_draft(target);
                 },
             )));
         }
@@ -2276,7 +2327,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
         .h_full()
         .fill(p.surface)
         .on_key_preview(|s: &mut State, k, _| {
-            if s.busy {
+            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
             if (k.mods.cmd || k.mods.ctrl)

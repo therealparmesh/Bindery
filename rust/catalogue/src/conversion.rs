@@ -96,12 +96,11 @@ fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Re
         .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
         .collect::<Vec<_>>();
     fields.insert("identifiers".into(), ids.join(", "));
-    if let Some(user_meta) = m["user_metadata"].as_object()
-        && !user_meta.is_empty()
-        && let Ok(encoded) = serde_json::to_string(user_meta)
-    {
-        fields.insert("user_metadata".into(), encoded);
-    }
+    let user_meta_json = m["user_metadata"]
+        .as_object()
+        .and_then(|obj| serde_json::to_string(obj).ok())
+        .unwrap_or_else(|| "{}".to_owned());
+    fields.insert("user_metadata".into(), user_meta_json);
     // Preserve existing embedded covers when no cover is supplied (matching stock calibre).
     let change_cover = cover.map(Some);
     bindery_formats::edit_library_metadata(
@@ -126,11 +125,29 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         None
     };
 
+    let _staged_dir;
+    let (convert_source, staged_ok) = if !can_embed(dest) && can_embed(source) {
+        let tmp = tempfile::tempdir()?;
+        let name = source.file_name().ok_or("Missing source filename")?;
+        let staged = tmp.path().join(name);
+        if fs::copy(source, &staged).is_ok() && edit_metadata(&m, &staged, cover.as_deref()).is_ok()
+        {
+            _staged_dir = Some(tmp);
+            (staged, true)
+        } else {
+            _staged_dir = None;
+            (source.to_path_buf(), false)
+        }
+    } else {
+        _staged_dir = None;
+        (source.to_path_buf(), false)
+    };
+
     let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
     if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         opts.title = Some(title.to_owned());
     }
-    if let Some(authors) = m["authors"].as_array() {
+    if !staged_ok && let Some(authors) = m["authors"].as_array() {
         let joined: Vec<&str> = authors
             .iter()
             .filter_map(|v| v.as_str())
@@ -144,20 +161,6 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     if let Some(ref bytes) = cover {
         opts.cover_image = Some((bytes.clone(), "jpg".into()));
     }
-
-    let _staged_dir;
-    let convert_source = if !can_embed(dest) && can_embed(source) {
-        let tmp = tempfile::tempdir()?;
-        let name = source.file_name().ok_or("Missing source filename")?;
-        let staged = tmp.path().join(name);
-        fs::copy(source, &staged)?;
-        edit_metadata(&m, &staged, cover.as_deref())?;
-        _staged_dir = Some(tmp);
-        staged
-    } else {
-        _staged_dir = None;
-        source.to_path_buf()
-    };
 
     bindery_formats::convert_with_options(&convert_source, dest, &opts)?;
     if can_embed(dest) {

@@ -45,6 +45,14 @@ fn response(status: u16, data: &[u8], retry: Option<&str>) -> Reply {
 fn ok(data: &[u8]) -> Reply {
     response(200, data, None)
 }
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
 fn fixture(path: &str) -> Vec<u8> {
     fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -102,7 +110,12 @@ fn query(source: &str, ids: &[(&str, &str)]) -> Lookup {
 }
 #[test]
 fn google_identification_and_cover_workers() {
-    let r = run(vec![ok(&fixture("google.xml")), ok(&fixture("google.xml"))]);
+    let cover = png_bytes(120, 180);
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&fixture("google.xml")),
+        ok(&cover),
+    ]);
     let m = r
         .api
         .lookup(&query("Google", &[("isbn", "9780743273565")]))
@@ -111,9 +124,9 @@ fn google_identification_and_cover_workers() {
     assert_eq!(m.values["authors"], "A. Reader");
     assert_eq!(m.values["tags"], "Ships, Fiction");
     assert_eq!(m.identifiers["google"], "harbor123");
-    assert!(m.cover.is_none());
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
     let calls = r.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].domain(), Some("books.google.com"));
     assert_eq!(
         calls[0].query_pairs().collect::<BTreeMap<_, _>>()["q"],
@@ -123,14 +136,26 @@ fn google_identification_and_cover_workers() {
         calls[1].as_str(),
         "https://www.google.com/books/feeds/volumes/harbor123"
     );
+    assert_eq!(
+        calls[2].as_str(),
+        "https://books.google.com/books?id=harbor123&printsec=frontcover&img=1&zoom=0"
+    );
 }
 #[test]
 fn direct_google_id_and_terminal_status() {
+    let cover = png_bytes(80, 120);
     for status in [200, 403, 429, 503] {
-        let r = run(vec![response(status, &fixture("google.xml"), None)]);
+        let mut replies = vec![response(status, &fixture("google.xml"), None)];
+        if status == 200 {
+            replies.push(ok(&cover));
+        }
+        let r = run(replies);
         let result = r.api.lookup(&query("Google", &[("google", "harbor123")]));
         assert_eq!(result.is_ok(), status == 200);
-        assert_eq!(r.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            r.calls.lock().unwrap().len(),
+            if status == 200 { 2 } else { 1 }
+        );
         assert!(r.waits.lock().unwrap().is_empty());
     }
 }
@@ -185,14 +210,15 @@ fn amazon_regions_and_mobi_id() {
 }
 #[test]
 fn amazon_metadata_and_covers() {
-    let r = run(vec![ok(&fixture("amazon.html")), ok(b"cover")]);
+    let cover = png_bytes(100, 150);
+    let r = run(vec![ok(&fixture("amazon.html")), ok(&cover)]);
     let m = r
         .api
         .lookup(&query("Amazon.com", &[("asin", "B012345678")]))
         .unwrap();
     assert_eq!(m.values["authors"], "A. Reader");
     assert_eq!(m.identifiers["amazon"], "B012345678");
-    assert_eq!(m.cover.as_deref(), Some(&b"cover"[..]));
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
     assert_eq!(
         r.calls
             .lock()
@@ -335,10 +361,17 @@ fn thumbnail_variants_and_abort_on_refusal() {
 fn feed_only_falls_back_after_an_empty_response() {
     let empty = b"<feed xmlns='http://www.w3.org/2005/Atom'/>";
     let search=b"<a href='/url?q=https%3A%2F%2Fbooks.google.com%2Fbooks%3Fid%3Dharbor123'>Night Harbor</a>";
-    let r = run(vec![ok(empty), ok(search), ok(&fixture("google.xml"))]);
+    let cover = png_bytes(90, 140);
+    let r = run(vec![
+        ok(empty),
+        ok(search),
+        ok(&fixture("google.xml")),
+        ok(&cover),
+    ]);
     let m = r.api.lookup(&query("Google", &[])).unwrap();
     assert_eq!(m.values["title"], "Night Harbor");
-    assert_eq!(r.calls.lock().unwrap().len(), 3);
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
+    assert_eq!(r.calls.lock().unwrap().len(), 4);
     let r = run(vec![response(429, b"", None)]);
     assert!(r.api.lookup(&query("Google", &[])).is_err());
     assert_eq!(r.calls.lock().unwrap().len(), 1);
@@ -357,19 +390,29 @@ fn pacing_reserves_a_slot_across_clients() {
 }
 #[test]
 fn configured_workers_and_open_library() {
+    let amazon_img = png_bytes(100, 150);
+    let google_img = png_bytes(80, 120);
+    let open_img = png_bytes(200, 300);
     let r = run(vec![
         ok(&fixture("google.xml")),
         ok(&fixture("amazon.html")),
-        ok(b"image"),
-        ok(b"open"),
+        ok(&amazon_img),
+        ok(&google_img),
+        ok(&open_img),
         response(404, b"", None),
     ]);
     let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
     q.sources.clear();
     let m = r.api.lookup(&q).unwrap();
     assert!(m.identifiers.contains_key("google") && m.identifiers.contains_key("amazon"));
-    assert_eq!(r.calls.lock().unwrap().len(), 5);
-    let r = run(vec![ok(&fixture("google.xml")), ok(b"open-library-cover")]);
+    // Amazon.com has default priority 1, beating Google and Open Library (priority 2).
+    assert_eq!(m.cover.as_deref(), Some(amazon_img.as_slice()));
+    assert_eq!(r.calls.lock().unwrap().len(), 6);
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&google_img),
+        ok(&open_img),
+    ]);
     fs::create_dir_all(&r.api.config).unwrap();
     fs::write(
         r.api.config.join("customize.py.json"),
@@ -377,9 +420,15 @@ fn configured_workers_and_open_library() {
     )
     .unwrap();
     let m = r.api.lookup(&q).unwrap();
-    assert_eq!(m.cover.unwrap(), b"open-library-cover");
+    // Both Google and Open Library have default priority 2; larger Open Library image wins.
+    assert_eq!(m.cover.as_deref(), Some(open_img.as_slice()));
+    let calls = r.calls.lock().unwrap();
     assert_eq!(
-        r.calls.lock().unwrap()[1].as_str(),
+        calls[1].as_str(),
+        "https://books.google.com/books?id=harbor123&printsec=frontcover&img=1&zoom=0"
+    );
+    assert_eq!(
+        calls[2].as_str(),
         "https://covers.openlibrary.org/b/isbn/9780743273565-L.jpg?default=false"
     );
 }
@@ -436,11 +485,12 @@ fn recognized_verification_redirect_never_loads_another_page() {
 
 #[test]
 fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
-    let html=br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Found by SKU</span><span class="headerPublisher">Publisher A</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><img src="https://images.example/9780743273565.jpg?small"></section>"#;
+    let html=br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Found by SKU</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">On Sale: 05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><img src="https://images.example/9780743273565.jpg?small"></section>"#;
+    let cover = png_bytes(110, 160);
     let r = run(vec![
         ok(html),
         ok(br#"<div id="desc_SKU123summary-content">Description.</div>"#),
-        ok(b"image"),
+        ok(&cover),
     ]);
     std::fs::create_dir_all(&r.api.config).unwrap();
     std::fs::write(
@@ -459,8 +509,9 @@ fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
     let m = r.api.lookup(&q).unwrap();
     assert_eq!(m.values["title"], "Found by SKU");
     assert_eq!(m.values["comments"], "Description.");
+    assert_eq!(m.values["pubdate"], "2024-05-14");
     assert_eq!(m.identifiers["isbn"], "9780743273565");
-    assert_eq!(m.cover.unwrap(), b"image");
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
     let calls = r.calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
     assert_eq!(
@@ -722,14 +773,26 @@ fn rejected_editions_cannot_supply_the_selected_cover() {
     let amazon = String::from_utf8(fixture("amazon.html"))
         .unwrap()
         .replace("Night Harbor", "Other Book");
-    let r = run(vec![ok(&fixture("google.xml")), ok(amazon.as_bytes())]);
+    let google_cover = png_bytes(100, 150);
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(amazon.as_bytes()),
+        ok(&google_cover),
+    ]);
     let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
     q.sources.push("Amazon.com".into());
     let m = r.api.lookup(&q).unwrap();
     assert_eq!(m.identifiers["google"], "harbor123");
     assert!(!m.identifiers.contains_key("amazon"));
-    assert!(m.cover.is_none());
-    assert_eq!(r.calls.lock().unwrap().len(), 2);
+    assert_eq!(m.cover.as_deref(), Some(google_cover.as_slice()));
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].domain(), Some("books.google.com"));
+    assert!(
+        !calls
+            .iter()
+            .any(|u| u.as_str() == "https://images.example/cover.jpg")
+    );
 }
 
 #[test]
@@ -737,10 +800,11 @@ fn desktop_waits_to_download_a_cover_until_the_edition_is_chosen() {
     let ashore = String::from_utf8(fixture("amazon.html"))
         .unwrap()
         .replace("Night Harbor", "Ashore");
+    let amazon_cover = png_bytes(140, 200);
     let r = run(vec![
         ok(&fixture("google.xml")),
         ok(ashore.as_bytes()),
-        ok(b"selected Amazon image"),
+        ok(&amazon_cover),
     ]);
     let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
     q.sources.push("Amazon.com".into());
@@ -753,10 +817,123 @@ fn desktop_waits_to_download_a_cover_until_the_edition_is_chosen() {
         .find(|m| m.values["title"] == "Ashore")
         .unwrap();
     let result = r.api.finish_edition(&q, chosen, true).unwrap();
-    assert_eq!(
-        result.cover.as_deref(),
-        Some(b"selected Amazon image".as_slice())
-    );
+    assert_eq!(result.cover.as_deref(), Some(amazon_cover.as_slice()));
     assert!(!result.identifiers.contains_key("google"));
     assert_eq!(r.calls.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn google_cached_cover_falls_back_to_zoom_1_after_zoom_0_404() {
+    let cover = png_bytes(100, 150);
+    let r = run(vec![response(404, b"", None), ok(&cover)]);
+    let isbn = "9780743273565".to_string();
+    r.api
+        .remember_cover(
+            "Google",
+            "harbor123",
+            Some(&isbn),
+            "https://books.google.com/books?id=harbor123&printsec=frontcover&img=1",
+        )
+        .unwrap();
+    let ids = BTreeMap::from([("google".to_string(), "harbor123".to_string())]);
+    assert_eq!(
+        r.api.cached_cover("Google", &ids).unwrap().as_deref(),
+        Some(cover.as_slice())
+    );
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].as_str().ends_with("zoom=0"));
+    assert!(calls[1].as_str().ends_with("zoom=1"));
+
+    // All zoom attempts failing with 404 returns Err.
+    let r = run(vec![response(404, b"", None), response(404, b"", None)]);
+    r.api
+        .remember_cover(
+            "Google",
+            "harbor123",
+            Some(&isbn),
+            "https://books.google.com/books?id=harbor123&printsec=frontcover&img=1",
+        )
+        .unwrap();
+    assert!(r.api.cached_cover("Google", &ids).is_err());
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn cover_only_downloads_work_without_kindle_covers() {
+    // 1. Explicit Open Library cover-only lookup.
+    let ol_cover = png_bytes(150, 220);
+    let r = run(vec![ok(&ol_cover)]);
+    let m = r
+        .api
+        .lookup(&query("Open Library", &[("isbn", "9780743273565")]))
+        .unwrap();
+    assert_eq!(m.cover.as_deref(), Some(ol_cover.as_slice()));
+    assert_eq!(
+        r.calls.lock().unwrap()[0].as_str(),
+        "https://covers.openlibrary.org/b/isbn/9780743273565-L.jpg?default=false"
+    );
+
+    // 2. Explicit Google Images cover-only lookup (when enabled).
+    let gi_page = br#"<div data-tbnid="i"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/image",800,1000]]</script>"#;
+    let gi_cover = png_bytes(180, 260);
+    let r = run(vec![ok(gi_page), ok(&gi_cover)]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"enabled_plugins":["Google Images"],"disabled_plugins":["Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let m = r.api.lookup(&query("Google Images", &[])).unwrap();
+    assert_eq!(m.cover.as_deref(), Some(gi_cover.as_slice()));
+
+    // 3. No metadata and Kindle hi-res covers disabled -> falls back to Open Library cover.
+    let r = run(vec![ok(&ol_cover)]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":["Google","Amazon.com","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let mut q = query("Open Library", &[("isbn", "9780743273565")]);
+    q.sources.clear();
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.cover.as_deref(), Some(ol_cover.as_slice()));
+
+    // 4. Neither metadata nor cover found -> Err("No results found").
+    let r = run(vec![]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":["Google","Amazon.com","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let mut q = query("Open Library", &[]);
+    q.sources.clear();
+    assert_eq!(r.api.lookup(&q).unwrap_err(), "No results found");
+}
+
+#[test]
+fn corrupt_http_200_cover_never_beats_valid_lower_priority_cover() {
+    let valid_open_library = png_bytes(160, 240);
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&fixture("amazon.html")),
+        // Amazon.com (priority 1) returns HTTP 200 HTML error page instead of an image.
+        ok(b"<html><body>Not an image</body></html>"),
+        // Google (priority 2) returns corrupt bytes.
+        ok(b"not-a-valid-image"),
+        // Open Library (priority 2) returns a real PNG image.
+        ok(&valid_open_library),
+    ]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":["Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
+    q.sources.clear();
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.cover.as_deref(), Some(valid_open_library.as_slice()));
 }

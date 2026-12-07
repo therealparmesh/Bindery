@@ -55,36 +55,38 @@ pub fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     }
     let db = crate::folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(io::Error::other)?;
-    let has_color = db
+    let (has_color, has_type) = db
         .prepare("PRAGMA table_info(Bookmark)")
         .and_then(|mut s| {
             let mut rows = s.query([])?;
-            let mut found = false;
+            let mut color = false;
+            let mut kind = false;
             while let Some(r) = rows.next()? {
                 let col: String = r.get(1)?;
                 if col.eq_ignore_ascii_case("Color") {
-                    found = true;
+                    color = true;
+                } else if col.eq_ignore_ascii_case("Type") {
+                    kind = true;
                 }
             }
-            Ok(found)
+            Ok((color, kind))
         })
-        .unwrap_or(false);
-    let sql = if has_color {
-        "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
-                COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), COALESCE(b.Type, ''),
-                COALESCE(b.StartContainerPath, ''), b.Color
-         FROM Bookmark b
-         LEFT JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = 6
-         WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
+        .unwrap_or((false, false));
+    let type_expr = if has_type {
+        "COALESCE(b.Type, '')"
     } else {
+        "''"
+    };
+    let color_expr = if has_color { "b.Color" } else { "NULL" };
+    let sql = format!(
         "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
-                COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), COALESCE(b.Type, ''),
-                COALESCE(b.StartContainerPath, ''), NULL
+                COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), {type_expr},
+                COALESCE(b.StartContainerPath, ''), {color_expr}
          FROM Bookmark b
          LEFT JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = 6
          WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
-    };
-    let Ok(mut stmt) = db.prepare(sql) else {
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
         return Ok(Vec::new());
     };
     let rows = stmt
@@ -120,6 +122,8 @@ pub fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         let kind = match kind_str.to_ascii_lowercase().as_str() {
             "note" => AnnotationKind::Note,
             "dogear" | "bookmark" => AnnotationKind::Bookmark,
+            "" if text.is_empty() && note.is_empty() => AnnotationKind::Bookmark,
+            "" if text.is_empty() => AnnotationKind::Note,
             _ => AnnotationKind::Highlight,
         };
         if text.is_empty() && note.is_empty() {
@@ -236,6 +240,8 @@ pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnota
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_owned();
+                let (doc_title, doc_author) =
+                    bindery_formats::annotations::extract_koreader_doc_props(&raw);
                 for item in parse_koreader_lua(&raw) {
                     let id = format!(
                         "koreader:{}:{}:{}",
@@ -243,9 +249,14 @@ pub fn read_koreader_sidecars(device_root: &Path) -> io::Result<Vec<DeviceAnnota
                         item.location,
                         item.text.chars().take(48).collect::<String>()
                     );
+                    let book_title = item
+                        .book_title
+                        .or_else(|| doc_title.clone())
+                        .unwrap_or_else(|| stem.clone());
+                    let book_author = item.book_author.or_else(|| doc_author.clone());
                     out.push(DeviceAnnotation {
-                        book_title: stem.clone(),
-                        book_author: None,
+                        book_title,
+                        book_author,
                         format: fmt.clone(),
                         source_user: "koreader".to_owned(),
                         kind: item.kind,
@@ -308,10 +319,13 @@ pub fn import_from_mounted(
             .iter()
             .find(|b| normalize_match(&b.title) == needle && author_matches(b))
             .or_else(|| {
-                lib.books.iter().find(|b| {
-                    let bt = normalize_match(&b.title);
-                    bt.len() >= 4 && needle.contains(&bt) && author_matches(b)
-                })
+                lib.books
+                    .iter()
+                    .filter(|b| {
+                        let bt = normalize_match(&b.title);
+                        bt.len() >= 4 && needle.contains(&bt) && author_matches(b)
+                    })
+                    .max_by_key(|b| normalize_match(&b.title).len())
             });
         let Some(book) = matched else {
             unmatched += 1;
@@ -409,5 +423,121 @@ mod tests {
         );
         assert!(stored.iter().any(|a| a.highlighted_text.contains("spice")));
         assert!(stored.iter().any(|a| a.highlighted_text.contains("Fear")));
+    }
+
+    #[test]
+    fn read_kobo_handles_missing_bookmark_type_and_color_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("OldKobo");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let db = rusqlite::Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Title TEXT, Attribution TEXT);
+             CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, StartContainerPath TEXT, Hidden TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/OldBook.epub', 6, 'Old Book', 'Author');
+             INSERT INTO Bookmark VALUES ('bm-h', 'file:///mnt/onboard/OldBook.epub', 'Highlighted quote', '', 'loc1', 'false');
+             INSERT INTO Bookmark VALUES ('bm-n', 'file:///mnt/onboard/OldBook.epub', '', 'Margin note', 'loc2', 'false');
+             INSERT INTO Bookmark VALUES ('bm-b', 'file:///mnt/onboard/OldBook.epub', '', '', 'loc3', 'false');",
+        )
+        .unwrap();
+        drop(db);
+
+        let items = read_kobo(&dev).unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.kind == AnnotationKind::Highlight && i.text == "Highlighted quote")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.kind == AnnotationKind::Note && i.note == "Margin note")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.kind == AnnotationKind::Bookmark && i.text == "loc3")
+        );
+    }
+
+    #[test]
+    fn koreader_uses_doc_props_and_longest_title_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("book.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let dune_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let messiah_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune Messiah".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Reader");
+        // 1. Directory stem does not match book title, but doc_props does!
+        let sdr1 = dev.join("books/file_999.sdr");
+        fs::create_dir_all(&sdr1).unwrap();
+        fs::write(
+            sdr1.join("metadata.epub.lua"),
+            r#"return {
+                ["doc_props"] = {
+                    ["title"] = "Dune Messiah",
+                    ["authors"] = "Frank Herbert",
+                },
+                ["annotations"] = {
+                    [1] = {
+                        ["datetime"] = "2026-04-01 10:00:00",
+                        ["text"] = "From doc_props.",
+                        ["page"] = 12,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+        // 2. Fallback stem without doc_props: "Dune Messiah - Frank Herbert" must match Dune Messiah (longest), not Dune!
+        let sdr2 = dev.join("books/Dune Messiah - Frank Herbert.sdr");
+        fs::create_dir_all(&sdr2).unwrap();
+        fs::write(
+            sdr2.join("metadata.epub.lua"),
+            r#"return {
+                ["annotations"] = {
+                    [1] = {
+                        ["datetime"] = "2026-04-01 11:00:00",
+                        ["text"] = "From longest substring fallback.",
+                        ["page"] = 24,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 2);
+        assert_eq!(unmatched, 0);
+        let dune_annots =
+            bindery_catalogue::annotations::list(&lib, Some(dune_id), None, None).unwrap();
+        assert!(
+            dune_annots.is_empty(),
+            "Dune must not steal Dune Messiah annotations"
+        );
+        let messiah_annots =
+            bindery_catalogue::annotations::list(&lib, Some(messiah_id), None, None).unwrap();
+        assert_eq!(messiah_annots.len(), 2);
     }
 }

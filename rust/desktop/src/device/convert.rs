@@ -52,7 +52,14 @@ impl State {
                 if self.devices.auto_convert {
                     self.convert_then_send(prompt, false)
                 } else {
-                    self.devices.conversion = Some(prompt)
+                    self.devices.conversion = Some(prompt);
+                    if !self.devices.visible {
+                        self.tools_visible = false;
+                        self.protected = Default::default();
+                        self.devices.visible = true;
+                        self.message =
+                            "Format conversion is required before sending to this reader.".into();
+                    }
                 }
             }
         }
@@ -104,7 +111,14 @@ impl State {
         if self.devices.auto_convert {
             self.convert_then_send(prompt, false)
         } else {
-            self.devices.conversion = Some(prompt)
+            self.devices.conversion = Some(prompt);
+            if !self.devices.visible {
+                self.tools_visible = false;
+                self.protected = Default::default();
+                self.devices.visible = true;
+                self.message =
+                    "Format conversion is required before sending to this reader.".into();
+            }
         }
     }
     pub(super) fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
@@ -245,6 +259,7 @@ pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
                         true,
                         |s, _| {
                             s.devices.conversion = None;
+                            s.load_device_settings();
                         },
                     )),
             ),

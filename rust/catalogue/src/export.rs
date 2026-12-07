@@ -402,7 +402,8 @@ fn sanitize(raw: &str, opts: &Options) -> String {
     if opts.underscores {
         s = s.replace(' ', "_")
     }
-    let stem = s.split('.').next().unwrap_or(&s);
+    let dot = s.find('.').unwrap_or(s.len());
+    let stem = s[..dot].trim_end();
     if matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
@@ -428,7 +429,8 @@ fn sanitize(raw: &str, opts: &Options) -> String {
             | "LPT8"
             | "LPT9"
     ) {
-        s.push('_');
+        let insert_at = stem.len();
+        s.insert(insert_at, '_');
     }
     s
 }
@@ -466,15 +468,20 @@ fn components(
         return Err("Save template contains too many directories".into());
     }
     for p in &mut parts {
+        let max_len = if cfg!(any(windows, target_os = "macos")) {
+            254
+        } else {
+            220
+        };
         let len = |s: &str| {
             if cfg!(any(windows, target_os = "macos")) {
-                2 + 2 * s.encode_utf16().count()
+                (2 + 2 * s.encode_utf16().count()).max(s.len() + 35)
             } else {
                 s.len()
             }
         };
-        while len(p) > 254 {
-            *p = shortened(p, 2.max((len(p) - 254) / 2));
+        while len(p) > max_len {
+            *p = shortened(p, 2.max((len(p) - max_len) / 2));
         }
     }
     let full = parts.iter().map(|p| p.chars().count()).sum::<usize>() + parts.len() - 1;

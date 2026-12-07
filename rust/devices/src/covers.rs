@@ -26,6 +26,37 @@ pub(crate) fn thumbnail_from_dir(
     height: u32,
     quality: u8,
 ) -> io::Result<Option<Thumbnail>> {
+    render_thumbnail(dir, width, height, quality, false)
+}
+
+pub(crate) fn thumbnail_fit(
+    book: &Path,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+) -> io::Result<Option<Thumbnail>> {
+    let Some(dir) = book.parent() else {
+        return Ok(None);
+    };
+    thumbnail_fit_from_dir(dir, width, height, quality)
+}
+
+pub(crate) fn thumbnail_fit_from_dir(
+    dir: &Path,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+) -> io::Result<Option<Thumbnail>> {
+    render_thumbnail(dir, width, height, quality, true)
+}
+
+fn render_thumbnail(
+    dir: &Path,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+    preserve_aspect: bool,
+) -> io::Result<Option<Thumbnail>> {
     let cover = dir.join("cover.jpg");
     let attr = match fs::symlink_metadata(&cover) {
         Ok(v) => v,
@@ -40,12 +71,21 @@ pub(crate) fn thumbnail_from_dir(
         .decode()
         .map_err(io::Error::other)?;
     let height = height.clamp(1, 2048);
-    img = match width {
-        Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
-        None if img.width().max(img.height()) > height => {
-            img.resize(height, height, FilterType::Lanczos3)
+    img = if preserve_aspect {
+        let max_w = width.map(|w| w.clamp(1, 2048)).unwrap_or(height);
+        if img.width() > max_w || img.height() > height {
+            img.resize(max_w, height, FilterType::Lanczos3)
+        } else {
+            img
         }
-        None => img,
+    } else {
+        match width {
+            Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
+            None if img.width().max(img.height()) > height => {
+                img.resize(height, height, FilterType::Lanczos3)
+            }
+            None => img,
+        }
     };
     let (width, height) = (img.width(), img.height());
     let mut jpeg = Vec::new();
@@ -73,6 +113,18 @@ mod tests {
         let book = dir.path().join("book.epub");
         let thumb = thumbnail(&book, Some(120), 200, 80).unwrap().unwrap();
         assert_eq!((thumb.width, thumb.height), (120, 200));
+        assert!(!thumb.jpeg.is_empty());
+    }
+
+    #[test]
+    fn thumbnail_fit_preserves_aspect_ratio_within_bounding_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.jpg");
+        let img = ImageBuffer::<Rgb<u8>, _>::from_pixel(400, 800, Rgb([10, 20, 30]));
+        img.save(&cover).unwrap();
+        let book = dir.path().join("book.epub");
+        let thumb = thumbnail_fit(&book, Some(300), 400, 80).unwrap().unwrap();
+        assert_eq!((thumb.width, thumb.height), (200, 400));
         assert!(!thumb.jpeg.is_empty());
     }
 }

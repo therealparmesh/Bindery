@@ -51,9 +51,19 @@ fn write_header<W: Write>(
 }
 
 fn split_ustar(name: &str) -> Option<(&str, &str)> {
-    for (idx, ch) in name.char_indices().rev() {
-        if ch == '/' && idx <= 155 && name.len() - idx - 1 <= 100 {
-            return Some((&name[..idx], &name[idx + 1..]));
+    let trimmed = name.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= 100 {
+        return Some(("", trimmed));
+    }
+    for (idx, ch) in trimmed.char_indices().rev() {
+        if ch == '/' && idx > 0 && idx <= 155 {
+            let rest = &trimmed[idx + 1..];
+            if !rest.is_empty() && rest.len() <= 100 {
+                return Some((&trimmed[..idx], rest));
+            }
         }
     }
     None
@@ -106,5 +116,45 @@ mod tests {
         assert_eq!(&hdr[257..263], b"ustar\0");
         assert!(hdr.starts_with(b"pkg/hello.txt\0"));
         assert_eq!(&raw[1024..1024 + 13], b"pure rust tar");
+    }
+
+    #[test]
+    fn split_ustar_handles_long_trailing_slash_directories() {
+        let dir_a = "a".repeat(60);
+        let dir_b = "b".repeat(50);
+        let long_dir = format!("{dir_a}/{dir_b}/");
+        assert!(long_dir.len() > 100);
+        let (prefix, rest) = split_ustar(&long_dir).unwrap();
+        assert_eq!(prefix, dir_a);
+        assert_eq!(rest, dir_b);
+        assert!(!rest.is_empty());
+
+        // 100-byte single directory name with trailing slash fits in ustar name field.
+        let exact_100 = format!("{}/", "d".repeat(100));
+        assert_eq!(
+            split_ustar(&exact_100),
+            Some(("", "d".repeat(100).as_str()))
+        );
+
+        // >100-byte single path component without internal slash is rejected.
+        let too_long_single = format!("{}/", "x".repeat(101));
+        assert_eq!(split_ustar(&too_long_single), None);
+
+        // End-to-end write_tar_gz with a >100-byte directory path writes non-empty name + prefix.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("f.txt");
+        fs::write(&src, b"ok").unwrap();
+        let out = tmp.path().join("long.tar.gz");
+        let folder = format!("{dir_a}/{dir_b}");
+        write_tar_gz(&out, &folder, &[(&src, "f.txt", 0o644)]).unwrap();
+
+        let mut dec = GzDecoder::new(File::open(&out).unwrap());
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).unwrap();
+        let dir_hdr = &raw[..512];
+        assert_eq!(dir_hdr[156], b'5');
+        assert!(dir_hdr.starts_with(dir_b.as_bytes()));
+        assert_eq!(dir_hdr[dir_b.len()], 0);
+        assert_eq!(&dir_hdr[345..345 + dir_a.len()], dir_a.as_bytes());
     }
 }

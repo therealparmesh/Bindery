@@ -679,4 +679,258 @@ fn device_audit_nook_color_path_and_unset_pubdate_not_embedded() {
         Some("None"),
         "unset pubdate must not embed literal 'None'"
     );
+    // NOOK_COLOR writes {stem}.jpg cover beside the book
+    let sent_rel = std::path::Path::new(&sent.path);
+    let cover_jpg = device.join(sent_rel.parent().unwrap()).join(format!(
+        "{}.jpg",
+        sent_rel.file_stem().unwrap().to_str().unwrap()
+    ));
+    assert!(
+        cover_jpg.is_file(),
+        "expected NOOK_COLOR cover at {}",
+        cover_jpg.display()
+    );
+}
+
+#[test]
+fn round1_audit_regressions_reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
+    // 1. sanitize_windows_reserved appends '_' to stem before extension, trimming stem spaces
+    assert_eq!(folder::sanitize_windows_reserved("CON"), "CON_");
+    assert_eq!(folder::sanitize_windows_reserved("CON.epub"), "CON_.epub");
+    assert_eq!(folder::sanitize_windows_reserved("AUX.1"), "AUX_.1");
+    assert_eq!(folder::sanitize_windows_reserved("CON .epub"), "CON_.epub");
+    assert_eq!(folder::sanitize_windows_reserved("COM9.txt"), "COM9_.txt");
+    assert_eq!(
+        folder::sanitize_windows_reserved("Normal.epub"),
+        "Normal.epub"
+    );
+
+    // 2. shorten_components_to does not stall on .kepub.epub when base_len - delta < 2
+    let parts = vec!["AuthorName".into(), "ShortTitle.kepub.epub".into()];
+    let shortened = folder::shorten_components_to(22, &parts, true);
+    let joined = shortened.join("/");
+    assert!(
+        joined.chars().count() <= 22,
+        "stalled at len {}: {joined}",
+        joined.chars().count()
+    );
+    assert!(joined.ends_with(".kepub.epub"), "{joined}");
+
+    // 3. Kobo .kepub.epub is visible when format_map contains "kepub" without "epub"
+    let dir = tempfile::tempdir().unwrap();
+    let kobo_dev = dir.path().join("KoboKepubOnly");
+    fs::create_dir_all(&kobo_dev).unwrap();
+    fs::write(kobo_dev.join("Dune.kepub.epub"), b"kepub bytes").unwrap();
+    let mut kobo_prof = driver_by_config("KOBOTOUCH").profile.clone().unwrap();
+    kobo_prof.formats = vec!["kepub".into(), "pdf".into()];
+    let listed = folder::mounted_books(&kobo_dev, &kobo_prof, folder::Storage::Main).unwrap();
+    assert!(
+        listed.iter().any(|b| b.path == "Dune.kepub.epub"),
+        "expected .kepub.epub visible with kepub-only format_map: {listed:?}"
+    );
+
+    // 4. Kobo application/x-kobo-mp3z audiobook is listed and tagged Audiobook
+    let kobo_audio = dir.path().join("KoboAudio");
+    fs::create_dir_all(kobo_audio.join(".kobo/audiobook")).unwrap();
+    fs::write(kobo_audio.join(".kobo/audiobook/ab-1"), b"mp3z").unwrap();
+    let conn = rusqlite::Connection::open(kobo_audio.join(".kobo/KoboReader.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE dbversion (version INTEGER);
+         INSERT INTO dbversion VALUES (170);
+         CREATE TABLE content (
+             ContentID TEXT PRIMARY KEY,
+             ContentType TEXT,
+             MimeType TEXT,
+             Title TEXT,
+             Attribution TEXT,
+             BookID TEXT,
+             IsDownloaded TEXT,
+             Accessibility INTEGER,
+             ___UserID TEXT
+         );
+         INSERT INTO content VALUES ('ab-1', '6', 'application/x-kobo-mp3z', 'Audio Tale', 'Narrator', NULL, 'true', 1, 'user-1');",
+    )
+    .unwrap();
+    drop(conn);
+    let audio_books = folder::mounted_books(
+        &kobo_audio,
+        driver_by_config("KOBOTOUCH").profile.as_ref().unwrap(),
+        folder::Storage::Main,
+    )
+    .unwrap();
+    let ab = audio_books
+        .iter()
+        .find(|b| b.title == "Audio Tale")
+        .expect("mp3z audiobook must be listed");
+    assert_eq!(ab.path, ".kobo/audiobook/ab-1");
+    assert!(ab.collections.iter().any(|c| c == "Audiobook"));
+
+    // 5. Kobo shelves with NULL _IsDeleted / _IsSynced do not crash
+    let kobo_null = dir.path().join("KoboNullShelves");
+    fs::create_dir_all(kobo_null.join(".kobo")).unwrap();
+    fs::write(kobo_null.join("Side.epub"), b"epub").unwrap();
+    let conn = rusqlite::Connection::open(kobo_null.join(".kobo/KoboReader.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE dbversion (version INTEGER);
+         INSERT INTO dbversion VALUES (170);
+         CREATE TABLE content (
+             ContentID TEXT PRIMARY KEY,
+             ContentType TEXT,
+             Title TEXT,
+             Attribution TEXT,
+             BookID TEXT,
+             IsDownloaded TEXT,
+             Accessibility INTEGER
+         );
+         CREATE TABLE Shelf (
+             CreationDate TEXT,
+             Id TEXT PRIMARY KEY,
+             InternalName TEXT,
+             LastModified TEXT,
+             Name TEXT,
+             Type TEXT,
+             _IsDeleted TEXT,
+             _IsVisible TEXT,
+             _IsSynced TEXT
+         );
+         CREATE TABLE ShelfContent (
+             ShelfName TEXT,
+             ContentId TEXT,
+             DateModified TEXT,
+             _IsDeleted TEXT,
+             _IsSynced TEXT,
+             PRIMARY KEY (ShelfName, ContentId)
+         );
+         INSERT INTO content VALUES ('file:///mnt/onboard/Side.epub', '6', 'Side', 'Auth', NULL, 'true', -1);
+         INSERT INTO Shelf VALUES ('2025-01-01T00:00:00Z', 'NullShelf', 'NullShelf', '2025-01-01T00:00:00Z', 'NullShelf', 'UserTag', NULL, 'true', NULL);
+         INSERT INTO Shelf VALUES ('2025-01-01T00:00:00Z', 'EmptyNull', 'EmptyNull', '2025-01-01T00:00:00Z', 'EmptyNull', 'UserTag', NULL, 'true', NULL);
+         INSERT INTO ShelfContent VALUES ('NullShelf', 'file:///mnt/onboard/Side.epub', '2025-01-01T00:00:00Z', NULL, NULL);",
+    )
+    .unwrap();
+    let removed = kobo_shelves::delete_empty_bookshelves(&conn, &Default::default()).unwrap();
+    assert_eq!(removed, 1);
+    drop(conn);
+    let kobo_touch = driver_by_config("KOBOTOUCH").profile.as_ref().unwrap();
+    kobo_shelves::edit(
+        &kobo_null,
+        kobo_touch,
+        folder::Storage::Main,
+        "Side.epub",
+        "NullShelf",
+        kobo_shelves::Action::Remove,
+    )
+    .unwrap();
+
+    // 6. Truncated MOBI on KINDLE2 can still be deleted via remove_mounted
+    let kindle_dev = dir.path().join("KindleTruncated");
+    fs::create_dir_all(kindle_dev.join("documents")).unwrap();
+    let mut bad_mobi = vec![0u8; 94];
+    bad_mobi[60..68].copy_from_slice(b"BOOKMOBI");
+    bad_mobi[76..78].copy_from_slice(&2u16.to_be_bytes());
+    bad_mobi[78..82].copy_from_slice(&94u32.to_be_bytes());
+    bad_mobi[86..90].copy_from_slice(&400u32.to_be_bytes()); // claims 306 bytes of rec0, but file ends at 94
+    fs::write(kindle_dev.join("documents/corrupt.mobi"), bad_mobi).unwrap();
+    let kindle_prof = driver_by_config("KINDLE2").profile.as_ref().unwrap();
+    let kbooks = folder::mounted_books(&kindle_dev, kindle_prof, folder::Storage::Main).unwrap();
+    let corrupt = kbooks
+        .iter()
+        .find(|b| b.path == "documents/corrupt.mobi")
+        .expect("corrupt mobi listed")
+        .clone();
+    let after = folder::remove_mounted(
+        &kindle_dev,
+        Some(kindle_prof),
+        folder::Storage::Main,
+        &corrupt,
+    )
+    .unwrap();
+    assert!(after.is_empty());
+    assert!(!kindle_dev.join("documents/corrupt.mobi").exists());
+
+    // 7. AZBOOKA writes covers/{stem}.png on send_mounted
+    let lib = dir.path().join("AzbookaLib");
+    bindery_catalogue::create(&lib).unwrap();
+    let txt = dir.path().join("az.txt");
+    let epub = dir.path().join("az.epub");
+    fs::write(&txt, "Azbooka body.").unwrap();
+    bindery_formats::convert(&txt, &epub).unwrap();
+    let az_id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Azbooka Tale".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let az_dev = dir.path().join("AzbookaDev");
+    fs::create_dir_all(&az_dev).unwrap();
+    let az_prof = driver_by_config("AZBOOKA").profile.as_ref().unwrap();
+    let az_sent =
+        folder::send_mounted(&az_dev, &lib, az_id, az_prof, folder::Storage::Main).unwrap();
+    let az_rel = std::path::Path::new(&az_sent.path);
+    let az_cover = az_dev
+        .join(az_rel.parent().unwrap_or(std::path::Path::new("")))
+        .join("covers")
+        .join(format!(
+            "{}.png",
+            az_rel.file_stem().unwrap().to_str().unwrap()
+        ));
+    assert!(
+        az_cover.is_file(),
+        "expected AZBOOKA cover at {}",
+        az_cover.display()
+    );
+
+    // 8. Sony PRST1 send_mounted failure rolls back BOTH book file and metadata cache
+    let sony_dev = dir.path().join("SonyRollback");
+    fs::create_dir_all(&sony_dev).unwrap();
+    let sony_prof = driver_by_config("PRST1").profile.as_ref().unwrap();
+    assert!(
+        folder::send_mounted(&sony_dev, &lib, az_id, sony_prof, folder::Storage::Main).is_err()
+    );
+    assert!(
+        !sony_dev.join(&sony_prof.cache).exists(),
+        "failed Sony DB commit must roll back metadata cache"
+    );
+
+    // 9. KoboTouch plugboard selection falls back to epub when kepub plugboard is for another device
+    bindery_catalogue::plugboard::save(
+        &lib,
+        "kepub",
+        "OTHER_DEVICE",
+        &serde_json::Value::Null,
+        vec![("OTHER: {title}".into(), "title".into())],
+    )
+    .unwrap();
+    bindery_catalogue::plugboard::save(
+        &lib,
+        "epub",
+        "KOBOTOUCH",
+        &serde_json::Value::Null,
+        vec![("EPUB_PB: {title}".into(), "title".into())],
+    )
+    .unwrap();
+    let kobo_pb_dev = dir.path().join("KoboPlugboard");
+    fs::create_dir_all(&kobo_pb_dev).unwrap();
+    let sent_kobo =
+        folder::send_mounted(&kobo_pb_dev, &lib, az_id, kobo_touch, folder::Storage::Main).unwrap();
+    assert!(
+        sent_kobo.path.ends_with(".kepub.epub"),
+        "{}",
+        sent_kobo.path
+    );
+    assert_eq!(sent_kobo.title, "EPUB_PB: Azbooka Tale");
+    let updated_count = folder::update_mounted_metadata(
+        &kobo_pb_dev,
+        &lib,
+        kobo_touch,
+        folder::Storage::Main,
+        &[az_id],
+    )
+    .unwrap();
+    assert_eq!(updated_count, 1);
+    let refreshed = folder::mounted_books(&kobo_pb_dev, kobo_touch, folder::Storage::Main).unwrap();
+    assert_eq!(refreshed[0].title, "EPUB_PB: Azbooka Tale");
 }

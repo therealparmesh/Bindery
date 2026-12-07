@@ -36,6 +36,7 @@ enum Update {
     Annotations(
         Vec<bindery_catalogue::annotations::Annotation>,
         Option<String>,
+        bool,
     ),
     Attachments(PathBuf, i64, Vec<bindery_catalogue::data_files::Entry>),
     Duplicates(Library, duplicates::Batch),
@@ -119,7 +120,7 @@ struct State {
     scratch_date: rune_kit::DateFieldState,
     scratch_combo: rune_kit::ComboboxState,
     query: TextEdit,
-    search_focused: bool,
+    focused_inputs: BTreeSet<String>,
     order: usize,
     sort_desc: bool,
     sort_select_open: bool,
@@ -195,7 +196,7 @@ impl Default for State {
             scratch_date: rune_kit::DateFieldState::empty(),
             scratch_combo: rune_kit::ComboboxState::default(),
             query: TextEdit::new(""),
-            search_focused: false,
+            focused_inputs: BTreeSet::new(),
             order: 0,
             sort_desc: false,
             sort_select_open: false,
@@ -313,7 +314,59 @@ impl State {
             {
                 self.active_virtual_library = None;
             }
+            let valid_custom: BTreeSet<&str> =
+                lib.custom_columns.iter().map(|c| c.key.as_str()).collect();
+            let valid_editable_custom: BTreeSet<&str> = lib
+                .custom_columns
+                .iter()
+                .filter(|c| c.kind != "composite")
+                .map(|c| c.key.as_str())
+                .collect();
+            let all_indices: Vec<usize> = (0..lib.books.len()).collect();
+            let cats = lib.categories(&all_indices);
+            self.tag_filters.retain(|(field, value), _| {
+                if field.starts_with('#') && !valid_custom.contains(field.as_str()) {
+                    return false;
+                }
+                let items: Option<&[(String, usize)]> = match field.as_str() {
+                    "authors" => Some(&cats.authors),
+                    "series" => Some(&cats.series),
+                    "tags" => Some(&cats.tags),
+                    "publisher" => Some(&cats.publishers),
+                    "formats" => Some(&cats.formats),
+                    "languages" => Some(&cats.languages),
+                    "rating" => Some(&cats.ratings),
+                    k if k.starts_with('#') => cats.custom.get(k).map(Vec::as_slice),
+                    _ => None,
+                };
+                items.is_some_and(|list| list.iter().any(|(v, _)| v == value))
+            });
+            self.list_columns
+                .retain(|k| !k.starts_with('#') || valid_custom.contains(k.as_str()));
+            self.tools
+                .bulk
+                .custom_values
+                .retain(|k, _| valid_editable_custom.contains(k.as_str()));
+            self.tools
+                .bulk
+                .custom_clears
+                .retain(|k| valid_editable_custom.contains(k.as_str()));
+            if self.tools.bulk.sr_field.starts_with('#')
+                && !valid_custom.contains(self.tools.bulk.sr_field.as_str())
+            {
+                self.tools.bulk.sr_field = "title".into();
+            }
+            if self
+                .tools
+                .bulk
+                .sr_dest
+                .as_deref()
+                .is_some_and(|d| d.starts_with('#') && !valid_custom.contains(d))
+            {
+                self.tools.bulk.sr_dest = None;
+            }
         }
+        self.focused_inputs.clear();
         self.library = Some(lib);
         self.grid_covers.clear();
         self.library_device_connections();
@@ -323,7 +376,6 @@ impl State {
         }
         self.editor = None;
         self.filter();
-        self.refresh_grid_covers();
         if let Some(target_id) = self.pending_edit_book.take()
             && self
                 .library
@@ -566,10 +618,13 @@ impl State {
             }
             Ok(Update::FolderEjected(msg)) => {
                 self.devices.disconnect_folder();
+                self.sync_on_device_filter();
                 self.message = msg;
             }
             Ok(Update::FullText(results)) => self.text_results(results),
-            Ok(Update::Annotations(items, notice)) => self.annotations_loaded(items, notice),
+            Ok(Update::Annotations(items, notice, clear_draft)) => {
+                self.annotations_loaded(items, notice, clear_draft)
+            }
             Ok(Update::Lookup(book_id, query, result)) => {
                 self.received_lookup(book_id, query, result)
             }
@@ -1061,6 +1116,37 @@ impl State {
         self.filter();
     }
 
+    pub(crate) fn set_input_focus(&mut self, key: &str, focused: bool) {
+        if focused {
+            self.focused_inputs.insert(key.to_owned());
+        } else {
+            self.focused_inputs.remove(key);
+        }
+    }
+
+    pub(crate) fn has_focused_library_input(&self) -> bool {
+        self.focused_inputs.iter().any(|k| match k.as_str() {
+            "search" => true,
+            "tb-filter" => self.tag_browser_open,
+            "data-name" => self.attachments.is_some() && self.details_visible,
+            "convert-target" => self.conversion_visible && self.details_visible,
+            "bulk-convert-target" => self.bulk_convert_visible && !self.selected_books.is_empty(),
+            key if key.starts_with("conv-") => {
+                self.conversion_visible && self.conversion_editor.is_some() && self.details_visible
+            }
+            _ => true,
+        })
+    }
+
+    pub(crate) fn sync_on_device_filter(&mut self) {
+        if self.on_device_only {
+            if !self.devices.is_connected() {
+                self.on_device_only = false;
+            }
+            self.filter();
+        }
+    }
+
     pub(crate) fn step_selection(&mut self, delta: isize) {
         let Some(lib) = &self.library else { return };
         if self.matches.is_empty() {
@@ -1075,6 +1161,7 @@ impl State {
         let next_id = lib.books[self.matches[next_pos]].id;
         self.page = next_pos / PAGE_SIZE;
         self.select(Some(next_id));
+        self.refresh_grid_covers();
     }
 
     fn filter(&mut self) {
@@ -1197,13 +1284,11 @@ impl State {
                 }
             }),
             3 => self.matches.sort_by_cached_key(|&i| {
-                std::cmp::Reverse(
-                    lib.books[i]
-                        .extra
-                        .get("date")
-                        .and_then(|v| v.first())
-                        .cloned(),
-                )
+                lib.books[i]
+                    .extra
+                    .get("date")
+                    .and_then(|v| v.first())
+                    .cloned()
             }),
             4 => self.matches.sort_by(|&a, &b| {
                 let rate = |book: &Book| {
@@ -1213,8 +1298,8 @@ impl State {
                         .and_then(|s| s.parse::<f64>().ok())
                         .unwrap_or(0.0)
                 };
-                rate(&lib.books[b])
-                    .total_cmp(&rate(&lib.books[a]))
+                rate(&lib.books[a])
+                    .total_cmp(&rate(&lib.books[b]))
                     .then_with(|| {
                         lib.books[a]
                             .title
@@ -1246,6 +1331,7 @@ impl State {
             .get(pos.unwrap_or_default())
             .map(|&i| lib.books[i].id);
         self.select(selected);
+        self.refresh_grid_covers();
     }
 
     fn change_page(&mut self, next: usize) {

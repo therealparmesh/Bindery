@@ -27,6 +27,7 @@ pub struct BookData {
 }
 impl BookData {
     pub fn open(library: &Path, id: i64) -> Result<Self> {
+        crate::journal::recover(library)?;
         let lock = LibraryLock::take(library)?;
         let rel: String = connect(library)?
             .query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))

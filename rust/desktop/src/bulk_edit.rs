@@ -133,7 +133,7 @@ impl BulkState {
         }
     }
 
-    fn build_spec(&self) -> (BulkEdit, Vec<String>) {
+    pub(crate) fn build_spec(&self) -> (BulkEdit, Vec<String>) {
         let mut spec = BulkEdit::default();
         let mut summary = Vec::new();
         let non_empty = |te: &TextEdit| {
@@ -144,12 +144,12 @@ impl BulkState {
             summary.push(format!("authors → {v}"));
             spec.authors = Some(v);
         }
-        if let Some(v) = non_empty(&self.author_sort) {
-            summary.push(format!("author sort → {v}"));
-            spec.author_sort = Some(v);
-        } else if self.auto_author_sort {
+        if self.auto_author_sort {
             summary.push("auto-set author sort".into());
             spec.auto_author_sort = true;
+        } else if let Some(v) = non_empty(&self.author_sort) {
+            summary.push(format!("author sort → {v}"));
+            spec.author_sort = Some(v);
         }
         if self.auto_title_sort {
             summary.push("auto-set title sort".into());

@@ -37,6 +37,14 @@ const NEW_TYPE_KEYS: [&str; 3] = ["highlight", "bookmark", "note"];
 const COLORS: [&str; 4] = ["Yellow", "Green", "Blue", "Pink"];
 const COLOR_KEYS: [&str; 4] = ["yellow", "green", "blue", "pink"];
 
+#[derive(Clone)]
+struct ReloadFilter {
+    book_id: Option<i64>,
+    query: String,
+    stemming: bool,
+    type_filter: Option<String>,
+}
+
 impl Pane {
     pub fn new(book_id: Option<i64>) -> Self {
         Self {
@@ -55,6 +63,48 @@ impl Pane {
             editing: None,
         }
     }
+
+    fn reload_filter(&self, fallback_book_id: Option<i64>) -> ReloadFilter {
+        ReloadFilter {
+            book_id: if self.scope_all {
+                None
+            } else {
+                self.book_id.or(fallback_book_id)
+            },
+            query: self.query.text.trim().to_owned(),
+            stemming: self.stemming,
+            type_filter: TYPE_FILTER_KEYS[self.type_filter].map(str::to_owned),
+        }
+    }
+}
+
+fn load_annotations(
+    root: &std::path::Path,
+    filter: &ReloadFilter,
+) -> crate::actions::Result<Vec<Annotation>> {
+    let mut items = if filter.query.is_empty() {
+        bindery_catalogue::annotations::list(
+            root,
+            filter.book_id,
+            None,
+            filter.type_filter.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        let mut found = bindery_catalogue::annotations::search(
+            root,
+            &filter.query,
+            filter.stemming,
+            filter.book_id,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(tf) = filter.type_filter.as_deref() {
+            found.retain(|a| a.annot_type.eq_ignore_ascii_case(tf));
+        }
+        found
+    };
+    items.truncate(500);
+    Ok(items)
 }
 
 impl State {
@@ -68,32 +118,27 @@ impl State {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let book_id = if pane.scope_all { None } else { pane.book_id };
-        let query = pane.query.text.trim().to_owned();
-        let stemming = pane.stemming;
-        let type_filter = TYPE_FILTER_KEYS[pane.type_filter].map(str::to_owned);
+        let filter = pane.reload_filter(None);
         self.run("Loading annotations…", move || {
-            let mut items = if query.is_empty() {
-                bindery_catalogue::annotations::list(&root, book_id, None, type_filter.as_deref())
-                    .map_err(|e| e.to_string())?
-            } else {
-                let mut found =
-                    bindery_catalogue::annotations::search(&root, &query, stemming, book_id)
-                        .map_err(|e| e.to_string())?;
-                if let Some(tf) = type_filter.as_deref() {
-                    found.retain(|a| a.annot_type.eq_ignore_ascii_case(tf));
-                }
-                found
-            };
-            items.truncate(500);
-            Ok(Update::Annotations(items, None))
+            let items = load_annotations(&root, &filter)?;
+            Ok(Update::Annotations(items, None, false))
         });
     }
 
-    pub fn annotations_loaded(&mut self, items: Vec<Annotation>, notice: Option<String>) {
+    pub fn annotations_loaded(
+        &mut self,
+        items: Vec<Annotation>,
+        notice: Option<String>,
+        clear_draft: bool,
+    ) {
         if let Some(pane) = self.annotations.as_mut() {
             pane.items = items;
             pane.editing = None;
+            if clear_draft {
+                pane.new_text = TextEdit::new("");
+                pane.new_location = TextEdit::new("");
+                pane.new_note = TextEdit::new("");
+            }
         }
         if let Some(msg) = notice {
             self.message = msg;
@@ -129,7 +174,7 @@ impl State {
         } else {
             (String::new(), raw_text)
         };
-        let scope_book = if pane.scope_all { None } else { Some(book_id) };
+        let filter = pane.reload_filter(Some(book_id));
         let req = NewAnnotation {
             book_id,
             format,
@@ -141,16 +186,14 @@ impl State {
             location,
             ..Default::default()
         };
-        if let Some(p) = self.annotations.as_mut() {
-            p.new_text = TextEdit::new("");
-            p.new_location = TextEdit::new("");
-            p.new_note = TextEdit::new("");
-        }
         self.run("Saving annotation…", move || {
             bindery_catalogue::annotations::add(&root, &req).map_err(|e| e.to_string())?;
-            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
-                .map_err(|e| e.to_string())?;
-            Ok(Update::Annotations(items, Some("Saved annotation.".into())))
+            let items = load_annotations(&root, &filter)?;
+            Ok(Update::Annotations(
+                items,
+                Some("Saved annotation.".into()),
+                true,
+            ))
         });
     }
 
@@ -165,15 +208,15 @@ impl State {
             return;
         }
         let notes = te.text.clone();
-        let scope_book = if pane.scope_all { None } else { pane.book_id };
+        let filter = pane.reload_filter(None);
         self.run("Updating annotation note…", move || {
             bindery_catalogue::annotations::update_note(&root, id, &notes, None)
                 .map_err(|e| e.to_string())?;
-            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
-                .map_err(|e| e.to_string())?;
+            let items = load_annotations(&root, &filter)?;
             Ok(Update::Annotations(
                 items,
                 Some("Updated annotation note.".into()),
+                false,
             ))
         });
     }
@@ -182,14 +225,14 @@ impl State {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let scope_book = if pane.scope_all { None } else { pane.book_id };
+        let filter = pane.reload_filter(None);
         self.run("Deleting annotation…", move || {
             bindery_catalogue::annotations::delete(&root, id).map_err(|e| e.to_string())?;
-            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
-                .map_err(|e| e.to_string())?;
+            let items = load_annotations(&root, &filter)?;
             Ok(Update::Annotations(
                 items,
                 Some("Deleted annotation.".into()),
+                false,
             ))
         });
     }
@@ -209,7 +252,7 @@ impl State {
             .and_then(|b| b.formats.first())
             .map(|f| f.name.to_ascii_uppercase())
             .unwrap_or_else(|| "EPUB".to_owned());
-        let scope_book = if pane.scope_all { None } else { Some(book_id) };
+        let fallback_filter = pane.reload_filter(Some(book_id));
         let opts = dialog("Import annotations (PDF, Kindle Clippings, KOReader Lua, Calibre JSON)")
             .filter(
                 "Annotations",
@@ -221,6 +264,11 @@ impl State {
             };
             let root = root.clone();
             let default_fmt = default_fmt.clone();
+            let filter = s
+                .annotations
+                .as_ref()
+                .map(|a| a.reload_filter(Some(book_id)))
+                .unwrap_or_else(|| fallback_filter.clone());
             s.run("Importing annotations…", move || {
                 let n = bindery_catalogue::annotations::import_from_file(
                     &root,
@@ -229,11 +277,11 @@ impl State {
                     &path,
                 )
                 .map_err(|e| e.to_string())?;
-                let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
-                    .map_err(|e| e.to_string())?;
+                let items = load_annotations(&root, &filter)?;
                 Ok(Update::Annotations(
                     items,
                     Some(format!("Imported {n} annotation(s).")),
+                    false,
                 ))
             });
         });
@@ -243,13 +291,12 @@ impl State {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let scope_book = if pane.scope_all { None } else { pane.book_id };
+        let filter = pane.reload_filter(None);
         self.run("Importing annotations from reader…", move || {
             let (imported, unmatched) =
                 bindery_devices::annotations::import_from_mounted(&device_root, &root)
                     .map_err(|e| e.to_string())?;
-            let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
-                .map_err(|e| e.to_string())?;
+            let items = load_annotations(&root, &filter)?;
             let msg = if unmatched > 0 {
                 format!(
                     "Imported {imported} annotation(s) from reader ({unmatched} unmatched title(s))."
@@ -257,7 +304,7 @@ impl State {
             } else {
                 format!("Imported {imported} annotation(s) from reader.")
             };
-            Ok(Update::Annotations(items, Some(msg)))
+            Ok(Update::Annotations(items, Some(msg), false))
         });
     }
 
@@ -442,18 +489,18 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             ready,
             move |s, _| {
                 let Some(root) = s.root() else { return };
-                let scope_book = s
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| (!a.scope_all).then_some(bid));
+                let Some(filter) = s.annotations.as_ref().map(|a| a.reload_filter(Some(bid)))
+                else {
+                    return;
+                };
                 s.run("Extracting PDF annotations…", move || {
                     let n = bindery_catalogue::annotations::import_book_embedded(&root, bid)
                         .map_err(|e| e.to_string())?;
-                    let items = bindery_catalogue::annotations::list(&root, scope_book, None, None)
-                        .map_err(|e| e.to_string())?;
+                    let items = load_annotations(&root, &filter)?;
                     Ok(Update::Annotations(
                         items,
                         Some(format!("Imported {n} PDF annotation(s).")),
+                        false,
                     ))
                 });
             },

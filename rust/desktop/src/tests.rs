@@ -1440,7 +1440,7 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     rt.key(rune::Key::Text("/".into()).into());
     rt.frame(0.5);
     assert!(
-        rt.state.search_focused,
+        rt.state.focused_inputs.contains("search"),
         "`/` must focus the search TextInput"
     );
     rt.key(rune::Key::Text("title:01".into()).into());
@@ -1720,4 +1720,352 @@ fn tag_browser_custom_bool_rating_datetime_filters_and_author_sort() {
         state.library.as_ref().unwrap().books[state.matches[0]].id,
         id2
     );
+}
+
+#[test]
+fn global_shortcuts_do_not_hijack_library_inputs_and_reveal_collapsed_details() {
+    let (_dir, lib_path) = make_library(3);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 820.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // Focus Tag Browser filter and type shortcut letters, `/`, Cmd+A, and Backspace.
+    click(&mut rt, "tb-filter");
+    assert!(rt.state.focused_inputs.contains("tb-filter"));
+    for ch in ["e", "v", "c", "o", "m", "/"] {
+        rt.key(rune::Key::Text(ch.into()).into());
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(rt.state.tag_browser_filter.text, "evcom/");
+    assert!(
+        rt.state.editor.is_none(),
+        "`e` in tb-filter must not open editor"
+    );
+    assert!(
+        !rt.state.conversion_visible,
+        "`c` in tb-filter must not toggle conversion"
+    );
+    assert!(
+        !rt.state.focused_inputs.contains("search"),
+        "`/` in tb-filter must not steal focus to search"
+    );
+
+    // Cmd/Ctrl+A in tb-filter selects text inside the input, NOT all books.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("a".into()),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(1. / 60.);
+    assert!(
+        rt.state.selected_books.is_empty(),
+        "Cmd+A in tb-filter must not check all library books"
+    );
+
+    // Backspace deletes text in tb-filter without opening removal confirmation.
+    rt.key(rune::Key::Backspace.into());
+    rt.frame(1. / 60.);
+    assert!(
+        !rt.state.confirming_removal && !rt.state.confirming_bulk_removal,
+        "Backspace in tb-filter must not trigger removal confirmation"
+    );
+
+    // Move focus away from tb-filter, collapse Details, then verify C and Delete open Details.
+    click(&mut rt, "toggle-tag-browser");
+    assert!(!rt.state.tag_browser_open);
+    rt.state.details_visible = false;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    rt.key(rune::Key::Text("c".into()).into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.details_visible && rt.state.conversion_visible,
+        "`c` must reveal collapsed Details pane alongside conversion controls"
+    );
+
+    rt.state.details_visible = false;
+    rt.state.conversion_visible = false;
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Delete.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.details_visible && rt.state.confirming_removal,
+        "`Delete` must reveal collapsed Details pane alongside removal prompt"
+    );
+}
+
+#[test]
+fn date_and_rating_sort_direction_matches_ui_sort_arrows() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("SortArrowLib");
+    actions::create(&lib).unwrap();
+    let add = |file: &str, title: &str, rating: &str| {
+        let p = dir.path().join(file);
+        fs::write(&p, "hello").unwrap();
+        bindery_catalogue::add(
+            &lib,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields: [("rating".to_owned(), rating.to_owned())]
+                    .into_iter()
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id_low = add("a.txt", "Low", "1");
+    let id_high = add("b.txt", "High", "5");
+    let id_mid = add("c.txt", "Mid", "3");
+
+    let mut opened = Library::open(&lib).unwrap();
+    for b in &mut opened.books {
+        let ts = if b.id == id_low {
+            "2021-01-01 12:00:00+00:00"
+        } else if b.id == id_high {
+            "2025-06-01 12:00:00+00:00"
+        } else {
+            "2023-03-01 12:00:00+00:00"
+        };
+        b.extra.insert("date".into(), vec![ts.into()]);
+    }
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 820.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(opened);
+    rt.state.list_columns.insert("date".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // Clicking Rating header once sorts highest-first with Descending arrow.
+    click(&mut rt, "book-table/header/rating");
+    assert!(rt.state.sort_desc);
+    assert_eq!(
+        rt.state.book_table.sort(),
+        Some(("rating", rune_kit::SortDir::Descending))
+    );
+    let ids_desc: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(ids_desc, vec![id_high, id_mid, id_low]);
+
+    // Clicking Rating header again flips to lowest-first with Ascending arrow.
+    click(&mut rt, "book-table/header/rating");
+    assert!(!rt.state.sort_desc);
+    assert_eq!(
+        rt.state.book_table.sort(),
+        Some(("rating", rune_kit::SortDir::Ascending))
+    );
+    let ids_asc: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(ids_asc, vec![id_low, id_mid, id_high]);
+
+    // Clicking Date header once sorts newest-first with Descending arrow.
+    click(&mut rt, "book-table/header/date");
+    assert!(rt.state.sort_desc);
+    assert_eq!(
+        rt.state.book_table.sort(),
+        Some(("date", rune_kit::SortDir::Descending))
+    );
+    let date_desc: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(date_desc, vec![id_high, id_mid, id_low]);
+
+    // Clicking Date header again flips to oldest-first with Ascending arrow.
+    click(&mut rt, "book-table/header/date");
+    assert!(!rt.state.sort_desc);
+    assert_eq!(
+        rt.state.book_table.sort(),
+        Some(("date", rune_kit::SortDir::Ascending))
+    );
+    let date_asc: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(date_asc, vec![id_low, id_mid, id_high]);
+}
+
+#[test]
+fn on_device_filter_clears_on_disconnect_and_conversion_prompt_opens_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("DeviceFilterLib");
+    let volume = dir.path().join("Reader");
+    fs::create_dir(&volume).unwrap();
+    actions::create(&lib).unwrap();
+    let src1 = dir.path().join("First.txt");
+    let src2 = dir.path().join("Second.txt");
+    fs::write(&src1, "first").unwrap();
+    fs::write(&src2, "second").unwrap();
+    let (id1, _) = bindery_catalogue::import_file(&lib, &src1).unwrap();
+    let (_id2, _) = bindery_catalogue::import_file(&lib, &src2).unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib).unwrap());
+    assert_eq!(state.matches.len(), 2);
+
+    // Connect a mounted folder with only book #1 on it, enable "On device" filter.
+    let mut profile = bindery_devices::folder::Profile::folder();
+    profile.config = "ON_DEVICE_DISCONNECT_TEST".into();
+    profile.formats = vec!["epub".into()];
+    state.devices.model = Some(crate::device::Mounted {
+        name: "Test Reader".into(),
+        profile: Box::new(profile),
+        storage: bindery_devices::folder::Storage::Main,
+    });
+    state.devices.folder = Some(volume);
+    state.devices.books = vec![bindery_devices::DeviceBook {
+        title: "First".into(),
+        authors: vec![],
+        path: "first.epub".into(),
+        uuid: None,
+        application_id: Some(id1),
+        kobo: None,
+        collections: vec![],
+    }];
+    state.on_device_only = true;
+    state.filter();
+    assert_eq!(state.matches.len(), 1);
+
+    // Sending a TXT book from Library when reader only accepts EPUB switches to Devices pane.
+    state.select(Some(id1));
+    assert!(!state.devices.visible);
+    state.send_current_to_connected();
+    assert!(
+        state.devices.visible,
+        "Conversion prompt must reveal Devices pane"
+    );
+
+    // Disconnecting the folder clears on_device_only and restores all 2 library books.
+    state.devices.disconnect_folder();
+    state.sync_on_device_filter();
+    assert!(!state.on_device_only);
+    assert_eq!(state.matches.len(), 2);
+}
+
+#[test]
+fn bulk_edit_auto_author_sort_overrides_stale_author_sort_text() {
+    let bulk = crate::bulk_edit::BulkState {
+        author_sort: TextEdit::new("Manual, Stale"),
+        auto_author_sort: true,
+        ..Default::default()
+    };
+    let (spec, summary) = bulk.build_spec();
+    assert!(spec.auto_author_sort);
+    assert!(spec.author_sort.is_none());
+    assert!(summary.iter().any(|s| s.contains("auto-set author sort")));
+}
+
+#[test]
+fn parse_date_value_handles_partial_dates_and_same_library_reload_prunes_stale_filters() {
+    assert_eq!(
+        crate::theme::parse_date_value("2024-06-15"),
+        rune_kit::DateValue::parse("2024-06-15")
+    );
+    assert_eq!(
+        crate::theme::parse_date_value("2024-06"),
+        rune_kit::DateValue::parse("2024-06-01")
+    );
+    assert_eq!(
+        crate::theme::parse_date_value("2024"),
+        rune_kit::DateValue::parse("2024-01-01")
+    );
+    assert_eq!(
+        crate::theme::parse_date_value("0101-01-01 00:00:00+00:00"),
+        None
+    );
+    assert_eq!(crate::theme::parse_date_value("0101"), None);
+    assert_eq!(crate::theme::parse_date_value(""), None);
+
+    // Same-library reload prunes deleted custom columns and removed categories.
+    let (_dir, lib_path) = make_library(2);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "mood",
+        "Mood",
+        "text",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.list_columns.insert("#mood".into());
+    state
+        .tools
+        .bulk
+        .custom_values
+        .insert("#mood".into(), TextEdit::new("Calm"));
+    state.tools.bulk.custom_clears.insert("#mood".into());
+    state
+        .tag_filters
+        .insert(("#mood".into(), "Calm".into()), true);
+    state
+        .tag_filters
+        .insert(("tags".into(), "NonexistentTag".into()), true);
+
+    bindery_catalogue::custom::delete(&lib_path, "#mood").unwrap();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert!(!state.list_columns.contains("#mood"));
+    assert!(!state.tools.bulk.custom_values.contains_key("#mood"));
+    assert!(!state.tools.bulk.custom_clears.contains("#mood"));
+    assert!(state.tag_filters.is_empty());
+    assert_eq!(state.matches.len(), 2);
 }

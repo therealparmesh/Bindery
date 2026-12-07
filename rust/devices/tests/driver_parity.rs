@@ -335,7 +335,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
 
             let report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
             assert_eq!(report.matched, 2);
-            assert_eq!(report.updated, 2);
+            assert_eq!(report.updated, 1);
 
             struct KoboRow {
                 title: String,
@@ -394,17 +394,45 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             assert_eq!(row.ttr_upper, 6);
             assert_eq!(row.publisher, "Chilton");
             assert_eq!(row.isbn, "9780441172696");
-            assert_eq!(row.language, "eng");
+            assert_eq!(row.language, "en");
 
-            // Purchased store kepub must NOT have core metadata overwritten when update_purchased_kepubs is false
-            let store_title: String = conn
+            // Purchased store kepub must NOT have core metadata or Series overwritten when update_purchased_kepubs is false
+            let (store_title, store_series): (String, Option<String>) = conn
                 .query_row(
-                    "SELECT Title FROM content WHERE ContentID = 'store-kepub-uuid-1'",
+                    "SELECT Title, Series FROM content WHERE ContentID = 'store-kepub-uuid-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(store_title, "Store Original");
+            assert_eq!(store_series, None);
+            drop(conn);
+
+            // Second sync with unchanged library metadata is a no-op (report.updated == 0)
+            let noop_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            assert_eq!(noop_report.matched, 2);
+            assert_eq!(noop_report.updated, 0);
+
+            // device_db plugboard transforms metadata written to KoboReader.sqlite
+            bindery_catalogue::plugboard::save(
+                &lib,
+                "device_db",
+                "KOBOTOUCH",
+                &serde_json::Value::Null,
+                vec![("[{series} {series_index}] {title}".into(), "title".into())],
+            )
+            .unwrap();
+            let pb_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            assert_eq!(pb_report.updated, 1);
+            let conn = Connection::open(&db_path).unwrap();
+            let pb_title: String = conn
+                .query_row(
+                    "SELECT Title FROM content WHERE ContentID = 'file:///mnt/onboard/Herbert/Dune Messiah.epub'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(store_title, "Store Original");
+            assert_eq!(pb_title, "[Dune Chronicles 2.5] Dune Messiah");
             drop(conn);
 
             // Older Kobo DB schema without SeriesNumberFloat/Subtitle/StorePages must still work
@@ -584,6 +612,23 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
             )
             .unwrap();
             assert_eq!(removed, 1);
+
+            // Omitted manage_collections defaults to true consistently with configured()
+            conn.execute("DELETE FROM ShelfContent", []).unwrap();
+            drop(stmt);
+            drop(conn);
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "use_collections_columns": true,
+                    "collections_columns": "tags",
+                    "create_collections": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let omitted_changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
+            assert!(omitted_changes > 0);
         },
     );
 }

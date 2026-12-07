@@ -836,14 +836,6 @@ pub fn merge_books(
     }
 
     fields.insert("tags".into(), tags.join(", "));
-    fields.insert(
-        "identifiers".into(),
-        ids_map
-            .into_iter()
-            .map(|(k, v)| format!("{k}:{v}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
     if !comments.trim().is_empty() {
         fields.insert("comments".into(), comments);
     }
@@ -894,7 +886,7 @@ pub fn merge_books(
     }
 
     let cover_opt = cover_bytes.as_deref().map(Some);
-    edit(root, target_id, &fields, cover_opt)?;
+    crate::metadata::edit_with_identifiers(root, target_id, &fields, cover_opt, Some(&ids_map))?;
 
     for path in formats_to_attach {
         crate::attach_format(root, target_id, &path, false)?;
@@ -1079,13 +1071,12 @@ pub fn copy_to_library(
         if let Some(r) = meta["rating"].as_f64().filter(|&v| v > 0.0) {
             fields.insert("rating".into(), r.to_string());
         }
+        let mut ids_map = BTreeMap::<String, String>::new();
         if let Some(obj) = meta["identifiers"].as_object() {
-            let pairs: Vec<String> = obj
-                .iter()
-                .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?.trim())))
-                .collect();
-            if !pairs.is_empty() {
-                fields.insert("identifiers".into(), pairs.join(", "));
+            for (k, v) in obj {
+                if let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    ids_map.insert(k.clone(), val.to_owned());
+                }
             }
         }
         for (key, sep, is_series) in &shared_custom {
@@ -1108,13 +1099,22 @@ pub fn copy_to_library(
             fields,
             cover,
         };
-        let format_paths: Vec<std::path::PathBuf> = book
-            .formats
-            .iter()
-            .filter_map(|f| book.file(&src_canon, f).ok())
-            .collect();
+        let mut format_paths = Vec::with_capacity(book.formats.len());
+        let mut attach_ok = true;
+        for f in &book.formats {
+            match book.file(&src_canon, f) {
+                Ok(path) => format_paths.push(path),
+                Err(e) => {
+                    report.errors.push(format!("Book #{id} ({}): {e}", f.name));
+                    attach_ok = false;
+                }
+            }
+        }
         let first_file = format_paths.first().map(std::path::PathBuf::as_path);
-        let new_id = match crate::add_checked(&dst_canon, first_file, &import, true) {
+        let ids_opt = (!ids_map.is_empty()).then_some(&ids_map);
+        let new_id = match crate::metadata::add_checked_with_identifiers(
+            &dst_canon, first_file, &import, true, ids_opt,
+        ) {
             Ok(Some(nid)) => nid,
             Ok(None) => {
                 report.errors.push(format!("Book #{id}: skipped duplicate"));
@@ -1125,7 +1125,6 @@ pub fn copy_to_library(
                 continue;
             }
         };
-        let mut attach_ok = true;
         for extra_file in format_paths.iter().skip(1) {
             if let Err(e) = crate::attach_format(&dst_canon, new_id, extra_file, false) {
                 report.errors.push(format!("Book #{id}: {e}"));
@@ -1134,20 +1133,17 @@ pub fn copy_to_library(
         }
         if let Err(e) = copy_data_files(&src_canon, id, &dst_canon, new_id) {
             report.errors.push(format!("Book #{id} data: {e}"));
+            attach_ok = false;
         }
         if let Err(e) = crate::annotations::copy_annotations(&src_canon, id, &dst_canon, new_id) {
             report.errors.push(format!("Book #{id} annotations: {e}"));
+            attach_ok = false;
         }
-        if let Ok(dst_db) = crate::connect(&dst_canon) {
-            let ts = read_field_text(&meta, "timestamp");
-            if !ts.trim().is_empty() && !ts.starts_with("0101-") {
-                let _ = dst_db.execute(
-                    "UPDATE books SET timestamp=? WHERE id=?",
-                    rusqlite::params![ts, new_id],
-                );
-            }
-            if let Ok(src_db) = crate::connect_read(&src_canon)
-                && let Ok((pages, algorithm, format, format_size, needs_scan)) = src_db.query_row(
+        let ts = read_field_text(&meta, "timestamp");
+        let ts_val = (!ts.trim().is_empty() && !ts.starts_with("0101-")).then_some(ts);
+        let pages_row = crate::connect_read(&src_canon).ok().and_then(|src_db| {
+            src_db
+                .query_row(
                     "SELECT pages, algorithm, format, format_size, needs_scan FROM books_pages_link WHERE book=?",
                     [id],
                     |r| {
@@ -1160,14 +1156,44 @@ pub fn copy_to_library(
                         ))
                     },
                 )
-            {
-                let _ = dst_db.execute(
-                    "INSERT INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(book) DO UPDATE SET pages=excluded.pages, algorithm=excluded.algorithm,
-                         format=excluded.format, format_size=excluded.format_size, needs_scan=excluded.needs_scan",
-                    rusqlite::params![new_id, pages, algorithm, format, format_size, needs_scan],
-                );
+                .ok()
+        });
+        if ts_val.is_some() || pages_row.is_some() {
+            let sync_res: Result<()> = (|| {
+                crate::journal::recover(&dst_canon)?;
+                let _lock = crate::journal::LibraryLock::take(&dst_canon)?;
+                let mut dst_db = crate::connect(&dst_canon)?;
+                let tx =
+                    dst_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Some(ref ts) = ts_val {
+                    tx.execute(
+                        "UPDATE books SET timestamp=? WHERE id=?",
+                        rusqlite::params![ts, new_id],
+                    )?;
+                }
+                if let Some((pages, algorithm, format, format_size, needs_scan)) = pages_row {
+                    tx.execute(
+                        "INSERT INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(book) DO UPDATE SET pages=excluded.pages, algorithm=excluded.algorithm,
+                             format=excluded.format, format_size=excluded.format_size, needs_scan=excluded.needs_scan",
+                        rusqlite::params![new_id, pages, algorithm, format, format_size, needs_scan],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO metadata_dirtied(book) VALUES(?)",
+                    [new_id],
+                )?;
+                let dst_rel: String =
+                    tx.query_row("SELECT path FROM books WHERE id=?", [new_id], |r| r.get(0))?;
+                let dst_dir = crate::journal::path_inside(&dst_canon, Path::new(&dst_rel))?;
+                crate::opf::save(&tx, new_id, &dst_dir)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = sync_res {
+                report.errors.push(format!("Book #{id} metadata sync: {e}"));
+                attach_ok = false;
             }
         }
         report.copied_books += 1;
@@ -1199,6 +1225,114 @@ pub fn rename_category(
     }
     if !matches!(field, "authors" | "series" | "tags" | "publisher") {
         return Err(format!("Unsupported category field: {field}").into());
+    }
+    if let Some(rep) = replacement
+        && old.to_lowercase() == rep.to_lowercase()
+        && old != rep
+    {
+        let (table, link_table, fk) = match field {
+            "authors" => ("authors", "books_authors_link", "author"),
+            "tags" => ("tags", "books_tags_link", "tag"),
+            "series" => ("series", "books_series_link", "series"),
+            "publisher" => ("publishers", "books_publishers_link", "publisher"),
+            _ => unreachable!(),
+        };
+        let db_old = if field == "authors" {
+            old.replace(',', "|")
+        } else {
+            old.to_owned()
+        };
+        let db_new = if field == "authors" {
+            rep.replace(',', "|")
+        } else {
+            rep.to_owned()
+        };
+        let affected_ids: Vec<i64> = {
+            crate::journal::recover(root)?;
+            let _lock = crate::journal::LibraryLock::take(root)?;
+            let mut db = crate::connect(root)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let matched_ids: Vec<i64> = tx
+                .prepare(&format!(
+                    "SELECT id FROM {table} WHERE name = ?1 COLLATE NOCASE OR rune_lower(name) = rune_lower(?1)"
+                ))?
+                .query_map([&db_old], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if matched_ids.is_empty() {
+                return Ok(0);
+            }
+            let mut book_ids = std::collections::BTreeSet::new();
+            for cat_id in &matched_ids {
+                let mut q =
+                    tx.prepare(&format!("SELECT book FROM {link_table} WHERE {fk} = ?1"))?;
+                for b in q.query_map([cat_id], |r| r.get::<_, i64>(0))? {
+                    book_ids.insert(b?);
+                }
+            }
+            let primary_id = matched_ids[0];
+            for &extra_id in matched_ids.iter().skip(1) {
+                tx.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO {link_table}(book, {fk}) SELECT book, ?1 FROM {link_table} WHERE {fk} = ?2"
+                    ),
+                    rusqlite::params![primary_id, extra_id],
+                )?;
+                tx.execute(
+                    &format!("DELETE FROM {link_table} WHERE {fk} = ?1"),
+                    [extra_id],
+                )?;
+                tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [extra_id])?;
+            }
+            if field == "authors" {
+                tx.execute(
+                    "UPDATE authors SET name = ?1, sort = CASE WHEN sort IS NULL OR lower(sort) = lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id = ?2",
+                    rusqlite::params![db_new, primary_id],
+                )?;
+            } else {
+                tx.execute(
+                    &format!("UPDATE {table} SET name = ?1 WHERE id = ?2"),
+                    rusqlite::params![db_new, primary_id],
+                )?;
+            }
+            for &book_id in &book_ids {
+                if field == "authors" {
+                    tx.execute(
+                        "UPDATE books SET author_sort=(SELECT group_concat(author_sort, ' & ') FROM (
+                            SELECT coalesce(a.sort,author_to_author_sort(a.name)) AS author_sort
+                            FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=?1 ORDER BY l.id
+                         )) WHERE id=?1",
+                        [book_id],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE books SET last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00','now') WHERE id=?1",
+                    [book_id],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO metadata_dirtied(book) VALUES(?1)",
+                    [book_id],
+                )?;
+            }
+            tx.commit()?;
+            book_ids.into_iter().collect()
+        };
+        let lib = crate::library::Library::open(root)?;
+        for book_id in &affected_ids {
+            let mut fields = BTreeMap::<String, String>::new();
+            if field == "authors"
+                && let Some(book) = lib.books.iter().find(|b| b.id == *book_id)
+            {
+                let joined = book
+                    .authors
+                    .iter()
+                    .map(|a| a.replace('&', "&&"))
+                    .collect::<Vec<_>>()
+                    .join(" & ");
+                fields.insert("authors".into(), joined);
+            }
+            edit(root, *book_id, &fields, None)?;
+        }
+        return Ok(affected_ids.len());
     }
     let lib = crate::library::Library::open(root)?;
     let mut updated = 0usize;
@@ -1363,6 +1497,8 @@ pub fn find_duplicates(lib: &crate::library::Library) -> Vec<DuplicateGroup> {
 
 /// Permanently remove all trashed books and formats under `<root>/.caltrash`.
 pub fn empty_trash(root: &Path) -> Result<usize> {
+    crate::journal::recover(root)?;
+    let _lock = crate::journal::LibraryLock::take(root)?;
     let trash = crate::journal::path_inside(root, Path::new(".caltrash"))?;
     let mut removed = 0usize;
     for sub in ["b", "f"] {
@@ -1380,6 +1516,15 @@ pub fn empty_trash(root: &Path) -> Result<usize> {
             }
             removed += 1;
         }
+    }
+    let db = crate::connect(root)?;
+    let has_rune_trash: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rune_trash')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_rune_trash {
+        db.execute("DELETE FROM rune_trash", [])?;
     }
     Ok(removed)
 }

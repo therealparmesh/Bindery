@@ -26,6 +26,7 @@ pub struct BookMetadata {
 
 pub(crate) const DC: &str = "http://purl.org/dc/elements/1.1/";
 pub(crate) const OPF: &str = "http://www.idpf.org/2007/opf";
+pub(crate) const OPF12: &str = "http://openebook.org/namespaces/oeb-package/1.0/";
 const XML_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -151,7 +152,9 @@ pub(crate) fn resolve(base: &str, href: &str) -> Option<String> {
 }
 
 fn attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
-    n.attribute((OPF, name)).or_else(|| n.attribute(name))
+    n.attribute((OPF, name))
+        .or_else(|| n.attribute((OPF12, name)))
+        .or_else(|| n.attribute(name))
 }
 
 fn value(node: Node<'_, '_>) -> String {
@@ -254,6 +257,11 @@ pub(crate) fn epub3_creator_has_role(metadata: Node<'_, '_>, creator: Node<'_, '
     })
 }
 
+pub(crate) fn is_series_collection(metadata: Node<'_, '_>, n: Node<'_, '_>) -> bool {
+    n.attribute("property") == Some("belongs-to-collection")
+        && refined(metadata, n, "collection-type").is_none_or(|t| t.eq_ignore_ascii_case("series"))
+}
+
 pub(crate) fn parse_xml_dtd(src: &str) -> Result<Document<'_>, roxmltree::Error> {
     Document::parse_with_options(
         src,
@@ -264,13 +272,14 @@ pub(crate) fn parse_xml_dtd(src: &str) -> Result<Document<'_>, roxmltree::Error>
     )
 }
 
-fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
-    #[derive(Clone, Eq, Hash, PartialEq)]
-    struct Author {
-        name: String,
-        sort: Option<String>,
-        sequence: i64,
-    }
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct Epub3AuthorRow {
+    name: String,
+    sort: Option<String>,
+    sequence: i64,
+}
+
+fn collect_epub3_authors(metadata: Node<'_, '_>) -> Vec<Epub3AuthorRow> {
     let mut by_id = BTreeMap::<&str, Vec<Node>>::new();
     for n in metadata.children() {
         if let Some(id) = refinement_target(n) {
@@ -295,7 +304,7 @@ fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let first = |p: &str| props.iter().find_map(|&m| property_text(m, p));
-        let row = Author {
+        let row = Epub3AuthorRow {
             name: normalized(name),
             sort: first("file-as")
                 .or_else(|| n.attribute((OPF, "file-as")))
@@ -335,6 +344,18 @@ fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
     let mut seen = std::collections::HashSet::new();
     chosen.retain(|v| seen.insert(v.clone()));
     chosen.sort_by_key(|v| v.sequence);
+    chosen
+}
+
+pub(crate) fn epub3_existing_authors(metadata: Node<'_, '_>) -> Vec<String> {
+    collect_epub3_authors(metadata)
+        .into_iter()
+        .map(|v| v.name)
+        .collect()
+}
+
+fn epub3_authors(metadata: Node<'_, '_>, book: &mut BookMetadata) {
+    let chosen = collect_epub3_authors(metadata);
     let sorts: Vec<_> = chosen
         .iter()
         .filter_map(|v| v.sort.as_deref())
@@ -496,10 +517,7 @@ pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         .ok()
                         .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 }
-                _ if n.attribute("property") == Some("belongs-to-collection")
-                    && m.series.is_none()
-                    && refined(node, n, "collection-type").as_deref() == Some("series") =>
-                {
+                _ if is_series_collection(node, n) && m.series.is_none() && !val.is_empty() => {
                     m.series = Some(val);
                     m.series_index = refined(node, n, "group-position")
                         .and_then(|i| i.parse::<f64>().ok())

@@ -119,10 +119,54 @@ impl Evidence {
     }
 }
 static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    let number = r"((?:97[89][ -]?)?(?:[0-9][ -]?){9}[0-9Xx])";
+    let number = r"((?:97[89](?:\s*-\s*| )?)?(?:[0-9](?:\s*-\s*| )?){9}[0-9Xx])";
     let digital = r"(?:e[\s-]?book|e[\s-]?pub|digital|electronic|kindle)";
     [format!(r"(?i)\be[- ]?ISBN(?:-1[03])?\s*[:#]?\s*{number}"),format!(r"(?i)\b{digital}(?:\s+(?:edition|format))?\s*[:(]?\s*(?:ISBN(?:-1[03])?)?\s*[):#-]*\s*{number}"),format!(r"(?i)\b(?:ISBN(?:-1[03])?\s*[:#]?\s*)?{number}\s*\(\s*{digital}\s*\)")].iter().map(|p|Regex::new(p).unwrap()).collect()
 });
+
+fn flatten_block_text(el: scraper::ElementRef<'_>, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            scraper::Node::Text(t) => out.push_str(t),
+            scraper::Node::Element(tag) => {
+                let block_break = matches!(
+                    tag.name(),
+                    "br" | "p"
+                        | "div"
+                        | "li"
+                        | "tr"
+                        | "td"
+                        | "th"
+                        | "dt"
+                        | "dd"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "blockquote"
+                        | "pre"
+                        | "hr"
+                );
+                if block_break {
+                    out.push(' ');
+                }
+                if let Some(child_el) = scraper::ElementRef::wrap(child) {
+                    flatten_block_text(child_el, out);
+                }
+                if block_break {
+                    out.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+}
 fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut f = z.by_name(name).map_err(|e| e.to_string())?;
     if f.size() > limit {
@@ -283,13 +327,9 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             {
                 continue;
             }
-            let text = block
-                .text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let mut raw_text = String::new();
+            flatten_block_text(block, &mut raw_text);
+            let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
             for pat in PATTERNS.iter() {
                 for c in pat.captures_iter(&text) {
                     let m = c.get(1).unwrap();

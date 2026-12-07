@@ -1,6 +1,8 @@
 //! Match cover artwork independently of retailer, file encoding and pixel dimensions.
 use crate::{Edition, Sources, plan::STORES};
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, imageops::FilterType};
+use image::{
+    DynamicImage, ImageDecoder, ImageReader, RgbImage, imageops::FilterType, metadata::Orientation,
+};
 use std::{
     io::Cursor,
     sync::atomic::{AtomicBool, Ordering},
@@ -23,7 +25,21 @@ impl Picture {
             .with_guessed_format()
             .map_err(|_| Rejected::Invalid)?;
         let mut decoder = reader.into_decoder().map_err(|_| Rejected::Invalid)?;
-        let (w, h) = decoder.dimensions();
+        let orientation = decoder.orientation().ok();
+        let (raw_w, raw_h) = decoder.dimensions();
+        let (w, h) = if matches!(
+            orientation,
+            Some(
+                Orientation::Rotate90
+                    | Orientation::Rotate270
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH
+            )
+        ) {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
         let aspect = w as f64 / h as f64;
         if u64::from(w) * u64::from(h) > 24_000_000
             || w.min(h) >= 600 && !(0.38..=1.05).contains(&aspect)
@@ -33,7 +49,6 @@ impl Picture {
         if w < 70 || h < 100 || !(0.38..=1.05).contains(&aspect) {
             return Err(Rejected::Invalid);
         }
-        let orientation = decoder.orientation().ok();
         let mut rgb = DynamicImage::from_decoder(decoder).map_err(|_| Rejected::Invalid)?;
         if let Some(o) = orientation {
             rgb.apply_orientation(o);
@@ -188,4 +203,66 @@ pub fn choose<S: Sources>(
             )
         })
         .map(|(_, p)| p.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, Rgb};
+
+    fn jpeg_with_exif_orientation(width: u32, height: u32, orientation: Option<u16>) -> Vec<u8> {
+        let pixels = RgbImage::from_fn(width, height, |x, y| {
+            Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 5 + y * 11) % 256) as u8,
+                ((x * 13 + y * 2) % 256) as u8,
+            ])
+        });
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(pixels)
+            .write_to(&mut buf, ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = buf.into_inner();
+        let Some(tag_val) = orientation else {
+            return jpeg;
+        };
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        // Build a minimal big-endian EXIF APP1 segment with Orientation tag (0x0112).
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"MM"); // big-endian TIFF
+        exif.extend_from_slice(&42u16.to_be_bytes());
+        exif.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset
+        exif.extend_from_slice(&1u16.to_be_bytes()); // 1 entry
+        exif.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation
+        exif.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+        exif.extend_from_slice(&1u32.to_be_bytes()); // count = 1
+        exif.extend_from_slice(&tag_val.to_be_bytes());
+        exif.extend_from_slice(&0u16.to_be_bytes()); // padding
+        exif.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
+
+        let mut out = Vec::with_capacity(jpeg.len() + exif.len() + 4);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn exif_rotated_portrait_cover_is_not_rejected_as_oversize() {
+        // Raw 900x600 (landscape aspect 1.5, min >= 600) with no EXIF rotation is rejected as Oversize.
+        let unrotated = jpeg_with_exif_orientation(900, 600, None);
+        assert!(matches!(Picture::open(unrotated), Err(Rejected::Oversize)));
+
+        // Same raw 900x600 pixels with EXIF Rotate90 (6) or Rotate270 (8) is a valid 600x900 portrait cover.
+        for orientation in [6u16, 8u16] {
+            let rotated = jpeg_with_exif_orientation(900, 600, Some(orientation));
+            let pic = Picture::open(rotated).unwrap_or_else(|_| {
+                panic!("EXIF orientation {orientation} portrait cover should be accepted")
+            });
+            assert_eq!((pic.width, pic.height), (600, 900));
+        }
+    }
 }

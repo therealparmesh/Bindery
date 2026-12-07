@@ -147,6 +147,11 @@ pub fn apply_with_stored<'a>(
                         _ => String::new(),
                     }
                 }
+                _ if custom_def.is_some_and(|d| d["datatype"] == "rating") => v
+                    .as_f64()
+                    .filter(|n| *n > 0.)
+                    .map(|n| (n / 2.0).to_string())
+                    .unwrap_or_default(),
                 _ => match v {
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),

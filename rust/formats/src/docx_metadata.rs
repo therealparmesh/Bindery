@@ -262,7 +262,11 @@ pub(crate) fn edit(
         let v = value.clone();
         match key.as_str() {
             "title" => core.push((DC, "title", v)),
-            "authors" => core.push((DC, "creator", crate::edit::split_authors(value).join(" & "))),
+            "authors" => core.push((
+                DC,
+                "creator",
+                crate::edit::join_authors(&crate::edit::split_authors(value)),
+            )),
             "comments" => core.push((DC, "description", v)),
             "tags" => core.push((CP, "keywords", v)),
             "languages" => {

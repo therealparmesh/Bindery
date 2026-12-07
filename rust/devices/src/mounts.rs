@@ -93,34 +93,44 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        let raw = root.to_string_lossy();
-        let trimmed = raw.trim_start_matches(r"\\?\");
-        let drive = trimmed
-            .chars()
-            .next()
-            .filter(|c| c.is_ascii_alphabetic())
-            .filter(|_| trimmed.as_bytes().get(1) == Some(&b':'))
-            .map(|c| format!("{c}:"))
-            .ok_or_else(|| io::Error::other("Invalid Windows drive path for eject"))?;
-        let script = format!(
+        let drive = windows_drive_letter(root)?;
+        let drive_root = format!(r"{drive}\");
+        let ioctl_script = windows_ioctl_eject_script(&drive);
+        let ioctl = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ioctl_script])
+            .output();
+        if let Ok(out) = &ioctl
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        // Fallback 1: Shell.Application verb (only trust it if the volume actually unmounts).
+        let shell_script = format!(
             "$shell = New-Object -comObject Shell.Application; \
              $item = $shell.Namespace(17).ParseName('{drive}'); \
              if ($null -eq $item) {{ exit 1 }}; \
              $item.InvokeVerb('Eject')"
         );
         let ps = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &shell_script])
             .output();
         if let Ok(out) = &ps
             && out.status.success()
         {
-            return Ok(());
+            for _ in 0..20 {
+                if !Path::new(&drive_root).exists() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
+        // Fallback 2: language-independent mountvol /P dismount.
         let dismount = Command::new("mountvol")
-            .args([format!(r"{drive}\"), "/P".into()])
+            .args([drive_root.as_str(), "/P"])
             .output();
         if let Ok(out) = &dismount
             && out.status.success()
+            && !Path::new(&drive_root).exists()
         {
             return Ok(());
         }
@@ -136,6 +146,53 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
             "Eject is not supported on this platform",
         ))
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_drive_letter(root: &Path) -> io::Result<String> {
+    let raw = root.to_string_lossy();
+    let trimmed = raw.trim_start_matches(r"\\?\");
+    trimmed
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .filter(|_| trimmed.as_bytes().get(1) == Some(&b':'))
+        .map(|c| format!("{}:", c.to_ascii_uppercase()))
+        .ok_or_else(|| io::Error::other("Invalid Windows drive path for eject"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_ioctl_eject_script(drive: &str) -> String {
+    format!(
+        "Add-Type -TypeDefinition @'\n\
+using System;\n\
+using System.Runtime.InteropServices;\n\
+public static class BinderyWinEject {{\n\
+    [DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)]\n\
+    static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);\n\
+    [DllImport(\"kernel32.dll\", SetLastError = true)]\n\
+    static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, uint inSize, IntPtr outBuf, uint outSize, out uint ret, IntPtr ov);\n\
+    [DllImport(\"kernel32.dll\", SetLastError = true)]\n\
+    static extern bool CloseHandle(IntPtr h);\n\
+    public static int Eject(string drive) {{\n\
+        IntPtr h = CreateFile(@\"\\\\.\\\" + drive, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);\n\
+        if (h == new IntPtr(-1)) return Marshal.GetLastWin32Error();\n\
+        try {{\n\
+            uint ret;\n\
+            if (!DeviceIoControl(h, 0x00090018u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return Marshal.GetLastWin32Error();\n\
+            if (!DeviceIoControl(h, 0x00090020u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return Marshal.GetLastWin32Error();\n\
+            byte[] allow = new byte[] {{ 0 }};\n\
+            DeviceIoControl(h, 0x002D4804u, allow, 1, IntPtr.Zero, 0, out ret, IntPtr.Zero);\n\
+            if (!DeviceIoControl(h, 0x002D4808u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return Marshal.GetLastWin32Error();\n\
+            return 0;\n\
+        }} finally {{\n\
+            CloseHandle(h);\n\
+        }}\n\
+    }}\n\
+}}\n\
+'@\n\
+exit ([BinderyWinEject]::Eject('{drive}'))"
+    )
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -262,5 +319,21 @@ mod tests {
             m_main.display(),
         );
         assert_eq!(volumes(&usb, &blocks, &records).unwrap(), [m_main, m_card]);
+    }
+
+    #[test]
+    fn windows_drive_extraction_and_ioctl_eject_script() {
+        assert_eq!(windows_drive_letter(Path::new(r"E:\")).unwrap(), "E:");
+        assert_eq!(
+            windows_drive_letter(Path::new(r"\\?\f:\Books")).unwrap(),
+            "F:"
+        );
+        assert!(windows_drive_letter(Path::new("/mnt/kobo")).is_err());
+
+        let script = windows_ioctl_eject_script("E:");
+        assert!(script.contains("0x00090018u")); // FSCTL_LOCK_VOLUME
+        assert!(script.contains("0x00090020u")); // FSCTL_DISMOUNT_VOLUME
+        assert!(script.contains("0x002D4808u")); // IOCTL_STORAGE_EJECT_MEDIA
+        assert!(script.contains("Eject('E:')"));
     }
 }

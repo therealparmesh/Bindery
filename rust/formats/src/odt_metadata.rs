@@ -35,14 +35,24 @@ fn normalize_ws(s: &str) -> String {
 }
 
 fn empty_meta(version: Option<&str>) -> String {
-    let ver = version.unwrap_or("1.3");
+    let ver = esc(version.unwrap_or("1.3"));
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}" office:version="{ver}"><office:meta/></office:document-meta>"#
     )
 }
 
 fn iso639_1(lang: &str) -> Option<String> {
-    let code = lang.trim().to_ascii_lowercase();
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(iso3) = crate::languages::canonical(trimmed) {
+        if let Some(l) = isolang::Language::from_639_3(iso3) {
+            return Some(l.to_639_1().unwrap_or_else(|| l.to_639_3()).to_owned());
+        }
+        return Some(iso3.to_owned());
+    }
+    let code = trimmed.to_ascii_lowercase();
     let primary = code.split(['-', '_']).next().unwrap_or(&code);
     if primary.is_empty() {
         return None;
@@ -58,6 +68,9 @@ fn iso639_1(lang: &str) -> Option<String> {
 }
 
 fn iso639_3(lang: &str) -> String {
+    if let Some(iso3) = crate::languages::canonical(lang) {
+        return iso3.to_owned();
+    }
     let code = lang.trim().to_ascii_lowercase();
     let primary = code.split(['-', '_']).next().unwrap_or(&code);
     if primary.len() == 2
@@ -348,7 +361,7 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         remove_um.push("opf.authors");
         let list = crate::edit::split_authors(v);
         if !list.is_empty() {
-            let val = list.join(" & ");
+            let val = crate::edit::join_authors(&list);
             added.push_str(&format!(
                 "<meta:initial-creator>{}</meta:initial-creator><dc:creator>{}</dc:creator>",
                 esc(&val),
@@ -557,7 +570,8 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         .map(|(k, v)| format!(" xmlns:{k}=\"{}\"", esc(v)))
         .collect();
     let out = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta{ns_decls} office:version="{version}"><office:meta>{inner}{added}</office:meta></office:document-meta>"#
+        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta{ns_decls} office:version="{}"><office:meta>{inner}{added}</office:meta></office:document-meta>"#,
+        esc(version)
     );
     roxmltree::Document::parse(&out)
         .map_err(|e| format!("Refusing to write malformed ODT meta.xml: {e}"))?;
@@ -565,10 +579,10 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
 }
 
 fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
-    let Ok(text) = std::str::from_utf8(raw) else {
+    let Ok((text, encoding)) = crate::metadata::decode_xml(raw, "META-INF/manifest.xml") else {
         return (None, None);
     };
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
         return (None, None);
     };
     let root = doc.root_element();
@@ -613,14 +627,15 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
         updated.push_str(tag_name);
         updated.push('>');
         updated.push_str(&text[root.range().end..]);
-        return (Some(updated.into_bytes()), version);
+        return (Some(encoding.encode(&updated)), version);
     }
-    if let Some(idx) = text.rfind("</") {
+    if let Some(rel_idx) = root_raw.rfind("</") {
+        let idx = root.range().start + rel_idx;
         let mut updated = String::with_capacity(text.len() + entry.len());
         updated.push_str(&text[..idx]);
         updated.push_str(&entry);
         updated.push_str(&text[idx..]);
-        return (Some(updated.into_bytes()), version);
+        return (Some(encoding.encode(&updated)), version);
     }
     (None, version)
 }

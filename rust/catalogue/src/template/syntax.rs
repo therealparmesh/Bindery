@@ -193,11 +193,11 @@ impl Parser {
             let precedence = match op {
                 "||" => 1,
                 "&&" => 2,
-                "&" => 4,
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "==#" | "!=#" | "<#" | ">#" | "<=#"
                 | ">=#" | "in" | "inlist" | "inlist_field" => 5,
-                "+" | "-" => 6,
-                "*" | "/" => 7,
+                "&" => 6,
+                "+" | "-" => 7,
+                "*" | "/" => 8,
                 _ => break,
             };
             if precedence < min {
@@ -270,7 +270,7 @@ impl Parser {
             }
             "!" | "+" | "-" => Ok(Expr::Unary(
                 name.clone(),
-                Box::new(self.expr(if name == "!" { 3 } else { 8 })?),
+                Box::new(self.expr(if name == "!" { 3 } else { 9 })?),
             )),
             "if" => self.conditional(),
             "def" => self.function(),

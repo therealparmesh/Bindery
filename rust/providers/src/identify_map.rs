@@ -165,10 +165,13 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                 match get("action") {
                     "replace" => {
                         let raw = get("replace");
-                        let replacement = if let Some(regex) = pattern {
-                            // Python replacement references are written as \1 or \g<name>.
+                        let replacement = if kind == "matches"
+                            && let Some(regex) = pattern
+                        {
+                            // Escape literal '$' before translating Python \1 / \g<name> backreferences.
+                            let escaped = raw.replace('$', "$$");
                             let replacement =
-                                BACKREFERENCE.replace_all(raw, |cap: &regex::Captures| {
+                                BACKREFERENCE.replace_all(&escaped, |cap: &regex::Captures| {
                                     format!(
                                         "${{{}}}",
                                         cap.get(1).or(cap.get(2)).map(|m| m.as_str()).unwrap_or("")
@@ -283,5 +286,53 @@ pub(crate) fn finish(book: &mut BookMetadata, prefs: &Value) {
     book.values.retain(|_, v| !v.is_empty());
     if !book.values.contains_key("series") {
         book.values.remove("series_index");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn not_matches_replace_replaces_entire_value_literally() {
+        let rules = json!([
+            {
+                "match_type": "not_matches",
+                "query": "^sci-fi",
+                "action": "replace",
+                "replace": "General Fiction"
+            }
+        ]);
+        assert_eq!(
+            map(vec!["Mystery".into()], &rules, Some(','), false),
+            vec!["General Fiction"]
+        );
+        assert_eq!(
+            map(vec!["Sci-Fi Space".into()], &rules, Some(','), false),
+            vec!["Sci-Fi Space"]
+        );
+        // Even if the pattern appears mid-string (so start() != 0 and not_matches fires),
+        // the entire value must be replaced rather than running regex.replace_all.
+        assert_eq!(
+            map(vec!["Classic Sci-Fi".into()], &rules, Some(','), false),
+            vec!["General Fiction"]
+        );
+    }
+
+    #[test]
+    fn matches_replace_preserves_literal_dollars_and_expands_python_backreferences() {
+        let rules = json!([
+            {
+                "match_type": "matches",
+                "query": "^(?P<kind>[a-z]+)-([0-9]+)$",
+                "action": "replace",
+                "replace": "$100 \\g<kind> $tag #\\2 $$"
+            }
+        ]);
+        assert_eq!(
+            map(vec!["book-42".into()], &rules, None, false),
+            vec!["$100 book $tag #42 $$"]
+        );
     }
 }

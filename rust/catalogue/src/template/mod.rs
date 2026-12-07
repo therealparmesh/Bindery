@@ -283,7 +283,6 @@ impl State<'_, '_> {
                         body,
                     );
                 }
-                let value = self.eval(source)?;
                 let sep = match separator {
                     Some(s) => self.eval(s)?,
                     None => ",".to_owned(),
@@ -291,20 +290,33 @@ impl State<'_, '_> {
                 if sep.is_empty() {
                     return Err("Empty template list separator".into());
                 }
-                let items = match self.ctx.value(&value) {
-                    Value::Array(v) => v
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>(),
-                    v => v
-                        .as_str()
-                        .unwrap_or(&value)
+                let items: Vec<String> = if let Expr::Variable(name) = source.as_ref()
+                    && !self.vars.contains_key(name)
+                    && !self.ctx.value(name).is_null()
+                {
+                    match self.ctx.value(name) {
+                        Value::Array(v) => v
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        v => v
+                            .as_str()
+                            .unwrap_or_default()
+                            .split(&sep)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    }
+                } else {
+                    let value = self.eval(source)?;
+                    value
                         .split(&sep)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .collect(),
+                        .collect()
                 };
                 self.iterate(var, items.into_iter(), body)?
             }
@@ -457,9 +469,9 @@ impl State<'_, '_> {
                         Expr::Block(items) if items.len() == 1 => &items[0],
                         other => other,
                     };
-                    let (key, default) = match arg {
-                        Expr::Variable(k) => (k, String::new()),
-                        Expr::Assign(k, expr) => (k, self.eval(expr)?),
+                    let (key, explicit) = match arg {
+                        Expr::Variable(k) => (k, None),
+                        Expr::Assign(k, expr) => (k, Some(self.eval(expr)?)),
                         _ => return Err(format!("Expected a variable in {name}").into()),
                     };
                     last = match name {
@@ -467,9 +479,16 @@ impl State<'_, '_> {
                             .vars
                             .get(&format!("*arg_{i}"))
                             .cloned()
-                            .unwrap_or(default),
-                        "globals" => self.globals.get(key).cloned().unwrap_or(default),
-                        _ => self.vars.get(key).cloned().unwrap_or(default),
+                            .unwrap_or_else(|| explicit.unwrap_or_default()),
+                        "globals" => self
+                            .globals
+                            .get(key)
+                            .cloned()
+                            .unwrap_or_else(|| explicit.unwrap_or_default()),
+                        _ => match explicit {
+                            Some(val) => val,
+                            None => self.vars.get(key).cloned().unwrap_or_default(),
+                        },
                     };
                     if name == "set_globals" {
                         self.globals.insert(key.clone(), last.clone());

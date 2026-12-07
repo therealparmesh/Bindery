@@ -124,11 +124,11 @@ fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, Stri
         && !raw.is_empty()
         && raw != "[]"
     {
-        let pairs: Vec<(String, String)> = serde_json::from_str(raw)
+        let pairs: Vec<(String, Option<String>)> = serde_json::from_str(raw)
             .map_err(|e| format!("Invalid search_replace JSON list: {e}"))?;
         for (pat, rep) in pairs {
             if !pat.is_empty() {
-                rules.push((pat, rep));
+                rules.push((pat, rep.unwrap_or_default()));
             }
         }
     }
@@ -144,8 +144,57 @@ fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, Stri
     Ok(rules)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+fn paper_size_points(name: &str) -> Option<(f32, f32)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "a0" => Some((2383.94, 3370.39)),
+        "a1" => Some((1683.78, 2383.94)),
+        "a2" => Some((1190.55, 1683.78)),
+        "a3" => Some((841.89, 1190.55)),
+        "a4" => Some((595.28, 841.89)),
+        "a5" => Some((419.53, 595.28)),
+        "a6" => Some((297.64, 419.53)),
+        "b0" => Some((2834.65, 4008.19)),
+        "b1" => Some((2004.09, 2834.65)),
+        "b2" => Some((1417.32, 2004.09)),
+        "b3" => Some((1000.63, 1417.32)),
+        "b4" => Some((708.66, 1000.63)),
+        "b5" => Some((498.90, 708.66)),
+        "b6" => Some((354.33, 498.90)),
+        "letter" => Some((612.0, 792.0)),
+        "legal" => Some((612.0, 1008.0)),
+        "executive" => Some((522.0, 756.0)),
+        "tabloid" | "ledger" => Some((792.0, 1224.0)),
+        "folio" => Some((595.28, 935.43)),
+        _ => None,
+    }
+}
+
+fn unit_to_points(unit: Option<&str>) -> f32 {
+    match unit.unwrap_or("inch").trim().to_ascii_lowercase().as_str() {
+        "point" => 1.0,
+        "inch" => 72.0,
+        "millimeter" => 72.0 / 25.4,
+        "centimeter" => 72.0 / 2.54,
+        "pica" => 12.0,
+        "didot" => 72.0 / 67.567,
+        "cicero" => 12.0 * 72.0 / 67.567,
+        "devicepixel" => 0.75,
+        _ => 72.0,
+    }
+}
+
+fn parse_custom_size(raw: &str, unit: Option<&str>) -> Option<(f32, f32)> {
+    let (w, h) = raw.trim().split_once(['x', 'X'])?;
+    let w: f32 = w.trim().parse().ok()?;
+    let h: f32 = h.trim().parse().ok()?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let scale = unit_to_points(unit);
+    Some((w * scale, h * scale))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PdfOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdf_page_width: Option<f32>,
@@ -157,26 +206,98 @@ pub struct PdfOutput {
     pub pdf_font_size: Option<f32>,
 }
 
+impl<'de> Deserialize<'de> for PdfOutput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let map = Map::<String, Value>::deserialize(deserializer)?;
+        Ok(Self::from_map(&map))
+    }
+}
+
 impl PdfOutput {
+    fn from_map(map: &Map<String, Value>) -> Self {
+        let f32_key = |k: &str| {
+            map.get(k)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+        };
+        let unit = map.get("unit").and_then(Value::as_str);
+        let (width, height) = if let Some(custom) = map.get("custom_size").and_then(Value::as_str)
+            && let Some((w, h)) = parse_custom_size(custom, unit)
+        {
+            (Some(w), Some(h))
+        } else if let Some(paper) = map.get("paper_size").and_then(Value::as_str)
+            && let Some((w, h)) = paper_size_points(paper)
+        {
+            (Some(w), Some(h))
+        } else {
+            (f32_key("pdf_page_width"), f32_key("pdf_page_height"))
+        };
+        let margins: Vec<f32> = [
+            "pdf_page_margin_left",
+            "pdf_page_margin_right",
+            "pdf_page_margin_top",
+            "pdf_page_margin_bottom",
+        ]
+        .into_iter()
+        .filter_map(f32_key)
+        .collect();
+        let pdf_margin = if !margins.is_empty() {
+            Some(margins.iter().sum::<f32>() / margins.len() as f32)
+        } else {
+            f32_key("pdf_margin")
+        };
+        let pdf_font_size = f32_key("pdf_default_font_size").or_else(|| f32_key("pdf_font_size"));
+        Self {
+            pdf_page_width: width,
+            pdf_page_height: height,
+            pdf_margin,
+            pdf_font_size,
+        }
+    }
+
     pub fn load() -> Result<Self> {
         load_output("pdf_output")
     }
 
     pub fn save(&self) -> Result<()> {
-        let mut remove = Vec::new();
-        if self.pdf_page_width.is_none() {
-            remove.push("pdf_page_width");
+        let mut patch = Map::new();
+        let mut remove = vec![
+            "pdf_page_width",
+            "pdf_page_height",
+            "pdf_margin",
+            "pdf_font_size",
+        ];
+        if self.pdf_page_width.is_some() || self.pdf_page_height.is_some() {
+            let w = self.pdf_page_width.unwrap_or(612.0);
+            let h = self.pdf_page_height.unwrap_or(792.0);
+            patch.insert("custom_size".into(), Value::String(format!("{w}x{h}")));
+            patch.insert("unit".into(), Value::String("point".into()));
+            remove.push("paper_size");
+        } else {
+            remove.push("custom_size");
+            remove.push("paper_size");
         }
-        if self.pdf_page_height.is_none() {
-            remove.push("pdf_page_height");
+        if let Some(m) = self.pdf_margin {
+            let val = serde_json::json!(m);
+            patch.insert("pdf_page_margin_left".into(), val.clone());
+            patch.insert("pdf_page_margin_right".into(), val.clone());
+            patch.insert("pdf_page_margin_top".into(), val.clone());
+            patch.insert("pdf_page_margin_bottom".into(), val);
+        } else {
+            remove.extend([
+                "pdf_page_margin_left",
+                "pdf_page_margin_right",
+                "pdf_page_margin_top",
+                "pdf_page_margin_bottom",
+            ]);
         }
-        if self.pdf_margin.is_none() {
-            remove.push("pdf_margin");
+        if let Some(f) = self.pdf_font_size {
+            patch.insert("pdf_default_font_size".into(), serde_json::json!(f));
+        } else {
+            remove.push("pdf_default_font_size");
         }
-        if self.pdf_font_size.is_none() {
-            remove.push("pdf_font_size");
-        }
-        save_output_removing("pdf_output", self, &remove)
+        save_output_removing("pdf_output", &Value::Object(patch), &remove)
     }
 
     fn validate(&self) -> Result<()> {
@@ -184,17 +305,17 @@ impl PdfOutput {
         let height = self.pdf_page_height.unwrap_or(792.0);
         let margin = self.pdf_margin.unwrap_or(54.0);
         let font = self.pdf_font_size.unwrap_or(11.0);
-        if !width.is_finite() || width < 72.0 {
-            return Err("PDF page width must be at least 72 pt.".into());
+        if !width.is_finite() || width < 200.0 {
+            return Err("PDF page width must be at least 200 pt.".into());
         }
-        if !height.is_finite() || height < 72.0 {
-            return Err("PDF page height must be at least 72 pt.".into());
+        if !height.is_finite() || height < 200.0 {
+            return Err("PDF page height must be at least 200 pt.".into());
         }
-        if !margin.is_finite() || margin < 0.0 || margin * 2.0 >= width.min(height) {
-            return Err("PDF margin must be non-negative and smaller than half the page.".into());
+        if !margin.is_finite() || margin < 12.0 || margin * 2.0 >= width.min(height) {
+            return Err("PDF margin must be at least 12 pt and smaller than half the page.".into());
         }
-        if !font.is_finite() || !(4.0..=72.0).contains(&font) {
-            return Err("PDF font size must be between 4 and 72 pt.".into());
+        if !font.is_finite() || !(6.0..=28.0).contains(&font) {
+            return Err("PDF font size must be between 6 and 28 pt.".into());
         }
         Ok(())
     }
@@ -499,5 +620,110 @@ mod tests {
         assert_eq!(sr_map["sr1_search"], "old");
         assert_eq!(sr_map["sr1_replace"], "");
         assert_eq!(sr_map["sr2_search"], "");
+    }
+
+    #[test]
+    fn search_replace_null_replacement_and_pdf_output_calibre_keys_roundtrip() {
+        let mut d = Defaults::default();
+        d.search_replace.search_replace = Some(r#"[["foo", null], ["bar", "baz"]]"#.into());
+        let opts = d.convert_options().unwrap();
+        assert_eq!(
+            opts.search_replace,
+            vec![("foo".into(), String::new()), ("bar".into(), "baz".into())]
+        );
+
+        // Read stock Calibre paper_size, margins, and default font size
+        let from_a4: PdfOutput = serde_json::from_str(
+            r#"{
+                "paper_size": "a4",
+                "pdf_page_margin_left": 36.0,
+                "pdf_page_margin_right": 36.0,
+                "pdf_page_margin_top": 36.0,
+                "pdf_page_margin_bottom": 36.0,
+                "pdf_default_font_size": 12.0
+            }"#,
+        )
+        .unwrap();
+        assert!((from_a4.pdf_page_width.unwrap() - 595.28).abs() < 0.05);
+        assert!((from_a4.pdf_page_height.unwrap() - 841.89).abs() < 0.05);
+        assert_eq!(from_a4.pdf_margin, Some(36.0));
+        assert_eq!(from_a4.pdf_font_size, Some(12.0));
+
+        // Read stock Calibre custom_size with inch unit
+        let from_custom: PdfOutput = serde_json::from_str(
+            r#"{"custom_size": "8.5x11", "unit": "inch", "pdf_default_font_size": 11.0}"#,
+        )
+        .unwrap();
+        assert_eq!(from_custom.pdf_page_width, Some(612.0));
+        assert_eq!(from_custom.pdf_page_height, Some(792.0));
+
+        // Backward-compatible read of legacy Bindery keys
+        let from_legacy: PdfOutput = serde_json::from_str(
+            r#"{"pdf_page_width": 500.0, "pdf_page_height": 700.0, "pdf_margin": 40.0, "pdf_font_size": 10.5}"#,
+        )
+        .unwrap();
+        assert_eq!(from_legacy.pdf_page_width, Some(500.0));
+        assert_eq!(from_legacy.pdf_page_height, Some(700.0));
+        assert_eq!(from_legacy.pdf_margin, Some(40.0));
+        assert_eq!(from_legacy.pdf_font_size, Some(10.5));
+
+        // Validation limits align with ebook-rs (>= 200, >= 12, 6..=28)
+        let mut bad = Defaults::default();
+        bad.pdf_output.pdf_page_width = Some(199.0);
+        assert!(bad.validate().is_err());
+        bad.pdf_output.pdf_page_width = Some(400.0);
+        bad.pdf_output.pdf_margin = Some(8.0);
+        assert!(bad.validate().is_err());
+        bad.pdf_output.pdf_margin = Some(12.0);
+        bad.pdf_output.pdf_font_size = Some(5.0);
+        assert!(bad.validate().is_err());
+        bad.pdf_output.pdf_font_size = Some(29.0);
+        assert!(bad.validate().is_err());
+        bad.pdf_output.pdf_font_size = Some(12.0);
+        assert!(bad.validate().is_ok());
+
+        // Save writes stock Calibre keys and preserves unknown keys in pdf_output.py
+        let child = "BINDERY_PDF_PREFS_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "conversion_preferences::tests::search_replace_null_replacement_and_pdf_output_calibre_keys_roundtrip",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let conv = crate::preferences::config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(
+            conv.join("pdf_output.py"),
+            b"json:{\"pdf_serif_family\": \"Georgia\"}",
+        )
+        .unwrap();
+        let pdf = PdfOutput {
+            pdf_page_width: Some(500.0),
+            pdf_page_height: Some(700.0),
+            pdf_margin: Some(36.0),
+            pdf_font_size: Some(12.0),
+        };
+        pdf.save().unwrap();
+        let raw_map =
+            decode_recommendations(&fs::read(conv.join("pdf_output.py")).unwrap()).unwrap();
+        assert_eq!(raw_map["pdf_serif_family"], "Georgia");
+        assert_eq!(raw_map["custom_size"], "500x700");
+        assert_eq!(raw_map["unit"], "point");
+        assert_eq!(raw_map["pdf_page_margin_left"], 36.0);
+        assert_eq!(raw_map["pdf_page_margin_right"], 36.0);
+        assert_eq!(raw_map["pdf_page_margin_top"], 36.0);
+        assert_eq!(raw_map["pdf_page_margin_bottom"], 36.0);
+        assert_eq!(raw_map["pdf_default_font_size"], 12.0);
+        assert!(!raw_map.contains_key("pdf_page_width"));
+        assert_eq!(PdfOutput::load().unwrap(), pdf);
     }
 }

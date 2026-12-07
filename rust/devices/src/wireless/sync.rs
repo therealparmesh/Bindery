@@ -174,7 +174,7 @@ impl Peer {
                                 r.get::<_, String>(0)
                             })
                             .optional()
-                            && let Ok(Some(cover)) = crate::covers::thumbnail_from_dir(
+                            && let Ok(Some(cover)) = crate::covers::thumbnail_fit_from_dir(
                                 &root.join(rel_dir),
                                 self.cover_width,
                                 self.cover_height,

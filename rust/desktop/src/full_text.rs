@@ -159,7 +159,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                                 ready,
                                 move |s, _| {
                                     s.full_text = None;
+                                    s.tools_visible = false;
+                                    s.devices.visible = false;
                                     s.query = TextEdit::new("");
+                                    s.tag_filters.clear();
+                                    s.active_virtual_library = None;
+                                    s.on_device_only = false;
                                     s.selected = Some(id);
                                     s.filter();
                                 },

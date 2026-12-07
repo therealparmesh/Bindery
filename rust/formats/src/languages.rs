@@ -26,7 +26,21 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
     LOOKUP.get(language.as_str()).copied()
 }
 
-fn locale(raw: &str) -> Option<(&'static str, Option<&'static str>)> {
+fn script_subtag(part: &str) -> Option<&'static str> {
+    if part.eq_ignore_ascii_case("hans") {
+        Some("Hans")
+    } else if part.eq_ignore_ascii_case("hant") {
+        Some("Hant")
+    } else if part.eq_ignore_ascii_case("cyrl") {
+        Some("Cyrl")
+    } else if part.eq_ignore_ascii_case("latn") {
+        Some("Latn")
+    } else {
+        None
+    }
+}
+
+fn locale(raw: &str) -> Option<(&'static str, Option<&'static str>, Option<&'static str>)> {
     static COUNTRIES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         let mut m = HashMap::new();
         for row in include_str!("country_codes.tsv").lines() {
@@ -36,18 +50,25 @@ fn locale(raw: &str) -> Option<(&'static str, Option<&'static str>)> {
         }
         m
     });
-    let mut parts = raw
-        .trim()
-        .split(['-', '_'])
-        .filter(|s| !matches!(*s, "Cyrl" | "Latn"));
+    let mut parts = raw.trim().split(['-', '_']);
     let language = canonical(parts.next()?)?;
-    let country = parts
-        .next()
-        .and_then(|c| COUNTRIES.get(c.to_uppercase().as_str()).copied());
-    Some((language, country))
+    let mut script = None;
+    let mut country = None;
+    for part in parts {
+        if script.is_none()
+            && let Some(sc) = script_subtag(part)
+        {
+            script = Some(sc);
+        } else if country.is_none()
+            && let Some(&region) = COUNTRIES.get(part.to_uppercase().as_str())
+        {
+            country = Some(region);
+        }
+    }
+    Some((language, script, country))
 }
 
-/// OPF updates keep a publisher's country suffix unless the new metadata specifies one.
+/// OPF updates keep a publisher's script/country suffix unless the new metadata specifies one.
 pub(crate) fn for_opf<'a>(original: impl Iterator<Item = &'a str>, requested: &str) -> Vec<String> {
     static SHORT: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         include_str!("languages.tsv")
@@ -60,15 +81,25 @@ pub(crate) fn for_opf<'a>(original: impl Iterator<Item = &'a str>, requested: &s
             })
             .collect()
     });
-    let countries: HashMap<_, _> = original.filter_map(locale).collect();
+    let originals: HashMap<_, _> = original
+        .filter_map(locale)
+        .map(|(code, script, country)| (code, (script, country)))
+        .collect();
     requested
         .split(',')
         .filter_map(locale)
-        .map(|(code, country)| {
+        .map(|(code, req_script, req_country)| {
             let code2 = SHORT.get(code).copied().unwrap_or(code);
-            match country.or_else(|| countries.get(code).copied().flatten()) {
-                Some(region) => format!("{code2}-{region}"),
-                None => code2.into(),
+            let (script, country) = if req_script.is_some() || req_country.is_some() {
+                (req_script, req_country)
+            } else {
+                originals.get(code).copied().unwrap_or((None, None))
+            };
+            match (script, country) {
+                (Some(sc), Some(region)) => format!("{code2}-{sc}-{region}"),
+                (Some(sc), None) => format!("{code2}-{sc}"),
+                (None, Some(region)) => format!("{code2}-{region}"),
+                (None, None) => code2.into(),
             }
         })
         .collect()

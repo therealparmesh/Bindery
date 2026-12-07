@@ -12,6 +12,12 @@ fn version(db: &Connection) -> Result<i64> {
 /// Current catalogues can still be opened from read-only media.
 pub(crate) fn needs_upgrade(db: &Connection) -> Result<bool> {
     let current = version(db)?;
+    if current > CURRENT {
+        return Err(format!(
+            "Unsupported calibre library schema version {current} (maximum supported is {CURRENT})"
+        )
+        .into());
+    }
     if current == CURRENT {
         return Ok(
             db.query_row("SELECT NOT EXISTS(SELECT 1 FROM library_id)", [], |r| {
@@ -87,6 +93,12 @@ pub(crate) fn upgrade(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
     // Another process may have upgraded this file while SQLite waited for its lock.
     let original = version(&tx)?;
+    if original > CURRENT {
+        return Err(format!(
+            "Unsupported calibre library schema version {original} (maximum supported is {CURRENT})"
+        )
+        .into());
+    }
     for step in original..CURRENT {
         match step {
             1..=18 => {

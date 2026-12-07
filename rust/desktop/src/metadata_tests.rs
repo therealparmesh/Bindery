@@ -464,3 +464,186 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         "An earlier title"
     );
 }
+
+#[test]
+fn metadata_lookup_pubdate_cover_toggle_ignored_cover_revert_and_edition_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("LookupFixes");
+    actions::create(&root).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, "story").unwrap();
+    let cover_orig = dir.path().join("orig.png");
+    image::RgbImage::from_pixel(12, 16, image::Rgb([10, 20, 30]))
+        .save(&cover_orig)
+        .unwrap();
+    let cover_dl = dir.path().join("dl.png");
+    image::RgbImage::from_pixel(24, 32, image::Rgb([200, 100, 50]))
+        .save(&cover_dl)
+        .unwrap();
+
+    bindery_catalogue::add(
+        &root,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Original".into(),
+            authors: vec!["Ada".into()],
+            fields: [("pubdate".into(), "2020-05-10".into())]
+                .into_iter()
+                .collect(),
+            cover: Some(fs::read(&cover_orig).unwrap()),
+        },
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let book_id = state.editor.as_ref().unwrap().book_id;
+    let query = LookupQuery {
+        title: "Original".into(),
+        authors: "Ada".into(),
+        identifiers: String::new(),
+        source: None,
+    };
+
+    // 1. Partial pubdate ("2024-06") normalizes cleanly and syncs DateField; invalid pubdate does not poison it.
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            values: Values::from([("pubdate".into(), "2024-06".into())]),
+            ..Default::default()
+        },
+    );
+    let e = state.editor.as_ref().unwrap();
+    assert_eq!(e.value("pubdate"), "2024-06-15");
+    assert_eq!(
+        e.pubdate_field.value(),
+        rune_kit::DateValue::parse("2024-06-15")
+    );
+
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            values: Values::from([("pubdate".into(), "Spring 2024".into())]),
+            ..Default::default()
+        },
+    );
+    let e = state.editor.as_ref().unwrap();
+    assert_eq!(
+        e.value("pubdate"),
+        "2024-06-15",
+        "invalid pubdate must not poison draft"
+    );
+
+    // 2. Ignored "cover" preference prevents replacing cover draft.
+    let orig_cover_path = e.cover_path.clone();
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            cover: Some(cover_dl.clone()),
+            preferences: bindery_providers::ApplyPreferences {
+                ignored: ["cover".into()].into_iter().collect(),
+                append_comments: false,
+            },
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.editor.as_ref().unwrap().cover_path, orig_cover_path);
+
+    // 3. Non-ignored cover sets lookup_downloaded_cover and can toggle OFF then back ON in UI.
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            cover: Some(cover_dl.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        state.editor.as_ref().unwrap().cover_path.as_ref(),
+        Some(&cover_dl)
+    );
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (1450., 1700.),
+        Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.frame(0.5);
+    let (x, y) = rt.find("lookup-diff-cover").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().cover_path,
+        orig_cover_path,
+        "Toggling switch OFF must restore previous cover"
+    );
+    let (x, y) = rt.find("lookup-diff-cover").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().cover_path.as_ref(),
+        Some(&cover_dl),
+        "Toggling switch back ON must restore downloaded cover"
+    );
+
+    // 4. revert_draft resets confirm_discard and restores crop_box dimensions.
+    {
+        let ed = rt.state.editor.as_mut().unwrap();
+        ed.confirm_discard = true;
+        ed.revert_draft(rt.state.images.as_ref());
+        assert!(!ed.confirm_discard);
+        assert_eq!(ed.crop_box.text, "0, 0, 12, 16");
+    }
+
+    // 5. Edition choice does not clobber cached edition choices in last_lookup.
+    let edition = |title: &str| bindery_providers::BookMetadata {
+        values: Values::from([("title".into(), title.into())]),
+        ..Default::default()
+    };
+    rt.state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            choices: vec![edition("Edition A"), edition("Edition B")],
+            ..Default::default()
+        },
+    );
+    assert!(rt.state.editor.as_ref().unwrap().editions.is_some());
+    rt.state.received_lookup(
+        book_id,
+        query,
+        Downloaded {
+            values: Values::from([("title".into(), "Edition A".into())]),
+            from_edition_choice: true,
+            ..Default::default()
+        },
+    );
+    assert!(rt.state.editor.as_ref().unwrap().editions.is_none());
+    // Re-running download_metadata with the same query within 120s re-opens the cached edition chooser.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Original".into());
+    rt.state.download_metadata(None);
+    assert_eq!(
+        rt.state
+            .editor
+            .as_ref()
+            .unwrap()
+            .editions
+            .as_ref()
+            .map(|(_, list)| list.len()),
+        Some(2),
+        "Cached edition chooser must still be preserved after picking an edition"
+    );
+}

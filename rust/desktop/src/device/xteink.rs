@@ -172,6 +172,7 @@ impl State {
             return false;
         };
         let mut change = false;
+        let mut away = false;
         for e in m.events.try_iter() {
             change = true;
             x.selection = None;
@@ -183,9 +184,13 @@ impl State {
                 }
                 Presence::Away(msg) => {
                     x.state = None;
-                    x.status = msg
+                    x.status = msg;
+                    away = true;
                 }
             }
+        }
+        if away {
+            self.sync_on_device_filter();
         }
         change
     }
@@ -216,6 +221,9 @@ impl State {
             let _ = m.commands.send(Command::Probe);
         }
         x.status = "Searching for the X4…".into();
+        if endpoint_changed {
+            self.sync_on_device_filter();
+        }
     }
     fn xteink_work(
         &mut self,
@@ -494,6 +502,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         x.selection = None;
                         x.confirm = None;
                         x.status = "X4 ejected".into();
+                        s.sync_on_device_filter();
                     })),
             );
         if let Some((dir, e)) = &x.confirm {

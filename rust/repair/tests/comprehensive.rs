@@ -399,3 +399,90 @@ fn preview_stops_cleanly_when_cancelled() {
     let res = preview_with(&lib, &[id], Mode::Merge, &cancel, &mut sources);
     assert!(res.is_err() || res.unwrap().is_empty());
 }
+
+#[test]
+fn edition_read_extracts_hyphenated_isbn_split_by_inline_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("spanned.epub");
+    epub_with_copyright(&epub, "eBook ISBN: 978-0-<span>15</span>-603030-4");
+    let ev = edition::read(&epub).unwrap();
+    assert!(ev.labelled.contains("9780156030304"), "{ev:?}");
+
+    let epub2 = dir.path().join("spanned_multiline.epub");
+    epub_with_copyright(
+        &epub2,
+        "Print ISBN: 978-1-73611-057-7<br/>eBook ISBN: 978-1-\n<span>73611</span>-059-1",
+    );
+    let ev2 = edition::read(&epub2).unwrap();
+    assert!(ev2.labelled.contains("9781736110591"), "{ev2:?}");
+    assert!(!ev2.labelled.contains("9781736110577"), "{ev2:?}");
+}
+
+#[test]
+fn preview_omits_noop_author_sort_diff_when_author_sort_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("book.epub");
+    epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
+
+    // Stored author is inverted ("Author, Draft") so author_sort is already "Author, Draft".
+    // Repair normalizes author to "Draft Author" whose computed author_sort is still "Author, Draft".
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Author, Draft".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bindery_catalogue::metadata(&lib, id).unwrap()["author_sort"],
+        "Author, Draft"
+    );
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Google Books".into(), "9780156030304".into()),
+            vec![sample_edition(
+                "Google Books",
+                "9780156030304",
+                "Draft Title",
+                "Draft Author",
+            )],
+        )]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert!(p.actionable(), "{p:?}");
+    assert_eq!(
+        p.changes.get("authors").map(String::as_str),
+        Some("Draft Author")
+    );
+    assert!(
+        !p.changes.contains_key("author_sort"),
+        "spurious no-op author_sort change emitted: {:?}",
+        p.changes
+    );
+    assert!(
+        !p.descriptions()
+            .iter()
+            .any(|d| d.starts_with("author sort:")),
+        "spurious author_sort diff in descriptions: {:?}",
+        p.descriptions()
+    );
+    assert!(p.apply(&lib).unwrap());
+    let updated = bindery_catalogue::metadata(&lib, id).unwrap();
+    assert_eq!(updated["authors"], serde_json::json!(["Draft Author"]));
+    assert_eq!(updated["author_sort"], "Author, Draft");
+}

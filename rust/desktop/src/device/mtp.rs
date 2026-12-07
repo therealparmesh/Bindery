@@ -377,6 +377,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         |s, _| {
             s.devices.mtp.live = None;
             s.devices.mtp.rename = None;
+            s.sync_on_device_filter();
         },
     ));
     let Some(volume) = &browser.volume else {

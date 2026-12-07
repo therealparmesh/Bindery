@@ -1,9 +1,10 @@
 //! Format-agnostic annotation extraction, parsing, and export helpers
 //! (PDF `/Annots` via `lopdf`, Kindle `My Clippings.txt`, KOReader `.sdr/*.lua`,
-//! W3C Web Annotation JSON-LD via `ebook-rs`, and Markdown).
+//! W3C Web Annotation JSON-LD, and Markdown).
 
-use ebook_rs::annotations::{Annotation, AnnotationManager, AnnotationType};
+use chrono::{DateTime, NaiveDateTime};
 use lopdf::{Document, Object};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,15 +29,6 @@ impl AnnotationKind {
             Self::Underline => "underline",
             Self::Bookmark => "bookmark",
             Self::Note => "note",
-        }
-    }
-
-    fn to_ebook_rs(self) -> AnnotationType {
-        match self {
-            Self::Highlight => AnnotationType::Highlight,
-            Self::Underline => AnnotationType::Underline,
-            Self::Bookmark => AnnotationType::Bookmark,
-            Self::Note => AnnotationType::Note,
         }
     }
 }
@@ -222,6 +214,67 @@ fn split_kindle_title_author(header: &str) -> (String, Option<String>) {
     (trimmed.to_owned(), None)
 }
 
+fn extract_kindle_marker(part: &str, needles: &[&str]) -> Option<String> {
+    let cleaned = part.trim().trim_start_matches('-').trim();
+    let lower = cleaned.to_ascii_lowercase();
+    for needle in needles {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(needle) {
+            let idx = search_from + rel;
+            let before_ok = idx == 0 || !cleaned.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            let after_idx = idx + needle.len();
+            let after_ok =
+                after_idx >= cleaned.len() || !cleaned.as_bytes()[after_idx].is_ascii_alphabetic();
+            if before_ok && after_ok {
+                let slice = cleaned[idx..].trim();
+                if !slice.is_empty() {
+                    return Some(slice.to_owned());
+                }
+            }
+            search_from = idx + 1;
+        }
+    }
+    None
+}
+
+fn parse_kindle_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let date_part = if let Some(pos) = lower.find("added on") {
+        trimmed[pos + "added on".len()..].trim()
+    } else {
+        trimmed
+    };
+    let without_weekday = date_part.split_once(',').and_then(|(head, rest)| {
+        let h = head.trim();
+        (!h.is_empty() && h.bytes().all(|b| b.is_ascii_alphabetic())).then(|| rest.trim())
+    });
+    const FORMATS: &[&str] = &[
+        "%A, %B %d, %Y %I:%M:%S %p",
+        "%A, %B %e, %Y %I:%M:%S %p",
+        "%A, %d %B %Y %H:%M:%S",
+        "%A, %B %d, %Y, %I:%M %p",
+        "%A, %B %d, %Y %I:%M %p",
+        "%A, %B %d, %Y %H:%M:%S",
+        "%B %d, %Y %I:%M:%S %p",
+        "%B %e, %Y %I:%M:%S %p",
+        "%B %d, %Y, %I:%M %p",
+        "%B %d, %Y %I:%M %p",
+        "%B %d, %Y %H:%M:%S",
+        "%d %B %Y %H:%M:%S",
+        "%d %B %Y %I:%M:%S %p",
+        "%Y-%m-%d %H:%M:%S",
+    ];
+    for candidate in std::iter::once(date_part).chain(without_weekday) {
+        for fmt in FORMATS {
+            if let Ok(dt) = NaiveDateTime::parse_from_str(candidate, fmt) {
+                return dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Parse Kindle `My Clippings.txt` highlights, notes, and bookmarks.
 pub fn parse_kindle_clippings(raw: &str) -> Vec<ExtractedAnnotation> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
@@ -246,18 +299,30 @@ pub fn parse_kindle_clippings(raw: &str) -> Vec<ExtractedAnnotation> {
             AnnotationKind::Highlight
         };
         let parts: Vec<&str> = meta.split('|').map(str::trim).collect();
-        let location = parts
-            .iter()
-            .find(|p| {
-                let l = p.to_ascii_lowercase();
-                l.contains("location") || l.contains("page")
-            })
-            .map(|s| s.trim_start_matches('-').trim().to_owned())
-            .unwrap_or_default();
+        let mut page_part = None;
+        let mut loc_part = None;
+        for part in &parts {
+            if loc_part.is_none()
+                && let Some(found) = extract_kindle_marker(part, &["location", "loc."])
+            {
+                loc_part = Some(found);
+            }
+            if page_part.is_none()
+                && let Some(found) = extract_kindle_marker(part, &["page"])
+            {
+                page_part = Some(found);
+            }
+        }
+        let location = match (page_part, loc_part) {
+            (Some(p), Some(l)) => format!("{p}, {l}"),
+            (None, Some(l)) => l,
+            (Some(p), None) => p,
+            (None, None) => String::new(),
+        };
         let timestamp = parts
             .iter()
             .find(|p| p.to_ascii_lowercase().contains("added on"))
-            .map(|s| s.trim().to_owned());
+            .map(|s| parse_kindle_timestamp(s));
         let body = if lines.len() > 2 {
             lines[2..].join("\n")
         } else {
@@ -297,168 +362,728 @@ pub fn parse_kindle_clippings(raw: &str) -> Vec<ExtractedAnnotation> {
     out
 }
 
-fn unescape_lua_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('\'') => out.push('\''),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
+#[derive(Debug, Clone)]
+enum LuaValue {
+    String(String),
+    Number(String),
+    Bool,
+    Nil,
+    Table(Vec<(Option<String>, LuaValue)>),
+}
+
+impl LuaValue {
+    fn as_table(&self) -> Option<&[(Option<String>, LuaValue)]> {
+        match self {
+            Self::Table(entries) => Some(entries),
+            _ => None,
         }
     }
-    out
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_number(&self) -> Option<&str> {
+        match self {
+            Self::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&LuaValue> {
+        self.as_table()?
+            .iter()
+            .find(|(k, _)| k.as_deref() == Some(key))
+            .map(|(_, v)| v)
+    }
 }
 
-fn extract_lua_field(block: &str, key: &str) -> Option<String> {
-    let pat = format!(r#"\["{key}"\]\s*=\s*"((?:[^"\\]|\\.)*)""#);
-    let re = regex::Regex::new(&pat).ok()?;
-    re.captures(block)
-        .and_then(|c| c.get(1))
-        .map(|m| unescape_lua_string(m.as_str()))
+struct LuaParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
 }
 
-fn extract_lua_number(block: &str, key: &str) -> Option<String> {
-    let pat = format!(r#"\["{key}"\]\s*=\s*(\d+)"#);
-    let re = regex::Regex::new(&pat).ok()?;
-    re.captures(block)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_owned())
+impl<'a> LuaParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn long_bracket_level(&self, at: usize) -> Option<(usize, usize)> {
+        if self.bytes.get(at) != Some(&b'[') {
+            return None;
+        }
+        let mut p = at + 1;
+        while p < self.bytes.len() && self.bytes[p] == b'=' {
+            p += 1;
+        }
+        if self.bytes.get(p) == Some(&b'[') {
+            Some((p - at - 1, p + 1))
+        } else {
+            None
+        }
+    }
+
+    fn read_long_bracket_content(&mut self, level: usize, content_start: usize) -> String {
+        let mut start = content_start;
+        if self.bytes.get(start) == Some(&b'\r') && self.bytes.get(start + 1) == Some(&b'\n') {
+            start += 2;
+        } else if self.bytes.get(start) == Some(&b'\n') {
+            start += 1;
+        }
+        let mut p = start;
+        while p < self.bytes.len() {
+            if self.bytes[p] == b']' {
+                let mut q = p + 1;
+                let mut eq = 0;
+                while eq < level && self.bytes.get(q) == Some(&b'=') {
+                    q += 1;
+                    eq += 1;
+                }
+                if eq == level && self.bytes.get(q) == Some(&b']') {
+                    self.pos = q + 1;
+                    return self.src[start..p].to_owned();
+                }
+            }
+            p += 1;
+        }
+        self.pos = self.bytes.len();
+        self.src[start..].to_owned()
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'-'
+                && self.bytes[self.pos + 1] == b'-'
+            {
+                self.pos += 2;
+                if let Some((level, content_start)) = self.long_bracket_level(self.pos) {
+                    let _ = self.read_long_bracket_content(level, content_start);
+                } else {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_quoted_string(&mut self, quote: u8) -> String {
+        self.pos += 1; // skip opening quote
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == quote {
+                self.pos += 1;
+                break;
+            }
+            if b == b'\\' && self.pos + 1 < self.bytes.len() {
+                self.pos += 1;
+                let esc = self.bytes[self.pos];
+                match esc {
+                    b'n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                    }
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                    }
+                    b'\'' => {
+                        out.push('\'');
+                        self.pos += 1;
+                    }
+                    b'a' => {
+                        out.push('\x07');
+                        self.pos += 1;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        self.pos += 1;
+                    }
+                    b'v' => {
+                        out.push('\x0b');
+                        self.pos += 1;
+                    }
+                    b'\n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'\r' => {
+                        out.push('\n');
+                        self.pos += 1;
+                        if self.peek() == Some(b'\n') {
+                            self.pos += 1;
+                        }
+                    }
+                    b'x' if self.pos + 2 < self.bytes.len() => {
+                        if let Ok(hex) =
+                            std::str::from_utf8(&self.bytes[self.pos + 1..self.pos + 3])
+                            && let Ok(val) = u8::from_str_radix(hex, 16)
+                        {
+                            out.push(char::from(val));
+                            self.pos += 3;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    b'u' if self.bytes.get(self.pos + 1) == Some(&b'{') => {
+                        let start = self.pos + 2;
+                        if let Some(rel_end) = self.bytes[start..].iter().position(|&c| c == b'}') {
+                            if let Ok(hex) =
+                                std::str::from_utf8(&self.bytes[start..start + rel_end])
+                                && let Ok(code) = u32::from_str_radix(hex, 16)
+                                && let Some(ch) = char::from_u32(code)
+                            {
+                                out.push(ch);
+                            }
+                            self.pos = start + rel_end + 1;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    b'0'..=b'9' => {
+                        let start = self.pos;
+                        let mut end = start;
+                        while end < self.bytes.len()
+                            && self.bytes[end].is_ascii_digit()
+                            && end - start < 3
+                        {
+                            end += 1;
+                        }
+                        if let Ok(dec) = std::str::from_utf8(&self.bytes[start..end])
+                            && let Ok(val) = dec.parse::<u32>()
+                            && let Some(ch) = char::from_u32(val)
+                        {
+                            out.push(ch);
+                        }
+                        self.pos = end;
+                    }
+                    _ => {
+                        if let Some(ch) = self.src[self.pos..].chars().next() {
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(ch) = self.src[self.pos..].chars().next() {
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn parse_ident(&mut self) -> String {
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+        self.src[start..self.pos].to_owned()
+    }
+
+    fn parse_number(&mut self) -> String {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        if self.bytes.get(self.pos) == Some(&b'0')
+            && matches!(self.bytes.get(self.pos + 1), Some(b'x' | b'X'))
+        {
+            self.pos += 2;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_hexdigit() {
+                self.pos += 1;
+            }
+            return self.src[start..self.pos].to_owned();
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        self.src[start..self.pos].to_owned()
+    }
+
+    fn parse_table(&mut self, depth: usize) -> Option<LuaValue> {
+        if depth > 32 || self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1; // skip '{'
+        let mut entries = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b'}' {
+                self.pos += 1;
+                break;
+            }
+            if b == b',' || b == b';' {
+                self.pos += 1;
+                continue;
+            }
+            if b == b'[' && self.long_bracket_level(self.pos).is_none() {
+                self.pos += 1; // skip '['
+                self.skip_ws_and_comments();
+                let key_val = self.parse_value(depth + 1)?;
+                self.skip_ws_and_comments();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                }
+                self.skip_ws_and_comments();
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                }
+                let val = self.parse_value(depth + 1)?;
+                let key = match key_val {
+                    LuaValue::String(s) | LuaValue::Number(s) => Some(s),
+                    _ => None,
+                };
+                entries.push((key, val));
+            } else if b.is_ascii_alphabetic() || b == b'_' {
+                let saved = self.pos;
+                let ident = self.parse_ident();
+                self.skip_ws_and_comments();
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    let val = self.parse_value(depth + 1)?;
+                    entries.push((Some(ident), val));
+                } else {
+                    self.pos = saved;
+                    let val = self.parse_value(depth + 1)?;
+                    entries.push((None, val));
+                }
+            } else {
+                let val = self.parse_value(depth + 1)?;
+                entries.push((None, val));
+            }
+            self.skip_ws_and_comments();
+            if matches!(self.peek(), Some(b',' | b';')) {
+                self.pos += 1;
+            }
+        }
+        Some(LuaValue::Table(entries))
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<LuaValue> {
+        if depth > 32 {
+            return None;
+        }
+        self.skip_ws_and_comments();
+        let b = self.peek()?;
+        match b {
+            b'{' => self.parse_table(depth),
+            b'"' | b'\'' => Some(LuaValue::String(self.parse_quoted_string(b))),
+            b'[' => {
+                let (level, content_start) = self.long_bracket_level(self.pos)?;
+                Some(LuaValue::String(
+                    self.read_long_bracket_content(level, content_start),
+                ))
+            }
+            b'-' | b'0'..=b'9' => Some(LuaValue::Number(self.parse_number())),
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let ident = self.parse_ident();
+                match ident.as_str() {
+                    "true" | "false" => Some(LuaValue::Bool),
+                    "nil" => Some(LuaValue::Nil),
+                    _ => Some(LuaValue::String(ident)),
+                }
+            }
+            _ => {
+                self.pos += 1;
+                Some(LuaValue::Nil)
+            }
+        }
+    }
+
+    fn parse_root(&mut self) -> Option<LuaValue> {
+        if self.src.starts_with('\u{feff}') {
+            self.pos += '\u{feff}'.len_utf8();
+        }
+        self.skip_ws_and_comments();
+        if self.src[self.pos..].starts_with("return")
+            && self
+                .bytes
+                .get(self.pos + 6)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            self.pos += 6;
+        }
+        self.parse_value(0)
+    }
+}
+
+fn lua_doc_props(root: &LuaValue) -> (Option<String>, Option<String>) {
+    let Some(props) = root.get("doc_props") else {
+        return (None, None);
+    };
+    let title = props
+        .get("title")
+        .and_then(LuaValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let author = props
+        .get("authors")
+        .or_else(|| props.get("author"))
+        .and_then(LuaValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (title, author)
+}
+
+/// Extract `(title, authors)` from a KOReader `.sdr/metadata.*.lua` `doc_props` table.
+pub fn extract_koreader_doc_props(raw: &str) -> (Option<String>, Option<String>) {
+    let Some(root) = LuaParser::new(raw).parse_root() else {
+        return (None, None);
+    };
+    lua_doc_props(&root)
+}
+
+fn is_koreader_annotation_entry(val: &LuaValue) -> bool {
+    val.get("datetime").and_then(LuaValue::as_str).is_some()
+        && (val.get("text").and_then(LuaValue::as_str).is_some()
+            || val.get("note").and_then(LuaValue::as_str).is_some()
+            || val.get("notes").and_then(LuaValue::as_str).is_some()
+            || val.get("page").is_some()
+            || val.get("pos0").is_some())
+}
+
+fn collect_koreader_entries<'a>(val: &'a LuaValue, out: &mut Vec<&'a LuaValue>) {
+    if is_koreader_annotation_entry(val) {
+        out.push(val);
+        return;
+    }
+    if let Some(entries) = val.as_table() {
+        for (_, child) in entries {
+            collect_koreader_entries(child, out);
+        }
+    }
+}
+
+fn koreader_entry_page(entry: &LuaValue) -> String {
+    if let Some(pos0) = entry.get("pos0") {
+        if let Some(s) = pos0.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
+        if let Some(p) = pos0
+            .get("page")
+            .and_then(|v| v.as_number().or_else(|| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("page:{p}");
+        }
+    }
+    if let Some(page) = entry.get("page") {
+        if let Some(s) = page.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
+        if let Some(n) = page.as_number().map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("page:{n}");
+        }
+    }
+    if let Some(n) = entry
+        .get("pageno")
+        .and_then(LuaValue::as_number)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("page:{n}");
+    }
+    String::new()
 }
 
 /// Parse KOReader `.sdr/metadata.*.lua` highlights, notes, and bookmarks.
 pub fn parse_koreader_lua(raw: &str) -> Vec<ExtractedAnnotation> {
+    let Some(root) = LuaParser::new(raw).parse_root() else {
+        return Vec::new();
+    };
+    let (book_title, book_author) = lua_doc_props(&root);
+    let mut entry_nodes = Vec::new();
+    let mut found_section = false;
+    for section_key in ["annotations", "highlight", "bookmarks"] {
+        if let Some(section) = root.get(section_key) {
+            found_section = true;
+            collect_koreader_entries(section, &mut entry_nodes);
+        }
+    }
+    if !found_section {
+        collect_koreader_entries(&root, &mut entry_nodes);
+    }
+
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    // Track `(start_byte, has_nested_table)` so we ONLY inspect leaf entry tables
-    // (preventing outer container tables from combining fields across separate entries).
-    let bytes = raw.as_bytes();
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
+    for entry in entry_nodes {
+        let text = entry
+            .get("text")
+            .and_then(LuaValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let note_field = entry
+            .get("note")
+            .and_then(LuaValue::as_str)
+            .map(str::to_owned);
+        let notes_field = entry
+            .get("notes")
+            .and_then(LuaValue::as_str)
+            .map(str::to_owned);
+        let has_notes_only = text.is_empty()
+            && note_field.is_none()
+            && notes_field.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let note = note_field.or(notes_field).unwrap_or_default();
+        let drawer = entry
+            .get("drawer")
+            .and_then(LuaValue::as_str)
+            .unwrap_or_default();
+        let color = entry
+            .get("color")
+            .and_then(LuaValue::as_str)
+            .map(str::to_owned);
+        let chapter = entry
+            .get("chapter")
+            .and_then(LuaValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let datetime = entry
+            .get("datetime")
+            .and_then(LuaValue::as_str)
+            .map(str::to_owned);
+        let page = koreader_entry_page(entry);
+        if text.is_empty() && note.is_empty() {
             continue;
         }
-        match b {
-            b'"' => in_str = true,
-            b'{' => {
-                if let Some(parent) = stack.last_mut() {
-                    parent.1 = true;
-                }
-                stack.push((i, false));
-            }
-            b'}' => {
-                if let Some((start, has_nested)) = stack.pop() {
-                    if has_nested {
-                        continue;
-                    }
-                    let block = &raw[start..=i];
-                    if block.contains("[\"datetime\"]")
-                        && (block.contains("[\"text\"]")
-                            || block.contains("[\"note\"]")
-                            || block.contains("[\"notes\"]"))
-                    {
-                        let text = extract_lua_field(block, "text").unwrap_or_default();
-                        let note_field = extract_lua_field(block, "note");
-                        let notes_field = extract_lua_field(block, "notes");
-                        let has_notes_only = text.is_empty()
-                            && note_field.is_none()
-                            && notes_field.as_deref().is_some_and(|s| !s.trim().is_empty());
-                        let note = note_field.or(notes_field).unwrap_or_default();
-                        let drawer = extract_lua_field(block, "drawer").unwrap_or_default();
-                        let color = extract_lua_field(block, "color");
-                        let chapter = extract_lua_field(block, "chapter").unwrap_or_default();
-                        let datetime = extract_lua_field(block, "datetime");
-                        let page = extract_lua_field(block, "pos0")
-                            .or_else(|| extract_lua_field(block, "page"))
-                            .or_else(|| {
-                                extract_lua_number(block, "page").map(|p| format!("page:{p}"))
-                            })
-                            .unwrap_or_default();
-                        if text.is_empty() && note.is_empty() {
-                            continue;
-                        }
-                        let key = (
-                            text.clone(),
-                            note.clone(),
-                            datetime.clone().unwrap_or_default(),
-                        );
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                        let (kind, final_text, final_note) = if has_notes_only && drawer.is_empty()
-                        {
-                            (AnnotationKind::Bookmark, note, String::new())
-                        } else {
-                            let kind = match drawer.as_str() {
-                                "underscore" | "underline" => AnnotationKind::Underline,
-                                "" if text.is_empty() => AnnotationKind::Note,
-                                _ => AnnotationKind::Highlight,
-                            };
-                            (kind, text, note)
-                        };
-                        let location = if !chapter.is_empty() && !page.is_empty() {
-                            format!("{chapter} ({page})")
-                        } else if !chapter.is_empty() {
-                            chapter
-                        } else {
-                            page
-                        };
-                        out.push(ExtractedAnnotation {
-                            kind,
-                            text: final_text,
-                            note: final_note,
-                            color,
-                            location,
-                            author: None,
-                            timestamp: datetime,
-                            book_title: None,
-                            book_author: None,
-                        });
-                    }
-                }
-            }
-            _ => {}
+        let key = (
+            text.clone(),
+            note.clone(),
+            datetime.clone().unwrap_or_default(),
+        );
+        if !seen.insert(key) {
+            continue;
         }
+        let (kind, final_text, final_note) = if has_notes_only && drawer.is_empty() {
+            (AnnotationKind::Bookmark, note, String::new())
+        } else {
+            let kind = match drawer {
+                "underscore" | "underline" => AnnotationKind::Underline,
+                "" if text.is_empty() => AnnotationKind::Note,
+                _ => AnnotationKind::Highlight,
+            };
+            (kind, text, note)
+        };
+        let location = if !chapter.is_empty() && !page.is_empty() {
+            format!("{chapter} ({page})")
+        } else if !chapter.is_empty() {
+            chapter
+        } else {
+            page
+        };
+        out.push(ExtractedAnnotation {
+            kind,
+            text: final_text,
+            note: final_note,
+            color,
+            location,
+            author: None,
+            timestamp: datetime,
+            book_title: book_title.clone(),
+            book_author: book_author.clone(),
+        });
     }
     out
 }
 
-/// Export annotations as W3C Web Annotation Data Model (JSON-LD) via `ebook-rs`.
-pub fn to_w3c_json(source_iri: &str, items: &[ExtractedAnnotation]) -> Result<String, String> {
-    let mut mgr = AnnotationManager::new();
-    for (idx, item) in items.iter().enumerate() {
-        mgr.add(Annotation {
-            id: format!("ann-{idx}"),
-            cfi_range: item.location.clone(),
-            type_: item.kind.to_ebook_rs(),
-            color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
-            note: (!item.note.trim().is_empty()).then(|| item.note.clone()),
-            selected_text: (!item.text.trim().is_empty()).then(|| item.text.clone()),
-            created_at: item.timestamp.clone().unwrap_or_default(),
-        });
+fn is_epub_cfi(loc: &str) -> bool {
+    let t = loc.trim();
+    t.starts_with("epubcfi(") || (t.starts_with('/') && t.contains('!'))
+}
+
+fn normalize_iso_timestamp(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    mgr.to_w3c_json_with_source(source_iri)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.to_rfc3339());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        }
+    }
+    None
+}
+
+/// Export annotations as deterministic, spec-compliant W3C Web Annotation Data Model (JSON-LD).
+pub fn to_w3c_json(source_iri: &str, items: &[ExtractedAnnotation]) -> Result<String, String> {
+    let mut ordered: Vec<(usize, &ExtractedAnnotation)> = items.iter().enumerate().collect();
+    ordered.sort_by(|(idx_a, a), (idx_b, b)| {
+        (
+            a.book_title.as_deref().unwrap_or(""),
+            a.location.as_str(),
+            a.timestamp.as_deref().unwrap_or(""),
+            *idx_a,
+        )
+            .cmp(&(
+                b.book_title.as_deref().unwrap_or(""),
+                b.location.as_str(),
+                b.timestamp.as_deref().unwrap_or(""),
+                *idx_b,
+            ))
+    });
+
+    let mut out = Vec::with_capacity(ordered.len());
+    for (sorted_idx, (_, item)) in ordered.into_iter().enumerate() {
+        let mut selectors = Vec::new();
+        let loc = item.location.trim();
+        if !loc.is_empty() {
+            if is_epub_cfi(loc) {
+                selectors.push(json!({
+                    "type": "FragmentSelector",
+                    "conformsTo": "http://www.idpf.org/epub/linking/cfi/epub-cfi.html",
+                    "value": loc,
+                }));
+            } else {
+                selectors.push(json!({
+                    "type": "FragmentSelector",
+                    "value": loc,
+                }));
+            }
+        }
+        let exact = item.text.trim();
+        if !exact.is_empty() {
+            selectors.push(json!({
+                "type": "TextQuoteSelector",
+                "exact": exact,
+            }));
+        }
+
+        let mut target = Map::new();
+        target.insert("type".into(), json!("SpecificResource"));
+        target.insert("source".into(), json!(source_iri));
+        match selectors.len() {
+            0 => {}
+            1 => {
+                target.insert("selector".into(), selectors.remove(0));
+            }
+            _ => {
+                target.insert("selector".into(), Value::Array(selectors));
+            }
+        }
+        if let Some(color) = item
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            target.insert("styleClass".into(), json!(color));
+        } else if item.kind == AnnotationKind::Underline {
+            target.insert("styleClass".into(), json!("underline"));
+        }
+
+        let motivation = match item.kind {
+            AnnotationKind::Highlight | AnnotationKind::Underline => "highlighting",
+            AnnotationKind::Bookmark => "bookmarking",
+            AnnotationKind::Note => "commenting",
+        };
+
+        let mut obj = Map::new();
+        obj.insert("@context".into(), json!("http://www.w3.org/ns/anno.jsonld"));
+        obj.insert(
+            "id".into(),
+            json!(format!("urn:annotation:ann-{sorted_idx}")),
+        );
+        obj.insert("type".into(), json!("Annotation"));
+        obj.insert("motivation".into(), json!(motivation));
+        obj.insert("target".into(), Value::Object(target));
+
+        let note = item.note.trim();
+        if !note.is_empty() {
+            obj.insert(
+                "body".into(),
+                json!({
+                    "type": "TextualBody",
+                    "value": note,
+                    "format": "text/plain",
+                    "purpose": "commenting",
+                }),
+            );
+        }
+        if let Some(author) = item
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert(
+                "creator".into(),
+                json!({
+                    "type": "Person",
+                    "name": author,
+                }),
+            );
+        }
+        if let Some(created) = item.timestamp.as_deref().and_then(normalize_iso_timestamp) {
+            obj.insert("created".into(), json!(created));
+        }
+        out.push(Value::Object(obj));
+    }
+
+    serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
 /// Format annotations cleanly as Markdown.
@@ -581,30 +1206,111 @@ Litany against fear.\r\n\
         assert_eq!(parsed[0].book_author.as_deref(), Some("Frank Herbert"));
         assert_eq!(parsed[0].kind, AnnotationKind::Highlight);
         assert_eq!(parsed[0].text, "Fear is the mind-killer.");
+        assert_eq!(parsed[0].location, "page 12, Location 180-185");
+        assert_eq!(parsed[0].timestamp.as_deref(), Some("2026-04-01T10:00:00Z"));
         assert_eq!(parsed[1].kind, AnnotationKind::Note);
         assert_eq!(parsed[1].note, "Litany against fear.");
+        assert_eq!(parsed[1].location, "Location 185");
+        assert_eq!(parsed[1].timestamp.as_deref(), Some("2026-04-01T10:01:00Z"));
 
-        let lua = r#"return {
-    ["highlight"] = {
-        [14] = {
-            [1] = {
-                ["chapter"] = "Chapter 1",
-                ["datetime"] = "2026-04-02 14:22:00",
-                ["drawer"] = "lighten",
-                ["color"] = "yellow",
-                ["pos0"] = "/body/p[2].0",
-                ["text"] = "The lantern glowed.",
-                ["note"] = "Opening image",
+        let lua = r#"-- KOReader sidecar with comments, nested pboxes/pos0, single-quoted and long strings
+--[[ block comment with { unmatched brace and "quote ]]
+return {
+    ["doc_props"] = {
+        ["title"] = 'Harbour Lantern',
+        ["authors"] = [[Ada Lovelace]],
+    },
+    ["annotations"] = {
+        [1] = {
+            ["chapter"] = "Chapter 1",
+            ["datetime"] = "2026-04-02 14:22:00",
+            ["drawer"] = "lighten",
+            ["color"] = "yellow",
+            ["pboxes"] = {
+                [1] = { ["h"] = 20, ["w"] = 100, ["x"] = 50, ["y"] = 120 },
             },
+            ["pos0"] = { ["page"] = 14, ["x"] = 50, ["y"] = 120 },
+            ["pos1"] = { ["page"] = 14, ["x"] = 150, ["y"] = 140 },
+            ["text"] = "The lantern glowed.",
+            ["note"] = [[Opening image]],
+        },
+        [2] = {
+            ["chapter"] = 'Chapter 2',
+            ["datetime"] = "2026-04-02 14:25:00",
+            ["drawer"] = "underscore",
+            ["pos0"] = "/body/p[4].0",
+            ["text"] = 'Underlined phrase',
         },
     },
 }"#;
+        let (doc_title, doc_author) = extract_koreader_doc_props(lua);
+        assert_eq!(doc_title.as_deref(), Some("Harbour Lantern"));
+        assert_eq!(doc_author.as_deref(), Some("Ada Lovelace"));
+
         let ko = parse_koreader_lua(lua);
-        assert_eq!(ko.len(), 1);
+        assert_eq!(ko.len(), 2);
         assert_eq!(ko[0].kind, AnnotationKind::Highlight);
         assert_eq!(ko[0].text, "The lantern glowed.");
         assert_eq!(ko[0].note, "Opening image");
         assert_eq!(ko[0].color.as_deref(), Some("yellow"));
-        assert!(ko[0].location.contains("Chapter 1"));
+        assert_eq!(ko[0].location, "Chapter 1 (page:14)");
+        assert_eq!(ko[0].book_title.as_deref(), Some("Harbour Lantern"));
+        assert_eq!(ko[0].book_author.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(ko[1].kind, AnnotationKind::Underline);
+        assert_eq!(ko[1].text, "Underlined phrase");
+        assert_eq!(ko[1].location, "Chapter 2 (/body/p[4].0)");
+    }
+
+    #[test]
+    fn w3c_json_is_deterministic_and_spec_compliant() {
+        let items = vec![
+            ExtractedAnnotation {
+                kind: AnnotationKind::Underline,
+                text: "Second quote".into(),
+                note: String::new(),
+                color: Some("blue".into()),
+                location: "page:12".into(),
+                author: Some("Ada".into()),
+                timestamp: None,
+                book_title: Some("Book B".into()),
+                book_author: None,
+            },
+            ExtractedAnnotation {
+                kind: AnnotationKind::Highlight,
+                text: "First quote".into(),
+                note: "A comment".into(),
+                color: Some("yellow".into()),
+                location: "epubcfi(/6/4!/4/2/1:0)".into(),
+                author: None,
+                timestamp: Some("2026-04-02 14:22:00".into()),
+                book_title: Some("Book A".into()),
+                book_author: None,
+            },
+        ];
+        let json1 = to_w3c_json("urn:book:1", &items).unwrap();
+        let json2 = to_w3c_json("urn:book:1", &items).unwrap();
+        assert_eq!(json1, json2, "W3C JSON output must be deterministic");
+
+        let parsed: Vec<Value> = serde_json::from_str(&json1).unwrap();
+        assert_eq!(parsed.len(), 2);
+        // Book A sorts before Book B
+        assert_eq!(parsed[0]["motivation"], "highlighting");
+        assert_eq!(parsed[0]["created"], "2026-04-02T14:22:00Z");
+        assert_eq!(parsed[0]["body"]["value"], "A comment");
+        assert_eq!(
+            parsed[0]["target"]["selector"][0]["conformsTo"],
+            "http://www.idpf.org/epub/linking/cfi/epub-cfi.html"
+        );
+        // Second item is Underline -> standard "highlighting" (NOT "underlining"), non-CFI -> no epub-cfi conformsTo, empty timestamp -> no "created"
+        assert_eq!(parsed[1]["motivation"], "highlighting");
+        assert!(parsed[1].get("created").is_none());
+        assert!(parsed[1].get("body").is_none());
+        assert_eq!(parsed[1]["creator"]["name"], "Ada");
+        assert_eq!(parsed[1]["target"]["styleClass"], "blue");
+        assert!(
+            parsed[1]["target"]["selector"][0]
+                .get("conformsTo")
+                .is_none()
+        );
     }
 }

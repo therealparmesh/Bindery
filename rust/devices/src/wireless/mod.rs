@@ -303,9 +303,25 @@ impl Wireless {
                             Operation::Send(book) => p
                                 .upload(book, &mut cache)
                                 .map(|books| report(Event::Books(books))),
-                            Operation::SendBatch(books) => p
-                                .upload_batch(books, &mut cache)
-                                .map(|books| report(Event::Books(books))),
+                            Operation::SendBatch(books) => {
+                                match p.upload_batch(books, &mut cache) {
+                                    Ok(books) => {
+                                        report(Event::Books(books));
+                                        Ok(())
+                                    }
+                                    Err(e) => {
+                                        if e.get_ref()
+                                            .and_then(|inner| {
+                                                inner.downcast_ref::<peer::TransferRefused>()
+                                            })
+                                            .is_some_and(|r| r.partial)
+                                        {
+                                            report(Event::Books(cache.device_books()));
+                                        }
+                                        Err(e)
+                                    }
+                                }
+                            }
                             Operation::UpdateMetadata(book) => {
                                 match p.update_metadata(&book, &mut cache) {
                                     Ok(None) => {

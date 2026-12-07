@@ -24,9 +24,8 @@ impl Plan {
 }
 fn tx(root: &Path, path: &str) -> Result<Connection> {
     let path = root.join(path);
-    if path.canonicalize()? != path {
-        return Err("Unexpected reader database location".into());
-    }
+    crate::folder::verify_no_symlinks_within(root, &path)
+        .map_err(|_| "Unexpected reader database location")?;
     let db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("BEGIN IMMEDIATE")?;
     Ok(db)

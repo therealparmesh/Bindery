@@ -14,7 +14,7 @@ fn get_document_info(src: &[u8]) -> Option<(usize, usize)> {
         if &src[i..i + 6] == br"{\info" && src.get(i + 6).is_none_or(|b| !b.is_ascii_alphabetic()) {
             break i;
         }
-        if src[i..].starts_with(br"\sect") {
+        if src[i..].starts_with(br"\sect") && !src.get(i + 5).is_some_and(u8::is_ascii_alphabetic) {
             return None;
         }
         i += 1;
@@ -50,6 +50,16 @@ fn detect_codepage(src: &[u8]) -> Option<&'static Encoding> {
             .position(|b| !b.is_ascii_digit())
             .map_or(head.len(), |n| digits_start + n);
         if let Ok(num) = std::str::from_utf8(&head[digits_start..digits_end]) {
+            match num {
+                "65001" => return Some(encoding_rs::UTF_8),
+                "932" => return Some(encoding_rs::SHIFT_JIS),
+                "936" => return Some(encoding_rs::GBK),
+                "949" => return Some(encoding_rs::EUC_KR),
+                "950" => return Some(encoding_rs::BIG5),
+                "1200" => return Some(encoding_rs::UTF_16LE),
+                "1201" => return Some(encoding_rs::UTF_16BE),
+                _ => {}
+            }
             let label = if num == "0" { "windows-1252" } else { num };
             if let Some(enc) = Encoding::for_label(format!("cp{label}").as_bytes())
                 .or_else(|| Encoding::for_label(format!("windows-{label}").as_bytes()))
@@ -71,8 +81,60 @@ fn detect_codepage(src: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-fn encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+fn detect_scope_uc(src: &[u8], initial_uc: usize) -> usize {
+    let mut uc = initial_uc;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < src.len() {
+        match src[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= src.len() {
+                    break;
+                }
+                if matches!(src[i + 1], b'\\' | b'{' | b'}') {
+                    i += 2;
+                    continue;
+                }
+                if depth == 1 && src[i..].starts_with(br"\uc") {
+                    let mut k = i + 3;
+                    if k < src.len() && src[k] == b'-' {
+                        k += 1;
+                    }
+                    let dstart = k;
+                    while k < src.len() && src[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if k > dstart
+                        && let Ok(s) = std::str::from_utf8(&src[i + 3..k])
+                        && let Ok(val) = s.parse::<i32>()
+                    {
+                        uc = val.max(0) as usize;
+                        i = k;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    uc
+}
+
+fn encode(value: &str, scope_uc: usize) -> String {
+    let needs_uc_reset = scope_uc != 1 && value.chars().any(|c| (c as u32) >= 128);
+    let mut out = String::with_capacity(value.len() + if needs_uc_reset { 5 } else { 0 });
+    if needs_uc_reset {
+        out.push_str("\\uc1 ");
+    }
     for c in value.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -92,136 +154,178 @@ fn encode(value: &str) -> String {
     out
 }
 
-fn decode(raw: &str, codec: Option<&'static Encoding>) -> String {
-    let mut step1 = String::with_capacity(raw.len());
+fn decode(raw: &str, codec: Option<&'static Encoding>, initial_uc: usize) -> String {
+    let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if let Some(codec) = codec
-            && i + 3 < bytes.len()
-            && bytes[i] == b'\\'
-            && bytes[i + 1] == b'\''
-            && bytes[i + 2].is_ascii_hexdigit()
-            && bytes[i + 3].is_ascii_hexdigit()
-        {
-            // Collect consecutive \'xx bytes so multi-byte codepages (Shift-JIS, GBK, UTF-8) decode intact.
-            let mut run = Vec::new();
-            while i + 3 < bytes.len()
-                && bytes[i] == b'\\'
-                && bytes[i + 1] == b'\''
-                && bytes[i + 2].is_ascii_hexdigit()
-                && bytes[i + 3].is_ascii_hexdigit()
-                && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
-                && let Ok(byte) = u8::from_str_radix(hex, 16)
-            {
-                run.push(byte);
-                i += 4;
-            }
-            let (decoded, _, _) = codec.decode(&run);
-            step1.push_str(&decoded);
-            continue;
-        }
-        let Some(ch) = raw[i..].chars().next() else {
-            break;
-        };
-        step1.push(ch);
-        i += ch.len_utf8();
-    }
-    let mut out = String::with_capacity(step1.len());
-    let chars: Vec<char> = step1.chars().collect();
-    let mut j = 0;
+    let mut uc_stack = vec![initial_uc];
     let mut pending_surrogate: Option<u16> = None;
     let flush_surrogate = |pending: &mut Option<u16>, out: &mut String| {
         if pending.take().is_some() {
             out.push('\u{FFFD}');
         }
     };
-    while j < chars.len() {
-        if chars[j] == '\\' && j + 1 < chars.len() {
-            match chars[j + 1] {
-                '\\' | '{' | '}' => {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let cur = *uc_stack.last().unwrap_or(&1);
+                uc_stack.push(cur);
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                if uc_stack.len() > 1 {
+                    uc_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            b'\\' if i + 1 < bytes.len() => match bytes[i + 1] {
+                b'\\' | b'{' | b'}' => {
                     flush_surrogate(&mut pending_surrogate, &mut out);
-                    out.push(chars[j + 1]);
-                    j += 2;
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
                     continue;
                 }
-                'l' if j + 4 < chars.len()
-                    && chars[j + 1..j + 5] == ['l', 'i', 'n', 'e']
-                    && chars.get(j + 5).is_none_or(|c| !c.is_ascii_alphabetic()) =>
+                b'\''
+                    if codec.is_some()
+                        && i + 3 < bytes.len()
+                        && bytes[i + 2].is_ascii_hexdigit()
+                        && bytes[i + 3].is_ascii_hexdigit() =>
+                {
+                    flush_surrogate(&mut pending_surrogate, &mut out);
+                    let codec = codec.unwrap();
+                    // Collect consecutive \'xx bytes so multi-byte codepages (Shift-JIS, GBK, UTF-8) decode intact.
+                    let mut run = Vec::new();
+                    while i + 3 < bytes.len()
+                        && bytes[i] == b'\\'
+                        && bytes[i + 1] == b'\''
+                        && bytes[i + 2].is_ascii_hexdigit()
+                        && bytes[i + 3].is_ascii_hexdigit()
+                        && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
+                        && let Ok(byte) = u8::from_str_radix(hex, 16)
+                    {
+                        run.push(byte);
+                        i += 4;
+                    }
+                    let (decoded, _, _) = codec.decode(&run);
+                    out.push_str(&decoded);
+                    continue;
+                }
+                b'l' if i + 4 < bytes.len()
+                    && &bytes[i + 1..i + 5] == b"line"
+                    && bytes.get(i + 5).is_none_or(|b| !b.is_ascii_alphabetic()) =>
                 {
                     flush_surrogate(&mut pending_surrogate, &mut out);
                     out.push('\n');
-                    j += 5;
-                    if j < chars.len() && chars[j] == ' ' {
-                        j += 1;
+                    i += 5;
+                    if i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
                     }
                     continue;
                 }
-                'u' => {
-                    let mut k = j + 2;
-                    if k < chars.len() && chars[k] == '-' {
+                b'u' if i + 2 < bytes.len() && bytes[i + 2] == b'c' => {
+                    let mut k = i + 3;
+                    if k < bytes.len() && bytes[k] == b'-' {
                         k += 1;
                     }
                     let digit_start = k;
-                    while k < chars.len() && chars[k].is_ascii_digit() && k - digit_start < 6 {
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
                         k += 1;
                     }
-                    if k > digit_start {
-                        let num_str: String = chars[j + 2..k].iter().collect();
-                        if let Ok(val) = num_str.parse::<i32>() {
-                            let next = if k < chars.len() && chars[k] == ' ' {
-                                k + 1
-                            } else {
-                                k
-                            };
-                            // Skip the replacement glyph (`\'xx` if undecoded, else 1 char).
-                            let after = if next + 3 < chars.len()
-                                && chars[next] == '\\'
-                                && chars[next + 1] == '\''
-                                && chars[next + 2].is_ascii_hexdigit()
-                                && chars[next + 3].is_ascii_hexdigit()
-                            {
-                                next + 4
-                            } else if next < chars.len() {
-                                next + 1
-                            } else {
-                                next
-                            };
-                            if (-32768..=65535).contains(&val) {
-                                let u = val as u16;
-                                if (0xD800..=0xDBFF).contains(&u) {
-                                    flush_surrogate(&mut pending_surrogate, &mut out);
-                                    pending_surrogate = Some(u);
-                                } else if (0xDC00..=0xDFFF).contains(&u)
-                                    && let Some(hi) = pending_surrogate.take()
-                                {
-                                    let cp = 0x10000
-                                        + (((u32::from(hi) - 0xD800) << 10)
-                                            | (u32::from(u) - 0xDC00));
-                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    flush_surrogate(&mut pending_surrogate, &mut out);
-                                    out.push(char::from_u32(u32::from(u)).unwrap_or('?'));
-                                }
-                                j = after;
-                                continue;
-                            } else if val > 65535
-                                && let Some(ch) = char::from_u32(val as u32)
-                            {
-                                flush_surrogate(&mut pending_surrogate, &mut out);
-                                out.push(ch);
-                                j = after;
-                                continue;
+                    if k > digit_start
+                        && let Ok(num_str) = std::str::from_utf8(&bytes[i + 3..k])
+                        && let Ok(val) = num_str.parse::<i32>()
+                    {
+                        if let Some(top) = uc_stack.last_mut() {
+                            *top = val.max(0) as usize;
+                        }
+                        i = if k < bytes.len() && bytes[k] == b' ' {
+                            k + 1
+                        } else {
+                            k
+                        };
+                        continue;
+                    }
+                }
+                b'u' => {
+                    let mut k = i + 2;
+                    if k < bytes.len() && bytes[k] == b'-' {
+                        k += 1;
+                    }
+                    let digit_start = k;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() && k - digit_start < 6 {
+                        k += 1;
+                    }
+                    if k > digit_start
+                        && let Ok(num_str) = std::str::from_utf8(&bytes[i + 2..k])
+                        && let Ok(val) = num_str.parse::<i32>()
+                    {
+                        let mut after = if k < bytes.len() && bytes[k] == b' ' {
+                            k + 1
+                        } else {
+                            k
+                        };
+                        let skip_count = *uc_stack.last().unwrap_or(&1);
+                        for _ in 0..skip_count {
+                            if after >= bytes.len() || bytes[after] == b'}' {
+                                break;
                             }
+                            if after + 3 < bytes.len()
+                                && bytes[after] == b'\\'
+                                && bytes[after + 1] == b'\''
+                                && bytes[after + 2].is_ascii_hexdigit()
+                                && bytes[after + 3].is_ascii_hexdigit()
+                            {
+                                after += 4;
+                            } else if after + 1 < bytes.len()
+                                && bytes[after] == b'\\'
+                                && matches!(bytes[after + 1], b'\\' | b'{' | b'}')
+                            {
+                                after += 2;
+                            } else if let Some(ch) = raw[after..].chars().next() {
+                                after += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        if (-32768..=65535).contains(&val) {
+                            let u = val as u16;
+                            if (0xD800..=0xDBFF).contains(&u) {
+                                flush_surrogate(&mut pending_surrogate, &mut out);
+                                pending_surrogate = Some(u);
+                            } else if (0xDC00..=0xDFFF).contains(&u)
+                                && let Some(hi) = pending_surrogate.take()
+                            {
+                                let cp = 0x10000
+                                    + (((u32::from(hi) - 0xD800) << 10) | (u32::from(u) - 0xDC00));
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            } else {
+                                flush_surrogate(&mut pending_surrogate, &mut out);
+                                out.push(char::from_u32(u32::from(u)).unwrap_or('?'));
+                            }
+                            i = after;
+                            continue;
+                        } else if val > 65535
+                            && let Some(ch) = char::from_u32(val as u32)
+                        {
+                            flush_surrogate(&mut pending_surrogate, &mut out);
+                            out.push(ch);
+                            i = after;
+                            continue;
                         }
                     }
                 }
                 _ => {}
-            }
+            },
+            _ => {}
         }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
         flush_surrogate(&mut pending_surrogate, &mut out);
-        out.push(chars[j]);
-        j += 1;
+        out.push(ch);
+        i += ch.len_utf8();
     }
     flush_surrogate(&mut pending_surrogate, &mut out);
     out
@@ -310,12 +414,12 @@ fn find_tag_bytes(info: &[u8], name: &[u8]) -> Option<(usize, usize, usize)> {
     None
 }
 
-fn extract_tag_bytes<'a>(info: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let (_, body_start, close_pos) = find_tag_bytes(info, name)?;
-    Some(&info[body_start..close_pos])
+fn extract_tag_bytes<'a>(info: &'a [u8], name: &[u8]) -> Option<(usize, &'a [u8])> {
+    let (tag_start, body_start, close_pos) = find_tag_bytes(info, name)?;
+    Some((tag_start, &info[body_start..close_pos]))
 }
 
-fn decode_tag(raw: &[u8], codec: Option<&'static Encoding>) -> String {
+fn decode_tag(raw: &[u8], codec: Option<&'static Encoding>, initial_uc: usize) -> String {
     let text = match std::str::from_utf8(raw) {
         Ok(s) => std::borrow::Cow::Borrowed(s),
         Err(_) => match codec {
@@ -323,12 +427,13 @@ fn decode_tag(raw: &[u8], codec: Option<&'static Encoding>) -> String {
             None => String::from_utf8_lossy(raw),
         },
     };
-    decode(text.trim(), codec)
+    decode(text.trim(), codec, initial_uc)
 }
 
-fn replace_or_create_bytes(src: &[u8], name: &[u8], value: &str) -> Vec<u8> {
-    let encoded = encode(value);
+fn replace_or_create_bytes(src: &[u8], name: &[u8], value: &str, header_uc: usize) -> Vec<u8> {
     if let Some((tag_start, _, close_pos)) = find_tag_bytes(src, name) {
+        let scope_uc = detect_scope_uc(&src[..tag_start], header_uc);
+        let encoded = encode(value, scope_uc);
         let mut out = Vec::with_capacity(src.len() + encoded.len() + 4);
         out.extend_from_slice(&src[..tag_start]);
         out.extend_from_slice(br"{\");
@@ -340,6 +445,8 @@ fn replace_or_create_bytes(src: &[u8], name: &[u8], value: &str) -> Vec<u8> {
         return out;
     }
     if let Some(end) = src.iter().rposition(|&b| b == b'}') {
+        let scope_uc = detect_scope_uc(&src[..end], header_uc);
+        let encoded = encode(value, scope_uc);
         let mut out = Vec::with_capacity(src.len() + name.len() + encoded.len() + 6);
         out.extend_from_slice(&src[..end]);
         out.extend_from_slice(br"{\");
@@ -364,12 +471,13 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     };
     let info = &raw[start..end];
     let codec = detect_codepage(&raw);
+    let header_uc = detect_scope_uc(&raw[..start], 1);
     let mut meta = BookMetadata::default();
-    if let Some(t) = extract_tag_bytes(info, b"title") {
-        meta.title = decode_tag(t, codec);
+    if let Some((pos, t)) = extract_tag_bytes(info, b"title") {
+        meta.title = decode_tag(t, codec, detect_scope_uc(&info[..pos], header_uc));
     }
-    if let Some(a) = extract_tag_bytes(info, b"author") {
-        let authors: Vec<String> = decode_tag(a, codec)
+    if let Some((pos, a)) = extract_tag_bytes(info, b"author") {
+        let authors: Vec<String> = decode_tag(a, codec, detect_scope_uc(&info[..pos], header_uc))
             .split(',')
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -378,21 +486,21 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             meta.authors = authors;
         }
     }
-    if let Some(c) = extract_tag_bytes(info, b"subject") {
-        let decoded = decode_tag(c, codec);
+    if let Some((pos, c)) = extract_tag_bytes(info, b"subject") {
+        let decoded = decode_tag(c, codec, detect_scope_uc(&info[..pos], header_uc));
         if !decoded.trim().is_empty() {
             meta.comments = Some(decoded);
         }
     }
-    if let Some(tags) = extract_tag_bytes(info, b"category") {
-        meta.tags = decode_tag(tags, codec)
+    if let Some((pos, tags)) = extract_tag_bytes(info, b"category") {
+        meta.tags = decode_tag(tags, codec, detect_scope_uc(&info[..pos], header_uc))
             .split(',')
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect();
     }
-    if let Some(p) = extract_tag_bytes(info, b"manager") {
-        let decoded = decode_tag(p, codec);
+    if let Some((pos, p)) = extract_tag_bytes(info, b"manager") {
+        let decoded = decode_tag(p, codec, detect_scope_uc(&info[..pos], header_uc));
         if !decoded.trim().is_empty() {
             meta.publisher = Some(decoded);
         }
@@ -422,21 +530,22 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
             .join(", ")
     });
     let updated = if let Some((start, end)) = get_document_info(&raw) {
+        let header_uc = detect_scope_uc(&raw[..start], 1);
         let mut info = raw[start..end].to_vec();
         if let Some(v) = fields.get("title") {
-            info = replace_or_create_bytes(&info, b"title", v);
+            info = replace_or_create_bytes(&info, b"title", v, header_uc);
         }
         if let Some(v) = fields.get("comments") {
-            info = replace_or_create_bytes(&info, b"subject", v);
+            info = replace_or_create_bytes(&info, b"subject", v, header_uc);
         }
         if let Some(v) = &authors_joined {
-            info = replace_or_create_bytes(&info, b"author", v);
+            info = replace_or_create_bytes(&info, b"author", v, header_uc);
         }
         if let Some(v) = &tags_joined {
-            info = replace_or_create_bytes(&info, b"category", v);
+            info = replace_or_create_bytes(&info, b"category", v, header_uc);
         }
         if let Some(v) = fields.get("publisher") {
-            info = replace_or_create_bytes(&info, b"manager", v);
+            info = replace_or_create_bytes(&info, b"manager", v, header_uc);
         }
         let mut out = Vec::with_capacity(raw.len() + info.len());
         out.extend_from_slice(&raw[..start]);
@@ -444,25 +553,26 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         out.extend_from_slice(&raw[end..]);
         out
     } else {
+        let split = find_info_insert_offset(&raw);
+        let header_uc = detect_scope_uc(&raw[..split], 1);
         let mut md = vec![String::from("{\\info")];
         if let Some(v) = fields.get("title").filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\title {}}}", encode(v)));
+            md.push(format!("{{\\title {}}}", encode(v, header_uc)));
         }
         if let Some(v) = authors_joined.as_deref().filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\author {}}}", encode(v)));
+            md.push(format!("{{\\author {}}}", encode(v, header_uc)));
         }
         if let Some(v) = fields.get("comments").filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\subject {}}}", encode(v)));
+            md.push(format!("{{\\subject {}}}", encode(v, header_uc)));
         }
         if let Some(v) = fields.get("publisher").filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\manager {}}}", encode(v)));
+            md.push(format!("{{\\manager {}}}", encode(v, header_uc)));
         }
         if let Some(v) = tags_joined.as_deref().filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\category {}}}", encode(v)));
+            md.push(format!("{{\\category {}}}", encode(v, header_uc)));
         }
         if md.len() > 1 {
             md.push(String::from("}"));
-            let split = find_info_insert_offset(&raw);
             let block = md.concat();
             let mut out = Vec::with_capacity(raw.len() + block.len());
             out.extend_from_slice(&raw[..split]);

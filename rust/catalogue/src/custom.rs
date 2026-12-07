@@ -147,6 +147,16 @@ impl Column {
             "colnum":self.id,"display":self.display,"is_custom":true,"is_category":self.normalized,"search_terms":[self.key],
             "link_column":"value","category_sort":"value","is_csp":false,"is_editable":self.stored_editable,"#value#":value,"#extra#":index})
     }
+    pub(crate) fn field_metadata(&self) -> Value {
+        let mut entry = self.opf(Value::Null, Value::Null);
+        if let Some(obj) = entry.as_object_mut() {
+            let multiple = obj.remove("is_multiple2").unwrap_or_else(|| json!({}));
+            obj.insert("is_multiple".into(), multiple);
+            obj.remove("#value#");
+            obj.remove("#extra#");
+        }
+        entry
+    }
     fn parse(&self, v: &str) -> Result<Sql> {
         Ok(match self.kind.as_str() {
             "int" => Sql::Integer(v.parse()?),
@@ -294,11 +304,28 @@ impl Column {
                     &format!("INSERT OR IGNORE INTO {table}(value) VALUES(?)"),
                     [&v],
                 )?;
-                let target: i64 = db.query_row(
-                    &format!("SELECT id FROM {table} WHERE value=?"),
+                let (target, existing_val): (i64, Sql) = db.query_row(
+                    &format!("SELECT id, value FROM {table} WHERE value=?"),
                     [&v],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
+                if let (Sql::Text(new_text), Sql::Text(old_text)) = (&v, &existing_val)
+                    && new_text != old_text
+                {
+                    let used_elsewhere: bool = db.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM {links} WHERE value=?1 AND book<>?2)"
+                        ),
+                        params![target, book],
+                        |r| r.get(0),
+                    )?;
+                    if !used_elsewhere {
+                        db.execute(
+                            &format!("UPDATE {table} SET value=?1 WHERE id=?2"),
+                            params![new_text, target],
+                        )?;
+                    }
+                }
                 if self.kind == "series" {
                     db.execute(
                         &format!("INSERT INTO {links}(book,value,extra) VALUES(?,?,?)"),
@@ -415,6 +442,10 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     let Some((id, normalized)) = row else {
         return Err(format!("Custom column #{clean} was not found.").into());
     };
+    tx.execute_batch(&format!(
+        "DROP VIEW IF EXISTS tag_browser_custom_column_{id};
+         DROP VIEW IF EXISTS tag_browser_filtered_custom_column_{id};"
+    ))?;
     if normalized {
         tx.execute_batch(&format!(
             "DROP TABLE IF EXISTS books_custom_column_{id}_link;"

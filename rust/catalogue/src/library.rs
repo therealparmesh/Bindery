@@ -340,7 +340,7 @@ impl Library {
             ("series_index".into(),"SELECT id, CAST(series_index AS TEXT) FROM books".into()),
             ("title_sort".into(),"SELECT id,sort FROM books WHERE sort IS NOT NULL".into()),
             ("uuid".into(),"SELECT id,uuid FROM books WHERE uuid IS NOT NULL".into()),
-            ("pages".into(),"SELECT book,cast(pages as text) FROM books_pages_link".into()),
+            ("pages".into(),"SELECT book,cast(pages as text) FROM books_pages_link WHERE pages > 0".into()),
             ("publisher".to_string(),"SELECT l.book,p.name FROM books_publishers_link l JOIN publishers p ON l.publisher=p.id".to_string()),
             ("languages".into(),"SELECT l.book,p.lang_code FROM books_languages_link l JOIN languages p ON l.lang_code=p.id ORDER BY l.item_order".into()),
             ("identifiers".into(),"SELECT book,type || ':' || val FROM identifiers".into()),
@@ -363,7 +363,7 @@ impl Library {
         {
             extra.push((
                 "annotations".into(),
-                "SELECT book, searchable_text FROM annotations WHERE searchable_text <> ''".into(),
+                "SELECT book, searchable_text FROM annotations WHERE searchable_text <> '' AND COALESCE(json_extract(annot_data, '$.removed'), 0) = 0".into(),
             ));
         }
         let columns = crate::custom::columns(&tx)?;
@@ -407,9 +407,6 @@ impl Library {
         let mut books: Vec<_> = books.into_values().collect();
         let mut orders = BTreeMap::new();
         for book in &mut books {
-            if calculate {
-                crate::composite::book_fields(book, &columns, &stored);
-            }
             if let Some(series) = &book.series {
                 let language = book.extra.get("languages").and_then(|v| v.first()).cloned();
                 let order = orders.entry(language.clone()).or_insert_with(|| {
@@ -417,6 +414,9 @@ impl Library {
                 });
                 book.extra
                     .insert("series_sort".into(), vec![order.sort(series)]);
+            }
+            if calculate {
+                crate::composite::book_fields(book, &columns, &stored);
             }
         }
         books.sort_by_cached_key(|b| b.title.to_lowercase());

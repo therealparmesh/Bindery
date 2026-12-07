@@ -5,8 +5,86 @@ use crate::{
     listings::{parse_page, sel, text},
     metadata::isbn,
 };
+use chrono::{DateTime, Datelike, NaiveDate};
 use scraper::ElementRef;
 use url::Url;
+
+pub(crate) fn normalize_edelweiss_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.format("%Y-%m-%d").to_string());
+    }
+    if trimmed.len() == 4
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed
+            .parse::<i32>()
+            .is_ok_and(|y| (1000..=9999).contains(&y))
+    {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.len() == 7
+        && trimmed.is_ascii()
+        && trimmed.as_bytes()[4] == b'-'
+        && let Ok(y) = trimmed[..4].parse::<i32>()
+        && let Ok(m) = trimmed[5..7].parse::<u32>()
+        && (1000..=9999).contains(&y)
+        && NaiveDate::from_ymd_opt(y, m, 1).is_some()
+    {
+        return Some(format!("{y:04}-{m:02}"));
+    }
+    // Normalize dotted month abbreviations (e.g., "Mar. 5, 2024", "Sept. 5, 2024").
+    let cleaned = trimmed
+        .split_whitespace()
+        .map(|tok| {
+            let no_dot = tok.trim_end_matches('.');
+            if no_dot.eq_ignore_ascii_case("sept") {
+                "Sep"
+            } else {
+                no_dot
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    for fmt in [
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+        "%m-%d-%Y",
+        "%B %e, %Y",
+        "%b %e, %Y",
+        "%B %e %Y",
+        "%b %e %Y",
+        "%e %B %Y",
+        "%e %b %Y",
+        "%e %B, %Y",
+        "%e %b, %Y",
+    ] {
+        if let Ok(d) = NaiveDate::parse_from_str(&cleaned, fmt)
+            && d.year() >= 1000
+        {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    for fmt in ["%m/%d/%y", "%m-%d-%y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&cleaned, fmt) {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    // Month + Year (e.g., "May 2024", "Mar 2024")
+    let with_day = format!("1 {cleaned}");
+    for fmt in ["%e %B %Y", "%e %b %Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&with_day, fmt)
+            && d.year() >= 1000
+        {
+            return Some(format!("{:04}-{:02}", d.year(), d.month()));
+        }
+    }
+    None
+}
+
 impl Providers {
     pub(crate) fn edelweiss(&self, q: &Lookup) -> Result<Option<BookMetadata>, FetchError> {
         let Some(sku) = q.identifiers.get("edelweiss") else {
@@ -92,8 +170,12 @@ impl Providers {
                 .join(", "),
         );
         let date = value("[class*=pev_shipDate]");
-        if let Some(d) = date.split(':').next_back().map(str::trim) {
-            m.insert("pubdate", d.into());
+        if let Some(d) = date
+            .split(':')
+            .next_back()
+            .and_then(normalize_edelweiss_date)
+        {
+            m.insert("pubdate", d);
         }
         let mut isbns = value("[class*=pev_sku]")
             .split(',')
@@ -130,5 +212,57 @@ impl Providers {
                 .join("\n"),
         );
         Ok(Some(m))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_edelweiss_date;
+
+    #[test]
+    fn edelweiss_dates_normalize_to_iso() {
+        assert_eq!(
+            normalize_edelweiss_date("05/14/2024").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("5/4/2024").as_deref(),
+            Some("2024-05-04")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("05/14/24").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("May 14, 2024").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("Mar. 5, 2024").as_deref(),
+            Some("2024-03-05")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("Sept. 9, 2024").as_deref(),
+            Some("2024-09-09")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("May 2024").as_deref(),
+            Some("2024-05")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("2024-05-14").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(
+            normalize_edelweiss_date("2024-05").as_deref(),
+            Some("2024-05")
+        );
+        assert_eq!(normalize_edelweiss_date("2024").as_deref(), Some("2024"));
+        assert_eq!(
+            normalize_edelweiss_date("2024-05-14T00:00:00Z").as_deref(),
+            Some("2024-05-14")
+        );
+        assert_eq!(normalize_edelweiss_date("TBD"), None);
+        assert_eq!(normalize_edelweiss_date(""), None);
     }
 }

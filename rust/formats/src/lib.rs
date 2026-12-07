@@ -143,15 +143,27 @@ fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_existing_path(destination: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(destination) {
-        Ok(m) if m.file_type().is_dir() => {
-            fs::remove_dir_all(destination).map_err(|e| e.to_string())
+fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> {
+    let parent = destination_parent(destination);
+    let backup_dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let backup_path = backup_dir.path().join("previous");
+    let had_existing = match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            fs::rename(destination, &backup_path)
+                .map_err(|e| format!("Could not stage existing OEB destination: {e}"))?;
+            true
         }
-        Ok(_) => fs::remove_file(destination).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Err(err) = fs::rename(staged, destination) {
+        if had_existing {
+            let _ = fs::rename(&backup_path, destination);
+        }
+        return Err(format!("Could not save OEB directory: {err}"));
     }
+    drop(backup_dir);
+    Ok(())
 }
 
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
@@ -190,9 +202,7 @@ fn export_oeb_atomic(book: &Book, destination: &Path) -> Result<(), String> {
     let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
     let staged = dir.path().join("book");
     book.export_oeb_dir(&staged).map_err(|e| e.to_string())?;
-    remove_existing_path(destination)?;
-    fs::rename(staged, destination).map_err(|e| format!("Could not save OEB directory: {e}"))?;
-    Ok(())
+    replace_path_atomic(&staged, destination)
 }
 
 fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String> {
@@ -216,13 +226,24 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
             io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
         }
     }
-    remove_existing_path(destination)?;
-    fs::rename(staged, destination).map_err(|e| format!("Could not save OEB directory: {e}"))?;
-    Ok(())
+    replace_path_atomic(&staged, destination)
 }
 
-/// Convert Python-style regex replacement syntax (`\1`, `\g<1>`, `\g<name>`, literal `$`)
-/// into Rust `regex` crate replacement syntax (`${1}`, `${name}`, `$$`).
+fn sanitize_extra_css(css: &str) -> String {
+    static CLOSE_STYLE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</style").unwrap());
+    let safe = CLOSE_STYLE
+        .replace_all(css, r"\3c /style")
+        .replace("]]>", r"]]\3e ");
+    if safe.contains('<') || safe.contains('&') {
+        format!("/*<![CDATA[*/\n{safe}\n/*]]>*/")
+    } else {
+        safe
+    }
+}
+
+/// Convert Python-style regex replacement syntax (`\1`, `\g<1>`, `\g<name>`, literal `$`,
+/// octal escapes `\0`/`\ooo`) into Rust `regex` crate replacement syntax (`${1}`, `${name}`, `$$`).
 fn python_replacement_to_rust(replacement: &str) -> String {
     let mut out = String::with_capacity(replacement.len());
     let chars: Vec<char> = replacement.chars().collect();
@@ -236,6 +257,10 @@ fn python_replacement_to_rust(replacement: &str) -> String {
             '\\' if i + 1 < chars.len() => match chars[i + 1] {
                 '\\' => {
                     out.push('\\');
+                    i += 2;
+                }
+                '$' => {
+                    out.push_str("\\$$");
                     i += 2;
                 }
                 'n' => {
@@ -265,15 +290,49 @@ fn python_replacement_to_rust(replacement: &str) -> String {
                     i += 1;
                 }
                 c if c.is_ascii_digit() => {
-                    let mut j = i + 1;
-                    while j < chars.len() && chars[j].is_ascii_digit() && j - (i + 1) < 2 {
-                        j += 1;
+                    if c == '0' {
+                        let mut j = i + 1;
+                        while j < chars.len() && matches!(chars[j], '0'..='7') && j - (i + 1) < 3 {
+                            j += 1;
+                        }
+                        let oct: String = chars[i + 1..j].iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&oct, 8)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            if ch == '$' {
+                                out.push_str("$$");
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        i = j;
+                    } else if i + 3 < chars.len()
+                        && matches!(chars[i + 1], '0'..='3')
+                        && matches!(chars[i + 2], '0'..='7')
+                        && matches!(chars[i + 3], '0'..='7')
+                    {
+                        let oct: String = chars[i + 1..i + 4].iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&oct, 8)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            if ch == '$' {
+                                out.push_str("$$");
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        i += 4;
+                    } else {
+                        let mut j = i + 1;
+                        while j < chars.len() && chars[j].is_ascii_digit() && j - (i + 1) < 2 {
+                            j += 1;
+                        }
+                        let digits: String = chars[i + 1..j].iter().collect();
+                        out.push_str("${");
+                        out.push_str(&digits);
+                        out.push('}');
+                        i = j;
                     }
-                    let digits: String = chars[i + 1..j].iter().collect();
-                    out.push_str("${");
-                    out.push_str(&digits);
-                    out.push('}');
-                    i = j;
                 }
                 other => {
                     out.push('\\');
@@ -353,7 +412,7 @@ pub fn convert_with_options(
         title: opts.title.clone(),
         author: opts.author.clone(),
         cover_image: opts.cover_image.clone(),
-        extra_css: opts.extra_css.clone(),
+        extra_css: opts.extra_css.as_deref().map(sanitize_extra_css),
         pdf_page_width: opts.pdf_page_width.unwrap_or(defaults.pdf_page_width),
         pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
         pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),
@@ -496,5 +555,52 @@ pub fn edit_metadata(
         ext => Err(format!(
             "Embedded metadata editing is unavailable for {ext}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_replacement_handles_escaped_dollar_nul_and_octal() {
+        let re = regex::Regex::new("(foo)").unwrap();
+        assert_eq!(
+            re.replace_all("foo", python_replacement_to_rust(r"\$1")),
+            r"\$1"
+        );
+        assert_eq!(
+            re.replace_all("foo", python_replacement_to_rust(r"\0")),
+            "\0"
+        );
+        assert_eq!(
+            re.replace_all("foo", python_replacement_to_rust(r"\101")),
+            "A"
+        );
+        assert_eq!(
+            re.replace_all("foo", python_replacement_to_rust(r"\0441")),
+            "$1"
+        );
+        assert_eq!(
+            re.replace_all("foo", python_replacement_to_rust(r"\012")),
+            "\n"
+        );
+        assert_eq!(
+            re.replace_all("foo", python_replacement_to_rust(r"\1")),
+            "foo"
+        );
+    }
+
+    #[test]
+    fn sanitize_extra_css_prevents_style_and_cdata_breakout() {
+        let raw = r#"div > p { content: "a & b"; } </STYLE><script>bad()</script> ]]>"#;
+        let sanitized = sanitize_extra_css(raw);
+        assert!(!sanitized.to_ascii_lowercase().contains("</style"));
+        assert!(sanitized.starts_with("/*<![CDATA[*/"));
+        assert!(sanitized.ends_with("/*]]>*/"));
+        let xhtml = format!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><style>{sanitized}</style></head><body><p>ok</p></body></html>"#
+        );
+        roxmltree::Document::parse(&xhtml).expect("sanitized style must be valid XML");
     }
 }

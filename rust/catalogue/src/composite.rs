@@ -92,6 +92,8 @@ impl Evaluator<'_> {
                 } else {
                     if column.is_none() {
                         strings.sort_by_cached_key(|s| deunicode::deunicode(s).to_lowercase());
+                    } else if column.is_some_and(|c| c.display["is_names"] == true) {
+                        strings.iter_mut().for_each(|s| *s = s.replace('&', "&&"));
                     }
                     strings.join(column.map_or(", ", Column::separator))
                 }
@@ -153,9 +155,19 @@ pub(crate) fn book_fields(
     if !columns.iter().any(|c| c.kind == "composite") {
         return;
     }
-    let mut data = json!({"id":book.id,"title":book.title,"authors":book.authors,"tags":book.tags,
-        "series":book.series,"last_modified":book.modified,"formats":book.formats.iter().map(|f|&f.name).collect::<Vec<_>>(),
-        "identifiers":{}});
+    let mut data = json!({
+        "id": book.id,
+        "title": book.title,
+        "authors": book.authors,
+        "tags": book.tags,
+        "series": book.series,
+        "series_sort": "",
+        "last_modified": book.modified,
+        "formats": book.formats.iter().map(|f| &f.name).collect::<Vec<_>>(),
+        "languages": [],
+        "has_cover": false,
+        "identifiers": {}
+    });
     for key in [
         "publisher",
         "comments",
@@ -217,11 +229,15 @@ pub(crate) fn book_fields(
     for c in columns.iter().filter(|c| c.kind == "composite") {
         let text = data[&c.key].as_str().unwrap_or_default();
         let values = if c.multiple {
-            text.split(c.cache_separator())
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-                .collect()
+            if c.display["is_names"] == true {
+                crate::split_authors(text)
+            } else {
+                text.split(c.cache_separator())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            }
         } else if text.is_empty() {
             vec![]
         } else {

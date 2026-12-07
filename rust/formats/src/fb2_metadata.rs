@@ -467,11 +467,48 @@ pub(crate) fn edit(
     ti_children.sort_by_key(|(order, _)| *order);
     let ordered_ti: String = ti_children.into_iter().map(|(_, s)| s).collect();
 
+    fn open_tag_end(raw: &str) -> Option<usize> {
+        let mut quote: Option<u8> = None;
+        for (i, b) in raw.bytes().enumerate() {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => return Some(i),
+                None => {}
+            }
+        }
+        None
+    }
+
+    // Reorder children in place while preserving original `<title-info ...>` attributes & namespaces.
     let mut sections = String::new();
     if let Some(n) = ti {
-        changes
-            .edits
-            .push((n.range(), tag("title-info", &ordered_ti, ns)));
+        let range = n.range();
+        let raw_ti = &xml[range.clone()];
+        if raw_ti.ends_with("/>") {
+            if !ordered_ti.is_empty() {
+                let tag_name = raw_ti[1..]
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("title-info");
+                changes.edits.push((
+                    range.end - 2..range.end,
+                    format!(">{ordered_ti}</{tag_name}>"),
+                ));
+            }
+        } else if let (Some(open_end), Some(close_rel)) = (open_tag_end(raw_ti), raw_ti.rfind("</"))
+            && open_end < close_rel
+        {
+            changes.edits.push((
+                range.start + open_end + 1..range.start + close_rel,
+                ordered_ti,
+            ));
+        } else {
+            changes
+                .edits
+                .push((range, tag("title-info", &ordered_ti, ns)));
+        }
     } else if !ordered_ti.is_empty() {
         sections += &tag("title-info", &ordered_ti, ns);
     }

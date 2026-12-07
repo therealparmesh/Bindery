@@ -199,8 +199,13 @@ impl Session {
         self.reader.check(3)?;
         let prepared = book.prepared_for("XteinkCalibrePlugin")?;
         let title = prepared.metadata["title"].as_str().unwrap_or("Untitled");
-        let authors: Vec<String> = serde_json::from_value(prepared.metadata["authors"].clone())
-            .map_err(io::Error::other)?;
+        let authors: Vec<String> = prepared.metadata["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         let label = [title, &authors.join(" & ")]
             .into_iter()
             .filter(|s| !s.is_empty())

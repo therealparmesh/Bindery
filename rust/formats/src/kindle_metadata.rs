@@ -273,8 +273,27 @@ impl Header {
             .collect()
     }
     fn encode(&self, s: &str) -> Vec<u8> {
-        let (bytes, _, _) = self.codec.encode(s);
-        bytes.into_owned()
+        if self.codec == encoding_rs::UTF_8 {
+            return s.as_bytes().to_vec();
+        }
+        let mut encoder = self.codec.new_encoder();
+        let mut out = Vec::with_capacity(s.len());
+        let mut buf = [0u8; 64];
+        let mut rest = s;
+        loop {
+            let (res, read, written) =
+                encoder.encode_from_utf8_without_replacement(rest, &mut buf, true);
+            out.extend_from_slice(&buf[..written]);
+            rest = &rest[read..];
+            match res {
+                encoding_rs::EncoderResult::InputEmpty => break,
+                encoding_rs::EncoderResult::OutputFull => {}
+                encoding_rs::EncoderResult::Unmappable(ch) => {
+                    out.extend_from_slice(transliterate_cp1252(ch).as_bytes());
+                }
+            }
+        }
+        out
     }
     fn set(&mut self, code: u32, values: Vec<Vec<u8>>) {
         let pos = self
@@ -287,6 +306,13 @@ impl Header {
             .splice(pos..pos, values.into_iter().map(|v| (code, v)));
     }
     fn render(mut self, fields: &Fields) -> Result<Vec<u8>, String> {
+        // When an existing MOBI has an empty full title (e.g. offset 0, length 0),
+        // it sits before `exth_end` and has no region after EXTH; place the title at the end.
+        let title_range = if self.title.start < self.exth_end {
+            self.raw.len()..self.raw.len()
+        } else {
+            self.title.clone()
+        };
         // The protected payload is independent of the visible MOBI metadata.
         // A DRM table in record zero must move with the bytes it describes.
         let mut drm_offset = None;
@@ -304,8 +330,8 @@ impl Header {
                     .checked_add(size)
                     .ok_or("Invalid Kindle DRM table range")?;
                 if end > self.raw.len()
-                    || !(start >= self.title.end
-                        || (start >= self.exth_end && end <= self.title.start))
+                    || !(start >= title_range.end
+                        || (start >= self.exth_end && end <= title_range.start))
                 {
                     return Err(
                         "Cannot safely relocate the protected Kindle metadata table.".into(),
@@ -413,9 +439,9 @@ impl Header {
         put32(&mut result, 128, flags as usize)?;
         result.extend(ext);
         // Retain unrecognized bytes between the EXTH block and the full title.
-        let gap = &self.raw[self.exth_end..self.title.start];
+        let gap = &self.raw[self.exth_end..title_range.start];
         let new_gap_start = result.len();
-        if drm_offset.is_some_and(|p| p < self.title.start) || gap.iter().any(|b| *b != 0) {
+        if drm_offset.is_some_and(|p| p < title_range.start) || gap.iter().any(|b| *b != 0) {
             result.extend(gap);
         }
         let offset = result.len();
@@ -423,15 +449,67 @@ impl Header {
         put32(&mut result, 88, title.len())?;
         result.extend(title);
         if let Some(old) = drm_offset {
-            let new = if old >= self.title.end {
-                result.len() + (old - self.title.end)
+            let new = if old >= title_range.end {
+                result.len() + (old - title_range.end)
             } else {
                 new_gap_start + (old - self.exth_end)
             };
             put32(&mut result, 0xa8, new)?;
         }
-        result.extend(&self.raw[self.title.end..]);
+        result.extend(&self.raw[title_range.end..]);
         Ok(result)
+    }
+}
+
+/// ASCII transliteration for characters unmappable in Windows-1252, avoiding
+/// `encoding_rs`'s literal `&#NNNN;` HTML entity fallback on Kindle devices.
+fn transliterate_cp1252(ch: char) -> &'static str {
+    match ch {
+        'Ā' | 'Ă' | 'Ą' => "A",
+        'ā' | 'ă' | 'ą' => "a",
+        'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
+        'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'Ď' | 'Đ' => "D",
+        'ď' | 'đ' => "d",
+        'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => "E",
+        'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "G",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'Ĥ' | 'Ħ' => "H",
+        'ĥ' | 'ħ' => "h",
+        'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => "I",
+        'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'Ĳ' => "IJ",
+        'ĳ' => "ij",
+        'Ĵ' => "J",
+        'ĵ' => "j",
+        'Ķ' => "K",
+        'ķ' | 'ĸ' => "k",
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'Ń' | 'Ņ' | 'Ň' | 'Ŋ' => "N",
+        'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'Ō' | 'Ŏ' | 'Ő' => "O",
+        'ō' | 'ŏ' | 'ő' => "o",
+        'Ŕ' | 'Ŗ' | 'Ř' => "R",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'Ś' | 'Ŝ' | 'Ş' => "S",
+        'ś' | 'ŝ' | 'ş' => "s",
+        'Ţ' | 'Ť' | 'Ŧ' => "T",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
+        'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'Ŵ' => "W",
+        'ŵ' => "w",
+        'Ŷ' => "Y",
+        'ŷ' => "y",
+        'Ź' | 'Ż' => "Z",
+        'ź' | 'ż' => "z",
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2015}' | '\u{2212}' => "-",
+        '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => " ",
+        '\u{2032}' | '\u{02BC}' | '\u{02BB}' => "'",
+        '\u{2033}' => "\"",
+        _ => "?",
     }
 }
 fn picture(db: &mut Database, index: usize) -> Result<Option<Vec<u8>>, String> {

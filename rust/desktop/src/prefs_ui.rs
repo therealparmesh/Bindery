@@ -246,7 +246,10 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                         "Open library",
                         p,
                         ready,
-                        move |s, _| s.open_library_path(path.clone(), false),
+                        move |s, _| {
+                            s.tools_visible = false;
+                            s.open_library_path(path.clone(), false);
+                        },
                     )),
             );
         }

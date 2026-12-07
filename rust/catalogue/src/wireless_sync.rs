@@ -38,7 +38,24 @@ fn timestamp(raw: &str) -> Option<DateTime<Utc>> {
         })
 }
 
+fn datetime_str(value: &Value) -> Option<&str> {
+    if let Some(s) = value.as_str() {
+        return Some(s);
+    }
+    if value.get("__class__").and_then(Value::as_str) == Some("datetime.datetime") {
+        return value.get("__value__").and_then(Value::as_str);
+    }
+    None
+}
+
 fn field_value(value: &Value, kind: &str) -> Option<Value> {
+    let value = if kind == "datetime"
+        && value.get("__class__").and_then(Value::as_str) == Some("datetime.datetime")
+    {
+        value.get("__value__")?
+    } else {
+        value
+    };
     if value.is_null() || (kind == "datetime" && value == "None") {
         return Some(Value::Null);
     }
@@ -96,8 +113,7 @@ fn check_format(
         if modified > now {
             result.future = true;
         } else if mtime.is_null()
-            || mtime
-                .as_str()
+            || datetime_str(mtime)
                 .and_then(timestamp)
                 .is_some_and(|t| t < modified)
         {
@@ -202,7 +218,7 @@ pub fn synchronize(
         }
         result.metadata_due = result.force
             || result.changed
-            || timestamp(&modified) != book["last_modified"].as_str().and_then(timestamp);
+            || timestamp(&modified) != datetime_str(&book["last_modified"]).and_then(timestamp);
     }
     tx.commit()?;
     Ok(result)

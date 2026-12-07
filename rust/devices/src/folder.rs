@@ -472,8 +472,12 @@ pub fn default_name(book: &TransferBook) -> io::Result<String> {
 /// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 /// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
 pub fn sanitize_windows_reserved(component: &str) -> String {
-    let stem = component.split('.').next().unwrap_or(component);
-    let upper = stem.to_ascii_uppercase();
+    let (stem, rest) = match component.find('.') {
+        Some(idx) => (&component[..idx], &component[idx..]),
+        None => (component, ""),
+    };
+    let trimmed_stem = stem.trim_end_matches(' ');
+    let upper = trimmed_stem.to_ascii_uppercase();
     let reserved = matches!(
         upper.as_str(),
         "CON"
@@ -500,7 +504,7 @@ pub fn sanitize_windows_reserved(component: &str) -> String {
             | "LPT9"
     );
     if reserved {
-        format!("{component}_")
+        format!("{trimmed_stem}_{rest}")
     } else {
         component.to_owned()
     }
@@ -571,39 +575,33 @@ pub fn shorten_components_to(
             let x_len = x.chars().count();
             let pct = x_len as f64 / joined_len as f64;
             let delta = (pct * extra as f64).ceil() as usize;
-            let r = if delta > x_len {
-                if i == last_idx {
-                    if last_has_extension {
-                        let (_, ext) = split_ext_keep_kepub(x);
-                        let first = x.trim_matches([' ', '.']).chars().next().unwrap_or('x');
-                        format!("{first}{ext}")
-                    } else {
-                        x.trim_matches([' ', '.'])
-                            .chars()
-                            .next()
-                            .map_or_else(|| "x".into(), |c| c.to_string())
-                    }
-                } else {
-                    x.trim_matches([' ', '.'])
+            let r = if last_has_extension && i == last_idx {
+                let (base, ext) = split_ext_keep_kepub(x);
+                let base_len = base.chars().count();
+                let mut out = if base_len.saturating_sub(delta) < 2 {
+                    base.trim_matches([' ', '.'])
                         .chars()
                         .next()
                         .map_or_else(|| "x".into(), |c| c.to_string())
-                }
-            } else {
-                let mut shortened = if last_has_extension && i == last_idx {
-                    let (base, ext) = split_ext_keep_kepub(x);
-                    let mut out = shorten_component(base, delta);
-                    out = out.trim_matches([' ', '.']).to_owned();
-                    if out.is_empty() {
-                        out.push(x.trim_matches([' ', '.']).chars().next().unwrap_or('x'));
-                    }
-                    out.push_str(ext);
-                    out
                 } else {
-                    shorten_component(x, delta)
+                    shorten_component(base, delta)
                         .trim_matches([' ', '.'])
                         .to_owned()
                 };
+                if out.is_empty() {
+                    out.push(base.trim_matches([' ', '.']).chars().next().unwrap_or('x'));
+                }
+                out.push_str(ext);
+                sanitize_windows_reserved(&out)
+            } else if x_len.saturating_sub(delta) < 2 {
+                x.trim_matches([' ', '.'])
+                    .chars()
+                    .next()
+                    .map_or_else(|| "x".into(), |c| c.to_string())
+            } else {
+                let mut shortened = shorten_component(x, delta)
+                    .trim_matches([' ', '.'])
+                    .to_owned();
                 if shortened.is_empty() {
                     shortened = x
                         .trim_matches([' ', '.'])
@@ -898,6 +896,39 @@ fn metadata_cache(root: &Path, cache_name: &str) -> io::Result<Vec<Value>> {
     }
 }
 
+fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
+    let devices = &boards[format.to_ascii_lowercase()];
+    devices
+        .get(device)
+        .or_else(|| devices.get("any device"))
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// Verify `path` lies inside `base` with no symlinks along any relative component.
+/// Supports case-insensitive FAT32/exFAT/APFS volumes where `canonicalize()` may differ in case.
+pub(crate) fn verify_no_symlinks_within(base: &Path, path: &Path) -> io::Result<PathBuf> {
+    let rel = path
+        .strip_prefix(base)
+        .map_err(|_| io::Error::other("Path is outside the selected root"))?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(name) = comp else {
+            return Err(io::Error::other("Invalid relative path component"));
+        };
+        cur.push(name);
+        if fs::symlink_metadata(&cur)?.file_type().is_symlink() {
+            return Err(io::Error::other("Refusing to follow symlink"));
+        }
+    }
+    let canon_base = base.canonicalize()?;
+    let canon = path.canonicalize()?;
+    if !canon.starts_with(&canon_base) {
+        return Err(io::Error::other("Path escapes the selected root"));
+    }
+    Ok(canon)
+}
+
 fn check_root(root: &Path) -> io::Result<PathBuf> {
     let root = root.canonicalize()?;
     if !root.is_dir() || root.join("metadata.db").is_file() {
@@ -994,12 +1025,17 @@ pub fn mounted_books(
                 }
                 continue;
             }
+            let is_kepub_epub = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"));
             if !typ.is_file()
-                || !path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-                    (crate::kindle::newer(&profile.config)
-                        && (s.eq_ignore_ascii_case("azw3") || s.eq_ignore_ascii_case("kfx")))
-                        || allowed.iter().any(|ext| ext.eq_ignore_ascii_case(s))
-                })
+                || !((is_kepub_epub && allowed.iter().any(|ext| ext.eq_ignore_ascii_case("kepub")))
+                    || path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                        (crate::kindle::newer(&profile.config)
+                            && (s.eq_ignore_ascii_case("azw3") || s.eq_ignore_ascii_case("kfx")))
+                            || allowed.iter().any(|ext| ext.eq_ignore_ascii_case(s))
+                    }))
             {
                 continue;
             }
@@ -1143,9 +1179,10 @@ pub fn open_mounted_for_library(
             profile.main_storage.as_deref()
         };
         if let Some(kobo_root) = kobo_root {
-            let meta_changed = crate::kobo_metadata::sync(kobo_root, lib, &books)
-                .map(|r| r.updated > 0)
-                .unwrap_or(false);
+            let meta_changed =
+                crate::kobo_metadata::sync_for_device(kobo_root, lib, &books, &profile.config)
+                    .map(|r| r.updated > 0)
+                    .unwrap_or(false);
             let shelves_changed = crate::kobo_shelves::sync_all_for_product(
                 kobo_root,
                 profile.usb_product,
@@ -1393,12 +1430,21 @@ pub fn update_mounted_metadata(
             if !matched {
                 continue;
             }
-            let fmt = rec["lpath"]
-                .as_str()
-                .and_then(|p| Path::new(p).extension())
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_else(|| "epub".into());
+            let fmt = match rec["lpath"].as_str() {
+                Some(p) if p.to_ascii_lowercase().ends_with(".kepub.epub") => {
+                    if has_format_plugboard(&plugboards, "kepub", &profile.config) {
+                        "kepub".to_owned()
+                    } else {
+                        "epub".to_owned()
+                    }
+                }
+                Some(p) => Path::new(p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| "epub".into()),
+                None => "epub".into(),
+            };
             let mut fresh = bindery_catalogue::plugboard::apply_with_stored(
                 &source_for_pb,
                 &plugboards,
@@ -1475,7 +1521,9 @@ pub fn remove_mounted(
         ));
     }
     let path = root.join(rel);
-    if !fs::symlink_metadata(&path)?.file_type().is_file() || path.canonicalize()? != path {
+    if !fs::symlink_metadata(&path)?.file_type().is_file()
+        || verify_no_symlinks_within(&root, &path).is_err()
+    {
         return Err(io::Error::other("Select a file on the mounted reader"));
     }
     let mut targets = std::collections::BTreeSet::from([path.clone()]);
@@ -1498,7 +1546,7 @@ pub fn remove_mounted(
         }
     }
     if profile.config == "KINDLE2" && storage == Storage::Main {
-        let mobi = crate::kindle::Mobi::read(&path)?;
+        let mobi = crate::kindle::Mobi::read(&path).ok().flatten();
         let book = TransferBook {
             stored: Default::default(),
             plugboards: Value::Null,
@@ -1511,7 +1559,10 @@ pub fn remove_mounted(
                 .unwrap_or("")
                 .to_lowercase(),
         };
-        if let Some(name) = crate::kindle::cover_for(&book, mobi.as_ref())? {
+        if let Some(name) = crate::kindle::cover_for(&book, mobi.as_ref())
+            .ok()
+            .flatten()
+        {
             for dir in ["amazon-cover-bug", "system/thumbnails"] {
                 targets.insert(root.join(dir).join(&name));
             }
@@ -1547,10 +1598,14 @@ pub fn remove_mounted(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            let containing_root = if source.starts_with(&root) {
+                Some(root.as_path())
+            } else {
+                main.as_deref().filter(|p| source.starts_with(p))
+            };
             if meta.file_type().is_symlink()
-                || source.canonicalize()? != source
-                || !(source.starts_with(&root)
-                    || main.as_ref().is_some_and(|p| source.starts_with(p)))
+                || containing_root
+                    .is_none_or(|base| verify_no_symlinks_within(base, &source).is_err())
             {
                 return Err(io::Error::other(
                     "A reader companion file points outside the selected location",
@@ -1682,12 +1737,13 @@ pub fn send_mounted(
         }
         // Re-apply library/plugboard metadata (including Calibre fields such as rating,
         // identifiers, sort fields, and custom columns) to the converted/styled copy.
-        let pb_format =
-            if (copy.kepub || book.format == "kepub") && book.plugboards.get("kepub").is_some() {
-                "kepub"
-            } else {
-                "epub"
-            };
+        let pb_format = if (copy.kepub || book.format == "kepub")
+            && has_format_plugboard(&book.plugboards, "kepub", &profile.config)
+        {
+            "kepub"
+        } else {
+            "epub"
+        };
         let mut out_book = book.clone();
         out_book.file = copy.file();
         if copy.kepub {
@@ -1814,6 +1870,23 @@ pub fn send_mounted(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    let cache_path = root.join(&profile.cache);
+    let previous_cache = match fs::symlink_metadata(&cache_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to overwrite a symlink metadata cache on the reader",
+            ));
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let backup = NamedTempFile::new_in(&root)?;
+            fs::copy(&cache_path, backup.path())?;
+            Some(backup)
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     file.persist(&target)?;
     let rollback = |prev: Option<NamedTempFile>, target: &Path| {
         if let Some(backup) = prev {
@@ -1822,6 +1895,10 @@ pub fn send_mounted(
             let _ = fs::remove_file(target);
         }
     };
+    if let Err(e) = cache.persist(&cache_path) {
+        rollback(previous, &target);
+        return Err(e.error);
+    }
     if let Some(plan) = &sony_plan {
         let index = if profile.config == "PRST1" {
             crate::sony::t1(&root, rel, storage, &book, &settings, plan)
@@ -1838,16 +1915,13 @@ pub fn send_mounted(
         };
         if let Err(e) = index {
             rollback(previous, &target);
+            rollback(previous_cache, &cache_path);
             return Err(e);
         }
     }
-    if let Err(e) = cache.persist(root.join(&profile.cache)) {
-        rollback(previous, &target);
-        return Err(e.error);
-    }
     let _ = update_driveinfo(&root, &profile, storage, Some(&library));
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
-        crate::kindle::upload(
+        let _ = crate::kindle::upload(
             &root,
             &profile.config,
             profile.usb_product,
@@ -1855,9 +1929,9 @@ pub fn send_mounted(
             &apnx_book,
             &target,
             &settings,
-        )?;
+        );
     }
-    crate::reader_covers::write(&root, rel, &book, &profile.config)?;
+    let _ = crate::reader_covers::write(&root, rel, &book, &profile.config);
     if profile.kobo() {
         // Stock treats a cover-cache failure as optional after delivering the book.
         let _ = crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings);
@@ -2031,5 +2105,39 @@ mod driver_prefs_tests {
         let dir = config_dir().unwrap();
         assert_ne!(dir, PathBuf::from(""));
         assert!(dir.is_absolute());
+    }
+
+    #[test]
+    fn verify_no_symlinks_within_blocks_symlinks_and_allows_case_insensitive_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Reader");
+        fs::create_dir_all(root.join(".KOBO")).unwrap();
+        fs::write(root.join(".KOBO/KOBOREADER.SQLITE"), b"db").unwrap();
+        let root = root.canonicalize().unwrap();
+
+        // Exact path succeeds
+        assert!(verify_no_symlinks_within(&root, &root.join(".KOBO/KOBOREADER.SQLITE")).is_ok());
+
+        // On case-insensitive filesystems (macOS APFS, Windows NTFS/FAT32), lowercase lookup succeeds
+        if root.join(".kobo/KoboReader.sqlite").exists() {
+            assert!(
+                verify_no_symlinks_within(&root, &root.join(".kobo/KoboReader.sqlite")).is_ok()
+            );
+        }
+
+        // Symlinks (leaf and ancestor) are strictly rejected on Unix
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt");
+            fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("link.epub")).unwrap();
+            assert!(verify_no_symlinks_within(&root, &root.join("link.epub")).is_err());
+
+            let inside_dir = root.join("real_dir");
+            fs::create_dir_all(&inside_dir).unwrap();
+            fs::write(inside_dir.join("book.epub"), b"ok").unwrap();
+            std::os::unix::fs::symlink(&inside_dir, root.join("link_dir")).unwrap();
+            assert!(verify_no_symlinks_within(&root, &root.join("link_dir/book.epub")).is_err());
+        }
     }
 }

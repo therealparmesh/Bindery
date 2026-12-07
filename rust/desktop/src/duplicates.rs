@@ -16,6 +16,7 @@ use std::{
     time::SystemTime,
 };
 
+#[derive(Clone)]
 pub struct Incoming {
     file: PathBuf,
     title: String,
@@ -25,7 +26,7 @@ pub struct Incoming {
     modified: Option<SystemTime>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Batch {
     pub pending: VecDeque<Incoming>,
     added: usize,
@@ -149,7 +150,7 @@ impl State {
     }
     fn resolve_duplicate(&mut self, choice: Choice) {
         let Some(root) = self.root() else { return };
-        let Some(mut batch) = self.duplicate_review.take() else {
+        let Some(mut batch) = self.duplicate_review.clone() else {
             return;
         };
         self.run("Updating library…", move || {

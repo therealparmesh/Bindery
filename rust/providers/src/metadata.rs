@@ -594,10 +594,22 @@ impl Providers {
             let data = self.get(url)?;
             return Ok((!data.is_empty()).then_some(data));
         }
+        let mut last_err = None;
+        let mut any_ok = false;
         for zoom in ["0", "1"] {
             let mut candidate = url.clone();
             candidate.query_pairs_mut().append_pair("zoom", zoom);
-            let data = self.get(candidate)?;
+            let data = match self.get(candidate) {
+                Ok(data) => {
+                    any_ok = true;
+                    data
+                }
+                Err(err @ FetchError::Refused(_)) => return Err(err),
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
             if !data.is_empty()
                 && !matches!(
                     format!("{:x}", md5::compute(&data)).as_str(),
@@ -606,6 +618,9 @@ impl Providers {
             {
                 return Ok(Some(data));
             }
+        }
+        if !any_ok && let Some(err) = last_err {
+            return Err(err);
         }
         Ok(None)
     }
@@ -715,7 +730,7 @@ impl Providers {
     ) -> Result<BookMetadata, String> {
         let enabled = self.enabled_sources(q);
         let has_metadata = !out.values.is_empty();
-        if !has_metadata && (!download_cover || !enabled(crate::KINDLE_COVERS)) {
+        if !has_metadata && !download_cover {
             return Err(if out.notices.is_empty() {
                 "No results found".into()
             } else {
@@ -729,6 +744,14 @@ impl Providers {
                 if data.is_empty() {
                     return;
                 }
+                let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(&data))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok())
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                else {
+                    return;
+                };
                 let priority = prefs["cover_priorities"][source]
                     .as_i64()
                     .unwrap_or(match source {
@@ -736,11 +759,7 @@ impl Providers {
                         "Amazon.com" => 1,
                         _ => 2,
                     });
-                let dimensions = image::ImageReader::new(std::io::Cursor::new(&data))
-                    .with_guessed_format()
-                    .ok()
-                    .and_then(|r| r.into_dimensions().ok());
-                let area = dimensions.map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+                let area = u64::from(w) * u64::from(h);
                 let rank = (priority, std::cmp::Reverse(area));
                 if selected.as_ref().is_none_or(|(p, a, _)| rank < (*p, *a)) {
                     selected = Some((rank.0, rank.1, data));
@@ -755,6 +774,13 @@ impl Providers {
             if enabled("Amazon.com") {
                 match self.cached_cover("Amazon.com", &ids) {
                     Ok(Some(data)) => consider("Amazon.com", data),
+                    Err(err) => out.notices.push(err.to_string()),
+                    _ => {}
+                }
+            }
+            if enabled("Google") {
+                match self.cached_cover("Google", &ids) {
+                    Ok(Some(data)) => consider("Google", data),
                     Err(err) => out.notices.push(err.to_string()),
                     _ => {}
                 }
@@ -807,7 +833,7 @@ impl Providers {
         if !has_metadata {
             if out.cover.is_none() {
                 return Err(if out.notices.is_empty() {
-                    "No matching Kindle cover found".into()
+                    "No results found".into()
                 } else {
                     out.notices.join("\n")
                 });

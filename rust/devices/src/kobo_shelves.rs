@@ -117,7 +117,8 @@ fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<St
     let prefs = folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
-    if prefs["manage_collections"] == false || (!use_columns && !use_template) {
+    let manage = prefs["manage_collections"].as_bool().unwrap_or(true);
+    if !manage || (!use_columns && !use_template) {
         return Err("Collection management is disabled in this device’s settings".into());
     }
     let columns = prefs["collections_columns"].as_str().unwrap_or_default();
@@ -176,13 +177,13 @@ pub fn delete_empty_bookshelves(
         && contains_column(conn, "Activity", "Id")?;
 
     let sql = format!(
-        "SELECT s.Name, {}, {}, {}, lower(CAST(s._IsSynced AS TEXT)), typeof(s._IsDeleted) \
+        "SELECT s.Name, {}, {}, {}, lower(CAST(COALESCE(s._IsSynced, 'false') AS TEXT)), typeof(s._IsDeleted) \
          FROM Shelf s \
-         WHERE lower(CAST(s._IsDeleted AS TEXT)) IN ('false', '0') \
+         WHERE lower(CAST(COALESCE(s._IsDeleted, 'false') AS TEXT)) IN ('false', '0') \
            AND NOT EXISTS ( \
                SELECT 1 FROM ShelfContent sc \
                WHERE sc.ShelfName = s.Name \
-                 AND lower(CAST(sc._IsDeleted AS TEXT)) IN ('false', '0') \
+                 AND lower(CAST(COALESCE(sc._IsDeleted, 'false') AS TEXT)) IN ('false', '0') \
            )",
         if has_internal {
             "coalesce(s.InternalName, '')"
@@ -274,8 +275,8 @@ fn apply(
     let version = *version;
     check_name(name)?;
     let row:Option<(String,Option<String>,bool)>=tx.query_row(
-        if version>=64 {"SELECT coalesce(InternalName,''), Type, _IsDeleted IN ('true',1) FROM Shelf WHERE Name=?"}
-        else{"SELECT coalesce(InternalName,''), NULL, _IsDeleted IN ('true',1) FROM Shelf WHERE Name=?"},
+        if version>=64 {"SELECT coalesce(InternalName,''), Type, lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM Shelf WHERE Name=?"}
+        else{"SELECT coalesce(InternalName,''), NULL, lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM Shelf WHERE Name=?"},
         [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if row.as_ref().is_some_and(|(internal, typ, _)| {
         protected(internal)
@@ -291,7 +292,7 @@ fn apply(
         }
         let synced: Option<bool> = tx
             .query_row(
-                "SELECT _IsSynced IN ('true',1) FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
+                "SELECT lower(CAST(coalesce(_IsSynced,'false') AS TEXT)) IN ('true','1') FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
                 params![id, name],
                 |r| r.get(0),
             )
@@ -344,7 +345,7 @@ fn apply(
     }
     let state: Option<bool> = tx
         .query_row(
-            "SELECT _IsDeleted IN ('true',1) FROM ShelfContent WHERE ShelfName=? AND ContentId=?",
+            "SELECT lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM ShelfContent WHERE ShelfName=? AND ContentId=?",
             params![name, id],
             |r| r.get(0),
         )
@@ -538,7 +539,7 @@ pub(crate) fn sync_all_for_product(
     if prefs.is_null() {
         prefs = folder::config_file("device_drivers_KOBO.py.json")?;
     }
-    if prefs.is_null() || prefs["manage_collections"] != true {
+    if prefs.is_null() || !prefs["manage_collections"].as_bool().unwrap_or(true) {
         return Ok(0);
     }
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
@@ -613,7 +614,7 @@ pub(crate) fn sync_all_for_product(
         let mut current: BTreeSet<String> = {
             let mut stmt = tx.prepare(
                 "SELECT ShelfName FROM ShelfContent \
-                 WHERE ContentId = ? AND lower(CAST(_IsDeleted AS TEXT)) IN ('false', '0') \
+                 WHERE ContentId = ? AND lower(CAST(COALESCE(_IsDeleted, 'false') AS TEXT)) IN ('false', '0') \
                    AND ShelfName IS NOT NULL",
             )?;
             let rows = stmt.query_map([&content_id], |r| r.get::<_, String>(0))?;

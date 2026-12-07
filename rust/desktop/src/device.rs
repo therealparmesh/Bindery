@@ -159,6 +159,9 @@ impl Devices {
         self.kobo_epub = None;
         self.status.clear();
     }
+    pub(crate) fn clear_conversion(&mut self) {
+        self.conversion = None;
+    }
     pub(crate) fn clear_mounted_editors(&mut self) {
         self.driver_editor = None;
         self.kobo_cover = None;
@@ -420,6 +423,7 @@ impl State {
                     self.devices.remote.clear();
                     self.devices.selected = None;
                     self.devices.status = reason;
+                    self.sync_on_device_filter();
                 }
             }
         }
@@ -1151,7 +1155,10 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             p,
             !s.busy,
             false,
-            |s, _| s.devices.disconnect(),
+            |s, _| {
+                s.devices.disconnect();
+                s.sync_on_device_filter();
+            },
         ));
     } else {
         wireless_card = wireless_card
@@ -1281,6 +1288,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 !s.busy,
                 |s, _| {
                     s.devices.disconnect_folder();
+                    s.sync_on_device_filter();
                     s.message = "Folder disconnected".into();
                 },
             ));

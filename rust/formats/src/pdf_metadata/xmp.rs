@@ -69,8 +69,16 @@ fn values(doc: &Document<'_>, key: &str) -> Vec<String> {
     }
     vec![]
 }
+fn decode_xmp_text(data: &[u8]) -> Option<(String, crate::metadata::XmlEncoding)> {
+    let (raw, encoding) = crate::metadata::decode_xml(data, "PDF XMP").ok()?;
+    let trimmed = raw
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+        .to_owned();
+    (!trimmed.is_empty()).then_some((trimmed, encoding))
+}
+
 pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
-    let Ok((text, _)) = crate::metadata::decode_xml(data, "PDF XMP") else {
+    let Some((text, _)) = decode_xmp_text(data) else {
         return;
     };
     let Ok(doc) = Document::parse(&text) else {
@@ -84,10 +92,13 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
     if !a.is_empty() {
         m.authors = a
     }
-    if get(&doc, "tags").is_some() {
-        m.tags = values(&doc, "tags")
+    let tags = values(&doc, "tags");
+    if !tags.is_empty() {
+        m.tags = tags;
     }
-    m.comments = first("comments");
+    if let Some(c) = first("comments") {
+        m.comments = Some(c);
+    }
     m.publisher = first("publisher");
     m.pubdate = first("pubdate");
     m.title_sort = first("title_sort");
@@ -100,10 +111,28 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
         .map(|v| crate::languages::canonical(&v).unwrap_or(&v).to_owned())
         .collect();
     if let Some(n) = get(&doc, "series") {
-        m.series = children(n, RDF, "value").next().map(value);
+        m.series = children(n, RDF, "value")
+            .next()
+            .map(value)
+            .or_else(|| {
+                n.descendants().find_map(|d| {
+                    d.attributes()
+                        .find(|a| a.name() == "value" && a.namespace() == Some(RDF))
+                        .map(|a| a.value().trim().to_owned())
+                })
+            })
+            .filter(|v| !v.is_empty());
         m.series_index = children(n, SI, "series_index")
             .next()
-            .and_then(|v| value(v).parse::<f64>().ok())
+            .map(value)
+            .or_else(|| {
+                n.descendants().find_map(|d| {
+                    d.attributes()
+                        .find(|a| a.name() == "series_index" && a.namespace() == Some(SI))
+                        .map(|a| a.value().trim().to_owned())
+                })
+            })
+            .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite());
     }
     if let Some(ids) = get(&doc, "identifiers") {
@@ -162,12 +191,15 @@ pub(super) fn update(
     before: Option<&[u8]>,
     fields: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
-    let (source, encoding) = match before {
-        Some(data) => {
-            let (s, e) = crate::metadata::decode_xml(data, "PDF XMP")?;
+    let (source, encoding) = match before.and_then(decode_xmp_text) {
+        Some((s, e))
+            if Document::parse(&s)
+                .ok()
+                .is_some_and(|d| children(d.root(), RDF, "RDF").next().is_some()) =>
+        {
             (s, Some(e))
         }
-        None => (BLANK.to_owned(), None),
+        _ => (BLANK.to_owned(), None),
     };
     let doc = Document::parse(&source).map_err(|e| format!("Invalid existing PDF XMP: {e}"))?;
     let rdf = children(doc.root(), RDF, "RDF")

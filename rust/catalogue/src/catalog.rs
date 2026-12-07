@@ -54,7 +54,11 @@ fn attr(s: &str) -> String {
 }
 
 fn date(raw: &str) -> String {
-    let iso = raw.replacen(' ', "T", 1);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("0101-") {
+        return String::new();
+    }
+    let iso = trimmed.replacen(' ', "T", 1);
     let time = DateTime::parse_from_rfc3339(&iso)
         .map(|v| v.to_utc())
         .or_else(|_| {
@@ -64,6 +68,9 @@ fn date(raw: &str) -> String {
     let Ok(time) = time else {
         return raw.to_owned();
     };
+    if time.year() <= 101 {
+        return String::new();
+    }
     let time = time.with_timezone(&Local);
     let offset = time.offset().local_minus_utc();
     let secs = offset.unsigned_abs();
@@ -225,7 +232,10 @@ fn xml_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
     }
     for k in ["timestamp", "pubdate"] {
         if has(k) {
-            writeln!(out, "    <{k}>{}</{k}>", field(k)).unwrap();
+            let v = field(k);
+            if !v.is_empty() {
+                writeln!(out, "    <{k}>{v}</{k}>").unwrap();
+            }
         }
     }
     if has("tags") && strings(&m["tags"]).next().is_some() {
@@ -326,7 +336,11 @@ fn bibtex_strip_unmatched(text: &str, open: char, close: char) -> String {
 }
 
 fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
-    let iso = raw.replacen(' ', "T", 1);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("0101-") {
+        return None;
+    }
+    let iso = trimmed.replacen(' ', "T", 1);
     DateTime::parse_from_rfc3339(&iso)
         .map(|v| v.to_utc())
         .or_else(|_| {
@@ -334,6 +348,7 @@ fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
                 .map(|v| Utc.from_utc_datetime(&v))
         })
         .ok()
+        .filter(|dt| dt.year() > 101)
 }
 
 fn format_isbn_bibtex(raw: &str) -> String {
@@ -468,11 +483,13 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                             format!(":{}:{ext}", p.display())
                         })
                         .collect();
-                    parts.push(format!("file = \"{}\"", files.join(", ")));
+                    parts.push(format!("file = \"{}\"", bibtex_escape(&files.join(", "))));
                 }
             }
             "series_index" => {
-                if let Some(idx) = m["series_index"].as_f64() {
+                if m["series"].as_str().is_some_and(|s| !s.trim().is_empty())
+                    && let Some(idx) = m["series_index"].as_f64()
+                {
                     parts.push(format!("volume = \"{}\"", idx as i64));
                 }
             }
@@ -522,7 +539,8 @@ pub fn generate(
         .parent()
         .ok_or("Choose a destination folder")?
         .canonicalize()?;
-    if parent.starts_with(root.canonicalize()?) {
+    let root = root.canonicalize()?;
+    if parent.starts_with(&root) {
         return Err("Save the catalogue outside the managed library".into());
     }
     let ext = path
@@ -542,7 +560,7 @@ pub fn generate(
     ) {
         return Err(format!("Unknown catalogue sort field: {sort}").into());
     }
-    let mut db = crate::connect_read(root)?;
+    let mut db = crate::connect_read(&root)?;
     let tx = db.transaction()?;
     let mut available = STANDARD.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut custom_fields = Vec::new();
@@ -567,16 +585,23 @@ pub fn generate(
         tx.prepare("SELECT name, lower(format) FROM data WHERE book=? ORDER BY format")?;
     for &id in ids {
         let m = read_metadata(&tx, id)?;
-        let dir = root.join(m["path"].as_str().ok_or("Missing book folder")?);
-        let paths = files
+        let dir = crate::journal::path_inside(
+            &root,
+            Path::new(m["path"].as_str().ok_or("Missing book folder")?),
+        )?;
+        let raw_files: Vec<(String, String)> = files
             .query_map(params![id], |r| {
-                Ok(dir.join(format!(
-                    "{}.{}",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?
-                )))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut paths = Vec::with_capacity(raw_files.len());
+        for (name, ext_name) in raw_files {
+            if let Ok(p) =
+                crate::journal::path_inside(&dir, Path::new(&format!("{name}.{ext_name}")))
+            {
+                paths.push(p);
+            }
+        }
         let cover = dir.join("cover.jpg");
         books.push(Entry {
             meta: m,

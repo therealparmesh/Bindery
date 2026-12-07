@@ -263,6 +263,15 @@ fn folded(value: &str, sensitive: bool, primary: bool, strip_punct: bool) -> Str
         .collect()
 }
 impl Text {
+    pub(super) fn exact(value: &str, sensitive: bool) -> Self {
+        let query = folded(value, sensitive, false, false);
+        Self {
+            query,
+            mode: Mode::Exact,
+            sensitive,
+            primary: false,
+        }
+    }
     pub(super) fn new(raw: &str, sensitive: bool, primary: bool) -> Result<Self, String> {
         let (mode, value) = if raw.len() > 1 {
             if let Some(s) = raw.strip_prefix('\\') {

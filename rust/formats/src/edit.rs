@@ -1,7 +1,8 @@
 //! Edit selected OPF nodes in place within the package document. All other ZIP
 //! entries are carried over directly, including their compressed payloads.
 use crate::metadata::{
-    DC, OPF, archive_package, parse_bare_identifier, parse_xml_dtd, resolve, xml_source,
+    DC, OPF, OPF12, archive_package, is_series_collection, parse_bare_identifier, parse_xml_dtd,
+    resolve, xml_source,
 };
 use ebook_rs::dom::xml_escape;
 use roxmltree::{Document, Node};
@@ -36,6 +37,50 @@ pub fn split_authors(s: &str) -> Vec<String> {
         authors.push(name.trim().to_owned());
     }
     authors
+}
+
+pub(crate) fn join_authors(authors: &[String]) -> String {
+    authors
+        .iter()
+        .map(|a| a.replace('&', "&&"))
+        .collect::<Vec<_>>()
+        .join(" & ")
+}
+
+fn metadata_items<'a>(metadata: Node<'a, 'a>) -> Vec<Node<'a, 'a>> {
+    let mut items = Vec::new();
+    for child in metadata.children().filter(Node::is_element) {
+        if matches!(child.tag_name().name(), "dc-metadata" | "x-metadata") {
+            items.extend(child.children().filter(Node::is_element));
+        } else {
+            items.push(child);
+        }
+    }
+    items
+}
+
+fn opf_attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    n.attribute((OPF, name))
+        .or_else(|| n.attribute((OPF12, name)))
+        .or_else(|| n.attribute(name))
+}
+
+#[derive(Default)]
+struct MetadataAdded {
+    dc: String,
+    meta: String,
+    combined: String,
+}
+
+impl MetadataAdded {
+    fn push_dc(&mut self, s: &str) {
+        self.dc.push_str(s);
+        self.combined.push_str(s);
+    }
+    fn push_meta(&mut self, s: &str) {
+        self.meta.push_str(s);
+        self.combined.push_str(s);
+    }
 }
 
 fn close_start(source: &str, n: Node<'_, '_>) -> Result<usize, String> {
@@ -92,8 +137,8 @@ pub(crate) fn attribute(edits: &mut Edits, source: &str, n: Node<'_, '_>, key: &
 fn remove(edits: &mut Edits, n: Node<'_, '_>, metadata: Node<'_, '_>) {
     edits.push((n.range(), String::new()));
     if let Some(id) = n.attribute("id") {
-        for item in metadata
-            .children()
+        for item in metadata_items(metadata)
+            .into_iter()
             .filter(|m| m.attribute("refines").and_then(|v| v.strip_prefix('#')) == Some(id))
         {
             edits.push((item.range(), String::new()));
@@ -170,10 +215,10 @@ fn write_epub3_authors(
     opf_el_prefix: Option<&str>,
     fields: &BTreeMap<String, String>,
     edits: &mut Edits,
-    added: &mut String,
+    added: &mut MetadataAdded,
 ) {
-    use crate::metadata::{epub3_author_role, epub3_creator_has_role, opf_metadata};
-    for n in metadata.children().filter(|n| {
+    use crate::metadata::{epub3_author_role, epub3_creator_has_role, epub3_existing_authors};
+    for n in metadata_items(metadata).into_iter().filter(|n| {
         n.tag_name().name() == "meta"
             && n.attribute("name")
                 .is_some_and(|v| v.eq_ignore_ascii_case("calibre:author_sort"))
@@ -182,14 +227,7 @@ fn write_epub3_authors(
     }
     let names = match fields.get("authors") {
         Some(s) => split_authors(s),
-        None => {
-            let has_creators = metadata.children().any(|n| n.has_tag_name((DC, "creator")));
-            if has_creators {
-                opf_metadata(metadata).authors
-            } else {
-                Vec::new()
-            }
-        }
+        None => epub3_existing_authors(metadata),
     };
     let sorts = fields
         .get("author_sort")
@@ -197,23 +235,25 @@ fn write_epub3_authors(
         .unwrap_or_default();
     // Stock replaces authors and unroled creators first. It replaces editors only
     // when they were the book's sole source of authorship.
-    for role in ["aut", "edt"] {
-        let creators: Vec<_> = metadata
-            .children()
-            .filter(|n| {
-                n.has_tag_name((DC, "creator"))
-                    && n.attribute((OPF, "role"))
-                        .filter(|s| !s.is_empty())
-                        .is_none_or(|s| s.eq_ignore_ascii_case(role))
-                    && (!epub3_creator_has_role(metadata, *n)
-                        || epub3_author_role(metadata, *n, role))
-            })
-            .collect();
-        if !creators.is_empty() {
-            for n in creators {
-                remove(edits, n, metadata);
+    if fields.contains_key("authors") || !names.is_empty() {
+        for role in ["aut", "edt"] {
+            let creators: Vec<_> = metadata_items(metadata)
+                .into_iter()
+                .filter(|n| {
+                    n.has_tag_name((DC, "creator"))
+                        && n.attribute((OPF, "role"))
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|s| s.eq_ignore_ascii_case(role))
+                        && (!epub3_creator_has_role(metadata, *n)
+                            || epub3_author_role(metadata, *n, role))
+                })
+                .collect();
+            if !creators.is_empty() {
+                for n in creators {
+                    remove(edits, n, metadata);
+                }
+                break;
             }
-            break;
         }
     }
     let used: BTreeSet<_> = metadata
@@ -231,14 +271,14 @@ fn write_epub3_authors(
     };
     for (i, name) in names.iter().enumerate() {
         let id = ids.next().unwrap();
-        added.push_str(&write_dc("creator", name, &format!(" id=\"{id}\"")));
-        added.push_str(&meta_prop(
+        added.push_dc(&write_dc("creator", name, &format!(" id=\"{id}\"")));
+        added.push_meta(&meta_prop(
             opf_el_prefix,
             &format!(r##"{ns_attr} refines="#{id}" property="role" scheme="marc:relators""##),
             "aut",
         ));
         if let Some(sort) = sorts.get(i) {
-            added.push_str(&meta_prop(
+            added.push_meta(&meta_prop(
                 opf_el_prefix,
                 &format!(r##"{ns_attr} refines="#{id}" property="file-as""##),
                 sort,
@@ -299,17 +339,16 @@ fn write_epub2_authors(
     metadata: Node<'_, '_>,
     fields: &BTreeMap<String, String>,
     edits: &mut Edits,
-    added: &mut String,
+    added: &mut MetadataAdded,
 ) {
-    let mut nodes: Vec<_> = metadata
-        .children()
+    let nodes: Vec<_> = metadata_items(metadata)
+        .into_iter()
         .filter(|n| {
             n.tag_name().namespace() == Some(DC)
                 && n.tag_name().name().eq_ignore_ascii_case("creator")
-                && n.attribute((OPF, "role"))
-                    .or_else(|| n.attribute("role"))
-                    .is_none_or(|r| r == "aut")
-                && crate::metadata::refined(metadata, *n, "role").is_none_or(|r| r == "aut")
+                && opf_attr(*n, "role").is_none_or(|r| r.eq_ignore_ascii_case("aut"))
+                && crate::metadata::refined(metadata, *n, "role")
+                    .is_none_or(|r| r.eq_ignore_ascii_case("aut"))
         })
         .collect();
     let author_sort = fields.get("author_sort").map(|s| s.trim());
@@ -340,16 +379,21 @@ fn write_epub2_authors(
                 && let Some(first) = n.first_child()
                 && let Some(last) = n.last_child()
             {
+                let old_text = n.text().map(str::trim);
                 edits.push((first.range().start..last.range().end, xml_escape(val)));
-                if i == 0
-                    && let Some(sv) = author_sort
-                {
-                    if sv.is_empty() {
-                        clear_file_as(edits, metadata, *n);
-                    } else {
-                        apply_file_as(edits, src, metadata, *n, sv);
+                if i == 0 {
+                    if let Some(sv) = author_sort {
+                        if sv.is_empty() {
+                            clear_file_as(edits, src, metadata, *n);
+                        } else {
+                            apply_file_as(edits, src, metadata, *n, sv);
+                        }
+                        sort_applied = true;
+                    } else if old_text != Some(val.as_str()) {
+                        clear_file_as(edits, src, metadata, *n);
                     }
-                    sort_applied = true;
+                } else {
+                    clear_file_as(edits, src, metadata, *n);
                 }
             } else {
                 remove(edits, *n, metadata);
@@ -360,7 +404,7 @@ fn write_epub2_authors(
                     } else {
                         String::new()
                     };
-                    added.push_str(&write_dc("creator", val, &extra));
+                    added.push_dc(&write_dc("creator", val, &extra));
                 }
             }
         }
@@ -371,19 +415,19 @@ fn write_epub2_authors(
             } else {
                 String::new()
             };
-            added.push_str(&write_dc("creator", val, &extra));
+            added.push_dc(&write_dc("creator", val, &extra));
         }
-    } else if let Some(sv) = author_sort
-        && let Some(first) = nodes.drain(..).next()
-    {
-        if sv.is_empty() {
-            clear_file_as(edits, metadata, first);
-        } else {
-            apply_file_as(edits, src, metadata, first, sv);
+    } else if let Some(sv) = author_sort {
+        for (i, n) in nodes.into_iter().enumerate() {
+            if i == 0 && !sv.is_empty() {
+                apply_file_as(edits, src, metadata, n, sv);
+            } else {
+                clear_file_as(edits, src, metadata, n);
+            }
         }
     }
     if author_sort.is_some() {
-        for n in metadata.children().filter(|n| {
+        for n in metadata_items(metadata).into_iter().filter(|n| {
             n.tag_name().name() == "meta"
                 && n.attribute("name")
                     .is_some_and(|v| v.eq_ignore_ascii_case("calibre:author_sort"))
@@ -393,12 +437,16 @@ fn write_epub2_authors(
     }
 }
 
-fn clear_file_as(edits: &mut Edits, metadata: Node<'_, '_>, n: Node<'_, '_>) {
+fn clear_file_as(edits: &mut Edits, src: &str, metadata: Node<'_, '_>, n: Node<'_, '_>) {
     if let Some(a) = n.attributes().find(|a| a.name() == "file-as") {
-        edits.push((a.range(), String::new()));
+        let mut start = a.range().start;
+        while start > n.range().start && src.as_bytes()[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        edits.push((start..a.range().end, String::new()));
     }
     if let Some(id) = n.attribute("id") {
-        for item in metadata.children().filter(|m| {
+        for item in metadata_items(metadata).into_iter().filter(|m| {
             m.attribute("property") == Some("file-as")
                 && m.attribute("refines").and_then(|r| r.strip_prefix('#')) == Some(id)
         }) {
@@ -434,7 +482,7 @@ fn apply_file_as(
         ));
     }
     if let Some(id) = n.attribute("id") {
-        for item in metadata.children().filter(|m| {
+        for item in metadata_items(metadata).into_iter().filter(|m| {
             m.attribute("property") == Some("file-as")
                 && m.attribute("refines").and_then(|r| r.strip_prefix('#')) == Some(id)
         }) {
@@ -446,8 +494,8 @@ fn apply_file_as(
 }
 
 fn select_main_title<'a>(metadata: Node<'a, 'a>, is_epub3: bool) -> Option<Node<'a, 'a>> {
-    let titles: Vec<_> = metadata
-        .children()
+    let titles: Vec<_> = metadata_items(metadata)
+        .into_iter()
         .filter(|n| {
             n.tag_name().namespace() == Some(DC)
                 && n.tag_name().name().eq_ignore_ascii_case("title")
@@ -520,7 +568,7 @@ fn modify_fields(
     fields: &BTreeMap<String, String>,
     edits: &mut Edits,
 ) -> Result<(), String> {
-    let mut added = String::new();
+    let mut added = MetadataAdded::default();
     let is_epub3 = doc
         .root_element()
         .attribute("version")
@@ -546,26 +594,26 @@ fn modify_fields(
     let handles_epub3_series =
         is_epub3 && (fields.contains_key("series") || fields.contains_key("series_index"));
     if handles_epub3_series {
+        let legacy_series_nodes: Vec<_> = metadata_items(metadata)
+            .into_iter()
+            .filter(|n| named(*n, "calibre:series"))
+            .collect();
         if fields.contains_key("series") {
-            for n in metadata.children().filter(|n| named(*n, "calibre:series")) {
-                remove(edits, n, metadata);
+            for n in &legacy_series_nodes {
+                remove(edits, *n, metadata);
             }
         }
         if fields.contains_key("series_index") || fields.contains_key("series") {
-            for n in metadata
-                .children()
+            for n in metadata_items(metadata)
+                .into_iter()
                 .filter(|n| named(*n, "calibre:series_index"))
             {
                 remove(edits, n, metadata);
             }
         }
-        let existing_series: Vec<_> = metadata
-            .children()
-            .filter(|n| {
-                n.attribute("property") == Some("belongs-to-collection")
-                    && crate::metadata::refined(metadata, *n, "collection-type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("series"))
-            })
+        let existing_series: Vec<_> = metadata_items(metadata)
+            .into_iter()
+            .filter(|n| is_series_collection(metadata, *n))
             .collect();
         if let Some(series_raw) = fields.get("series") {
             let series_val = series_raw.trim();
@@ -587,7 +635,7 @@ fn modify_fields(
                 };
                 if let Some(idx_raw) = fields.get("series_index") {
                     let idx_val = idx_raw.trim();
-                    for p in metadata.children().filter(|p| {
+                    for p in metadata_items(metadata).into_iter().filter(|p| {
                         p.attribute("property") == Some("group-position")
                             && p.attribute("refines").and_then(|s| s.strip_prefix('#'))
                                 == Some(id.as_str())
@@ -595,7 +643,7 @@ fn modify_fields(
                         edits.push((p.range(), String::new()));
                     }
                     if !idx_val.is_empty() {
-                        added.push_str(&meta_prop(
+                        added.push_meta(&meta_prop(
                             opf_el_prefix,
                             &format!(
                                 " refines=\"#{}\" property=\"group-position\"",
@@ -607,7 +655,7 @@ fn modify_fields(
                 }
             } else {
                 let id = unique_id(doc, "id-series");
-                added.push_str(&meta_prop(
+                added.push_meta(&meta_prop(
                     opf_el_prefix,
                     &format!(
                         " property=\"belongs-to-collection\" id=\"{}\"",
@@ -615,7 +663,7 @@ fn modify_fields(
                     ),
                     series_val,
                 ));
-                added.push_str(&meta_prop(
+                added.push_meta(&meta_prop(
                     opf_el_prefix,
                     &format!(
                         " refines=\"#{}\" property=\"collection-type\"",
@@ -628,7 +676,7 @@ fn modify_fields(
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                 {
-                    added.push_str(&meta_prop(
+                    added.push_meta(&meta_prop(
                         opf_el_prefix,
                         &format!(
                             " refines=\"#{}\" property=\"group-position\"",
@@ -640,24 +688,72 @@ fn modify_fields(
             }
         } else if let Some(idx_raw) = fields.get("series_index") {
             let idx_val = idx_raw.trim();
-            for n in existing_series {
-                if let Some(id) = n.attribute("id") {
-                    for p in metadata.children().filter(|p| {
-                        p.attribute("property") == Some("group-position")
-                            && p.attribute("refines").and_then(|s| s.strip_prefix('#')) == Some(id)
-                    }) {
-                        edits.push((p.range(), String::new()));
-                    }
-                    if !idx_val.is_empty() {
-                        added.push_str(&meta_prop(
+            if !existing_series.is_empty() {
+                for n in existing_series {
+                    let id = if let Some(existing_id) = n.attribute("id") {
+                        for p in metadata_items(metadata).into_iter().filter(|p| {
+                            p.attribute("property") == Some("group-position")
+                                && p.attribute("refines").and_then(|s| s.strip_prefix('#'))
+                                    == Some(existing_id)
+                        }) {
+                            edits.push((p.range(), String::new()));
+                        }
+                        Some(existing_id.to_owned())
+                    } else if !idx_val.is_empty() {
+                        let new_id = unique_id(doc, "id-series");
+                        attribute(edits, src, n, "id", &new_id);
+                        Some(new_id)
+                    } else {
+                        None
+                    };
+                    if let Some(id) = id
+                        && !idx_val.is_empty()
+                    {
+                        added.push_meta(&meta_prop(
                             opf_el_prefix,
                             &format!(
                                 " refines=\"#{}\" property=\"group-position\"",
-                                xml_escape(id)
+                                xml_escape(&id)
                             ),
                             idx_val,
                         ));
                     }
+                }
+            } else if let Some(legacy_name) = legacy_series_nodes
+                .iter()
+                .find_map(|n| n.attribute("content"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                for n in legacy_series_nodes {
+                    remove(edits, n, metadata);
+                }
+                let id = unique_id(doc, "id-series");
+                added.push_meta(&meta_prop(
+                    opf_el_prefix,
+                    &format!(
+                        " property=\"belongs-to-collection\" id=\"{}\"",
+                        xml_escape(&id)
+                    ),
+                    legacy_name,
+                ));
+                added.push_meta(&meta_prop(
+                    opf_el_prefix,
+                    &format!(
+                        " refines=\"#{}\" property=\"collection-type\"",
+                        xml_escape(&id)
+                    ),
+                    "series",
+                ));
+                if !idx_val.is_empty() {
+                    added.push_meta(&meta_prop(
+                        opf_el_prefix,
+                        &format!(
+                            " refines=\"#{}\" property=\"group-position\"",
+                            xml_escape(&id)
+                        ),
+                        idx_val,
+                    ));
                 }
             }
         }
@@ -680,8 +776,8 @@ fn modify_fields(
             _ => None,
         };
         if let Some(dc) = dc {
-            let mut nodes: Vec<_> = metadata
-                .children()
+            let mut nodes: Vec<_> = metadata_items(metadata)
+                .into_iter()
                 .filter(|n| {
                     n.tag_name().namespace() == Some(DC)
                         && n.tag_name().name().eq_ignore_ascii_case(dc)
@@ -692,17 +788,14 @@ fn modify_fields(
             }
             if dc == "date" && !is_epub3 {
                 nodes.retain(|n| {
-                    n.attribute((OPF, "event"))
-                        .or_else(|| n.attribute("event"))
-                        .is_none_or(|e| e.eq_ignore_ascii_case("publication"))
+                    opf_attr(*n, "event").is_none_or(|e| e.eq_ignore_ascii_case("publication"))
                 });
             }
             if dc == "creator" {
                 nodes.retain(|n| {
-                    n.attribute((OPF, "role"))
-                        .or_else(|| n.attribute("role"))
-                        .is_none_or(|r| r == "aut")
-                        && crate::metadata::refined(metadata, *n, "role").is_none_or(|r| r == "aut")
+                    opf_attr(*n, "role").is_none_or(|r| r.eq_ignore_ascii_case("aut"))
+                        && crate::metadata::refined(metadata, *n, "role")
+                            .is_none_or(|r| r.eq_ignore_ascii_case("aut"))
                 });
             }
             let author_names;
@@ -716,7 +809,14 @@ fn modify_fields(
                     }
                     language_codes =
                         crate::languages::for_opf(nodes.iter().filter_map(|n| n.text()), value);
-                    language_codes.iter().map(String::as_str).collect()
+                    if language_codes.is_empty() {
+                        if !nodes.is_empty() {
+                            continue;
+                        }
+                        vec!["und"]
+                    } else {
+                        language_codes.iter().map(String::as_str).collect()
+                    }
                 }
                 "authors" => {
                     author_names = split_authors(value);
@@ -760,7 +860,7 @@ fn modify_fields(
                         } else {
                             String::new()
                         };
-                        added.push_str(&write_dc(dc, val, &extra_attr));
+                        added.push_dc(&write_dc(dc, val, &extra_attr));
                     }
                 }
             }
@@ -778,20 +878,20 @@ fn modify_fields(
                 } else {
                     String::new()
                 };
-                added.push_str(&write_dc(dc, val, &extra_attr));
+                added.push_dc(&write_dc(dc, val, &extra_attr));
             }
             continue;
         }
         if is_epub3 && key == "title_sort" {
-            for n in metadata
-                .children()
+            for n in metadata_items(metadata)
+                .into_iter()
                 .filter(|n| named(*n, "calibre:title_sort"))
             {
                 remove(edits, n, metadata);
             }
             if let Some(ref id) = created_title_id {
                 if !value.is_empty() {
-                    added.push_str(&meta_prop(
+                    added.push_meta(&meta_prop(
                         opf_el_prefix,
                         &format!(" refines=\"#{}\" property=\"file-as\"", xml_escape(id)),
                         value,
@@ -805,7 +905,7 @@ fn modify_fields(
                     edits.push((a.range(), String::new()));
                 }
                 let id = if let Some(existing_id) = title_node.attribute("id") {
-                    for item in metadata.children().filter(|m| {
+                    for item in metadata_items(metadata).into_iter().filter(|m| {
                         m.attribute("property") == Some("file-as")
                             && m.attribute("refines").and_then(|r| r.strip_prefix('#'))
                                 == Some(existing_id)
@@ -821,7 +921,7 @@ fn modify_fields(
                     String::new()
                 };
                 if !value.is_empty() && !id.is_empty() {
-                    added.push_str(&meta_prop(
+                    added.push_meta(&meta_prop(
                         opf_el_prefix,
                         &format!(" refines=\"#{}\" property=\"file-as\"", xml_escape(&id)),
                         value,
@@ -831,7 +931,7 @@ fn modify_fields(
             continue;
         }
         if is_epub3 && key == "rating" {
-            for n in metadata.children().filter(|n| {
+            for n in metadata_items(metadata).into_iter().filter(|n| {
                 named(*n, "calibre:rating")
                     || (n.tag_name().name() == "meta"
                         && n.attribute("property") == Some("calibre:rating"))
@@ -840,7 +940,7 @@ fn modify_fields(
             }
             if !value.is_empty() {
                 need_calibre_prefix = true;
-                added.push_str(&meta_prop(
+                added.push_meta(&meta_prop(
                     opf_el_prefix,
                     " property=\"calibre:rating\"",
                     value,
@@ -855,17 +955,20 @@ fn modify_fields(
             "title_sort" => Some("calibre:title_sort"),
             _ => None,
         } {
-            for n in metadata.children().filter(|n| named(*n, name)) {
+            for n in metadata_items(metadata)
+                .into_iter()
+                .filter(|n| named(*n, name))
+            {
                 remove(edits, n, metadata);
             }
             if !value.is_empty() {
-                added.push_str(&meta_node(opf_el_prefix, name, value));
+                added.push_meta(&meta_node(opf_el_prefix, name, value));
             }
             continue;
         }
         match key.as_str() {
             "user_metadata" => {
-                for n in metadata.children().filter(|n| {
+                for n in metadata_items(metadata).into_iter().filter(|n| {
                     n.tag_name().name() == "meta"
                         && (n
                             .attribute("name")
@@ -883,7 +986,7 @@ fn modify_fields(
                             need_calibre_prefix = true;
                             let serialized =
                                 serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
-                            added.push_str(&meta_prop(
+                            added.push_meta(&meta_prop(
                                 opf_el_prefix,
                                 " property=\"calibre:user_metadata\"",
                                 &serialized,
@@ -897,7 +1000,7 @@ fn modify_fields(
                                 };
                                 let serialized =
                                     serde_json::to_string(&col_val).map_err(|e| e.to_string())?;
-                                added.push_str(&meta_node(
+                                added.push_meta(&meta_node(
                                     opf_el_prefix,
                                     &format!("calibre:user_metadata:{col_key}"),
                                     &serialized,
@@ -958,7 +1061,7 @@ fn modify_fields(
                         &format!("{extra_id}{scheme_attr}"),
                     )
                 };
-                for n in metadata.children().filter(|n| {
+                for n in metadata_items(metadata).into_iter().filter(|n| {
                     n.tag_name().namespace() == Some(DC)
                         && n.tag_name().name().eq_ignore_ascii_case("identifier")
                 }) {
@@ -967,10 +1070,7 @@ fn modify_fields(
                         .get(..4)
                         .filter(|s| s.eq_ignore_ascii_case("urn:"))
                         .and_then(|_| text[4..].split_once(':'));
-                    let opf_scheme = n
-                        .attribute((OPF, "scheme"))
-                        .or_else(|| n.attribute("scheme"))
-                        .filter(|s| !s.is_empty());
+                    let opf_scheme = opf_attr(n, "scheme").filter(|s| !s.is_empty());
                     let bare = if urn.is_none() && opf_scheme.is_none() {
                         parse_bare_identifier(text)
                     } else {
@@ -1000,9 +1100,9 @@ fn modify_fields(
                                 .unwrap_or_default();
                             remove(edits, n, metadata);
                             if is_epub3 {
-                                added.push_str(&write_dc("identifier", &replacement, &id_attr));
+                                added.push_dc(&write_dc("identifier", &replacement, &id_attr));
                             } else {
-                                added.push_str(&format_epub2_id(&scheme, &new, &id_attr));
+                                added.push_dc(&format_epub2_id(&scheme, &new, &id_attr));
                             }
                         } else {
                             replace_element_text(edits, src, n, &replacement);
@@ -1036,9 +1136,9 @@ fn modify_fields(
                             }
                             _ => format!("{kind}:{val}"),
                         };
-                        added.push_str(&write_dc("identifier", &formatted, ""));
+                        added.push_dc(&write_dc("identifier", &formatted, ""));
                     } else {
-                        added.push_str(&format_epub2_id(&kind, &val, ""));
+                        added.push_dc(&format_epub2_id(&kind, &val, ""));
                     }
                 }
             }
@@ -1047,14 +1147,14 @@ fn modify_fields(
     }
     if is_epub3 {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        if let Some(modified) = metadata.children().find(|n| {
+        if let Some(modified) = metadata_items(metadata).into_iter().find(|n| {
             n.tag_name().name() == "meta"
                 && n.attribute("property") == Some("dcterms:modified")
                 && n.attribute("refines").is_none()
         }) {
             replace_element_text(edits, src, modified, &now);
         } else {
-            added.push_str(&meta_prop(
+            added.push_meta(&meta_prop(
                 opf_el_prefix,
                 " property=\"dcterms:modified\"",
                 &now,
@@ -1062,8 +1162,21 @@ fn modify_fields(
         }
     }
     update_package_prefix(doc, src, edits, strip_marc_prefix, need_calibre_prefix);
-    if !added.is_empty() {
-        insert_before_close(edits, src, metadata, added)?;
+    let dc_container = metadata
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "dc-metadata");
+    let x_container = metadata
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "x-metadata");
+    if dc_container.is_some() || x_container.is_some() {
+        if !added.dc.is_empty() {
+            insert_before_close(edits, src, dc_container.unwrap_or(metadata), added.dc)?;
+        }
+        if !added.meta.is_empty() {
+            insert_before_close(edits, src, x_container.unwrap_or(metadata), added.meta)?;
+        }
+    } else if !added.combined.is_empty() {
+        insert_before_close(edits, src, metadata, added.combined)?;
     }
     Ok(())
 }
@@ -1212,8 +1325,12 @@ fn modify_cover(
         .children()
         .find(|n| n.tag_name().name() == "manifest")
         .ok_or("Missing EPUB manifest")?;
-    let metas: Vec<_> = metadata
+    let meta_target = metadata
         .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+        .unwrap_or(metadata);
+    let metas: Vec<_> = metadata_items(metadata)
+        .into_iter()
         .filter(|n| n.attribute("name") == Some("cover"))
         .collect();
     let old_id = metas.first().and_then(|n| n.attribute("content"));
@@ -1296,7 +1413,12 @@ fn modify_cover(
             for m in metas {
                 edits.push((m.range(), String::new()));
             }
-            insert_before_close(edits, src, metadata, meta_node(opf_el_prefix, "cover", id))?;
+            insert_before_close(
+                edits,
+                src,
+                meta_target,
+                meta_node(opf_el_prefix, "cover", id),
+            )?;
         }
         let mut properties = item
             .attribute("properties")
@@ -1361,7 +1483,12 @@ fn modify_cover(
     for n in metas {
         edits.push((n.range(), String::new()));
     }
-    insert_before_close(edits, src, metadata, meta_node(opf_el_prefix, "cover", &id))?;
+    insert_before_close(
+        edits,
+        src,
+        meta_target,
+        meta_node(opf_el_prefix, "cover", &id),
+    )?;
     Ok(Some(CoverUpdate {
         path,
         bytes: final_bytes,

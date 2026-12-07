@@ -116,7 +116,9 @@ impl Reader {
         }
         match mime {
             "Shortcover" if kind == "6" => Some(format!("{id}.kobo")),
-            "application/octet-stream" if !self.legacy => Some(format!(".kobo/audiobook/{id}")),
+            "application/octet-stream" | "application/x-kobo-mp3z" if !self.legacy => {
+                Some(format!(".kobo/audiobook/{id}"))
+            }
             "audio/mpeg" if self.tolino => Some(format!(".kobo/audiobook/{id}")),
             "application/x-kobo-epub+zip" => Some(format!(".kobo/kepub/{id}")),
             "application/epub+zip" if self.tolino => Some(format!(".kobo/kepub/{id}")),
@@ -172,7 +174,7 @@ pub(crate) fn books(
     let mut shelves = if device_db::has(db, "ShelfContent", "ShelfName")? {
         device_db::groups(
             db,
-            "SELECT ContentId,ShelfName FROM ShelfContent WHERE lower(CAST(_IsDeleted AS TEXT)) IN ('false','0') AND ShelfName IS NOT NULL ORDER BY ShelfName",
+            "SELECT ContentId,ShelfName FROM ShelfContent WHERE lower(CAST(COALESCE(_IsDeleted,'false') AS TEXT)) IN ('false','0') AND ShelfName IS NOT NULL ORDER BY ShelfName",
         )?
     } else {
         Default::default()
