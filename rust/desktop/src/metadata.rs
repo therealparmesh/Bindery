@@ -2163,6 +2163,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             .gap(16.)
             .child(crate::theme::with_scroll_bar(
                 col()
+                    .key("metadata-fields-scroll")
                     .grow(1.)
                     .min_w(0.)
                     .min_h(0.)
@@ -2174,6 +2175,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
             ))
             .child(crate::theme::with_scroll_bar(
                 col()
+                    .key("metadata-cover-scroll")
                     .w(340.)
                     .min_h(0.)
                     .scroll(ScrollSpec {

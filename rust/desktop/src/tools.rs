@@ -39,7 +39,7 @@ pub struct Tools {
     pub(crate) duplicate_groups: Option<Vec<bindery_catalogue::bulk::DuplicateGroup>>,
     confirm_empty_trash: bool,
 }
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Tab {
     Library,
     Columns,
@@ -501,7 +501,13 @@ pub fn view(s: &State, p: Palette) -> El {
             .build(kit),
     );
 
-    let mut panel = col().w_full().grow(1.).min_w(0.).min_h(0.).gap(14.);
+    let mut panel = col()
+        .key(format!("tools-tab-{:?}", s.tools.tab))
+        .w_full()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .gap(14.);
 
     match s.tools.tab {
         Tab::Catalogue => {
@@ -1482,6 +1488,7 @@ pub fn view(s: &State, p: Palette) -> El {
     } else {
         crate::theme::with_scroll_bar(
             col()
+                .key("tools-content-scroll")
                 .grow(1.)
                 .min_w(0.)
                 .min_h(0.)

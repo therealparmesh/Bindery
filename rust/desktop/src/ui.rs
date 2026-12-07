@@ -158,7 +158,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     p.on_secondary_container,
                 ))
                 .child(button("open", "Switch", p, ready, |s, tx| {
-                    let recent = crate::preferences::recent_libraries();
+                    let recent = bindery_catalogue::preferences::recent_libraries();
                     if recent.is_empty() {
                         s.open(tx, false);
                         return;
@@ -1540,7 +1540,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .key(format!("books-{}-{}", s.page, s.cover_grid))
                 .w_full()
                 .grow(1.)
-                .min_h(0.)
+                .min_h(80.)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -1835,6 +1835,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         ));
 
     let mut card_box = surface_card(p)
+        .h_full()
         .grow(1.)
         .min_w(0.)
         .min_h(0.)

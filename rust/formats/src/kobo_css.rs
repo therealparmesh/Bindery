@@ -5,15 +5,10 @@ type Edits = Vec<(Range<usize>, String)>;
 
 const COOKIE: &str = "calibre-removed-css-for-kobo";
 
-struct Property {
-    name: Range<usize>,
-    declaration: Range<usize>,
-}
-
 #[derive(Default)]
 struct Overrides {
     pages: Vec<Range<usize>>,
-    properties: Vec<Property>,
+    properties: Vec<Range<usize>>,
 }
 
 fn apply(mut source: String, mut edits: Edits) -> String {
@@ -217,10 +212,7 @@ fn scan_declarations(css: &str, block_start: usize, block_end: usize, found: &mu
         }
         let value_end = i;
         if relevant && has_colon && has_value_token && value_end > value_start {
-            found.properties.push(Property {
-                name: name_start..name_end,
-                declaration: name_start..value_end,
-            });
+            found.properties.push(name_start..value_end);
         }
         if i < block_end && b[i] == b';' {
             i += 1;
@@ -313,7 +305,7 @@ fn inspect(css: &str) -> Overrides {
     found
 }
 
-pub fn kobo_css_overrides(publisher_css: &str, extra_css: &str, reversible: bool) -> String {
+pub fn kobo_css_overrides(publisher_css: &str, extra_css: &str) -> String {
     let source = restore_css(publisher_css);
     if extra_css.trim().is_empty() {
         return source;
@@ -326,25 +318,12 @@ pub fn kobo_css_overrides(publisher_css: &str, extra_css: &str, reversible: bool
     let mut edits = Edits::new();
     if !overrides.pages.is_empty() {
         for page in current.pages {
-            let replacement = if reversible {
-                format!(
-                    "/* calibre-removed-css-for-kobo: {} */",
-                    source[page.clone()].replace("*/", "*\u{200c}/")
-                )
-            } else {
-                String::new()
-            };
-            edits.push((page, replacement));
+            edits.push((page, String::new()));
         }
     }
     if !overrides.properties.is_empty() {
-        for prop in current.properties {
-            if reversible {
-                let name = source[prop.name.clone()].to_lowercase();
-                edits.push((prop.name, format!("-calibre-removed-css-for-kobo-{name}")));
-            } else {
-                edits.push((prop.declaration, String::new()));
-            }
+        for decl in current.properties {
+            edits.push((decl, String::new()));
         }
     }
     apply(source, edits)
@@ -355,23 +334,20 @@ mod tests {
     use super::kobo_css_overrides;
 
     #[test]
-    fn overrides_page_widows_and_orphans_reversibly_and_restores() {
+    fn strips_overridden_page_widows_orphans_and_restores_calibre_cookies() {
         let publisher = "@page { margin: 5pt; }\np { widows: 2; orphans: 2; color: black; }";
         let extra = "@page { margin: 0; } p { widows: 1; orphans: 1; }";
-        let rev = kobo_css_overrides(publisher, extra, true);
-        assert!(rev.contains("/* calibre-removed-css-for-kobo: @page { margin: 5pt; } */"));
-        assert!(rev.contains("-calibre-removed-css-for-kobo-widows: 2"));
-        assert!(rev.contains("-calibre-removed-css-for-kobo-orphans: 2"));
-        assert!(rev.contains("color: black;"));
-
-        // Restoring with empty extra_css brings back original CSS verbatim.
-        assert_eq!(kobo_css_overrides(&rev, "", true), publisher);
-
-        // Non-reversible strips them outright.
-        let stripped = kobo_css_overrides(publisher, extra, false);
+        let stripped = kobo_css_overrides(publisher, extra);
         assert!(!stripped.contains("@page"));
         assert!(!stripped.contains("widows"));
         assert!(!stripped.contains("orphans"));
         assert!(stripped.contains("color: black;"));
+
+        let cookie_css = "/* calibre-removed-css-for-kobo: @page { margin: 5pt; } */\np { -calibre-removed-css-for-kobo-widows: 2; color: black; }";
+        let restored = kobo_css_overrides(cookie_css, "");
+        assert_eq!(
+            restored,
+            "@page { margin: 5pt; }\np { widows: 2; color: black; }"
+        );
     }
 }

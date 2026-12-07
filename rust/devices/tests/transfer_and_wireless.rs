@@ -98,7 +98,7 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
 
 #[test]
 fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
-    let child = "BINDERY_WAVE2B_TEMPLATE_PREFS_CHILD";
+    let child = "BINDERY_TRANSFER_TEMPLATE_PREFS_CHILD";
     if std::env::var_os(child).is_none() {
         let cfg = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -236,7 +236,7 @@ fn write_wireless_frame(stream: &mut TcpStream, code: u8, body: Value) {
 
 #[test]
 fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
-    let child = "BINDERY_WAVE2B_WIRELESS_CHILD";
+    let child = "BINDERY_TRANSFER_WIRELESS_CHILD";
     if std::env::var_os(child).is_none() {
         let cfg = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -510,7 +510,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
 
 #[test]
 fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
-    let child = "BINDERY_WAVE2B_XTEINK_CHILD";
+    let child = "BINDERY_TRANSFER_XTEINK_CHILD";
     if std::env::var_os(child).is_none() {
         let cfg = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())

@@ -1,7 +1,7 @@
 //! Focused Preferences screens for essential library, conversion, and metadata download settings.
 //! Every setting persists directly to Calibre 9.20-compatible JSON files.
 use crate::{
-    State,
+    State, Update,
     theme::Palette,
     ui::{
         card, chip_button, field_label, filled_button, heading, muted, section, subtle_divider,
@@ -56,38 +56,6 @@ impl PrefsState {
             self.metadata = MetadataSourcePrefs::load(&providers);
             self.max_tags = TextEdit::new(self.metadata.max_tags.to_string());
         }
-    }
-
-    pub(crate) fn save_adding(&self) -> Result<(), String> {
-        self.adding.save().map_err(|e| e.to_string())?;
-        bindery_devices::conversion::set_auto_confirm(self.auto_convert)
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub(crate) fn save_input_order(&mut self) -> Result<(), String> {
-        let items: Vec<String> = self
-            .input_order
-            .text
-            .split(',')
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        cat_prefs::set_input_format_order(&items).map_err(|e| e.to_string())?;
-        self.input_order = TextEdit::new(cat_prefs::input_format_order().join(", "));
-        Ok(())
-    }
-
-    pub(crate) fn save_metadata(&mut self) -> Result<(), String> {
-        let max_tags: u32 = self
-            .max_tags
-            .text
-            .trim()
-            .parse()
-            .map_err(|_| "Maximum tags must be a non-negative whole number.".to_owned())?;
-        self.metadata.max_tags = max_tags;
-        let providers = bindery_providers::Providers::new()?;
-        self.metadata.save(&providers)
     }
 }
 
@@ -167,12 +135,15 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             "Save preferences",
             p,
             ready,
-            |s, _| match s.tools.prefs.save_adding() {
-                Ok(()) => {
-                    s.devices.auto_convert = s.tools.prefs.auto_convert;
-                    s.message = "Saved adding books & device preferences.".into();
-                }
-                Err(e) => s.message = e,
+            |s, _| {
+                let adding = s.tools.prefs.adding.clone();
+                let auto_convert = s.tools.prefs.auto_convert;
+                s.run("Saving preferences…", move || {
+                    adding.save().map_err(|e| e.to_string())?;
+                    bindery_devices::conversion::set_auto_confirm(auto_convert)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Update::AddingPrefsSaved(auto_convert))
+                });
             },
         )))
 }
@@ -224,11 +195,23 @@ pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
                                     "Save order",
                                     p,
                                     ready,
-                                    |s, _| match s.tools.prefs.save_input_order() {
-                                        Ok(()) => {
-                                            s.message = "Saved preferred input format order.".into()
-                                        }
-                                        Err(e) => s.message = e,
+                                    |s, _| {
+                                        let items: Vec<String> = s
+                                            .tools
+                                            .prefs
+                                            .input_order
+                                            .text
+                                            .split(',')
+                                            .map(|v| v.trim().to_ascii_uppercase())
+                                            .filter(|v| !v.is_empty())
+                                            .collect();
+                                        s.run("Saving input format order…", move || {
+                                            cat_prefs::set_input_format_order(&items)
+                                                .map_err(|e| e.to_string())?;
+                                            Ok(Update::InputOrderSaved(
+                                                cat_prefs::input_format_order().join(", "),
+                                            ))
+                                        });
                                     },
                                 )),
                         ),
@@ -326,9 +309,22 @@ pub(crate) fn metadata_view(s: &State, p: Palette) -> El {
                 "Save preferences",
                 p,
                 ready,
-                |s, _| match s.tools.prefs.save_metadata() {
-                    Ok(()) => s.message = "Saved metadata download preferences.".into(),
-                    Err(e) => s.message = e,
+                |s, _| {
+                    let max_tags: u32 = match s.tools.prefs.max_tags.text.trim().parse() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            s.message =
+                                "Maximum tags must be a non-negative whole number.".into();
+                            return;
+                        }
+                    };
+                    s.tools.prefs.metadata.max_tags = max_tags;
+                    let metadata = s.tools.prefs.metadata.clone();
+                    s.run("Saving metadata download preferences…", move || {
+                        let providers = bindery_providers::Providers::new()?;
+                        metadata.save(&providers)?;
+                        Ok(Update::Notice("Saved metadata download preferences.".into()))
+                    });
                 },
             )),
         )

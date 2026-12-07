@@ -626,6 +626,15 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         .child(tabs)
         .child(subtle_divider(p));
 
+    let mut tab_body = col()
+        .key(match bulk.tab {
+            BulkTab::Basic => "bulk-tab-basic",
+            BulkTab::Custom => "bulk-tab-custom",
+            BulkTab::SearchReplace => "bulk-tab-sr",
+        })
+        .w_full()
+        .gap(12.);
+
     match bulk.tab {
         BulkTab::Basic => {
             let mut rating_row = row().w_full().gap(5.).center_y().flex_wrap();
@@ -692,7 +701,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 ));
             }
 
-            content = content
+            tab_body = tab_body
                 .child(muted(
                     "Only non-empty fields and enabled options will be modified across targeted books.",
                     p,
@@ -811,7 +820,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         )),
                 );
             if bulk.auto_number_series && !bulk.clear_series {
-                content = content.child(
+                tab_body = tab_body.child(
                     row()
                         .key("bulk-series-numbering-row")
                         .w_full()
@@ -836,7 +845,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         )),
                 );
             }
-            content = content
+            tab_body = tab_body
                 .child(
                     row()
                         .w_full()
@@ -993,7 +1002,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 })
                 .unwrap_or_default();
             if cols.is_empty() {
-                content = content
+                tab_body = tab_body
                     .child(muted("This library has no editable custom columns yet.", p))
                     .child(row().child(tonal_button(
                         "bulk-goto-custom-cols",
@@ -1003,7 +1012,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                         |s, _| s.tools.open_columns_tab(),
                     )));
             } else {
-                content = content.child(muted(
+                tab_body = tab_body.child(muted(
                     "Set or clear multiple custom columns at once across targeted books.",
                     p,
                 ));
@@ -1136,7 +1145,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                             }
                         }
                     }
-                    content = content.child(col_box);
+                    tab_body = tab_body.child(col_box);
                 }
             }
         }
@@ -1218,7 +1227,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     },
                 ));
             }
-            content = content
+            tab_body = tab_body
                 .child(muted(
                     "Search and replace text (literal or regular expression) in place or into another destination field.",
                     p,
@@ -1324,10 +1333,12 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                     };
                     prev = prev.child(muted(line, p));
                 }
-                content = content.child(prev);
+                tab_body = tab_body.child(prev);
             }
         }
     }
+
+    content = content.child(tab_body);
 
     content.child(subtle_divider(p)).child(
         row()

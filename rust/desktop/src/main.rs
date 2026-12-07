@@ -14,7 +14,6 @@ mod export_settings;
 mod full_text;
 mod library;
 mod metadata;
-mod preferences;
 mod prefs_ui;
 mod protected;
 #[cfg(test)]
@@ -52,11 +51,14 @@ enum Update {
     LibraryCheck(bindery_catalogue::check::Report),
     DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
     ConversionSettingsSaved,
+    AddingPrefsSaved(bool),
+    InputOrderSaved(String),
     DriverPrefsSaved,
     KoboCoverSaved,
     KoboEpubSaved,
     KoboVisibilitySaved,
     WirelessStorageCheck(bool),
+    AutoConvertChanged(bool),
     XteinkMatch(Option<i64>),
     FolderFilesFound(PathBuf, Vec<PathBuf>),
     Notice(String),
@@ -225,11 +227,11 @@ impl State {
         let cli_library = parse_library_arg(std::env::args_os().skip(1));
         if let Some(path) = cli_library
             .or_else(|| std::env::var_os("BINDERY_LIBRARY"))
-            .or_else(|| preferences::last_library().map(PathBuf::into_os_string))
+            .or_else(|| bindery_catalogue::preferences::last_library().map(PathBuf::into_os_string))
         {
             match Library::open(Path::new(&path)) {
                 Ok(lib) => {
-                    let remembered = preferences::remember(&lib.root);
+                    let remembered = bindery_catalogue::preferences::remember(&lib.root);
                     state.set_library(lib);
                     if let Err(e) = remembered {
                         state.message = format!("Opened library. Could not remember it: {e}");
@@ -422,6 +424,14 @@ impl State {
                 self.conversion_editor = None;
                 self.message = "Saved conversion settings.".into();
             }
+            Ok(Update::AddingPrefsSaved(auto_convert)) => {
+                self.devices.auto_convert = auto_convert;
+                self.message = "Saved adding books & device preferences.".into();
+            }
+            Ok(Update::InputOrderSaved(normalized)) => {
+                self.tools.prefs.input_order = TextEdit::new(normalized);
+                self.message = "Saved preferred input format order.".into();
+            }
             Ok(Update::DriverPrefsSaved) => {
                 self.devices.driver_editor = None;
                 self.message = "Saved device driver settings.".into();
@@ -442,6 +452,11 @@ impl State {
             }
             Ok(Update::WirelessStorageCheck(ignore)) => {
                 self.devices.ignore_reader_space = ignore;
+                self.message.clear();
+            }
+            Ok(Update::AutoConvertChanged(enabled)) => {
+                self.devices.auto_convert = enabled;
+                self.tools.prefs.auto_convert = enabled;
                 self.message.clear();
             }
             Ok(Update::XteinkMatch(Some(id))) => {
@@ -1113,7 +1128,7 @@ impl State {
             } else {
                 Library::open(&path)?
             };
-            let message = preferences::remember(&lib.root)
+            let message = bindery_catalogue::preferences::remember(&lib.root)
                 .err()
                 .map_or_else(String::new, |e| {
                     format!("Opened library. Could not remember it: {e}")

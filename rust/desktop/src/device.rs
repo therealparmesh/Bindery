@@ -1004,9 +1004,12 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             "Ask before converting books for a reader",
             p,
             !s.busy,
-            |s, _| match bindery_devices::conversion::set_auto_confirm(false) {
-                Ok(()) => s.devices.auto_convert = false,
-                Err(e) => s.message = e.to_string(),
+            |s, _| {
+                s.run("Saving conversion prompt preference…", || {
+                    bindery_devices::conversion::set_auto_confirm(false)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Update::AutoConvertChanged(false))
+                });
             },
         ));
     }
@@ -1668,7 +1671,7 @@ mod wireless_storage_tests {
 }
 
 #[cfg(test)]
-mod wave3b_tests {
+mod transfer_tests {
     use super::*;
     use crate::library::Library;
     use std::{
@@ -1802,7 +1805,7 @@ mod wave3b_tests {
         s.selected_books.insert(id2);
         s.devices.auto_convert = true;
         let mut profile = folder::Profile::folder();
-        profile.config = "WAVE3B_BATCH_TEST".into();
+        profile.config = "BATCH_SEND_TEST".into();
         profile.formats = vec!["epub".into()];
         s.devices.model = Some(Mounted {
             name: "Batch Reader".into(),

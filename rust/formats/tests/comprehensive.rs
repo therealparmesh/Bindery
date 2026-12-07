@@ -501,7 +501,6 @@ fn split_authors_identifiers_and_language_normalization_behave_like_calibre() {
         kobo_css_overrides(
             "@page { margin: 4pt; } p { widows: 2; }",
             "@page { margin: 0; } p { widows: 1; }",
-            false
         )
         .trim()
         .starts_with("p")

@@ -1812,7 +1812,7 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
 }
 
 #[test]
-fn wave1b_metadata_opf_prefs_backup_and_embed_cover_parity() {
+fn metadata_opf_prefs_backup_and_embed_cover_parity() {
     let (dir, lib) = new_library();
 
     // 1. Auto-sync of metadata_db_prefs_backup.json on saved searches, virtual libraries,

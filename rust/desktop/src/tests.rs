@@ -1255,7 +1255,7 @@ fn preferred_convertible_format_respects_input_format_order() {
 }
 
 #[test]
-fn waves_1_to_4_cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
+fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     let (_dir, lib) = make_library(4);
     bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
         .unwrap();
