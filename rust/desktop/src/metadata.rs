@@ -760,7 +760,7 @@ impl State {
         });
     }
 
-    pub(crate) fn paste_cover_from_clipboard(&mut self, tx: &mut rune::Tx) {
+    pub(crate) fn paste_cover_from_clipboard(tx: &mut rune::Tx) {
         tx.read_clipboard(|s: &mut State, content, _| {
             let Some(img) = content.image() else {
                 s.message = "Clipboard does not contain an image.".into();
@@ -1757,8 +1757,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette) -> El {
                 .w_full()
                 .gap(6.)
                 .child(
-                    button("paste-cover", "Paste cover", p, ready, |s, tx| {
-                        s.paste_cover_from_clipboard(tx)
+                    button("paste-cover", "Paste cover", p, ready, |_, tx| {
+                        State::paste_cover_from_clipboard(tx)
                     })
                     .grow(1.),
                 )

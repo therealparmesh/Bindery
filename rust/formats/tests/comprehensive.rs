@@ -195,7 +195,7 @@ fn convert_with_options_runs_transform_pipeline_and_conversion_options() {
         optimize_epub: true,
         title: Some("Overridden Title".into()),
         author: Some("Overridden Author".into()),
-        cover_image: Some((art.clone(), "jpg".into())),
+        cover_image: Some((art, "jpg".into())),
     };
     convert_with_options(&src, &dst, &opts).unwrap();
 

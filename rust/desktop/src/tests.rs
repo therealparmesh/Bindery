@@ -1182,16 +1182,21 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
         rt.frame(0.5);
     };
 
-    // 1. Adding books preferences tab
+    // 1. Adding books preferences tab + Calibre migration card
     click(&mut rt, "prefs-adding");
     assert!(rt.find("prefs-adding-card").is_some());
+    assert!(rt.find("prefs-migrate-calibre-card").is_some());
+    assert!(rt.find("pref-migrate-choose").is_some());
     let before = rt.state.tools.prefs.adding.add_formats_to_existing;
     click(&mut rt, "pref-automerge-toggle");
     assert_eq!(rt.state.tools.prefs.adding.add_formats_to_existing, !before);
 
-    // 2. Conversion preferences tab exposes input order and active conversion settings
+    // 2. Conversion preferences tab exposes preferred output format, input order, and active settings
     click(&mut rt, "prefs-conversion");
     assert!(rt.find("prefs-conversion-panel").is_some());
+    assert!(rt.find("pref-output-format-row").is_some());
+    assert!(rt.find("pref-output-format-epub").is_some());
+    assert!(rt.find("pref-output-format-kepub").is_some());
     assert!(rt.find("pref-input-format-order").is_some());
     assert!(rt.find("conversion-options").is_some());
     assert!(rt.find("epub-options").is_none());

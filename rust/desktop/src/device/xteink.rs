@@ -345,8 +345,8 @@ impl State {
                 },
                 move |s: &mut State, answer, _| {
                     if let Some(dest) = s.picked(answer) {
-                        let remote = path.clone();
-                        let reader = session.clone();
+                        let remote = path;
+                        let reader = session;
                         s.run("Saving X4 book…", move || {
                             reader.download(&remote, &dest).map_err(|e| e.to_string())?;
                             Ok(Update::Notice(format!("Saved {}", dest.display())))

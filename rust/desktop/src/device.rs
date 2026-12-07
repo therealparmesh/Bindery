@@ -467,14 +467,13 @@ impl State {
         self.devices.wireless = Some(service);
         Ok(())
     }
-    pub fn open_device_folder(&mut self, tx: &mut Tx) {
-        self.open_mounted(None, tx);
+    pub fn open_device_folder(tx: &mut Tx) {
+        Self::open_mounted(None, tx);
     }
-    fn open_mounted(&mut self, model: Option<Mounted>, tx: &mut Tx) {
+    fn open_mounted(model: Option<Mounted>, tx: &mut Tx) {
         tx.open_folder(
             dialog("Select the mounted reader storage"),
             move |s: &mut State, answer, tx| {
-                let model = model.clone();
                 if let Some(dir) = s.picked(answer) {
                     s.choose_storage(dir, model, tx);
                 }
@@ -486,14 +485,13 @@ impl State {
             .as_ref()
             .filter(|m| m.profile.config == "PRS505" && m.storage != folder::Storage::Main)
         {
-            let model = m.clone();
+            let mut model = m.clone();
             tx.open_folder(
                 dialog("Choose the Sony main volume for its shared record IDs"),
                 move |s: &mut State, answer, _| {
                     if let Some(main) = s.picked(answer) {
-                        let mut model = model.clone();
                         model.profile.main_storage = Some(main);
-                        s.read_mounted(dir.clone(), Some(model));
+                        s.read_mounted(dir, Some(model));
                     }
                 },
             );
@@ -741,7 +739,6 @@ impl State {
                 },
                 move |s: &mut State, answer, _| {
                     if let Some(dest) = s.picked(answer) {
-                        let source = source.clone();
                         s.run("Saving reader book…", move || {
                             let parent = dest.parent().ok_or("Select a destination file")?;
                             let mut tmp = tempfile::NamedTempFile::new_in(parent)
@@ -895,8 +892,7 @@ impl State {
                 },
                 move |s: &mut State, answer, _| {
                     if let Some(to) = s.picked(answer) {
-                        let connection = connection.clone();
-                        let remote = book.path.clone();
+                        let remote = book.path;
                         s.run("Receiving book…", move || {
                             connection
                                 .download(remote, to.clone())
@@ -1259,7 +1255,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             "Connect folder…",
             p,
             !s.busy,
-            |s, tx| s.open_device_folder(tx),
+            |_, tx| State::open_device_folder(tx),
         )));
     if let Some(folder) = &d.folder {
         folder_card = folder_card.child(badge(
@@ -1812,7 +1808,7 @@ mod transfer_tests {
             profile: Box::new(profile),
             storage: folder::Storage::Main,
         });
-        s.devices.folder = Some(volume.clone());
+        s.devices.folder = Some(volume);
 
         s.send_selected_folder();
         let Update::DeviceConverted(library, after, warning) = wait_job(&mut s) else {

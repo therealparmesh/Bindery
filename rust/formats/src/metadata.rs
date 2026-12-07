@@ -568,7 +568,7 @@ fn find_cover_resource(
         {
             return resolve(&path, src);
         }
-        if let Some(src) = html_cover_src(&bytes) {
+        if let Some(src) = html_cover_src(&html) {
             return resolve(&path, &src);
         }
         return None;
@@ -924,7 +924,7 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
         (ext == "cbz")
             .then(|| {
                 let first = book.sections().first()?;
-                let src = html_cover_src(first.raw_html.as_bytes())?;
+                let src = html_cover_src(&first.raw_html)?;
                 book.get_resource_bytes(&src).ok().map(|(bytes, _)| bytes)
             })
             .flatten()
@@ -945,10 +945,8 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
     }
 }
 
-fn html_cover_src(bytes: &[u8]) -> Option<String> {
-    let book = ebook_rs::formats::parse_html(bytes, "cover").ok()?;
-    let section = book.sections().first()?;
-    let dom = ebook_rs::EbookDomTree::parse(&section.raw_html);
+fn html_cover_src(html: &str) -> Option<String> {
+    let dom = ebook_rs::EbookDomTree::parse(html);
     let mut stack: Vec<_> = dom.root_nodes.iter().rev().collect();
     while let Some(node) = stack.pop() {
         let ebook_rs::DomNode::Element {

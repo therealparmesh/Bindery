@@ -3,22 +3,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn config_dir() -> Option<PathBuf> {
+fn platform_config_base() -> Option<PathBuf> {
+    let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
+    if cfg!(target_os = "macos") {
+        non_empty("HOME").map(|path| PathBuf::from(path).join("Library/Preferences"))
+    } else if cfg!(target_os = "windows") {
+        non_empty("APPDATA").map(PathBuf::from)
+    } else {
+        non_empty("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| non_empty("HOME").map(|path| PathBuf::from(path).join(".config")))
+    }
+}
+
+/// Bindery's dedicated configuration directory (`<config_base>/bindery` unless overridden).
+pub fn bindery_config_dir() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("BINDERY_CONFIG_DIRECTORY").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    Some(platform_config_base()?.join("bindery"))
+}
+
+/// OS-standard calibre configuration directory, if it exists on disk.
+pub fn detected_calibre_config_dir() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("CALIBRE_CONFIG_DIRECTORY").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(path);
+        return p.is_dir().then_some(p);
+    }
+    let dir = platform_config_base()?.join("calibre");
+    dir.is_dir().then_some(dir)
+}
+
+/// Active configuration directory shared across Bindery crates.
+/// Prefers `BINDERY_CONFIG_DIRECTORY`, then `CALIBRE_CONFIG_DIRECTORY`, then an existing
+/// `<base>/bindery` directory, falling back to an existing `<base>/calibre` directory for
+/// zero-config compatibility with an existing calibre installation.
+pub fn config_dir() -> Option<PathBuf> {
     if let Some(path) = env::var_os("BINDERY_CONFIG_DIRECTORY")
         .filter(|v| !v.is_empty())
         .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY").filter(|v| !v.is_empty()))
     {
         return Some(PathBuf::from(path));
     }
-    let base = if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|path| PathBuf::from(path).join("Library/Preferences"))
-    } else if cfg!(target_os = "windows") {
-        env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|path| PathBuf::from(path).join(".config")))
-    }?;
+    let base = platform_config_base()?;
     let bindery = base.join("bindery");
     if bindery.is_dir() {
         return Some(bindery);
@@ -334,6 +361,37 @@ impl AddingBooks {
     }
 }
 
+pub const DEFAULT_OUTPUT_FORMAT: &str = "EPUB";
+
+pub fn output_format() -> String {
+    let global = read_json("global.py.json");
+    global["output_format"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower != "oeb" && bindery_formats::OUTPUT_FORMATS.contains(&lower.as_str())
+        })
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| DEFAULT_OUTPUT_FORMAT.to_owned())
+}
+
+pub fn set_output_format(fmt: &str) -> io::Result<()> {
+    let lower = fmt.trim().to_ascii_lowercase();
+    if lower == "oeb" || !bindery_formats::OUTPUT_FORMATS.contains(&lower.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Unsupported output format: {}", fmt.trim()),
+        ));
+    }
+    let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+    let upper = lower.to_ascii_uppercase();
+    edit_config(&dir, "global.py.json", ".bindery-global.lock", |prefs| {
+        prefs.insert("output_format".into(), serde_json::json!(upper));
+        Ok(())
+    })
+}
+
 pub fn input_format_order() -> Vec<String> {
     let global = read_json("global.py.json");
     let stored: Vec<String> =
@@ -418,6 +476,244 @@ pub(crate) fn edit_config(
     tmp.as_file_mut().sync_all()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+/// Summary of a non-destructive Calibre preferences & library migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub files_migrated: Vec<String>,
+    pub libraries_found: Vec<PathBuf>,
+}
+
+/// Discover existing Calibre libraries referenced by a Calibre configuration directory
+/// (`global.py.json` `library_path` + `gui.json` `library_usage_stats`).
+pub fn discover_calibre_libraries(calibre_config_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_if_valid = |p: PathBuf| {
+        if p.join("metadata.db").is_file() {
+            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                found.push(p);
+            }
+        }
+    };
+    if let Ok(bytes) = fs::read(calibre_config_dir.join("global.py.json"))
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(path) = v["library_path"].as_str().filter(|s| !s.is_empty())
+    {
+        push_if_valid(PathBuf::from(path));
+    }
+    if let Ok(bytes) = fs::read(calibre_config_dir.join("gui.json"))
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(stats) = v["library_usage_stats"].as_object()
+    {
+        let mut ranked: Vec<(PathBuf, u64)> = stats
+            .iter()
+            .map(|(p, c)| (PathBuf::from(p), c.as_u64().unwrap_or(0)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (p, _) in ranked {
+            push_if_valid(p);
+        }
+    }
+    found
+}
+
+fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
+    let bytes = match fs::read(src) {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let incoming: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid destination config path"))?;
+    fs::create_dir_all(parent)?;
+    let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(dst) {
+        Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
+            serde_json::from_slice(&b).unwrap_or_default()
+        }
+        _ => serde_json::Map::new(),
+    };
+    // Preserve all Calibre keys (including unknown keys for backwards compatibility),
+    // with imported Calibre preferences updating matching keys cleanly.
+    merged.extend(incoming);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), &merged)?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(dst)?;
+    Ok(true)
+}
+
+fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
+    let bytes = match fs::read(src) {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let incoming =
+        crate::conversion_preferences::decode_recommendations(&bytes).map_err(io::Error::other)?;
+    if incoming.is_empty() {
+        return Ok(false);
+    }
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid destination conversion config path"))?;
+    fs::create_dir_all(parent)?;
+    let mut merged = match fs::read(dst) {
+        Ok(b) => crate::conversion_preferences::decode_recommendations(&b).unwrap_or_default(),
+        Err(_) => serde_json::Map::new(),
+    };
+    merged.extend(incoming);
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(b"json:")?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), &merged)?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(dst)?;
+    Ok(true)
+}
+
+/// Non-destructively migrate Calibre preferences into a Bindery configuration directory.
+/// Leaves `source_calibre_dir` completely untouched and preserves unknown Calibre keys
+/// so migrated files remain backwards-compatible with Calibre.
+pub fn migrate_calibre_preferences(
+    source_calibre_dir: &Path,
+    dest_bindery_dir: &Path,
+) -> io::Result<MigrationReport> {
+    if !source_calibre_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Calibre settings folder not found: {}",
+                source_calibre_dir.display()
+            ),
+        ));
+    }
+    let libraries_found = discover_calibre_libraries(source_calibre_dir);
+    let same_dir = dest_bindery_dir.exists()
+        && same_file::is_same_file(source_calibre_dir, dest_bindery_dir).unwrap_or(false);
+    if same_dir {
+        return Ok(MigrationReport {
+            files_migrated: Vec::new(),
+            libraries_found,
+        });
+    }
+    fs::create_dir_all(dest_bindery_dir)?;
+    let mut files_migrated = Vec::new();
+
+    // 1. Core top-level JSON preference files.
+    for name in [
+        "global.py.json",
+        "gui.json",
+        "save_to_disk.py.json",
+        "customize.py.json",
+    ] {
+        if merge_json_object_file(&source_calibre_dir.join(name), &dest_bindery_dir.join(name))? {
+            files_migrated.push(name.to_owned());
+        }
+    }
+
+    // 2. Tweaks (`tweaks.json`, or migrate legacy `tweaks.py` into `tweaks.json`).
+    let src_tweaks_json = source_calibre_dir.join("tweaks.json");
+    if src_tweaks_json.is_file() {
+        if merge_json_object_file(&src_tweaks_json, &dest_bindery_dir.join("tweaks.json"))? {
+            files_migrated.push("tweaks.json".into());
+        }
+    } else if source_calibre_dir.join("tweaks.py").is_file() {
+        let parsed = read_tweaks_in(source_calibre_dir);
+        if !parsed.is_empty() {
+            let dst = dest_bindery_dir.join("tweaks.json");
+            let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(&dst) {
+                Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
+                    serde_json::from_slice(&b).unwrap_or_default()
+                }
+                _ => serde_json::Map::new(),
+            };
+            merged.extend(parsed);
+            let mut tmp = tempfile::NamedTempFile::new_in(dest_bindery_dir)?;
+            serde_json::to_writer_pretty(tmp.as_file_mut(), &merged)?;
+            tmp.as_file_mut().sync_all()?;
+            tmp.persist(&dst)?;
+            files_migrated.push("tweaks.json (from tweaks.py)".into());
+        }
+    }
+
+    // 3. Active conversion preference files (supports modern `json:` and legacy Python literals).
+    for name in ["look_and_feel.py", "search_and_replace.py"] {
+        let rel = format!("conversion/{name}");
+        if merge_conversion_file(
+            &source_calibre_dir.join("conversion").join(name),
+            &dest_bindery_dir.join("conversion").join(name),
+        )? {
+            files_migrated.push(rel);
+        }
+    }
+
+    // 4. Device driver configs (`device_drivers_*.py.json`).
+    if let Ok(entries) = fs::read_dir(source_calibre_dir) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                (e.file_type().ok()?.is_file()
+                    && name.starts_with("device_drivers_")
+                    && name.ends_with(".py.json"))
+                .then_some(name)
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            if merge_json_object_file(
+                &source_calibre_dir.join(&name),
+                &dest_bindery_dir.join(&name),
+            )? {
+                files_migrated.push(name);
+            }
+        }
+    }
+
+    // 5. Metadata source configs (`metadata_sources/*.json`).
+    let src_ms = source_calibre_dir.join("metadata_sources");
+    if src_ms.is_dir()
+        && let Ok(entries) = fs::read_dir(&src_ms)
+    {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                (e.file_type().ok()?.is_file() && name.ends_with(".json")).then_some(name)
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            if merge_json_object_file(
+                &src_ms.join(&name),
+                &dest_bindery_dir.join("metadata_sources").join(&name),
+            )? {
+                files_migrated.push(format!("metadata_sources/{name}"));
+            }
+        }
+    }
+
+    // 6. Ebook Metadata Repair plugin settings, if present.
+    let repair_rel = "plugins/ebook-metadata-repair.json";
+    let src_repair = source_calibre_dir.join(repair_rel);
+    if src_repair.is_file()
+        && merge_json_object_file(&src_repair, &dest_bindery_dir.join(repair_rel))?
+    {
+        files_migrated.push(repair_rel.into());
+    }
+
+    Ok(MigrationReport {
+        files_migrated,
+        libraries_found,
+    })
 }
 
 #[cfg(test)]
@@ -613,5 +909,220 @@ save_template_title_series_sorting = "strictly_alphabetic"
         let from_json = read_tweaks_in(dir.path());
         assert_eq!(from_json["author_sort_copy_method"], "invert");
         assert!(!from_json.contains_key("save_template_title_series_sorting"));
+    }
+
+    #[test]
+    fn output_format_roundtrip_validates_and_preserves_other_global_keys() {
+        let child = "BINDERY_OUTPUT_FMT_CHILD";
+        if env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "preferences::tests::output_format_roundtrip_validates_and_preserves_other_global_keys",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = config_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("global.py.json"),
+            r#"{"calibre_custom_flag": "keep_me"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(output_format(), DEFAULT_OUTPUT_FORMAT);
+        assert!(set_output_format("pdf").is_err());
+        assert!(set_output_format("oeb").is_err());
+        assert!(set_output_format("lrf").is_err());
+
+        set_output_format("kepub").unwrap();
+        assert_eq!(output_format(), "KEPUB");
+        let global = read_json("global.py.json");
+        assert_eq!(global["output_format"], "KEPUB");
+        assert_eq!(global["calibre_custom_flag"], "keep_me");
+    }
+
+    #[test]
+    fn migrate_calibre_preferences_copies_all_configs_converts_legacy_tweaks_and_discovers_libraries()
+     {
+        let child = "BINDERY_MIGRATE_CALIBRE_CHILD";
+        if env::var_os(child).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let dst = root.path().join("bindery-cfg");
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "preferences::tests::migrate_calibre_preferences_copies_all_configs_converts_legacy_tweaks_and_discovers_libraries",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", &dst)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let src = work.path().join("calibre-cfg");
+        let dst = config_dir().unwrap();
+        let lib_a = work.path().join("Calibre Library");
+        let lib_b = work.path().join("Archive Library");
+        crate::create(&lib_a).unwrap();
+        crate::create(&lib_b).unwrap();
+
+        fs::create_dir_all(src.join("conversion")).unwrap();
+        fs::create_dir_all(src.join("metadata_sources")).unwrap();
+        fs::create_dir_all(src.join("plugins")).unwrap();
+
+        let global_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "library_path": lib_a,
+            "output_format": "azw3",
+            "input_format_order": ["KEPUB", "EPUB", "MOBI"],
+            "add_formats_to_existing": true,
+            "unknown_calibre_setting": [1, 2, 3]
+        }))
+        .unwrap();
+        fs::write(src.join("global.py.json"), &global_bytes).unwrap();
+        fs::write(
+            src.join("gui.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "automerge": "overwrite",
+                "duplicates_question_replace_formats": false,
+                "library_usage_stats": {
+                    lib_a.to_string_lossy().to_string(): 12,
+                    lib_b.to_string_lossy().to_string(): 5,
+                    "/nonexistent/calibre/library": 99
+                },
+                "custom_gui_state": {"split": 0.4}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            src.join("save_to_disk.py.json"),
+            r#"{"save_template": "{author}/{title}", "formats": "epub"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("customize.py.json"),
+            r#"{"disabled_plugins": ["Google Images"]}"#,
+        )
+        .unwrap();
+        fs::write(src.join("tweaks.py"), "author_sort_copy_method = 'copy'\n").unwrap();
+        // Legacy Python-dict format for conversion/look_and_feel.py
+        fs::write(
+            src.join("conversion/look_and_feel.py"),
+            "{'smarten_punctuation': True, 'extra_css': 'p { margin: 0; }', 'legacy_keep': 7}\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("conversion/search_and_replace.py"),
+            r#"json:{"sr1_search": "foo", "sr1_replace": "bar"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("device_drivers_KOBOTOUCH.py.json"),
+            r#"{"upload_covers": true, "format_map": ["kepub", "epub"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("metadata_sources/global.json"),
+            r#"{"max_tags": 12, "append_comments": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("metadata_sources/Amazon.com.json"),
+            r#"{"domain": "co.uk"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/ebook-metadata-repair.json"),
+            r#"{"enabled": true}"#,
+        )
+        .unwrap();
+
+        let report = migrate_calibre_preferences(&src, &dst).unwrap();
+        assert!(report.files_migrated.contains(&"global.py.json".into()));
+        assert!(report.files_migrated.contains(&"gui.json".into()));
+        assert!(
+            report
+                .files_migrated
+                .contains(&"save_to_disk.py.json".into())
+        );
+        assert!(report.files_migrated.contains(&"customize.py.json".into()));
+        assert!(
+            report
+                .files_migrated
+                .iter()
+                .any(|f| f.starts_with("tweaks.json"))
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"conversion/look_and_feel.py".into())
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"conversion/search_and_replace.py".into())
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"device_drivers_KOBOTOUCH.py.json".into())
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"metadata_sources/global.json".into())
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"metadata_sources/Amazon.com.json".into())
+        );
+        assert!(
+            report
+                .files_migrated
+                .contains(&"plugins/ebook-metadata-repair.json".into())
+        );
+        assert_eq!(report.libraries_found, vec![lib_a, lib_b]);
+
+        // Source Calibre files must remain byte-for-byte untouched.
+        assert_eq!(fs::read(src.join("global.py.json")).unwrap(), global_bytes);
+
+        // Migrated preferences load cleanly through Bindery APIs and keep unknown Calibre keys.
+        assert_eq!(output_format(), "AZW3");
+        assert_eq!(input_format_order(), vec!["KEPUB", "EPUB", "MOBI"]);
+        assert_eq!(
+            AddingBooks::load(),
+            AddingBooks {
+                add_formats_to_existing: true,
+                automerge: "overwrite".into(),
+                replace_duplicate_formats: false,
+            }
+        );
+        assert_eq!(
+            read_json("global.py.json")["unknown_calibre_setting"],
+            serde_json::json!([1, 2, 3])
+        );
+        assert_eq!(read_json("gui.json")["custom_gui_state"]["split"], 0.4);
+        assert_eq!(read_tweaks()["author_sort_copy_method"], "copy");
+        let conv = crate::conversion_preferences::Defaults::load()
+            .unwrap()
+            .convert_options()
+            .unwrap();
+        assert!(conv.smarten_punctuation);
+        assert_eq!(conv.extra_css.as_deref(), Some("p { margin: 0; }"));
+        assert_eq!(conv.search_replace.len(), 1);
+        assert_eq!(conv.search_replace[0].0, "foo");
+        assert_eq!(conv.search_replace[0].1, "bar");
     }
 }

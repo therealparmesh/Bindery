@@ -340,7 +340,7 @@ pub(super) fn after_send(
             )
         };
         let name = image_id(&id, tolino, ver);
-        let mut names = vec![name.clone()];
+        let mut names = vec![name];
         if tolino && ver >= 191 {
             names.push(image_id(&id, true, 191));
             names.push(image_id(&id, false, ver));

@@ -443,6 +443,107 @@ fn full_text_search_indexes_books_and_supports_phrases_diacritics_stemming_and_u
     assert_eq!(ids, BTreeSet::from([id1, id2]));
 }
 
+fn minimal_pdf_bytes(text: &str) -> Vec<u8> {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n");
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_owned(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_owned(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_owned(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+            stream.len()
+        ),
+    ];
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn full_text_search_indexes_pdf_books_even_though_pdf_conversion_is_excluded() {
+    let (dir, lib) = new_library();
+    let pdf_path = dir.path().join("observatory.pdf");
+    fs::write(&pdf_path, minimal_pdf_bytes("Quartz Observatory Almanac")).unwrap();
+    let id = add(&lib, &pdf_path, &import("Observatory Guide", &["Ada"], &[])).unwrap();
+    let found = full_text::search(&lib, "\"Quartz Observatory\"", false).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].book_id, id);
+    assert_eq!(found.hits[0].format, "PDF");
+}
+
+#[test]
+fn opening_older_calibre_schema_library_upgrades_atomically_to_v28_preserving_books() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "legacy.txt",
+        "Legacy Calibre book content",
+        import("Legacy Volume", &["Grace Hopper"], &[("tags", "Classic")]),
+    );
+    // Simulate a Calibre schema v26 database before opening in Bindery.
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.execute_batch(
+            "DROP TABLE book_storage;
+             DROP TRIGGER books_pages_link_create_trigger;
+             DROP TABLE books_pages_link;
+             ALTER TABLE books ADD COLUMN flags INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE books ADD COLUMN isbn TEXT DEFAULT '';
+             ALTER TABLE books ADD COLUMN lccn TEXT DEFAULT '';
+             DELETE FROM library_id;
+             PRAGMA user_version = 26;",
+        )
+        .unwrap();
+    }
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(opened.books.len(), 1);
+    assert_eq!(opened.books[0].id, id);
+    assert_eq!(opened.books[0].title, "Legacy Volume");
+    assert_eq!(opened.books[0].authors, vec!["Grace Hopper"]);
+    assert_eq!(opened.books[0].tags, vec!["Classic"]);
+
+    let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    let ver: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 28);
+    let has_uuid: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM library_id)", [], |r| r.get(0))
+        .unwrap();
+    assert!(has_uuid);
+    let has_flags: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('books') WHERE name='flags')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!has_flags);
+}
+
 #[test]
 fn gpm_templates_evaluate_expressions_loops_functions_and_reject_python_templates() {
     let meta = json!({

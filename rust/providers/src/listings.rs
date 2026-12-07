@@ -82,16 +82,15 @@ mod tests {
 
     #[test]
     fn amazon_id_honors_mx_preference_and_identifier() {
-        let providers = Providers::new().unwrap();
         let q = Lookup::default();
-        let (region, id) = providers.amazon_id(&q, &json!({"domain": "mx"}));
+        let (region, id) = Providers::amazon_id(&q, &json!({"domain": "mx"}));
         assert_eq!(region, "mx");
         assert_eq!(id, None);
 
         let mut q_id = Lookup::default();
         q_id.identifiers
             .insert("amazon_mx".into(), "B012345678".into());
-        let (region, id) = providers.amazon_id(&q_id, &json!({"domain": "com"}));
+        let (region, id) = Providers::amazon_id(&q_id, &json!({"domain": "com"}));
         assert_eq!(region, "mx");
         assert_eq!(id.as_deref(), Some("B012345678"));
     }

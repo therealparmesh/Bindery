@@ -79,7 +79,7 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(String, crate::BookMetada
                 };
                 let mut metadata = crate::BookMetadata::default();
                 metadata.insert("title", title.into());
-                metadata.insert("authors", author.clone());
+                metadata.insert("authors", author);
                 for (key, source) in [
                     ("publisher", "publisher"),
                     ("pubdate", "datePublished"),

@@ -355,7 +355,7 @@ impl Providers {
         Ok(editions)
     }
 
-    pub(crate) fn amazon_id(&self, q: &Lookup, prefs: &Value) -> (String, Option<String>) {
+    pub(crate) fn amazon_id(q: &Lookup, prefs: &Value) -> (String, Option<String>) {
         let configured = prefs["domain"]
             .as_str()
             .filter(|r| amazon_suffix(r).is_some())
@@ -459,7 +459,7 @@ impl Providers {
 
     fn amazon(&self, q: &Lookup) -> Result<Vec<BookMetadata>, FetchError> {
         let prefs = self.prefs(Path::new("metadata_sources/Amazon.com.json"));
-        let (region, id) = self.amazon_id(q, &prefs);
+        let (region, id) = Self::amazon_id(q, &prefs);
         let Some(suffix) = amazon_suffix(&region) else {
             return Err(FetchError::Unavailable(format!(
                 "Unsupported Amazon region: {region}"

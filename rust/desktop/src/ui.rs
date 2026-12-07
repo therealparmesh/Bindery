@@ -160,7 +160,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(button("open", "Switch", p, ready, |s, tx| {
                     let recent = bindery_catalogue::preferences::recent_libraries();
                     if recent.is_empty() {
-                        s.open(tx, false);
+                        State::open(tx, false);
                         return;
                     }
                     let current = s.root();
@@ -182,9 +182,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     tx.popup_menu(menu, "open", move |s: &mut State, picked, tx| {
                         let Some(id) = picked else { return };
                         if id == "browse" {
-                            s.open(tx, false);
+                            State::open(tx, false);
                         } else if id == "create" {
-                            s.open(tx, true);
+                            State::open(tx, true);
                         } else if let Some(rest) = id.strip_prefix("recent:")
                             && let Ok(i) = rest.parse::<usize>()
                             && let Some(path) = recent.get(i)
@@ -353,11 +353,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         row()
                             .gap(10.)
                             .pt(8.)
-                            .child(filled_button("open", "Open library", p, ready, |s, tx| {
-                                s.open(tx, false)
+                            .child(filled_button("open", "Open library", p, ready, |_, tx| {
+                                State::open(tx, false)
                             }))
-                            .child(tonal_button("new", "Create library", p, ready, |s, tx| {
-                                s.open(tx, true)
+                            .child(tonal_button("new", "Create library", p, ready, |_, tx| {
+                                State::open(tx, true)
                             })),
                     ),
             )
@@ -2082,17 +2082,15 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette) -> El {
         if s.bulk_convert_visible {
             let mut fmts = row().w_full().gap(5.).flex_wrap().center_y();
             fmts = fmts.child(muted("Convert & attach format:", p));
-            for &ext in bindery_formats::OUTPUT_FORMATS {
-                if ext != "oeb" {
-                    fmts = fmts.child(chip_button(
-                        &format!("bulk-conv-{ext}"),
-                        &ext.to_uppercase(),
-                        false,
-                        p,
-                        !s.busy,
-                        move |s, _| s.bulk_convert_and_add(ext),
-                    ));
-                }
+            for ext in ordered_output_formats(&s.tools.prefs.output_format) {
+                fmts = fmts.child(chip_button(
+                    &format!("bulk-conv-{ext}"),
+                    &ext.to_uppercase(),
+                    s.tools.prefs.output_format.eq_ignore_ascii_case(ext),
+                    p,
+                    !s.busy,
+                    move |s, _| s.bulk_convert_and_add(ext),
+                ));
             }
             bulk_bar = bulk_bar.child(fmts.key("bulk-convert-bar"));
         }
@@ -2569,26 +2567,24 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
         }
         if s.conversion_visible && convertible {
             let mut choices = row().w_full().gap(5.).flex_wrap();
-            for &ext in bindery_formats::OUTPUT_FORMATS {
-                if ext != "oeb" {
-                    let exists = book
-                        .formats
-                        .iter()
-                        .any(|f| f.name.eq_ignore_ascii_case(ext));
-                    let label = if exists {
-                        format!("{} ↻", ext.to_uppercase())
-                    } else {
-                        ext.to_uppercase()
-                    };
-                    choices = choices.child(chip_button(
-                        &format!("convert-{ext}"),
-                        &label,
-                        exists,
-                        p,
-                        !s.busy,
-                        move |s, _| s.attach_conversion(ext, exists),
-                    ));
-                }
+            for ext in ordered_output_formats(&s.tools.prefs.output_format) {
+                let exists = book
+                    .formats
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case(ext));
+                let label = if exists {
+                    format!("{} ↻", ext.to_uppercase())
+                } else {
+                    ext.to_uppercase()
+                };
+                choices = choices.child(chip_button(
+                    &format!("convert-{ext}"),
+                    &label,
+                    exists,
+                    p,
+                    !s.busy,
+                    move |s, _| s.attach_conversion(ext, exists),
+                ));
             }
             panel = panel.child(
                 surface_card(p)
@@ -2811,4 +2807,20 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
         )))
     };
     theme::with_scroll_bar(outer_panel.child(panel), p)
+}
+
+fn ordered_output_formats(preferred: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = bindery_formats::OUTPUT_FORMATS
+        .iter()
+        .copied()
+        .filter(|&ext| ext != "oeb")
+        .collect();
+    if let Some(pos) = out
+        .iter()
+        .position(|&ext| ext.eq_ignore_ascii_case(preferred))
+    {
+        let pref = out.remove(pos);
+        out.insert(0, pref);
+    }
+    out
 }

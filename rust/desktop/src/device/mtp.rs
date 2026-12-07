@@ -270,7 +270,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     &format!("Browse {} library (read-only)", driver.name),
                     p,
                     !s.busy,
-                    move |s, tx| s.open_mounted(Some(model.clone()), tx),
+                    move |_, tx| State::open_mounted(Some(model.clone()), tx),
                 ));
                 continue;
             }
@@ -310,7 +310,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     &format!("Choose {label} for {}", driver.name),
                     p,
                     !s.busy,
-                    move |s, tx| s.open_mounted(Some(model.clone()), tx),
+                    move |_, tx| State::open_mounted(Some(model.clone()), tx),
                 ));
             }
         }

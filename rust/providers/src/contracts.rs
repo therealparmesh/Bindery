@@ -172,14 +172,16 @@ fn amazon_regions_and_mobi_id() {
             [format!("https://www.amazon.{suffix}/dp/B012345678")]
         );
         assert_eq!(
-            r.api.amazon_id(&q, &prefs),
+            Providers::amazon_id(&q, &prefs),
             (region.into(), Some("B012345678".into()))
         );
     }
-    let r = run(vec![]);
     let q = query("Amazon.com", &[("mobi-asin", "B012345678")]);
-    assert!(r.api.amazon_id(&q, &serde_json::json!({})).1.is_none());
-    assert_eq!(r.api.amazon_id(&q, &prefs).1.as_deref(), Some("B012345678"));
+    assert!(Providers::amazon_id(&q, &serde_json::json!({})).1.is_none());
+    assert_eq!(
+        Providers::amazon_id(&q, &prefs).1.as_deref(),
+        Some("B012345678")
+    );
 }
 #[test]
 fn amazon_metadata_and_covers() {

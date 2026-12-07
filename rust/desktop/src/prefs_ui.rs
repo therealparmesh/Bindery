@@ -5,19 +5,24 @@ use crate::{
     theme::Palette,
     ui::{
         card, chip_button, field_label, filled_button, heading, muted, section, subtle_divider,
-        text_field,
+        text_field, tonal_button,
     },
 };
 use bindery_catalogue::preferences as cat_prefs;
 use bindery_providers::preferences::{AMAZON_DOMAINS, MetadataSourcePrefs, SOURCES};
 use rune::{El, TextEdit, col, row};
+use std::path::PathBuf;
 
 pub(crate) struct PrefsState {
     pub(crate) adding: cat_prefs::AddingBooks,
     pub(crate) auto_convert: bool,
+    pub(crate) output_format: String,
     pub(crate) input_order: TextEdit,
     pub(crate) metadata: MetadataSourcePrefs,
     pub(crate) max_tags: TextEdit,
+    pub(crate) calibre_dir: Option<PathBuf>,
+    pub(crate) bindery_dir: Option<PathBuf>,
+    pub(crate) migrated_libraries: Vec<PathBuf>,
 }
 
 impl Default for PrefsState {
@@ -29,6 +34,7 @@ impl Default for PrefsState {
                 replace_duplicate_formats: true,
             },
             auto_convert: false,
+            output_format: cat_prefs::DEFAULT_OUTPUT_FORMAT.into(),
             input_order: TextEdit::new(cat_prefs::DEFAULT_INPUT_FORMAT_ORDER.join(", ")),
             metadata: MetadataSourcePrefs {
                 sources: SOURCES
@@ -43,6 +49,9 @@ impl Default for PrefsState {
                 keep_dups: false,
             },
             max_tags: TextEdit::new("20"),
+            calibre_dir: None,
+            bindery_dir: None,
+            migrated_libraries: Vec::new(),
         }
     }
 }
@@ -51,7 +60,15 @@ impl PrefsState {
     pub(crate) fn reload(&mut self) {
         self.adding = cat_prefs::AddingBooks::load();
         self.auto_convert = bindery_devices::conversion::auto_confirm().unwrap_or(false);
+        self.output_format = cat_prefs::output_format();
         self.input_order = TextEdit::new(cat_prefs::input_format_order().join(", "));
+        self.calibre_dir = cat_prefs::detected_calibre_config_dir();
+        self.bindery_dir = cat_prefs::bindery_config_dir();
+        if self.migrated_libraries.is_empty()
+            && let Some(dir) = &self.calibre_dir
+        {
+            self.migrated_libraries = cat_prefs::discover_calibre_libraries(dir);
+        }
         if let Ok(providers) = bindery_providers::Providers::new() {
             self.metadata = MetadataSourcePrefs::load(&providers);
             self.max_tags = TextEdit::new(self.metadata.max_tags.to_string());
@@ -119,7 +136,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     } else {
         card_el
     };
-    card_el
+    let adding_card = card_el
         .child(subtle_divider(p))
         .child(section("Device send behavior", p))
         .child(row().child(crate::theme::switch_control(
@@ -145,12 +162,136 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                     Ok(Update::AddingPrefsSaved(auto_convert))
                 });
             },
-        )))
+        )));
+
+    let mut migrate_actions = row().w_full().gap(8.).flex_wrap();
+    if let (Some(src), Some(dst)) = (st.calibre_dir.clone(), st.bindery_dir.clone()) {
+        migrate_actions = migrate_actions.child(filled_button(
+            "pref-migrate-detected",
+            "Import detected Calibre settings",
+            p,
+            ready,
+            move |s, _| {
+                let src = src.clone();
+                let dst = dst.clone();
+                s.run("Migrating Calibre preferences…", move || {
+                    let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Update::CalibreMigrated(report))
+                });
+            },
+        ));
+    }
+    migrate_actions = migrate_actions.child(tonal_button(
+        "pref-migrate-choose",
+        "Choose Calibre settings folder…",
+        p,
+        ready,
+        |s, tx| {
+            let Some(dst) = s
+                .tools
+                .prefs
+                .bindery_dir
+                .clone()
+                .or_else(cat_prefs::bindery_config_dir)
+            else {
+                s.message = "No Bindery settings directory available.".into();
+                return;
+            };
+            tx.open_folder(
+                crate::dialog("Choose Calibre settings folder to migrate"),
+                move |s: &mut State, answer, _| {
+                    if let Some(src) = s.picked(answer) {
+                        s.run("Migrating Calibre preferences…", move || {
+                            let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
+                                .map_err(|e| e.to_string())?;
+                            Ok(Update::CalibreMigrated(report))
+                        });
+                    }
+                },
+            );
+        },
+    ));
+
+    let source_note = match &st.calibre_dir {
+        Some(dir) => format!("Detected Calibre settings folder: {}", dir.display()),
+        None => "No default Calibre settings folder detected. Choose a folder manually to import."
+            .to_owned(),
+    };
+    let mut migrate_card = card(p)
+        .key("prefs-migrate-calibre-card")
+        .padding(20.)
+        .gap(12.)
+        .child(heading("Migrate from Calibre", 18., p))
+        .child(muted(
+            "Non-destructively copy Calibre settings into Bindery (keeping Calibre files untouched) and open existing Calibre libraries directly.",
+            p,
+        ))
+        .child(muted(&source_note, p))
+        .child(migrate_actions);
+
+    if !st.migrated_libraries.is_empty() {
+        let mut libs_col = col().key("pref-calibre-libs").w_full().gap(6.);
+        for (i, lib_path) in st.migrated_libraries.iter().enumerate() {
+            let label = lib_path.display().to_string();
+            let path = lib_path.clone();
+            libs_col = libs_col.child(
+                row()
+                    .key(format!("pref-calibre-lib-{i}"))
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(muted(&label, p).grow(1.))
+                    .child(tonal_button(
+                        &format!("pref-open-calibre-lib-{i}"),
+                        "Open library",
+                        p,
+                        ready,
+                        move |s, _| s.open_library_path(path.clone(), false),
+                    )),
+            );
+        }
+        migrate_card = migrate_card
+            .child(subtle_divider(p))
+            .child(section("Calibre libraries found", p))
+            .child(libs_col);
+    }
+
+    col()
+        .key("prefs-adding-panel")
+        .w_full()
+        .gap(14.)
+        .child(adding_card)
+        .child(migrate_card)
 }
 
 pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
     let ready = !s.busy;
     let st = &s.tools.prefs;
+
+    let mut output_chips = row()
+        .key("pref-output-format-row")
+        .w_full()
+        .gap(6.)
+        .flex_wrap();
+    for &ext in bindery_formats::OUTPUT_FORMATS {
+        if ext != "oeb" {
+            let selected = st.output_format.eq_ignore_ascii_case(ext);
+            output_chips = output_chips.child(chip_button(
+                &format!("pref-output-format-{ext}"),
+                &ext.to_uppercase(),
+                selected,
+                p,
+                ready,
+                move |s, _| {
+                    s.run("Saving preferred output format…", move || {
+                        cat_prefs::set_output_format(ext).map_err(|e| e.to_string())?;
+                        Ok(Update::OutputFormatSaved(cat_prefs::output_format()))
+                    });
+                },
+            ));
+        }
+    }
 
     col()
         .key("prefs-conversion-panel")
@@ -165,6 +306,14 @@ pub(crate) fn conversion_view(s: &State, p: Palette) -> El {
                     "Shared defaults applied to every conversion, Convert & add, and automatic convert-before-send.",
                     p,
                 ))
+                .child(
+                    col()
+                        .key("pref-output-format-box")
+                        .w_full()
+                        .gap(4.)
+                        .child(field_label("Preferred output format", p))
+                        .child(output_chips),
+                )
                 .child(
                     col()
                         .w_full()

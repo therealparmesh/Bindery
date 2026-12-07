@@ -52,7 +52,9 @@ enum Update {
     DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
     ConversionSettingsSaved,
     AddingPrefsSaved(bool),
+    OutputFormatSaved(String),
     InputOrderSaved(String),
+    CalibreMigrated(bindery_catalogue::preferences::MigrationReport),
     DriverPrefsSaved,
     KoboCoverSaved,
     KoboEpubSaved,
@@ -224,6 +226,7 @@ fn parse_library_arg(
 impl State {
     fn init() -> Self {
         let mut state = Self::default();
+        state.tools.prefs.output_format = bindery_catalogue::preferences::output_format();
         let cli_library = parse_library_arg(std::env::args_os().skip(1));
         if let Some(path) = cli_library
             .or_else(|| std::env::var_os("BINDERY_LIBRARY"))
@@ -249,7 +252,9 @@ impl State {
             self.devices.disconnect();
             self.duplicate_review = None;
             self.protected = Default::default();
+            let prefs = std::mem::take(&mut self.tools.prefs);
             self.tools = Default::default();
+            self.tools.prefs = prefs;
             self.export_editor = None;
             self.selected = None;
             self.selected_books.clear();
@@ -428,9 +433,36 @@ impl State {
                 self.devices.auto_convert = auto_convert;
                 self.message = "Saved adding books & device preferences.".into();
             }
+            Ok(Update::OutputFormatSaved(fmt)) => {
+                self.tools.prefs.output_format = fmt.clone();
+                self.message = format!("Preferred output format set to {fmt}.");
+            }
             Ok(Update::InputOrderSaved(normalized)) => {
                 self.tools.prefs.input_order = TextEdit::new(normalized);
                 self.message = "Saved preferred input format order.".into();
+            }
+            Ok(Update::CalibreMigrated(report)) => {
+                self.tools.prefs.reload();
+                self.devices.auto_convert = self.tools.prefs.auto_convert;
+                let n_files = report.files_migrated.len();
+                let n_libs = report.libraries_found.len();
+                self.tools.prefs.migrated_libraries = report.libraries_found;
+                self.message = match (n_files, n_libs) {
+                    (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
+                    (0, l) => format!(
+                        "Settings already share this folder; found {l} Calibre librar{}.",
+                        if l == 1 { "y" } else { "ies" }
+                    ),
+                    (f, 0) => format!(
+                        "Imported {f} Calibre settings file{}.",
+                        if f == 1 { "" } else { "s" }
+                    ),
+                    (f, l) => format!(
+                        "Imported {f} Calibre settings file{} and found {l} Calibre librar{}.",
+                        if f == 1 { "" } else { "s" },
+                        if l == 1 { "y" } else { "ies" }
+                    ),
+                };
             }
             Ok(Update::DriverPrefsSaved) => {
                 self.devices.driver_editor = None;
@@ -1137,7 +1169,7 @@ impl State {
         });
     }
 
-    fn open(&mut self, tx: &mut Tx, create: bool) {
+    fn open(tx: &mut Tx, create: bool) {
         let title = if create {
             "Choose an empty folder for the new library"
         } else {
@@ -1427,9 +1459,14 @@ impl State {
         else {
             return;
         };
+        let default_ext = if self.tools.prefs.output_format.is_empty() {
+            "epub".to_owned()
+        } else {
+            self.tools.prefs.output_format.to_ascii_lowercase()
+        };
         let options = FileDialogOptions {
             file_name: src
-                .with_extension("epub")
+                .with_extension(&default_ext)
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned()),
             ..dialog("Convert to file · choose the output format by filename extension")
@@ -1458,7 +1495,7 @@ impl State {
     }
 }
 
-fn dialog(title: &str) -> FileDialogOptions {
+pub(crate) fn dialog(title: &str) -> FileDialogOptions {
     FileDialogOptions {
         title: title.into(),
         ..Default::default()
@@ -1537,7 +1574,7 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             Some("mod+o"),
             |s, tx| {
                 if !s.busy && s.can_leave_editor() {
-                    s.open(tx, false);
+                    State::open(tx, false);
                 }
             },
         ),
@@ -1548,7 +1585,7 @@ pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
             Some("mod+shift+n"),
             |s, tx| {
                 if !s.busy && s.can_leave_editor() {
-                    s.open(tx, true);
+                    State::open(tx, true);
                 }
             },
         ),

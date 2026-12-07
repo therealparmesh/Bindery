@@ -23,9 +23,9 @@ impl State {
                         s.message = "Select the main Kobo reader storage".into();
                         return;
                     }
-                    let mut model = model.clone();
+                    let mut model = model;
                     model.profile.main_storage = Some(main);
-                    s.read_mounted(card.clone(), Some(model));
+                    s.read_mounted(card, Some(model));
                 }
             },
         );

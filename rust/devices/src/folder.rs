@@ -1360,7 +1360,7 @@ pub fn update_mounted_metadata(
             continue;
         };
         let target_authors = norm_authors(&meta["authors"]);
-        let mut source_for_pb = meta.clone();
+        let mut source_for_pb = meta;
         if !custom.is_empty() {
             source_for_pb["user_metadata"] = Value::Object(custom.clone());
         }
@@ -1936,30 +1936,7 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    if let Some(path) =
-        non_empty("BINDERY_CONFIG_DIRECTORY").or_else(|| non_empty("CALIBRE_CONFIG_DIRECTORY"))
-    {
-        return Some(PathBuf::from(path));
-    }
-    let base = if cfg!(target_os = "macos") {
-        non_empty("HOME").map(|v| PathBuf::from(v).join("Library/Preferences"))
-    } else if cfg!(windows) {
-        non_empty("APPDATA").map(PathBuf::from)
-    } else {
-        non_empty("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| non_empty("HOME").map(|v| PathBuf::from(v).join(".config")))
-    }?;
-    let bindery = base.join("bindery");
-    if bindery.is_dir() {
-        return Some(bindery);
-    }
-    let calibre = base.join("calibre");
-    if calibre.is_dir() {
-        return Some(calibre);
-    }
-    Some(bindery)
+    bindery_catalogue::preferences::config_dir()
 }
 pub fn config_file(name: &str) -> io::Result<Value> {
     let Some(dir) = config_dir() else {

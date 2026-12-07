@@ -335,7 +335,7 @@ pub fn view(s: &State, p: Palette) -> El {
                         "Create library…",
                         p,
                         ready,
-                        |s, tx| s.open(tx, true),
+                        |_, tx| State::open(tx, true),
                     ))
                     .child(tonal_button(
                         "choose-rebuild",
@@ -862,7 +862,7 @@ pub fn view(s: &State, p: Palette) -> El {
                             "Create library…",
                             p,
                             ready,
-                            |s, tx| s.open(tx, true),
+                            |_, tx| State::open(tx, true),
                         ))
                         .child(button(
                             "clone-settings",
@@ -1238,7 +1238,7 @@ pub fn view(s: &State, p: Palette) -> El {
                             .grow(1.),
                         );
                     if confirming {
-                        let k = key_del.clone();
+                        let k = key_del;
                         line = line
                             .child(danger_button(
                                 &format!("confirm-del-col-{}", col_info.key),

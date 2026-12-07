@@ -207,7 +207,7 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                             .collect::<Vec<_>>()
                             .join(" "),
                     ),
-                    "lower" => output.push(lower.clone()),
+                    "lower" => output.push(lower),
                     "upper" => output.push(value.to_uppercase()),
                     "keep" => output.push(value.clone()),
                     "remove" => {}
