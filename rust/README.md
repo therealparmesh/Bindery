@@ -50,7 +50,7 @@ On first launch, choose **Open library** to pick an existing folder containing `
 
 | Guide | What it covers |
 | --- | --- |
-| [Format Support](formats/README.md) | 45 inputs, 18 outputs, OEB conversion pipeline, embedded metadata (14 formats), and cover generation |
+| [Format Support](formats/README.md) | 45 inputs, 18 outputs, OEB conversion pipeline, embedded metadata (17 extensions), and cover generation |
 | [Reader & Device Compatibility](devices/README.md) | Wireless SmartDevice, USB Mass Storage, MTP, Kobo, Kindle, Sony PRS, and XTEINK support |
 | [Metadata & Cover Providers](providers/README.md) | Amazon, Google Books, Open Library, Edelweiss, Barnes & Noble, Kindle hi-res covers, and caching |
 | [Ebook Metadata Repair](repair/README.md) | Edition verification, Merge vs. Wipe & rebuild modes, artwork checks, and Google Books API key |

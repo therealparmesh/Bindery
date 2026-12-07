@@ -23,15 +23,15 @@ The input registry supports all 45 retained calibre ebook, document, comic, and 
 
 Excluded inputs: legacy Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), PDF conversion, and Python news recipes (`recipe`, `downloaded_recipe`).
 
-### Embedded Metadata Read & Write (14 Formats)
+### Embedded Metadata Read & Write (17 Extensions)
 
-Both **Save a copy…** and outgoing device transfers embed current library metadata and cover art into a fresh copy without altering the library file:
+Both **Save a copy…** and outgoing device transfers embed current library metadata, custom columns (`calibre:user_metadata`), and cover art into a fresh copy without altering the library file:
 
 | Format | Notes |
 | --- | --- |
-| **EPUB 2 / EPUB 3 / KEPUB** | Updates OPF fields and cover in place, preserving unrelated ZIP members, OPF nodes, and encoding. Signed EPUBs are left unmodified. |
-| **AZW3 / MOBI** | Edits Palm record directory, EXTH headers, and cover/thumbnail records across MOBI6, KF8, and dual-format files while preserving unrelated records. |
-| **PDF** | Reads and writes Info dictionary + XMP metadata and extracts page-1 covers. (PDF conversion is excluded; storage, metadata, search, View, transfers, and DRM import are supported.) |
+| **EPUB 2 / EPUB 3 / KEPUB** | Updates OPF fields (including EPUB 3 native `belongs-to-collection`, `file-as`, `dcterms:modified`, bare custom identifiers, and `calibre:user_metadata`) and cover/SVG wrapper in place while preserving unrelated ZIP members, OPF nodes, and encoding. Signed EPUBs are left unmodified. |
+| **AZW3 / MOBI** | Edits Palm record directory, EXTH headers (preserving existing `mobi-asin` on ISBN edits), MOBI6 NCX TOC, and cover/resized-JPEG thumbnail records across MOBI6, KF8, and dual-format files while preserving unrelated records. |
+| **PDF** | Reads and writes Info dictionary + XMP metadata (`<?xpacket?>`, `calibre:series`, `calibre:custom_metadata`) and extracts page-1 covers. (PDF conversion is excluded; storage, metadata, search, View, transfers, and DRM import are supported.) |
 | **DOCX** | Updates Word document properties and designated package thumbnail; preserves body and native footnotes/endnotes. |
 | **HTMLZ / TXTZ** | Updates embedded OPF sidecar and cover inside the archive. |
 | **FB2 / FBZ** | Updates FictionBook metadata and embedded cover binary. |
@@ -43,8 +43,8 @@ Standalone `metadata.opf` sidecars and clear Kindle KFX `CONT` records are also 
 
 ## Conversion Pipeline & Settings
 
-- **Native OEB pipeline (`oeb/flatcss.rs`, `oeb/transforms.rs`):** Implements CSS flattening, `KeyMapper`/`ScaleMapper` font rescaling, `filter_css`, `extra_css`, paragraph spacing and blank-line insertion, text justification, table linearization, smarten/unsmarten punctuation (including the native `textile-punctuation` crate), data-URL image extraction, metadata jackets, `remove_first_image`, fake/Adobe margin removal, and regex search & replace.
-- **EPUB settings:** Choose EPUB 2 or EPUB 3 output, inline TOC placement (start or end), flattened archive layout, image dimension caps (PNG/JPEG/GIF), `dont_split_on_page_breaks`, and `flow_size` chapter splitting (default 260 KiB; `0` disables size splitting).
+- **Native OEB pipeline (`oeb/flatcss.rs`, `oeb/transforms.rs`):** Implements CSS flattening (with `>`/`+`/`~` combinators, UA defaults, shorthand expansion, preserved pseudo-selectors, and relative `url(...)`/`@import` rebasing), `KeyMapper`/`ScaleMapper` font rescaling, `filter_css`, `extra_css`, paragraph spacing and blank-line insertion, text justification, table linearization, smarten/unsmarten punctuation (including the native `textile-punctuation` crate), data-URL image extraction, styled metadata jackets, `remove_first_image`, fake/Adobe margin removal, and regex search & replace.
+- **EPUB settings:** Choose EPUB 2 or EPUB 3 output (with full EPUB 3 → EPUB 2 metadata/identifier/nav downgrade), inline TOC placement (start or end) & `toc_title`, cover options (`no_default_epub_cover`, `no_svg_cover`, `preserve_cover_aspect_ratio`), flattened archive layout, image dimension caps (PNG/JPEG/GIF), `dont_split_on_page_breaks`, and `flow_size` chapter splitting (default 260 KiB; `0` disables size splitting).
 - **KEPUB settings:** Produces EPUB 3 packages with Kobo pagination spans and scripts, configurable justification, hyphenation, image caps, and `flow_size` (default 512 KiB). Both `.kepub` and `.kepub.epub` inputs can be exported back to clean standard EPUB with Kobo wrappers stripped and publisher assets preserved byte-for-byte.
 - **DOCX footnotes:** Defaults to native Word footnotes (`DocxNotes::Footnotes`), with `Endnotes` and `Links` modes available. Word import preserves native notes when converting to EPUB or HTMLZ.
 - **Text & Markup output:** `TextOptions` supports `Plain`, `Markdown`, and `Textile` formatting, with configurable link/image rendering and punctuation unsmartening.
