@@ -274,9 +274,9 @@ impl Header {
             .map(|(_, v)| self.codec.decode(v).0.into_owned())
             .collect()
     }
-    fn encode(&self, s: &str) -> Result<Vec<u8>, String> {
+    fn encode(&self, s: &str) -> Vec<u8> {
         let (bytes, _, _) = self.codec.encode(s);
-        Ok(bytes.into_owned())
+        bytes.into_owned()
     }
     fn set(&mut self, code: u32, values: Vec<Vec<u8>>) {
         let pos = self
@@ -329,7 +329,7 @@ impl Header {
                     if value.trim().is_empty() {
                         return Err("A Kindle book needs a title".into());
                     }
-                    title = self.encode(value)?;
+                    title = self.encode(value);
                     (503, vec![value.clone()])
                 }
                 "authors" => (100, crate::split_authors(value)),
@@ -378,7 +378,7 @@ impl Header {
                             let values = if val.is_empty() {
                                 vec![]
                             } else {
-                                vec![self.encode(&val)?]
+                                vec![self.encode(&val)]
                             };
                             self.set(*code, values);
                         }
@@ -391,7 +391,7 @@ impl Header {
                 .iter()
                 .filter(|s| !s.is_empty())
                 .map(|s| self.encode(s))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect();
             self.set(id, bytes);
         }
         let mut ext = b"EXTH\0\0\0\0\0\0\0\0".to_vec();

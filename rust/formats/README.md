@@ -6,20 +6,20 @@
 
 ## Supported Formats
 
-### Output Formats (27 Non-PDF Formats)
+### Output Formats (28 Formats)
 
 | Family | Output extensions |
 | --- | --- |
 | **EPUB, Kobo & Kindle** | `epub`, `kepub`, `azw3`, `mobi`, `kfx` |
-| **Documents & Markup** | `adoc`, `docx`, `fb2`, `html`, `htmlz`, `md`, `odt`, `oeb` (directory), `org`, `pptx`, `rst`, `rtf`, `tex`, `typst`, `zip` |
+| **Documents & Markup** | `adoc`, `docx`, `fb2`, `html`, `htmlz`, `md`, `odt`, `oeb` (directory), `org`, `pdf`, `pptx`, `rst`, `rtf`, `tex`, `typst`, `zip` |
 | **Classic E-Readers** | `lit`, `pdb` (PalmDOC), `pmlz`, `rb` (RocketBook), `tcr` |
 | **Plain Text** | `txt`, `txtz` |
 
-### Input Formats (38 Non-PDF Extensions)
+### Input Formats (39 Extensions)
 
-`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docx`, `epub`, `fb2`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `opf`, `org`, `pdb`, `pmlz`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `tcr`, `tex`, `txt`, `txtz`, `typ`, `typst`, `xhtml`, `zip`.
+`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docx`, `epub`, `fb2`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `opf`, `org`, `pdb`, `pdf`, `pmlz`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `tcr`, `tex`, `txt`, `txtz`, `typ`, `typst`, `xhtml`, `zip`.
 
-Excluded from conversion: PDF (retained for storage, metadata read/write, cover extraction, full-text search, View, device transfers, and purchased-book import), legacy Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipes.
+Excluded from conversion: legacy Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipes.
 
 ### Embedded Metadata Read & Write (17 Extensions)
 

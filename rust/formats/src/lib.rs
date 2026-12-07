@@ -45,19 +45,19 @@ pub fn decode_xml_text(bytes: &[u8], name: &str) -> Result<String, String> {
     metadata::decode_xml(bytes, name).map(|(text, _)| text)
 }
 
-/// All non-PDF input formats supported natively by `ebook-rs`.
+/// All input formats supported natively by `ebook-rs`.
 pub const INPUT_FORMATS: &[&str] = &[
     "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docx", "epub", "fb2", "htm", "html",
     "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb", "opf", "org",
-    "pdb", "pmlz", "pptx", "prc", "rb", "rst", "rtf", "tcr", "tex", "txt", "txtz", "typ", "typst",
-    "xhtml", "zip",
+    "pdb", "pdf", "pmlz", "pptx", "prc", "rb", "rst", "rtf", "tcr", "tex", "txt", "txtz", "typ",
+    "typst", "xhtml", "zip",
 ];
 
-/// All non-PDF output formats supported natively by `ebook-rs`.
+/// All output formats supported natively by `ebook-rs`.
 pub const OUTPUT_FORMATS: &[&str] = &[
     "adoc", "azw3", "docx", "epub", "fb2", "html", "htmlz", "kepub", "kfx", "lit", "md", "mobi",
-    "odt", "oeb", "org", "pdb", "pmlz", "pptx", "rb", "rst", "rtf", "tcr", "tex", "txt", "txtz",
-    "typst", "zip",
+    "odt", "oeb", "org", "pdb", "pdf", "pmlz", "pptx", "rb", "rst", "rtf", "tcr", "tex", "txt",
+    "txtz", "typst", "zip",
 ];
 
 /// Options passed directly to `ebook-rs`'s `TransformPipeline` and `ConversionOptions`.
@@ -95,12 +95,6 @@ fn validate_conversion_formats(
 ) -> Result<(String, String), String> {
     let input = format(source)?;
     let output = format(destination)?;
-    if input == "pdf" || output == "pdf" {
-        return Err(
-            "PDF conversion is not supported. Store, view, edit metadata, or send PDFs directly."
-                .into(),
-        );
-    }
     if !OUTPUT_FORMATS.contains(&output.as_str()) {
         return Err(format!("Unsupported output format: {output}"));
     }

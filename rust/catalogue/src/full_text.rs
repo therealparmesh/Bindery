@@ -59,9 +59,7 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
     for book in &library.books {
         for format in &book.formats {
             let ext = format.name.to_ascii_lowercase();
-            if (ext != "pdf" && !bindery_formats::INPUT_FORMATS.contains(&ext.as_str()))
-                || ext == "cbz"
-            {
+            if !bindery_formats::INPUT_FORMATS.contains(&ext.as_str()) || ext == "cbz" {
                 continue;
             }
             let read = || -> Result<()> {

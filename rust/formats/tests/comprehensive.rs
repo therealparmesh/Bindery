@@ -95,7 +95,7 @@ fn sample_pdf(path: &Path, text: &str) {
 }
 
 #[test]
-fn registries_exclude_legacy_lrf_topaz_and_pdf_conversion_and_are_sorted() {
+fn registries_exclude_legacy_lrf_topaz_and_include_pdf_and_are_sorted() {
     assert!(INPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
     assert!(OUTPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
     for excluded in ["lrf", "lrx", "tpz", "azw1"] {
@@ -103,12 +103,12 @@ fn registries_exclude_legacy_lrf_topaz_and_pdf_conversion_and_are_sorted() {
         assert!(!INPUT_FORMATS.contains(&excluded), "input {excluded}");
         assert!(!WRITABLE_METADATA.contains(&excluded), "meta {excluded}");
     }
-    assert!(!OUTPUT_FORMATS.contains(&"pdf"));
-    assert!(!INPUT_FORMATS.contains(&"pdf"));
+    assert!(OUTPUT_FORMATS.contains(&"pdf"));
+    assert!(INPUT_FORMATS.contains(&"pdf"));
     assert!(WRITABLE_METADATA.contains(&"pdf"));
     for required in [
-        "epub", "kepub", "azw3", "mobi", "kfx", "docx", "odt", "fb2", "rtf", "htmlz", "txtz",
-        "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "zip",
+        "epub", "kepub", "azw3", "mobi", "kfx", "pdf", "docx", "odt", "fb2", "rtf", "htmlz",
+        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "zip",
     ] {
         assert!(
             OUTPUT_FORMATS.contains(&required),
@@ -130,7 +130,6 @@ fn convert_rejects_excluded_and_unknown_extensions() {
     sample_epub(&src);
     assert!(convert(&src, &dir.path().join("out.lrf")).is_err());
     assert!(convert(&src, &dir.path().join("out.tpz")).is_err());
-    assert!(convert(&src, &dir.path().join("out.pdf")).is_err());
     assert!(convert(&src, &dir.path().join("out.unknown")).is_err());
     assert!(convert(&src, &dir.path().join("noext")).is_err());
     let tpz = dir.path().join("book.tpz");
@@ -162,8 +161,8 @@ fn convert_roundtrips_all_major_ebook_formats_back_to_text() {
     let src = dir.path().join("source.epub");
     sample_epub(&src);
     for ext in [
-        "epub", "kepub", "azw3", "mobi", "kfx", "docx", "odt", "fb2", "rtf", "htmlz", "txtz",
-        "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb",
+        "epub", "kepub", "azw3", "mobi", "kfx", "pdf", "docx", "odt", "fb2", "rtf", "htmlz",
+        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb",
     ] {
         let mid = dir.path().join(format!("mid.{ext}"));
         let back = dir.path().join(format!("back_{ext}.txt"));
@@ -383,9 +382,19 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
     assert_eq!(pdf_meta.title, "PDF Title");
     assert_eq!(pdf_meta.authors, vec!["PDF Author"]);
 
-    // PDF conversion (both directions) is cleanly refused.
-    assert!(convert(&src, &dir.path().join("out.pdf")).is_err());
-    assert!(convert(&pdf, &dir.path().join("out.epub")).is_err());
+    // PDF conversion works in both directions via ebook-rs.
+    let out_pdf = dir.path().join("out.pdf");
+    convert(&src, &out_pdf).unwrap();
+    assert!(fs::read(&out_pdf).unwrap().starts_with(b"%PDF-"));
+    let from_pdf_epub = dir.path().join("from_pdf.epub");
+    convert(&pdf, &from_pdf_epub).unwrap();
+    let from_pdf_txt = dir.path().join("from_pdf.txt");
+    convert(&from_pdf_epub, &from_pdf_txt).unwrap();
+    assert!(
+        fs::read_to_string(&from_pdf_txt)
+            .unwrap()
+            .contains("Harbour PDF Beacon")
+    );
 
     let fb2 = dir.path().join("book.fb2");
     convert(&src, &fb2).unwrap();

@@ -2558,12 +2558,11 @@ fn details(s: &State, lib: &crate::Library, p: Palette) -> El {
                 ),
         );
         if !convertible && !selected_fmt.is_empty() {
-            let note = if selected_fmt.eq_ignore_ascii_case("pdf") {
-                "PDF conversion is excluded; View and device transfer work directly."
-            } else {
-                "This format cannot be converted."
-            };
-            panel = panel.child(row().key("convert-disabled-note").child(muted(note, p)));
+            panel = panel.child(
+                row()
+                    .key("convert-disabled-note")
+                    .child(muted("This format cannot be converted.", p)),
+            );
         }
         if s.conversion_visible && convertible {
             let mut choices = row().w_full().gap(5.).flex_wrap();

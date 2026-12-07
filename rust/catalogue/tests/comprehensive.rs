@@ -482,7 +482,7 @@ fn minimal_pdf_bytes(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn full_text_search_indexes_pdf_books_even_though_pdf_conversion_is_excluded() {
+fn full_text_search_indexes_pdf_books() {
     let (dir, lib) = new_library();
     let pdf_path = dir.path().join("observatory.pdf");
     fs::write(&pdf_path, minimal_pdf_bytes("Quartz Observatory Almanac")).unwrap();
@@ -2321,7 +2321,8 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
     let meta_before = bindery_catalogue::metadata_with_definitions(&lib, id, true).unwrap();
 
     for ext in [
-        "epub", "kepub", "azw3", "mobi", "docx", "fb2", "odt", "rtf", "pdb", "htmlz", "txtz", "kfx",
+        "epub", "kepub", "azw3", "mobi", "pdf", "docx", "fb2", "odt", "rtf", "pdb", "htmlz",
+        "txtz", "kfx",
     ] {
         let dest = dir.path().join(format!("out.{ext}"));
         bindery_catalogue::conversion::convert(&lib, id, &src, &dest)

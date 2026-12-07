@@ -310,7 +310,7 @@ const REPLACE_FORMATS: &str = "duplicates_question_replace_formats";
 
 pub const DEFAULT_INPUT_FORMAT_ORDER: &[&str] = &[
     "EPUB", "KEPUB", "AZW3", "MOBI", "KFX", "LIT", "PRC", "FB2", "DOCX", "ODT", "RTF", "HTMLZ",
-    "HTML", "HTM", "XHTML", "ZIP", "TXTZ", "MD", "TXT",
+    "HTML", "HTM", "XHTML", "ZIP", "TXTZ", "MD", "TXT", "PDF",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -938,10 +938,12 @@ save_template_title_series_sorting = "strictly_alphabetic"
         .unwrap();
 
         assert_eq!(output_format(), DEFAULT_OUTPUT_FORMAT);
-        assert!(set_output_format("pdf").is_err());
         assert!(set_output_format("oeb").is_err());
         assert!(set_output_format("lrf").is_err());
+        assert!(set_output_format("tpz").is_err());
 
+        set_output_format("pdf").unwrap();
+        assert_eq!(output_format(), "PDF");
         set_output_format("kepub").unwrap();
         assert_eq!(output_format(), "KEPUB");
         let global = read_json("global.py.json");

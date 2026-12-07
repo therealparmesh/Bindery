@@ -1,6 +1,6 @@
 //! Review same-title imports before changing an existing edition.
 use crate::{
-    Result, State, Update,
+    State, Update,
     library::Library,
     theme::Palette,
     ui::{
@@ -43,7 +43,7 @@ pub enum Choice {
 }
 
 impl Batch {
-    pub fn read(root: &Path, files: Vec<PathBuf>) -> Result<Self> {
+    pub fn read(root: &Path, files: Vec<PathBuf>) -> Self {
         let mut batch = Self {
             replace: bindery_catalogue::preferences::replace_duplicate_formats(),
             ..Default::default()
@@ -54,7 +54,7 @@ impl Batch {
                 batch.notes.push(format!("{}: {e}", file.display()));
             }
         }
-        Ok(batch)
+        batch
     }
     fn consider(
         &mut self,
@@ -143,7 +143,7 @@ impl State {
         }
         if let Some(root) = self.root() {
             self.run("Adding books…", move || {
-                let batch = Batch::read(&root, files)?;
+                let batch = Batch::read(&root, files);
                 Ok(Update::Duplicates(Library::open(&root)?, batch))
             });
         }

@@ -379,10 +379,9 @@ impl State {
                         }
                     } else if ft.is_file()
                         && let Some(ext) = path.extension().and_then(|e| e.to_str())
-                        && (bindery_formats::INPUT_FORMATS
+                        && bindery_formats::INPUT_FORMATS
                             .iter()
                             .any(|i| i.eq_ignore_ascii_case(ext))
-                            || ext.eq_ignore_ascii_case("pdf"))
                     {
                         files.push(path);
                     }

@@ -240,7 +240,7 @@ fn duplicates_batch_detects_same_title_queues_review_and_summarizes() {
     fs::write(&f1, "First copy prose.").unwrap();
     fs::write(&f2, "Second copy prose.").unwrap();
 
-    let batch = duplicates::Batch::read(&lib, vec![f1, f2]).unwrap();
+    let batch = duplicates::Batch::read(&lib, vec![f1, f2]);
     // First file added; second has same title (unless automerge is configured in user env).
     let summary = batch.summary();
     assert!(summary.contains("Added "), "{summary}");
@@ -365,17 +365,29 @@ fn convert_and_export_reject_library_destination_even_through_symlink() {
 }
 
 #[test]
-fn pdf_format_disables_conversion_controls_while_keeping_view() {
+fn pdf_enables_conversion_controls_and_unsupported_format_disables_them() {
     let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("PdfLib");
+    let lib = dir.path().join("FmtLib");
     bindery_catalogue::create(&lib).unwrap();
     let pdf = dir.path().join("paper.pdf");
     fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
-    bindery_catalogue::add(
+    let pdf_id = bindery_catalogue::add(
         &lib,
         &pdf,
         &bindery_catalogue::Import {
             title: "Sample PDF".into(),
+            authors: vec!["Ada".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lrf = dir.path().join("legacy.lrf");
+    fs::write(&lrf, b"L\0R\0F\0").unwrap();
+    let lrf_id = bindery_catalogue::add(
+        &lib,
+        &lrf,
+        &bindery_catalogue::Import {
+            title: "Legacy LRF".into(),
             authors: vec!["Ada".into()],
             ..Default::default()
         },
@@ -391,10 +403,25 @@ fn pdf_format_disables_conversion_controls_while_keeping_view() {
         },
     );
     rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(pdf_id));
     rt.invalidate();
     rt.frame(1. / 60.);
     assert!(rt.find("view-book").is_some());
-    // Clicking disabled convert-library must not open conversion choices.
+    // PDF format enables Convert to library and opens conversion choices.
+    let (x, y) = rt.find("convert-library").expect("convert-library");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1. / 60.);
+    assert!(rt.state.conversion_visible);
+    assert!(rt.find("convert-epub").is_some());
+    assert!(rt.find("convert-pdf").is_some());
+
+    // Unsupported legacy format (LRF) disables conversion while keeping View.
+    rt.state.select(Some(lrf_id));
+    rt.invalidate();
+    rt.frame(1. / 60.);
+    assert!(rt.find("view-book").is_some());
+    assert!(rt.find("convert-disabled-note").is_some());
     if let Some((x, y)) = rt.find("convert-library") {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -1251,12 +1278,20 @@ fn preferred_convertible_format_respects_input_format_order() {
     assert_eq!(picked.map(|f| f.name.as_str()), Some("AZW3"));
     let picked2 = crate::preferred_convertible_format(&formats, &["TXT".into(), "EPUB".into()]);
     assert_eq!(picked2.map(|f| f.name.as_str()), Some("TXT"));
-    // Non-convertible PDF alone returns None.
+    // PDF alone is convertible; legacy LRF alone returns None.
     let pdf_only = vec![Format {
         name: "PDF".into(),
         stem: "paper".into(),
     }];
-    assert!(crate::preferred_convertible_format(&pdf_only, &["PDF".into()]).is_none());
+    assert_eq!(
+        crate::preferred_convertible_format(&pdf_only, &["PDF".into()]).map(|f| f.name.as_str()),
+        Some("PDF")
+    );
+    let lrf_only = vec![Format {
+        name: "LRF".into(),
+        stem: "legacy".into(),
+    }];
+    assert!(crate::preferred_convertible_format(&lrf_only, &["LRF".into()]).is_none());
 }
 
 #[test]

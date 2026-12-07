@@ -118,17 +118,15 @@ fn quote(s: &str, slash: bool) -> String {
     }
     out
 }
-fn duration(secs: u64) -> Option<Duration> {
-    Some(Duration::from_secs(secs))
-}
 fn agent(seconds: u64) -> ureq::Agent {
+    let timeout = Some(Duration::from_secs(seconds));
     ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
-        .timeout_connect(duration(seconds))
-        .timeout_recv_response(duration(seconds))
-        .timeout_recv_body(duration(seconds))
-        .timeout_send_body(duration(seconds))
+        .timeout_connect(timeout)
+        .timeout_recv_response(timeout)
+        .timeout_recv_body(timeout)
+        .timeout_send_body(timeout)
         .build()
         .into()
 }
