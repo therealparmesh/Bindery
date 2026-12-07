@@ -367,7 +367,7 @@ impl Library {
             ));
         }
         let columns = crate::custom::columns(&tx)?;
-        let search_fields = crate::search::Fields::load(&tx, &columns)?;
+        let mut search_fields = crate::search::Fields::load(&tx, &columns)?;
         for c in &columns {
             if c.kind == "composite" {
                 continue;
@@ -390,6 +390,7 @@ impl Library {
             }
         }
         let stored = crate::template::Stored::read(&tx)?;
+        search_fields.set_stored(stored.clone());
         let saved_searches = crate::saved::read(&tx)?;
         let virtual_libraries = crate::saved::read_virtual_libraries(&tx)?;
         let custom_columns = columns

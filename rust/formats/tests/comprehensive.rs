@@ -98,6 +98,8 @@ fn sample_pdf(path: &Path, text: &str) {
 fn registries_exclude_legacy_lrf_topaz_and_include_pdf_and_are_sorted() {
     assert!(INPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
     assert!(OUTPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
+    assert!(WRITABLE_METADATA.windows(2).all(|w| w[0] < w[1]));
+    assert!(WRITABLE_METADATA.contains(&"kfx"));
     for excluded in ["lrf", "lrx", "tpz", "azw1"] {
         assert!(!OUTPUT_FORMATS.contains(&excluded), "output {excluded}");
         assert!(!INPUT_FORMATS.contains(&excluded), "input {excluded}");
@@ -761,4 +763,130 @@ fn encrypted_epub_is_refused_cleanly_by_converter() {
         "unexpected error: {err}"
     );
     assert!(convert(&epub, &dir.path().join("out.kepub")).is_err());
+}
+
+#[test]
+fn kfx_embedded_metadata_and_cover_full_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    let kfx = dir.path().join("book.kfx");
+    sample_epub(&src);
+    convert(&src, &kfx).unwrap();
+
+    // 1. Add a new cover (book originally had no cover) + edit all supported fields.
+    let cover_jpg = tiny_jpeg("Edited KFX", "Ada Lovelace");
+    edit_metadata(
+        &kfx,
+        &fields(&[
+            ("title", "Edited KFX Title"),
+            ("authors", "Ada Lovelace & Grace Hopper"),
+            ("comments", "A classic tale of lanterns and engines."),
+            ("publisher", "Harbour Press"),
+            ("pubdate", "2024-06-15T12:30:00+00:00"),
+            ("languages", "fra, eng"),
+            ("identifiers", "isbn:9780156030304, mobi-asin:B0KFXTEST1"),
+        ]),
+        Some(Some(&cover_jpg)),
+    )
+    .unwrap();
+
+    let meta = read_metadata(&kfx).unwrap();
+    assert_eq!(meta.title, "Edited KFX Title");
+    assert_eq!(meta.authors, vec!["Ada Lovelace", "Grace Hopper"]);
+    assert_eq!(
+        meta.comments.as_deref(),
+        Some("A classic tale of lanterns and engines.")
+    );
+    assert_eq!(meta.publisher.as_deref(), Some("Harbour Press"));
+    assert!(
+        meta.pubdate
+            .as_deref()
+            .is_some_and(|d| d.starts_with("2024-06-15")),
+        "unexpected pubdate: {:?}",
+        meta.pubdate
+    );
+    assert_eq!(meta.languages, vec!["fra"]);
+    assert_eq!(
+        meta.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B0KFXTEST1")
+    );
+    assert_eq!(meta.cover.as_deref(), Some(cover_jpg.as_slice()));
+    assert_eq!(
+        bindery_formats::kfx_metadata::cover_key(&kfx),
+        Some(("B0KFXTEST1".to_owned(), "PDOC".to_owned()))
+    );
+
+    // ebook-rs still opens the edited KFX cleanly, preserves body text, and sees the cover.
+    let book = bindery_formats::ebook_rs::Book::from_file(&kfx).unwrap();
+    assert_eq!(book.metadata().title, "Edited KFX Title");
+    assert_eq!(
+        book.metadata().creators,
+        vec!["Ada Lovelace", "Grace Hopper"]
+    );
+    let body = searchable_text(&kfx).unwrap();
+    assert!(body.contains("brass lantern"), "body text lost: {body}");
+    assert!(book.cover_image().is_some());
+
+    // 2. Replace existing cover with a PNG, and edit via edit_library_metadata (ignoring unsupported keys).
+    let mut cover_png = Vec::new();
+    image::RgbImage::from_pixel(24, 32, image::Rgb([10, 140, 200]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut cover_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    edit_library_metadata(
+        &kfx,
+        fields(&[
+            ("title", "Replaced Cover KFX"),
+            ("series", "Ignored Series"),
+            ("identifiers", "isbn:9780156030304"),
+        ]),
+        Some(Some(&cover_png)),
+        MetadataTarget::Library,
+    )
+    .unwrap();
+    let meta2 = read_metadata(&kfx).unwrap();
+    assert_eq!(meta2.title, "Replaced Cover KFX");
+    assert_eq!(meta2.cover.as_deref(), Some(cover_png.as_slice()));
+    // Existing ASIN preserved when identifiers has no asin/mobi-asin.
+    assert_eq!(
+        meta2.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B0KFXTEST1")
+    );
+
+    // 3. Remove cover and clear pubdate via 0101 sentinel.
+    edit_metadata(
+        &kfx,
+        &fields(&[("pubdate", "0101-01-01T00:00:00+00:00")]),
+        Some(None),
+    )
+    .unwrap();
+    let meta3 = read_metadata(&kfx).unwrap();
+    assert!(meta3.cover.is_none(), "expected cover removed");
+    assert!(meta3.pubdate.is_none(), "expected pubdate cleared");
+    let book3 = bindery_formats::ebook_rs::Book::from_file(&kfx).unwrap();
+    assert!(book3.cover_image().is_none());
+    assert!(searchable_text(&kfx).unwrap().contains("brass lantern"));
+
+    // 4. Reject unknown field on direct edit_metadata.
+    assert!(edit_metadata(&kfx, &fields(&[("series", "Unsupported")]), None).is_err());
+}
+
+#[test]
+fn kfx_edit_rejects_drm_without_modifying_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let drmion = dir.path().join("locked.kfx");
+    let orig_drmion = b"\xeaDRMION\xee\x00\x01\x02\x03encrypted payload".to_vec();
+    fs::write(&drmion, &orig_drmion).unwrap();
+    assert!(edit_metadata(&drmion, &fields(&[("title", "Hack")]), None).is_err());
+    assert_eq!(fs::read(&drmion).unwrap(), orig_drmion);
+
+    let cont_drm = dir.path().join("cont_drm.kfx");
+    let mut orig_cont = Vec::new();
+    orig_cont.extend_from_slice(b"CONT\x02\x00\x12\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00");
+    orig_cont.extend_from_slice(b"payload with $DRM marker");
+    fs::write(&cont_drm, &orig_cont).unwrap();
+    assert!(edit_metadata(&cont_drm, &fields(&[("title", "Hack")]), None).is_err());
+    assert_eq!(fs::read(&cont_drm).unwrap(), orig_cont);
 }

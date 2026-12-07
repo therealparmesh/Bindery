@@ -382,14 +382,12 @@ impl Header {
                 "isbn" => (104, vec![value.clone()]),
                 "tags" => (
                     105,
-                    vec![
-                        value
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                    ],
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
                 ),
                 "pubdate" => (106, vec![value.clone()]),
                 "languages" => (

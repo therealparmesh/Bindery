@@ -24,6 +24,63 @@ pub fn bindery_config_dir() -> Option<PathBuf> {
     Some(platform_config_base()?.join("bindery"))
 }
 
+/// Bindery's dedicated state directory for Bindery-only artifacts (locks, FTS index).
+/// Always resolves to `BINDERY_CONFIG_DIRECTORY`, `<config_base>/bindery`, or a
+/// temp fallback — NEVER `<config_base>/calibre` or inside a library folder.
+pub(crate) fn bindery_state_dir() -> PathBuf {
+    bindery_config_dir().unwrap_or_else(|| env::temp_dir().join("bindery-state"))
+}
+
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Open and acquire an advisory lock file inside Bindery's state `locks/` directory
+/// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of both
+/// Calibre library folders and `~/.config/calibre`.
+pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
+    let open_in = |dir: PathBuf| -> io::Result<fs::File> {
+        fs::create_dir_all(&dir)?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(filename))?;
+        f.lock()?;
+        Ok(f)
+    };
+    match open_in(bindery_state_dir().join("locks")) {
+        Ok(f) => Ok(f),
+        Err(_) => open_in(env::temp_dir().join("bindery-locks")),
+    }
+}
+
+pub(crate) fn config_lock(dir: &Path, lock_name: &str) -> io::Result<fs::File> {
+    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut key = canon.as_os_str().as_encoded_bytes().to_vec();
+    key.push(0);
+    key.extend_from_slice(lock_name.as_bytes());
+    let hash = fnv1a64(&key);
+    let safe: String = lock_name
+        .trim_start_matches('.')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    acquire_state_lock(&format!("cfg-{safe}-{hash:016x}.lock"))
+}
+
 /// OS-standard calibre configuration directory, if it exists on disk.
 pub fn detected_calibre_config_dir() -> Option<PathBuf> {
     if let Some(path) = env::var_os("CALIBRE_CONFIG_DIRECTORY").filter(|v| !v.is_empty()) {
@@ -98,13 +155,49 @@ fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     if let Ok(lit) = src.parse::<py_literal::Value>() {
         return crate::conversion_preferences::json_value(lit).ok();
     }
-    let inner = src
+    // Strip optional Python string prefixes (r, R, u, U, ru, ur, etc.) before quotes.
+    let prefix_len = src
+        .bytes()
+        .take(2)
+        .take_while(|b| matches!(b, b'r' | b'R' | b'u' | b'U'))
+        .count();
+    let prefix = &src[..prefix_len];
+    let rest = &src[prefix_len..];
+    let is_raw = prefix.bytes().any(|b| matches!(b, b'r' | b'R'));
+
+    // Handle triple-quoted strings (including raw/unicode variants: r''', r""", u''', u""").
+    if let Some(inner) = rest
         .strip_prefix("'''")
         .and_then(|s| s.strip_suffix("'''"))
         .or_else(|| {
-            src.strip_prefix("\"\"\"")
+            rest.strip_prefix("\"\"\"")
                 .and_then(|s| s.strip_suffix("\"\"\""))
-        })?;
+        })
+    {
+        if is_raw {
+            return Some(serde_json::Value::String(inner.to_owned()));
+        }
+        return unescape_py_string(inner);
+    }
+
+    // Handle single-quoted raw/unicode strings (e.g. r'...', u'...', r"...", u"...")
+    // if py_literal did not accept the prefix directly.
+    if prefix_len > 0
+        && let Some(inner) = rest
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+    {
+        if is_raw {
+            return Some(serde_json::Value::String(inner.to_owned()));
+        }
+        return unescape_py_string(inner);
+    }
+
+    None
+}
+
+fn unescape_py_string(inner: &str) -> Option<serde_json::Value> {
     let mut quoted = String::with_capacity(inner.len() + 2);
     quoted.push('"');
     let mut escaped = false;
@@ -453,13 +546,7 @@ pub(crate) fn edit_config(
     change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> io::Result<()>,
 ) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(lock_name))?;
-    lock.lock()?;
+    let _lock = config_lock(dir, lock_name)?;
     let path = dir.join(filename);
     let mut prefs: serde_json::Map<String, serde_json::Value> = match fs::read(&path) {
         Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Default::default(),
@@ -1156,5 +1243,93 @@ save_template_title_series_sorting = "strictly_alphabetic"
         assert_eq!(conv.search_replace[0].1, "bar");
         assert_eq!(conv.pdf_margin, Some(0.0));
         assert_eq!(conv.pdf_font_size, Some(32.0));
+    }
+
+    #[test]
+    fn parse_tweaks_py_handles_raw_and_unicode_triple_quoted_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("tweaks.py"),
+            r#"
+raw_single = r'''line1\n\d+
+line2'''
+raw_double = r"""C:\Users\Books\n
+second"""
+uni_single = u'''hello\nworld'''
+uni_double = u"""tab\there
+next"""
+"#,
+        )
+        .unwrap();
+        let tweaks = read_tweaks_in(dir.path());
+        assert_eq!(tweaks["raw_single"], "line1\\n\\d+\nline2");
+        assert_eq!(tweaks["raw_double"], "C:\\Users\\Books\\n\nsecond");
+        assert_eq!(tweaks["uni_single"], "hello\nworld");
+        assert_eq!(tweaks["uni_double"], "tab\there\nnext");
+    }
+
+    #[test]
+    fn bindery_state_locks_and_fts_never_pollute_calibre_config_dir() {
+        let child = "BINDERY_STATE_ISOLATION_CHILD";
+        if env::var_os(child).is_none() {
+            let work = tempfile::tempdir().unwrap();
+            let fake_home = work.path().join("home");
+            let cal_cfg = work.path().join("calibre-cfg");
+            fs::create_dir_all(&fake_home).unwrap();
+            fs::create_dir_all(&cal_cfg).unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "preferences::tests::bindery_state_locks_and_fts_never_pollute_calibre_config_dir",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env_remove("BINDERY_CONFIG_DIRECTORY")
+                .env("CALIBRE_CONFIG_DIRECTORY", &cal_cfg)
+                .env("HOME", &fake_home)
+                .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cal_dir = config_dir().unwrap();
+        let state_dir = bindery_state_dir();
+        assert_ne!(cal_dir, state_dir);
+
+        // Writing config prefs + conversion prefs + FTS index must not drop lock/index files in cal_dir.
+        set_output_format("EPUB").unwrap();
+        crate::conversion_preferences::LookAndFeel::default()
+            .save()
+            .unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        crate::create(lib_dir.path()).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let txt = src.path().join("note.txt");
+        fs::write(&txt, "Constellation Orion").unwrap();
+        crate::add(
+            lib_dir.path(),
+            &txt,
+            &crate::Import {
+                title: "Sky".into(),
+                authors: vec!["Stargazer".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = crate::full_text::search(lib_dir.path(), "Orion", false).unwrap();
+        assert_eq!(res.hits.len(), 1);
+
+        assert!(!cal_dir.join("rune-full-text").exists());
+        assert!(!cal_dir.join(".bindery-global.lock").exists());
+        assert!(!cal_dir.join(".bindery-gui-prefs.lock").exists());
+        assert!(
+            !cal_dir
+                .join("conversion")
+                .join(".bindery-look_and_feel.lock")
+                .exists()
+        );
+        assert!(state_dir.join("rune-full-text").is_dir());
+        assert!(state_dir.join("locks").is_dir());
     }
 }

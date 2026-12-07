@@ -190,6 +190,13 @@ pub(crate) fn read_metadata_fields(
     {
         data["pages"] = pages.into();
     }
+    if let Ok(ann_count) = db.query_row(
+        "SELECT COUNT(*) FROM annotations WHERE book=? AND COALESCE(json_extract(annot_data, '$.removed'), 0) = 0",
+        [id],
+        |r| r.get::<_, i64>(0),
+    ) {
+        data["annotation_count"] = ann_count.into();
+    }
     for (key, sql) in [
         (
             "authors",
@@ -255,12 +262,19 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
     let sql = if all {
         "SELECT id FROM books ORDER BY id"
     } else {
-        "SELECT b.id FROM books b JOIN metadata_dirtied d ON d.book=b.id ORDER BY b.id"
+        "SELECT id FROM books WHERE id IN (SELECT book FROM metadata_dirtied UNION SELECT book FROM annotations_dirtied) ORDER BY id"
     };
-    let ids: Vec<i64> = db
-        .prepare(sql)?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let ids: Vec<i64> = match db.prepare(sql) {
+        Ok(mut stmt) => stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+        Err(_) => db
+            .prepare(
+                "SELECT b.id FROM books b JOIN metadata_dirtied d ON d.book=b.id ORDER BY b.id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
     let mut saved = Vec::new();
     for id in ids {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -273,8 +287,12 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
         tx.execute("DELETE FROM metadata_dirtied WHERE book=?", [id])?;
+        let _ = tx.execute("DELETE FROM annotations_dirtied WHERE book=?", [id]);
         tx.commit()?;
         saved.push((id, title));
+    }
+    if all {
+        let _ = db.execute("DELETE FROM annotations_dirtied", []);
     }
     recovery::backup_settings(&db, root)?;
     Ok(saved)

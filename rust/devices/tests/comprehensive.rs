@@ -110,8 +110,9 @@ fn folder_send_list_reopen_and_remove_preserves_library_bytes() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, sent.path);
 
-    // Metadata cache persists on the device volume.
-    assert!(device.join(".metadata.calibre").is_file());
+    // Metadata cache persists on the device volume without leaving lock files behind.
+    assert!(device.join("metadata.calibre").is_file());
+    assert!(!device.join(".bindery-device.lock").exists());
 
     let remaining = folder::remove_mounted(&device, None, folder::Storage::Main, &sent).unwrap();
     assert!(remaining.is_empty());
@@ -504,12 +505,12 @@ fn send_mounted_rolls_back_file_when_metadata_cache_persist_fails() {
     let (dir, lib, id) = setup_library();
     let device = dir.path().join("Reader");
     fs::create_dir_all(&device).unwrap();
-    // Place a directory where `.metadata.calibre` would be persisted so cache persist fails.
+    // Place a directory where `metadata.calibre` would be persisted so cache persist fails.
     let sent_first = send_to_folder(&device, &lib, id).unwrap();
     let original_bytes = b"ORIGINAL READER BYTES";
     fs::write(device.join(&sent_first.path), original_bytes).unwrap();
-    fs::remove_file(device.join(".metadata.calibre")).unwrap();
-    fs::create_dir(device.join(".metadata.calibre")).unwrap();
+    fs::remove_file(device.join("metadata.calibre")).unwrap();
+    fs::create_dir(device.join("metadata.calibre")).unwrap();
 
     // Re-sending must fail cleanly AND restore original bytes on disk.
     assert!(send_to_folder(&device, &lib, id).is_err());

@@ -125,16 +125,49 @@ fn shelves_for_book(
     Ok(selected)
 }
 
-fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<String>, bool)> {
+pub(crate) fn allows_newer_firmware(prefs: &Value, legacy: bool) -> bool {
+    if legacy {
+        prefs["extra_customization"][6]
+            .as_bool()
+            .or_else(|| prefs["support_newer_firmware"].as_bool())
+            .unwrap_or(false)
+    } else {
+        prefs["support_newer_firmware"].as_bool().unwrap_or(false)
+    }
+}
+
+fn active_library_path(explicit: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit
+        && p.join("metadata.db").is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    let global = folder::config_file("global.py.json").ok()?;
+    let path = global["library_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)?;
+    path.join("metadata.db").is_file().then_some(path)
+}
+
+fn configured(
+    root: &Path,
+    main: &Path,
+    profile: &Profile,
+    slot: Storage,
+    path: &str,
+    prefs: &Value,
+    library: Option<&Path>,
+) -> Result<(BTreeSet<String>, bool)> {
     let legacy = profile.config == "KOBO";
-    let prefs = folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
     let manage = prefs["manage_collections"].as_bool().unwrap_or(true);
     if !manage || (!use_columns && !use_template) {
         return Err("Collection management is disabled in this device’s settings".into());
     }
-    let columns = collection_columns(&prefs, legacy);
+    let columns = collection_columns(prefs, legacy);
     let template = prefs["collections_template"].as_str().unwrap_or_default();
     if (!use_columns || columns.trim().is_empty()) && (!use_template || template.trim().is_empty())
     {
@@ -143,17 +176,107 @@ fn configured(root: &Path, profile: &Profile, path: &str) -> Result<(BTreeSet<St
                 .into(),
         );
     }
+    let lib_dir = active_library_path(library);
+    let lib_db = lib_dir.as_ref().and_then(|dir| {
+        crate::folder::open_sqlite(&dir.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+    });
+    let stored = lib_db
+        .as_ref()
+        .and_then(|db| bindery_catalogue::template::Stored::read(db).ok());
+
+    let mut cached_entry: Option<Value> = None;
     let cache = root.join(&profile.cache);
-    if !cache.canonicalize()?.starts_with(root) {
-        return Err("Device metadata cache points outside the reader".into());
+    if cache.symlink_metadata().is_ok() {
+        if !cache.canonicalize()?.starts_with(root) {
+            return Err("Device metadata cache points outside the reader".into());
+        }
+        if let Ok(raw) = fs::read(&cache)
+            && let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&raw)
+        {
+            cached_entry = rows.into_iter().find(|v| v["lpath"] == path);
+        }
     }
-    let rows: Vec<Value> = serde_json::from_slice(&fs::read(cache)?)?;
-    let b = rows
-        .iter()
-        .find(|v| v["lpath"] == path)
-        .ok_or("This book has no calibre metadata cache entry. Choose a shelf by name.")?;
-    let exclude = parse_ignore_names(&prefs);
-    let selected = shelves_for_book(&prefs, legacy, b, None, &exclude, true)?;
+
+    let (book_meta, strict_columns) = if let Some(b) = cached_entry {
+        (b, true)
+    } else if let (Some(lib_dir), Some(lib_db)) = (lib_dir.as_deref(), lib_db.as_ref()) {
+        let mut dev_book = DeviceBook {
+            title: Path::new(path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            authors: vec![],
+            path: path.to_owned(),
+            uuid: None,
+            application_id: None,
+            kobo: None,
+            collections: vec![],
+        };
+        if let Ok(kobo_db) = crate::folder::open_sqlite(
+            &main.join(".kobo/KoboReader.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            let prefix = if slot == Storage::Main {
+                "/mnt/onboard/"
+            } else {
+                "/mnt/sd/"
+            };
+            let raw_id = format!("{prefix}{path}");
+            let url_id = format!("file://{raw_id}");
+            if let Ok(Some((title, attr))) = kobo_db
+                .query_row(
+                    "SELECT Title, Attribution FROM content WHERE BookID IS NULL AND ContentID IN (?,?) LIMIT 1",
+                    params![url_id, raw_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()
+            {
+                if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                    dev_book.title = t;
+                }
+                if let Some(a) = attr.filter(|s| !s.trim().is_empty()) {
+                    dev_book.authors = a
+                        .split('&')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+        } else if let Ok(embedded) = bindery_formats::read_metadata(&root.join(path)) {
+            if !embedded.title.trim().is_empty() {
+                dev_book.title = embedded.title;
+            }
+            if !embedded.authors.is_empty() {
+                dev_book.authors = embedded.authors;
+            }
+        }
+        let Some((_, meta)) = kobo_metadata::resolve_library_book(lib_db, lib_dir, &dev_book)?
+        else {
+            return Err(
+                "This book has no calibre metadata cache entry. Choose a shelf by name.".into(),
+            );
+        };
+        (meta, false)
+    } else {
+        return Err(
+            "This book has no calibre metadata cache entry. Choose a shelf by name.".into(),
+        );
+    };
+    let exclude = parse_ignore_names(prefs);
+    let selected = shelves_for_book(
+        prefs,
+        legacy,
+        &book_meta,
+        stored.as_ref(),
+        &exclude,
+        strict_columns,
+    )?;
     Ok((selected, prefs["create_collections"] == true))
 }
 
@@ -386,6 +509,18 @@ pub fn edit(
     name: &str,
     action: Action,
 ) -> Result<usize> {
+    edit_for_library(volume, profile, slot, path, name, action, None)
+}
+
+pub fn edit_for_library(
+    volume: &Path,
+    profile: &Profile,
+    slot: Storage,
+    path: &str,
+    name: &str,
+    action: Action,
+    library: Option<&Path>,
+) -> Result<usize> {
     if !profile.kobo() {
         return Err("Select a Kobo reader".into());
     }
@@ -419,8 +554,10 @@ pub fn edit(
     if !dbpath.starts_with(&main) {
         return Err("Kobo database is outside the selected main storage".into());
     }
+    let legacy = profile.config == "KOBO";
+    let prefs = folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let (set, create) = if matches!(action, Action::Configured) {
-        configured(&volume, profile, path)?
+        configured(&volume, &main, profile, slot, path, &prefs, library)?
     } else {
         check_name(name.trim())?;
         (
@@ -436,12 +573,9 @@ pub fn edit(
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(|_| "Kobo firmware database version is unavailable")?;
-    let max = if profile.config == "KOBOTOUCH" {
-        222
-    } else {
-        170
-    };
-    if !(53..=max).contains(&ver) {
+    let max = if legacy { 170 } else { 222 };
+    let allow_newer = allows_newer_firmware(&prefs, legacy);
+    if ver < 53 || (!allow_newer && ver > max) {
         return Err(
             format!("Unsupported Kobo shelf database version {ver} (expected 53–{max})").into(),
         );
@@ -626,7 +760,9 @@ pub fn sync_all_for_device(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
     let max = if legacy { 170 } else { 222 };
-    if !(53..=max).contains(&ver)
+    let allow_newer = allows_newer_firmware(&prefs, legacy);
+    if ver < 53
+        || (!allow_newer && ver > max)
         || !table_exists(&tx, "content")?
         || !table_exists(&tx, "Shelf")?
         || !table_exists(&tx, "ShelfContent")?

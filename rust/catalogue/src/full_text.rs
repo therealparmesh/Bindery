@@ -22,20 +22,13 @@ pub struct Results {
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+    crate::preferences::fnv1a64(bytes)
 }
 
 fn index_path(root: &Path) -> Result<PathBuf> {
     let canon = root.canonicalize()?;
     let hash = fnv1a64(canon.as_os_str().as_encoded_bytes());
-    let base = crate::preferences::config_dir()
-        .ok_or("Could not locate calibre preferences")?
-        .join("rune-full-text");
+    let base = crate::preferences::bindery_state_dir().join("rune-full-text");
     fs::create_dir_all(&base)?;
     Ok(base.join(format!("{hash:016x}.sqlite")))
 }

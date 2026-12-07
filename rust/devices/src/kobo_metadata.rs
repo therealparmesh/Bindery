@@ -1,29 +1,34 @@
 //! Sync library metadata (series, subtitle, book stats, core metadata) into
 //! a Kobo reader's `.kobo/KoboReader.sqlite` `content` table.
-use crate::{DeviceBook, folder};
+use crate::DeviceBook;
+use crate::folder::{self, nullable_bool_false, nullable_bool_true, nullable_text};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value as Sql};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, io, path::Path};
 
-fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(deserialize_with = "nullable_bool_true")]
     pub update_device_metadata: bool,
+    #[serde(deserialize_with = "nullable_bool_true")]
     pub update_series: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub force_series_id: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub update_core_metadata: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub update_purchased_kepubs: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub update_subtitle: bool,
     #[serde(deserialize_with = "nullable_text")]
     pub subtitle_template: String,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub use_series_index_template: bool,
     #[serde(deserialize_with = "nullable_text")]
     pub series_index_template: String,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub update_bookstats: bool,
     #[serde(deserialize_with = "nullable_text")]
     pub bookstats_pagecount_template: String,
@@ -356,7 +361,21 @@ fn clean_pubdate(raw: Option<&str>) -> Option<String> {
     if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-01-01") {
         return None;
     }
-    Some(s.replace(' ', "T"))
+    let iso = s.replace(' ', "T");
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+        return Some(
+            dt.with_timezone(&chrono::Utc)
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        );
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(naive.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d") {
+        return Some(format!("{date}T00:00:00Z"));
+    }
+    Some(iso)
 }
 
 const ISO639_2_TO_1: &[(&str, &str)] = &[
@@ -576,7 +595,7 @@ pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<Syn
     sync_for_device(root, library, books, "KOBOTOUCH")
 }
 
-pub(crate) fn sync_for_device(
+pub fn sync_for_device(
     root: &Path,
     library: &Path,
     books: &[DeviceBook],

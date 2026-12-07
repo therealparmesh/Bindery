@@ -20,8 +20,11 @@ pub struct KoboBook {
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Visibility {
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub show_archived_books: bool,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub show_previews: bool,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub show_recommendations: bool,
 }
 impl Visibility {

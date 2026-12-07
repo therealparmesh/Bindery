@@ -51,9 +51,9 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert!(sent.uuid.as_deref().is_some_and(|u| !u.is_empty()));
     assert_eq!(sent.application_id, Some(id));
 
-    // Check .driveinfo.calibre for FOLDER_DEVICE
+    // Check driveinfo.calibre for FOLDER_DEVICE (no leading dot, matching stock Calibre)
     let driveinfo: Value =
-        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join("driveinfo.calibre")).unwrap()).unwrap();
     let store_uuid = driveinfo["device_store_uuid"].as_str().unwrap().to_owned();
     assert!(!store_uuid.is_empty());
     assert_eq!(driveinfo["device_name"], "Folder Device");
@@ -65,6 +65,7 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert_eq!(driveinfo["calibre_version"], "9.20.0");
     assert!(driveinfo["date_last_connected"].as_str().is_some());
     assert_eq!(driveinfo["prefix"], "");
+    assert!(!dev.join(".bindery-device.lock").exists());
 
     // Reopening preserves device_store_uuid
     let listed = folder::open_mounted_for_library(
@@ -78,12 +79,12 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert_eq!(listed[0].uuid, sent.uuid);
     assert_eq!(listed[0].application_id, Some(id));
     let driveinfo2: Value =
-        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join("driveinfo.calibre")).unwrap()).unwrap();
     assert_eq!(driveinfo2["device_store_uuid"], store_uuid);
 
-    // Check .metadata.calibre schema
+    // Check metadata.calibre schema
     let cache: Vec<Value> =
-        serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
     assert_eq!(cache.len(), 1);
     let rec = &cache[0];
     assert_eq!(rec["pubdate"], "None");
@@ -171,7 +172,7 @@ fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
     assert_eq!(books[0].title, "The Odyssey Revised");
     assert_eq!(books[0].path, sent.path);
     let cache: Vec<Value> =
-        serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
     assert_eq!(cache[0]["publisher"], "Bindery Press");
     assert_eq!(cache[0]["lpath"], sent.path);
 }
@@ -1544,4 +1545,162 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
         "expected Value::Null for unset read date on refreshed book 2, got {:?}",
         msg2["data"].get("_last_read_date_")
     );
+}
+
+#[test]
+fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved() {
+    let child = "BINDERY_TRANSFER_WIRELESS_CACHE_HANDSHAKE_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let lib_uuid = folder::library_uuid(&lib).unwrap();
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "CacheLib".into(),
+                uuid: lib_uuid,
+                root: Some(lib),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+
+    let run_session = |send_wrapped_z_dates: bool| -> usize {
+        let prikey_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prikey_client = prikey_requests.clone();
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut pending_prikeys: usize = 0;
+            loop {
+                let (code, body) = read_wireless_frame(&mut reader);
+                match code {
+                    9 => {
+                        // Float maxBookContentPacketLen & omitted canDeleteMultipleBooks!
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            0,
+                            json!({
+                                "versionOK": true,
+                                "canStreamBooks": true,
+                                "canStreamMetadata": true,
+                                "canReceiveBookBinary": true,
+                                "maxBookContentPacketLen": 65536.0,
+                                "deviceName": "KOReader Mock",
+                                "acceptedExtensions": ["epub"],
+                                "canUseCachedMetadata": true,
+                                "canSendOkToSendbook": true,
+                                "canAcceptLibraryInfo": false
+                            }),
+                        );
+                    }
+                    3 => write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({"device_info": {"device_store_uuid": "koreader-uuid-1"}}),
+                    ),
+                    1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                    6 => {
+                        assert_eq!(body["willUseCachedMetadata"], true);
+                        write_wireless_frame(reader.get_mut(), 0, json!({"count": 40.0}));
+                        for i in 0..40 {
+                            let lm = if send_wrapped_z_dates {
+                                json!({
+                                    "__class__": "datetime.datetime",
+                                    "__value__": "2026-04-01T12:00:00Z"
+                                })
+                            } else {
+                                json!("2026-04-01T12:00:00+00:00")
+                            };
+                            write_wireless_frame(
+                                reader.get_mut(),
+                                0,
+                                json!({
+                                    "lpath": format!("book_{i}.epub"),
+                                    "uuid": format!("uuid-{i}"),
+                                    "last_modified": lm,
+                                    "priKey": i
+                                }),
+                            );
+                        }
+                    }
+                    12 => {
+                        if body["ejecting"] == true {
+                            break;
+                        }
+                        if let Some(count) = body["count"].as_u64() {
+                            pending_prikeys = count as usize;
+                        } else if let Some(key) = body["priKey"].as_u64() {
+                            assert!(pending_prikeys > 0);
+                            pending_prikeys -= 1;
+                            prikey_client.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            // Reply immediately for each priKey (interleaved 1-by-1)
+                            write_wireless_frame(
+                                reader.get_mut(),
+                                0,
+                                json!({
+                                    "lpath": format!("book_{key}.epub"),
+                                    "uuid": format!("uuid-{key}"),
+                                    "title": format!("Book {key}"),
+                                    "authors": ["Author"],
+                                    "last_modified": "2026-04-01T12:00:00+00:00"
+                                }),
+                            );
+                        } else {
+                            write_wireless_frame(reader.get_mut(), 0, json!({}));
+                        }
+                    }
+                    other => panic!("unexpected opcode {other}: {body}"),
+                }
+            }
+        });
+        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Connected { name, books, .. } => {
+                assert_eq!(name, "KOReader Mock");
+                assert_eq!(books.len(), 40);
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        server.connection.eject().unwrap();
+        client.join().unwrap();
+        // Wait for Disconnected event before starting next session
+        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Disconnected { .. } => {}
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+        prikey_requests.load(std::sync::atomic::Ordering::Acquire)
+    };
+
+    // Session 1: cold cache -> all 40 fetched via interleaved priKey requests
+    assert_eq!(run_session(false), 40);
+    // Session 2: warm cache with wrapped {"__class__":"datetime.datetime","__value__":"...Z"} -> 0 misses!
+    assert_eq!(run_session(true), 0);
 }

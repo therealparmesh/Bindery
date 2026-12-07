@@ -342,6 +342,10 @@ fn restore_book(
             )?;
         }
     }
+    let _ = db.execute(
+        "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
+        [book.id],
+    );
     db.execute("DELETE FROM metadata_dirtied WHERE book=?", [book.id])?;
     Ok(())
 }
@@ -503,6 +507,30 @@ fn rebuild_field_metadata(db: &Connection, existing: Option<&Value>) -> Result<V
         .unwrap_or_default();
     fields.retain(|k, _| !k.starts_with('#'));
     for col in custom::columns(db)? {
+        if col.kind == "series" {
+            let idx_key = format!("{}_index", col.key);
+            fields.insert(
+                idx_key.clone(),
+                serde_json::json!({
+                    "table": null,
+                    "column": null,
+                    "datatype": "float",
+                    "is_multiple": {},
+                    "kind": "field",
+                    "name": "",
+                    "search_terms": [idx_key],
+                    "label": idx_key.trim_start_matches('#'),
+                    "colnum": null,
+                    "display": {},
+                    "is_custom": false,
+                    "is_category": false,
+                    "link_column": null,
+                    "category_sort": null,
+                    "is_editable": false,
+                    "is_csp": false,
+                }),
+            );
+        }
         fields.insert(col.key.clone(), col.field_metadata());
     }
     Ok(Value::Object(fields))

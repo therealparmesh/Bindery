@@ -261,43 +261,95 @@ impl PdfOutput {
     }
 
     pub fn save(&self) -> Result<()> {
-        let mut patch = Map::new();
-        let mut remove = vec![
-            "pdf_page_width",
-            "pdf_page_height",
-            "pdf_margin",
-            "pdf_font_size",
-        ];
-        if self.pdf_page_width.is_some() || self.pdf_page_height.is_some() {
-            let w = self.pdf_page_width.unwrap_or(612.0);
-            let h = self.pdf_page_height.unwrap_or(792.0);
-            patch.insert("custom_size".into(), Value::String(format!("{w}x{h}")));
-            patch.insert("unit".into(), Value::String("point".into()));
-            remove.push("paper_size");
-        } else {
-            remove.push("custom_size");
-            remove.push("paper_size");
-        }
-        if let Some(m) = self.pdf_margin {
-            let val = serde_json::json!(m);
-            patch.insert("pdf_page_margin_left".into(), val.clone());
-            patch.insert("pdf_page_margin_right".into(), val.clone());
-            patch.insert("pdf_page_margin_top".into(), val.clone());
-            patch.insert("pdf_page_margin_bottom".into(), val);
-        } else {
-            remove.extend([
+        edit_output("pdf_output", |existing| {
+            let f32_key = |map: &Map<String, Value>, k: &str| {
+                map.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+            };
+
+            for legacy in [
+                "pdf_page_width",
+                "pdf_page_height",
+                "pdf_margin",
+                "pdf_font_size",
+            ] {
+                existing.remove(legacy);
+            }
+
+            let existing_unit = existing.get("unit").and_then(Value::as_str);
+            let keep_custom = existing
+                .get("custom_size")
+                .and_then(Value::as_str)
+                .and_then(|c| parse_custom_size(c, existing_unit))
+                .is_some_and(|(ow, oh)| {
+                    self.pdf_page_width.is_some_and(|w| (w - ow).abs() < 0.01)
+                        && self.pdf_page_height.is_some_and(|h| (h - oh).abs() < 0.01)
+                });
+            let keep_paper = !keep_custom
+                && existing
+                    .get("custom_size")
+                    .and_then(Value::as_str)
+                    .is_none()
+                && existing
+                    .get("paper_size")
+                    .and_then(Value::as_str)
+                    .and_then(paper_size_points)
+                    .is_some_and(|(ow, oh)| {
+                        self.pdf_page_width.is_some_and(|w| (w - ow).abs() < 0.01)
+                            && self.pdf_page_height.is_some_and(|h| (h - oh).abs() < 0.01)
+                    });
+
+            if keep_paper || keep_custom {
+                // Dimensions unchanged: preserve stock Calibre's paper_size (or custom_size+unit).
+            } else if self.pdf_page_width.is_some() || self.pdf_page_height.is_some() {
+                let w = self.pdf_page_width.unwrap_or(612.0);
+                let h = self.pdf_page_height.unwrap_or(792.0);
+                existing.insert("custom_size".into(), Value::String(format!("{w}x{h}")));
+                existing.insert("unit".into(), Value::String("point".into()));
+                existing.remove("paper_size");
+            } else {
+                existing.remove("custom_size");
+                existing.remove("paper_size");
+            }
+
+            let margin_keys = [
                 "pdf_page_margin_left",
                 "pdf_page_margin_right",
                 "pdf_page_margin_top",
                 "pdf_page_margin_bottom",
-            ]);
-        }
-        if let Some(f) = self.pdf_font_size {
-            patch.insert("pdf_default_font_size".into(), serde_json::json!(f));
-        } else {
-            remove.push("pdf_default_font_size");
-        }
-        save_output_removing("pdf_output", &Value::Object(patch), &remove)
+            ];
+            let existing_margins: Vec<f32> = margin_keys
+                .into_iter()
+                .filter_map(|k| f32_key(existing, k))
+                .collect();
+            let keep_margins = !existing_margins.is_empty()
+                && self.pdf_margin.is_some_and(|m| {
+                    let avg = existing_margins.iter().sum::<f32>() / existing_margins.len() as f32;
+                    (m - avg).abs() < 0.01
+                });
+
+            if keep_margins {
+                // Margin unchanged: preserve stock Calibre's 4 individual per-side margins.
+            } else if let Some(m) = self.pdf_margin {
+                let val = serde_json::json!(m);
+                for k in margin_keys {
+                    existing.insert(k.into(), val.clone());
+                }
+            } else {
+                for k in margin_keys {
+                    existing.remove(k);
+                }
+            }
+
+            if let Some(f) = self.pdf_font_size {
+                existing.insert("pdf_default_font_size".into(), serde_json::json!(f));
+            } else {
+                existing.remove("pdf_default_font_size");
+            }
+            Ok(())
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -410,28 +462,33 @@ fn save_output<T: Serialize>(name: &str, prefs: &T) -> Result<()> {
 }
 
 fn save_output_removing<T: Serialize>(name: &str, prefs: &T, remove_keys: &[&str]) -> Result<()> {
+    let patch = serde_json::to_value(prefs)?;
+    edit_output(name, |existing| {
+        for key in remove_keys {
+            existing.remove(*key);
+        }
+        if let Value::Object(v) = patch {
+            existing.extend(v);
+        }
+        Ok(())
+    })
+}
+
+fn edit_output(
+    name: &str,
+    mutate: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<()> {
     let dir = config_dir()
         .ok_or("No Bindery settings directory")?
         .join("conversion");
     fs::create_dir_all(&dir)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(format!(
-            ".bindery-{}.lock",
-            name.trim_end_matches("_output")
-        )))?;
-    lock.lock()?;
+    let _lock = crate::preferences::config_lock(
+        &dir,
+        &format!(".bindery-{}.lock", name.trim_end_matches("_output")),
+    )?;
     let dest = dir.join(format!("{name}.py"));
     let mut existing = decode_recommendations(&contents(&dest)?)?;
-    for key in remove_keys {
-        existing.remove(*key);
-    }
-    if let Value::Object(v) = serde_json::to_value(prefs)? {
-        existing.extend(v);
-    }
+    mutate(&mut existing)?;
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     file.write_all(b"json:")?;
     serde_json::to_writer_pretty(file.as_file_mut(), &existing)?;
@@ -727,5 +784,60 @@ mod tests {
         assert_eq!(raw_map["pdf_default_font_size"], 12.0);
         assert!(!raw_map.contains_key("pdf_page_width"));
         assert_eq!(PdfOutput::load().unwrap(), pdf);
+    }
+
+    #[test]
+    fn pdf_output_save_preserves_paper_size_and_per_side_margins_when_unchanged() {
+        let child = "BINDERY_PDF_PRESERVE_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "conversion_preferences::tests::pdf_output_save_preserves_paper_size_and_per_side_margins_when_unchanged",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let conv = crate::preferences::config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(
+            conv.join("pdf_output.py"),
+            b"json:{\"paper_size\": \"a4\", \"pdf_page_margin_left\": 36.0, \"pdf_page_margin_right\": 48.0, \"pdf_page_margin_top\": 72.0, \"pdf_page_margin_bottom\": 60.0, \"pdf_default_font_size\": 11.0}",
+        )
+        .unwrap();
+
+        // Changing ONLY font size must keep paper_size="a4" and all 4 distinct per-side margins.
+        let mut pdf = PdfOutput::load().unwrap();
+        assert_eq!(pdf.pdf_margin, Some(54.0));
+        pdf.pdf_font_size = Some(13.0);
+        pdf.save().unwrap();
+        let raw = decode_recommendations(&fs::read(conv.join("pdf_output.py")).unwrap()).unwrap();
+        assert_eq!(raw["paper_size"], "a4");
+        assert!(!raw.contains_key("custom_size"));
+        assert_eq!(raw["pdf_page_margin_left"], 36.0);
+        assert_eq!(raw["pdf_page_margin_right"], 48.0);
+        assert_eq!(raw["pdf_page_margin_top"], 72.0);
+        assert_eq!(raw["pdf_page_margin_bottom"], 60.0);
+        assert_eq!(raw["pdf_default_font_size"], 13.0);
+
+        // Explicitly changing dimensions and margin overwrites custom_size and all 4 margins.
+        pdf.pdf_page_width = Some(500.0);
+        pdf.pdf_page_height = Some(700.0);
+        pdf.pdf_margin = Some(40.0);
+        pdf.save().unwrap();
+        let raw2 = decode_recommendations(&fs::read(conv.join("pdf_output.py")).unwrap()).unwrap();
+        assert!(!raw2.contains_key("paper_size"));
+        assert_eq!(raw2["custom_size"], "500x700");
+        assert_eq!(raw2["unit"], "point");
+        assert_eq!(raw2["pdf_page_margin_left"], 40.0);
+        assert_eq!(raw2["pdf_page_margin_right"], 40.0);
+        assert_eq!(raw2["pdf_page_margin_top"], 40.0);
+        assert_eq!(raw2["pdf_page_margin_bottom"], 40.0);
     }
 }

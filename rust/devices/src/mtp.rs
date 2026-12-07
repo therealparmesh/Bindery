@@ -18,10 +18,77 @@ pub struct ReaderInfo {
     pub label: String,
 }
 
+/// Return true when an MTP device matches an entry in `mtp_devices.json`'s `blacklist`.
+/// Supports Calibre's `[vid, pid, serial]` / `[vid, pid]` tuples as well as string
+/// serial numbers, `"device-<serial>"`, `"vid:pid"`, and Windows WPD PNP IDs.
+pub fn is_blacklisted(
+    prefs: &serde_json::Value,
+    vendor_id: u16,
+    product_id: u16,
+    serial_number: Option<&str>,
+) -> bool {
+    let Some(list) = prefs["blacklist"].as_array() else {
+        return false;
+    };
+    let serial = serial_number.map(str::trim).filter(|s| !s.is_empty());
+    let vid_pid = format!("{vendor_id:04x}:{product_id:04x}");
+    let wpd_vid = format!("vid_{vendor_id:04x}");
+    let wpd_pid = format!("pid_{product_id:04x}");
+    list.iter().any(|entry| match entry {
+        serde_json::Value::Array(arr) if arr.len() >= 2 => {
+            if arr[0].as_u64() != Some(u64::from(vendor_id))
+                || arr[1].as_u64() != Some(u64::from(product_id))
+            {
+                return false;
+            }
+            match arr
+                .get(2)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+            {
+                Some(s) if !s.is_empty() => serial == Some(s),
+                _ => true,
+            }
+        }
+        serde_json::Value::String(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                return false;
+            }
+            if let Some(ser) = serial
+                && (s == ser || s.strip_prefix("device-") == Some(ser))
+            {
+                return true;
+            }
+            if s.eq_ignore_ascii_case(&vid_pid) {
+                return true;
+            }
+            let lower = s.to_ascii_lowercase();
+            if (lower.starts_with(r"\\?\") || lower.starts_with("usb#"))
+                && lower.contains(&wpd_vid)
+                && lower.contains(&wpd_pid)
+            {
+                return serial.is_none_or(|ser| lower.contains(&ser.to_ascii_lowercase()));
+            }
+            false
+        }
+        _ => false,
+    })
+}
+
 pub fn readers() -> io::Result<Vec<ReaderInfo>> {
+    let prefs = folder::config_file("mtp_devices.json").unwrap_or(serde_json::Value::Null);
     Ok(MtpDevice::list_devices()
         .map_err(io::Error::other)?
         .into_iter()
+        .filter(|d| {
+            !is_blacklisted(
+                &prefs,
+                d.vendor_id,
+                d.product_id,
+                d.serial_number.as_deref(),
+            )
+        })
         .map(|d| ReaderInfo {
             location: d.location_id,
             label: format!(
@@ -57,11 +124,23 @@ pub struct Entry {
 }
 impl Reader {
     pub fn open(location: u64) -> io::Result<Self> {
+        let prefs = folder::config_file("mtp_devices.json").unwrap_or(serde_json::Value::Null);
         let descriptor = MtpDevice::list_devices()
             .map_err(io::Error::other)?
             .into_iter()
             .find(|d| d.location_id == location)
             .ok_or_else(|| io::Error::other("MTP reader disconnected"))?;
+        if is_blacklisted(
+            &prefs,
+            descriptor.vendor_id,
+            descriptor.product_id,
+            descriptor.serial_number.as_deref(),
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "MTP reader is blacklisted in mtp_devices.json",
+            ));
+        }
         let mut last_err = None;
         let mut opened = None;
         for attempt in 0..3u64 {
@@ -78,8 +157,20 @@ impl Reader {
                 }
             }
         }
+        let opened = opened.ok_or_else(|| io::Error::other(last_err.expect("MTP open error")))?;
+        if is_blacklisted(
+            &prefs,
+            descriptor.vendor_id,
+            descriptor.product_id,
+            Some(opened.device_info().serial_number.as_str()),
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "MTP reader is blacklisted in mtp_devices.json",
+            ));
+        }
         let mut device = Self {
-            device: opened.ok_or_else(|| io::Error::other(last_err.expect("MTP open error")))?,
+            device: opened,
             vendor: descriptor.vendor_id,
             product: descriptor.product_id,
             catalogue: Default::default(),
@@ -253,7 +344,10 @@ impl Reader {
                             && (name.ends_with(".sdr")
                                 || matches!(
                                     name.as_str(),
-                                    "system" | "amazon-cover-bug" | ".notebooks"
+                                    "system"
+                                        | "amazon-cover-bug"
+                                        | ".notebooks"
+                                        | ".bindery-cover-index"
                                 )));
                     }
                     Path::new(&r.filename)
@@ -334,7 +428,7 @@ impl Reader {
                 target_parent,
                 name,
                 &prepared.path,
-                false,
+                true,
                 self.device.supports_rename(),
             )
             .await?;
@@ -558,14 +652,14 @@ mod tests {
             metadata: serde_json::json!({"title":"MTP fixture","author_sort":"A","authors":["Author"]}),
         };
         dev.send(volume, parent, &book).unwrap();
-        assert_eq!(
-            dev.send(volume, parent, &book).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
+        // Re-sending an updated version to the same browsed folder overwrites cleanly.
+        let updated_data = b"updated MTP book bytes".to_vec();
+        std::fs::write(&book.file, &updated_data).unwrap();
+        dev.send(volume, parent, &book).unwrap();
         let entry = dev.list(volume, parent).unwrap().remove(0);
         let output = library.path().join("received.txt");
         dev.download(volume, &entry, &output).unwrap();
-        assert_eq!(std::fs::read(output).unwrap(), data);
+        assert_eq!(std::fs::read(output).unwrap(), updated_data);
         let folders = [(folder_id, "Books".to_string())];
         let mut stale = entry.clone();
         stale.size += 1;
@@ -652,6 +746,163 @@ mod tests {
             books
                 .iter()
                 .any(|b| b.title == "Dune" && b.authors == ["Frank Herbert"])
+        );
+    }
+
+    #[test]
+    fn mtp_blacklist_matches_tuples_serials_vid_pid_and_wpd_ids() {
+        let prefs = serde_json::json!({
+            "blacklist": [
+                [0x1949, 0x9981, "G0012345"],
+                [0x2080, 0x0005],
+                "SERIAL-ONLY",
+                "device-PREFIXED-SER",
+                "1234:abcd",
+                "\\\\?\\usb#vid_04e8&pid_6860#R58M123456#{6ac27878}"
+            ]
+        });
+        assert!(is_blacklisted(&prefs, 0x1949, 0x9981, Some("G0012345")));
+        assert!(!is_blacklisted(&prefs, 0x1949, 0x9981, Some("G0099999")));
+        assert!(is_blacklisted(&prefs, 0x2080, 0x0005, Some("ANY")));
+        assert!(is_blacklisted(&prefs, 0x2080, 0x0005, None));
+        assert!(is_blacklisted(&prefs, 0x0001, 0x0002, Some("SERIAL-ONLY")));
+        assert!(is_blacklisted(&prefs, 0x0001, 0x0002, Some("PREFIXED-SER")));
+        assert!(is_blacklisted(&prefs, 0x1234, 0xabcd, None));
+        assert!(is_blacklisted(&prefs, 0x04e8, 0x6860, Some("R58M123456")));
+        assert!(!is_blacklisted(&prefs, 0x04e8, 0x6860, Some("OTHER")));
+        assert!(!is_blacklisted(&prefs, 0x2237, 0x4236, Some("KOBO123")));
+    }
+
+    #[test]
+    fn virtual_kindle_cover_index_kept_out_of_amazon_cover_bug_and_cleaned_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("documents")).unwrap();
+        std::fs::create_dir_all(dir.path().join("system/thumbnails")).unwrap();
+
+        // Build a minimal MOBI with ASIN + CDE + cover.jpg beside it
+        let mobi_path = lib_dir.path().join("book.mobi");
+        let mut header = vec![0u8; 94];
+        header[..4].copy_from_slice(b"TEST");
+        header[60..68].copy_from_slice(b"BOOKMOBI");
+        header[76..78].copy_from_slice(&2u16.to_be_bytes());
+        let mut exth = Vec::new();
+        exth.extend_from_slice(b"EXTH");
+        let mut body = Vec::new();
+        for (kind, val) in [(113u32, b"B00MTPCOV1".as_slice()), (501u32, b"EBOK")] {
+            body.extend_from_slice(&kind.to_be_bytes());
+            body.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+            body.extend_from_slice(val);
+        }
+        exth.extend_from_slice(&((12 + body.len()) as u32).to_be_bytes());
+        exth.extend_from_slice(&2u32.to_be_bytes());
+        exth.extend_from_slice(&body);
+        let mut rec0 = vec![0u8; 16 + 232];
+        rec0[4..8].copy_from_slice(&10_000u32.to_be_bytes());
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+        rec0[0x68..0x6c].copy_from_slice(&6u32.to_be_bytes());
+        rec0[0x80..0x84].copy_from_slice(&0x40u32.to_be_bytes());
+        rec0.extend_from_slice(&exth);
+        header[78..82].copy_from_slice(&94u32.to_be_bytes());
+        header[86..90].copy_from_slice(&((94 + rec0.len()) as u32).to_be_bytes());
+        let mut mobi = header;
+        mobi.extend_from_slice(&rec0);
+        std::fs::write(&mobi_path, mobi).unwrap();
+
+        let img = image::RgbImage::from_pixel(60, 90, image::Rgb([120, 80, 200]));
+        let mut jpg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut jpg, image::ImageFormat::Jpeg)
+            .unwrap();
+        std::fs::write(lib_dir.path().join("cover.jpg"), jpg.into_inner()).unwrap();
+
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Kindle".into(),
+                capacity: 100_000_000,
+                backing_dir: dir.path().to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let dev = Reader {
+            device,
+            vendor: 0x1949,
+            product: 0x9981,
+            catalogue: Default::default(),
+            cover_warning: None,
+        };
+        let volume = dev.volumes().unwrap().remove(0).id;
+        let book = TransferBook {
+            stored: Default::default(),
+            plugboards: serde_json::Value::Null,
+            template_fields: Default::default(),
+            file: mobi_path,
+            format: "mobi".into(),
+            metadata: serde_json::json!({
+                "title": "Cover Test",
+                "author_sort": "Author",
+                "authors": ["Author"]
+            }),
+        };
+        dev.send_default(volume, &book).unwrap();
+
+        // amazon-cover-bug/ must contain ONLY the JPEG thumbnail, NEVER SHA1 index files!
+        let bug_entries: Vec<String> = std::fs::read_dir(dir.path().join("amazon-cover-bug"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(bug_entries, vec!["thumbnail_B00MTPCOV1_EBOK_portrait.jpg"]);
+        assert!(
+            dir.path()
+                .join("system/thumbnails/thumbnail_B00MTPCOV1_EBOK_portrait.jpg")
+                .is_file()
+        );
+        let index_entries: Vec<String> = std::fs::read_dir(dir.path().join(".bindery-cover-index"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(index_entries.len(), 1);
+        // .bindery-cover-index is hidden from Kindle folder browsing
+        let root_entries = dev.list(volume, None).unwrap();
+        assert!(
+            !root_entries
+                .iter()
+                .any(|e| e.name == ".bindery-cover-index")
+        );
+
+        // Removing the book cleans up cover artwork and index file
+        let docs = root_entries
+            .into_iter()
+            .find(|e| e.name == "documents")
+            .unwrap();
+        let mobi_entry = dev
+            .list(volume, Some(docs.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name.ends_with(".mobi"))
+            .unwrap();
+        dev.remove(volume, &[(docs.id, "documents".into())], &mobi_entry)
+            .unwrap();
+        assert!(
+            !dir.path()
+                .join("amazon-cover-bug/thumbnail_B00MTPCOV1_EBOK_portrait.jpg")
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("system/thumbnails/thumbnail_B00MTPCOV1_EBOK_portrait.jpg")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".bindery-cover-index"))
+                .unwrap()
+                .count(),
+            0
         );
     }
 }

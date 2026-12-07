@@ -1,5 +1,5 @@
 use crate::{DeviceBook, EXTENSIONS, preferred_format};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +9,113 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+
+pub(crate) fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+pub(crate) fn nullable_bool_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
+}
+
+pub(crate) fn nullable_bool_false<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
+pub(crate) fn format_sqlite_timestamp(v: Option<String>) -> String {
+    let Some(s) = v.filter(|s| {
+        let t = s.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.starts_with("0101-01-01")
+    }) else {
+        return "None".into();
+    };
+    let iso = s.trim().replace(' ', "T");
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        return naive
+            .and_utc()
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+    }
+    iso
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Acquire an exclusive lock for a mounted device root outside the device volume,
+/// avoiding leaving `.bindery-device.lock` files on the mounted e-reader.
+pub(crate) fn device_lock(root: &Path) -> io::Result<File> {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let hash = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
+    let lock_dir = std::env::temp_dir().join("bindery-device-locks");
+    fs::create_dir_all(&lock_dir)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_dir.join(format!("{hash:016x}.lock")))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn read_authors_and_sort_map(
+    db: &Connection,
+    id: i64,
+) -> io::Result<(Vec<String>, BTreeMap<String, String>)> {
+    let mut stmt = db
+        .prepare(
+            "SELECT a.name, a.sort FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? ORDER BY l.id",
+        )
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    let mut authors = Vec::with_capacity(rows.len());
+    let mut sort_map = BTreeMap::new();
+    for (raw_name, raw_sort) in rows {
+        let name = raw_name.replace('|', ",");
+        let sort = raw_sort
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.clone());
+        sort_map.insert(name.clone(), sort);
+        authors.push(name);
+    }
+    Ok((authors, sort_map))
+}
+
+fn read_book_pages(db: &Connection, id: i64) -> io::Result<Value> {
+    let has_pages: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='books_pages_link')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if !has_pages {
+        return Ok(Value::Null);
+    }
+    let pages = db
+        .query_row(
+            "SELECT pages FROM books_pages_link WHERE book=? AND pages > 0",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    Ok(pages.map_or(Value::Null, |p| json!(p)))
+}
 
 fn db_error(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
@@ -237,11 +344,6 @@ impl TransferBook {
         let db = db.transaction().map_err(db_error)?;
         let (directory, mut m) = db.query_row("SELECT path,title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",[id],|r| {
             let get = |i| r.get::<_, Option<String>>(i);
-            let fmt_date = |v: Option<String>| {
-                v.filter(|s| !s.is_empty() && !s.starts_with("0101-01-01"))
-                    .map(|s| s.replace(' ', "T"))
-                    .unwrap_or_else(|| "None".into())
-            };
             let author_sort = get(3)?
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Unknown".into());
@@ -251,9 +353,9 @@ impl TransferBook {
                 "author_sort": author_sort,
                 "author_sort_map": {},
                 "title_sort": get(4)?,
-                "timestamp": fmt_date(get(5)?),
-                "pubdate": fmt_date(get(6)?),
-                "last_modified": fmt_date(get(7)?),
+                "timestamp": format_sqlite_timestamp(get(5)?),
+                "pubdate": format_sqlite_timestamp(get(6)?),
+                "last_modified": format_sqlite_timestamp(get(7)?),
                 "series_index": r.get::<_,Option<f64>>(8)?,
                 "application_id": id,
                 "db_id": null,
@@ -263,6 +365,7 @@ impl TransferBook {
                 "pages": null,
                 "thumbnail": null,
                 "cover": null,
+                "device_collections": [],
                 "user_metadata": {},
                 "user_categories": {},
                 "link_maps": {},
@@ -275,15 +378,10 @@ impl TransferBook {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)
         };
-        let authors = query(
-            "SELECT a.name FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? ORDER BY l.id",
-        )?;
-        m["authors"] = json!(
-            authors
-                .iter()
-                .map(|s| s.replace('|', ","))
-                .collect::<Vec<_>>()
-        );
+        let (authors, author_sort_map) = read_authors_and_sort_map(&db, id)?;
+        m["authors"] = json!(authors);
+        m["author_sort_map"] = json!(author_sort_map);
+        m["pages"] = read_book_pages(&db, id)?;
         m["rating"] = db
             .query_row(
                 "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
@@ -875,23 +973,54 @@ impl Profile {
             scan_card_b: vec![],
             model_rules: false,
             formats: EXTENSIONS.clone(),
-            cache: ".metadata.calibre".into(),
+            cache: "metadata.calibre".into(),
             delete_exts: vec![],
             subdirs: true,
             supports_subdirs: true,
             recursive: true,
             scan_root: true,
             template: TEMPLATE.into(),
-            config: "FOLDER_DEVICE".into(),
+            config: "FOLDER_DEVICE_FOR_CONFIG".into(),
             overrides: vec![],
+        }
+    }
+    fn plugboard_device(&self, boards: &Value, format: &str) -> &str {
+        if self.config == "FOLDER_DEVICE_FOR_CONFIG" {
+            let fmt = format.to_ascii_lowercase();
+            let has_for_config = [&fmt, "any format"].iter().any(|f| {
+                boards[*f]
+                    .get("FOLDER_DEVICE_FOR_CONFIG")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| !v.is_empty())
+            });
+            if has_for_config {
+                "FOLDER_DEVICE_FOR_CONFIG"
+            } else {
+                "FOLDER_DEVICE"
+            }
+        } else {
+            &self.config
         }
     }
 }
 
-fn metadata_cache(root: &Path, cache_name: &str) -> io::Result<Vec<Value>> {
-    match fs::read(root.join(cache_name)) {
-        Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
+    let parse = |data: &[u8]| -> Vec<Value> { serde_json::from_slice(data).unwrap_or_default() };
+    match fs::read(root.join(&profile.cache)) {
+        Ok(data) => Ok(parse(&data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if profile.config == "FOLDER_DEVICE_FOR_CONFIG" && profile.cache == "metadata.calibre" {
+                let legacy = root.join(".metadata.calibre");
+                if legacy
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_file())
+                    && let Ok(data) = fs::read(legacy)
+                {
+                    return Ok(parse(&data));
+                }
+            }
+            Ok(vec![])
+        }
         Err(e) => Err(e),
     }
 }
@@ -957,11 +1086,9 @@ pub fn mounted_books(
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
     let allowed = profile.formats_from(&settings);
-    let cached: BTreeMap<_, _> = metadata_cache(&root, &profile.cache)?
+    let cached: BTreeMap<_, _> = metadata_cache_for(&root, &profile)?
         .iter()
-        .map(DeviceBook::from_metadata)
-        .collect::<io::Result<Vec<_>>>()?
-        .into_iter()
+        .filter_map(|v| DeviceBook::from_metadata(v).ok())
         .map(|b| (b.path.clone(), b))
         .collect();
     let mut books = if profile.kobo()
@@ -1093,24 +1220,22 @@ pub fn mounted_books(
     Ok(books)
 }
 
-fn driveinfo_filename(profile: &Profile) -> &'static str {
-    if profile.config == "FOLDER_DEVICE" || profile.cache.starts_with('.') {
-        ".driveinfo.calibre"
-    } else {
-        "driveinfo.calibre"
-    }
-}
-
 fn update_driveinfo(
     root: &Path,
     profile: &Profile,
     storage: Storage,
     library: Option<&Path>,
 ) -> io::Result<()> {
-    let path = root.join(driveinfo_filename(profile));
+    let path = root.join("driveinfo.calibre");
     let mut info: Value = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match fs::read(root.join(".driveinfo.calibre")) {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+                Err(e2) if e2.kind() == io::ErrorKind::NotFound => json!({}),
+                Err(e2) => return Err(e2),
+            }
+        }
         Err(e) => return Err(e),
     };
     if !info.is_object() {
@@ -1120,7 +1245,10 @@ fn update_driveinfo(
         info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
     }
     if info["device_name"].as_str().is_none_or(str::is_empty) {
-        let default_name = if profile.config == "FOLDER_DEVICE" {
+        let default_name = if matches!(
+            profile.config.as_str(),
+            "FOLDER_DEVICE" | "FOLDER_DEVICE_FOR_CONFIG"
+        ) {
             "Folder Device"
         } else {
             profile.config.as_str()
@@ -1170,7 +1298,12 @@ pub fn open_mounted_for_library(
     }
     let _ = update_driveinfo(&checked, profile, storage, library);
     let books = mounted_books(root, profile, storage)?;
+    let manage_mode = config_file("global.py.json")
+        .ok()
+        .and_then(|g| g["manage_device_metadata"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "manual".into());
     if profile.kobo()
+        && manage_mode == "on_connect"
         && let Some(lib) = library
     {
         let kobo_root = if storage == Storage::Main {
@@ -1205,12 +1338,6 @@ fn read_library_metadata_for_cache(
     library: &Path,
     id: i64,
 ) -> io::Result<Option<(Value, serde_json::Map<String, Value>)>> {
-    use rusqlite::OptionalExtension;
-    let fmt_date = |v: Option<String>| {
-        v.filter(|s| !s.is_empty() && !s.starts_with("0101-01-01"))
-            .map(|s| s.replace(' ', "T"))
-            .unwrap_or_else(|| "None".into())
-    };
     let Some(mut m) = db
         .query_row(
             "SELECT title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",
@@ -1226,11 +1353,13 @@ fn read_library_metadata_for_cache(
                     "author_sort": author_sort,
                     "author_sort_map": {},
                     "title_sort": get(3)?,
-                    "timestamp": fmt_date(get(4)?),
-                    "pubdate": fmt_date(get(5)?),
-                    "last_modified": fmt_date(get(6)?),
+                    "timestamp": format_sqlite_timestamp(get(4)?),
+                    "pubdate": format_sqlite_timestamp(get(5)?),
+                    "last_modified": format_sqlite_timestamp(get(6)?),
                     "series_index": r.get::<_, Option<f64>>(7)?,
                     "application_id": id,
+                    "pages": null,
+                    "device_collections": [],
                 }))
             },
         )
@@ -1246,15 +1375,10 @@ fn read_library_metadata_for_cache(
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)
     };
-    let authors = query(
-        "SELECT a.name FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? ORDER BY l.id",
-    )?;
-    m["authors"] = json!(
-        authors
-            .iter()
-            .map(|s| s.replace('|', ","))
-            .collect::<Vec<_>>()
-    );
+    let (authors, author_sort_map) = read_authors_and_sort_map(db, id)?;
+    m["authors"] = json!(authors);
+    m["author_sort_map"] = json!(author_sort_map);
+    m["pages"] = read_book_pages(db, id)?;
     m["rating"] = db
         .query_row(
             "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
@@ -1320,14 +1444,8 @@ pub fn update_mounted_metadata(
     let library = library.canonicalize()?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(".bindery-device.lock"))?;
-    lock.lock()?;
-    let mut records = metadata_cache(&root, &profile.cache)?;
+    let _lock = device_lock(&root)?;
+    let mut records = metadata_cache_for(&root, &profile)?;
     if records.is_empty() {
         return Ok(0);
     }
@@ -1410,9 +1528,7 @@ pub fn update_mounted_metadata(
         };
         let target_authors = norm_authors(&meta["authors"]);
         let mut source_for_pb = meta;
-        if !custom.is_empty() {
-            source_for_pb["user_metadata"] = Value::Object(custom.clone());
-        }
+        source_for_pb["user_metadata"] = Value::Object(custom.clone());
         for idx in candidate_indices {
             let rec = &mut records[idx];
             let rec_uuid = rec["uuid"]
@@ -1433,7 +1549,8 @@ pub fn update_mounted_metadata(
             }
             let fmt = match rec["lpath"].as_str() {
                 Some(p) if p.to_ascii_lowercase().ends_with(".kepub.epub") => {
-                    if has_format_plugboard(&plugboards, "kepub", &profile.config) {
+                    let pb_dev = profile.plugboard_device(&plugboards, "kepub");
+                    if has_format_plugboard(&plugboards, "kepub", pb_dev) {
                         "kepub".to_owned()
                     } else {
                         "epub".to_owned()
@@ -1446,16 +1563,17 @@ pub fn update_mounted_metadata(
                     .unwrap_or_else(|| "epub".into()),
                 None => "epub".into(),
             };
+            let pb_device = profile.plugboard_device(&plugboards, &fmt);
             let mut fresh = bindery_catalogue::plugboard::apply_with_stored(
                 &source_for_pb,
                 &plugboards,
                 &fmt,
-                &profile.config,
+                pb_device,
                 Some(&stored),
             )
             .map_err(io::Error::other)?
             .into_owned();
-            if !custom.is_empty() && !fresh["user_metadata"].is_object() {
+            if !fresh["user_metadata"].is_object() {
                 fresh["user_metadata"] = Value::Object(custom.clone());
             }
             if let (Some(dst), Some(src)) = (rec.as_object_mut(), fresh.as_object()) {
@@ -1506,13 +1624,7 @@ pub fn remove_mounted(
         ));
     }
     let root = check_root(root)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(".bindery-device.lock"))?;
-    lock.lock()?;
+    let _lock = device_lock(&root)?;
     let rel = Path::new(&selected.path);
     if !rel.components().all(|c| matches!(c, Component::Normal(_)))
         || !mounted_books(&root, profile, storage)?.contains(selected)
@@ -1580,7 +1692,7 @@ pub fn remove_mounted(
         .as_ref()
         .map(|p| p.canonicalize())
         .transpose()?;
-    let mut records = metadata_cache(&root, &profile.cache)?;
+    let mut records = metadata_cache_for(&root, profile)?;
     records.retain(|r| r["lpath"] != selected.path);
     let mut cache = NamedTempFile::new_in(&root)?;
     serde_json::to_writer_pretty(&mut cache, &records)?;
@@ -1717,7 +1829,10 @@ pub fn send_mounted(
     };
     let profile = profile.configured(&settings);
     let library_cover = book.file.with_file_name("cover.jpg");
-    let mut prepared = book.prepared_for(&profile.config)?;
+    let pb_device = profile
+        .plugboard_device(&book.plugboards, &book.format)
+        .to_owned();
+    let mut prepared = book.prepared_for(&pb_device)?;
     let mut name = profile.book_name(&book, &settings)?;
     let converted = if profile.config == "KOBOTOUCH" {
         let main = if storage == Storage::Main {
@@ -1739,18 +1854,22 @@ pub fn send_mounted(
         // Re-apply library/plugboard metadata (including Calibre fields such as rating,
         // identifiers, sort fields, and custom columns) to the converted/styled copy.
         let pb_format = if (copy.kepub || book.format == "kepub")
-            && has_format_plugboard(&book.plugboards, "kepub", &profile.config)
-        {
+            && has_format_plugboard(
+                &book.plugboards,
+                "kepub",
+                profile.plugboard_device(&book.plugboards, "kepub"),
+            ) {
             "kepub"
         } else {
             "epub"
         };
+        let pb_dev = profile.plugboard_device(&book.plugboards, pb_format);
         let mut out_book = book.clone();
         out_book.file = copy.file();
         if copy.kepub {
             out_book.format = "kepub".into();
         }
-        let pb = out_book.prepared_for_format(&profile.config, pb_format)?;
+        let pb = out_book.prepared_for_format(pb_dev, pb_format)?;
         if pb.path != copy.file() {
             fs::copy(&pb.path, copy.file())?;
         }
@@ -1782,14 +1901,8 @@ pub fn send_mounted(
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(io::Error::other("Invalid relative device path"));
     }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .create(true)
-        .open(root.join(".bindery-device.lock"))?;
-    lock.lock()?;
-    let mut records = metadata_cache(&root, &profile.cache)?;
+    let _lock = device_lock(&root)?;
+    let mut records = metadata_cache_for(&root, &profile)?;
     let mut dest = root.clone();
     for c in rel.parent().unwrap_or(Path::new("")).components() {
         let Component::Normal(c) = c else {
@@ -1989,9 +2102,20 @@ impl DriverPreferences {
         if !settings.is_object() {
             settings = serde_json::json!({});
         }
+        let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
+        let global_template = save_to_disk["send_template"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if let Some(obj) = settings.as_object_mut() {
+            let had_driver_template = obj
+                .get("save_template")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
             obj.insert("format_map".into(), serde_json::json!(formats));
-            obj.insert("save_template".into(), Value::from(template));
+            if had_driver_template || global_template != Some(template) {
+                obj.insert("save_template".into(), Value::from(template));
+            }
             if self.supports_subdirs {
                 obj.insert("use_subdirs".into(), Value::from(self.use_subdirs));
             }
@@ -2001,13 +2125,20 @@ impl DriverPreferences {
 }
 
 pub(crate) fn driver_config_lock(dir: &Path) -> io::Result<File> {
-    fs::create_dir_all(dir)?;
+    let lock_dir = std::env::temp_dir().join("bindery-device-locks");
+    fs::create_dir_all(&lock_dir)?;
+    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canon.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(".bindery-device-driver.lock"))?;
+        .open(lock_dir.join(format!("driver-{hash:016x}.lock")))?;
     lock.lock()?;
     Ok(lock)
 }
@@ -2031,11 +2162,29 @@ pub fn config_file(name: &str) -> io::Result<Value> {
     let Some(dir) = config_dir() else {
         return Ok(Value::Null);
     };
-    match fs::read(dir.join(name)) {
-        Ok(v) => serde_json::from_slice(&v).map_err(io::Error::other),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
-        Err(e) => Err(e),
+    let read_one = |filename: &str| -> io::Result<Option<Value>> {
+        match fs::read(dir.join(filename)) {
+            Ok(v) => Ok(Some(serde_json::from_slice(&v).map_err(io::Error::other)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    if let Some(val) = read_one(name)? {
+        return Ok(val);
     }
+    let fallback = match name {
+        "device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json" => {
+            Some("device_drivers_FOLDER_DEVICE.py.json")
+        }
+        "device_drivers_KOBOTOUCH.py.json" => Some("device_drivers_KOBOTOUCHEXTENDED.py.json"),
+        _ => None,
+    };
+    if let Some(alt) = fallback
+        && let Some(val) = read_one(alt)?
+    {
+        return Ok(val);
+    }
+    Ok(Value::Null)
 }
 
 #[cfg(test)]
@@ -2063,10 +2212,15 @@ mod driver_prefs_tests {
         }
         let dir = config_dir().unwrap();
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
-        fs::write(&file, r#"{"extra_customization": ["preserve-me", true]}"#).unwrap();
+        let legacy_file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
+        fs::write(
+            &legacy_file,
+            r#"{"extra_customization": ["preserve-me", true]}"#,
+        )
+        .unwrap();
 
         let profile = Profile::folder();
+        assert_eq!(profile.config, "FOLDER_DEVICE_FOR_CONFIG");
         let mut prefs = profile.driver_preferences().unwrap();
         prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
         prefs.save_template = "{authors}/{title}".into();
@@ -2078,7 +2232,8 @@ mod driver_prefs_tests {
         assert_eq!(reloaded.save_template, "{authors}/{title}");
         assert!(!reloaded.use_subdirs);
 
-        let raw: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let canonical_file = dir.join("device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json");
+        let raw: Value = serde_json::from_slice(&fs::read(&canonical_file).unwrap()).unwrap();
         assert_eq!(raw["extra_customization"], json!(["preserve-me", true]));
     }
 

@@ -1091,3 +1091,614 @@ fn mtp_usb_detection_avoids_camera_false_positives_and_eject_validates_path() {
     let err = eject_mounted(Path::new("/nonexistent/bindery-device-volume-12345")).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
+
+#[test]
+fn folder_and_boox_compat_driveinfo_cache_lock_pages_sort_map_timestamps_and_resilience() {
+    run_in_isolated_config(
+        "folder_and_boox_compat_driveinfo_cache_lock_pages_sort_map_timestamps_and_resilience",
+        "BINDERY_PARITY_FOLDER_BOOX_COMPAT_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            bindery_catalogue::create(&lib).unwrap();
+            bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, json!({}))
+                .unwrap();
+
+            let src = dir.path().join("book.txt");
+            fs::write(&src, "Some prose for folder and boox.").unwrap();
+            let id =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), "Compat Novel".into());
+            fields.insert("authors".into(), "Jane Austen & Mary Shelley".into());
+            fields.insert("#shelf".into(), "Favorites".into());
+            bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+            // Inject a naive SQLite timestamp and books_pages_link row (pages > 0)
+            let conn = Connection::open(lib.join("metadata.db")).unwrap();
+            conn.create_scalar_function(
+                "title_sort",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |ctx| ctx.get::<String>(0),
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE books SET last_modified = '2026-03-15 08:30:00', timestamp = '2026-03-14 07:00:00' WHERE id = ?",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS books_pages_link (id INTEGER PRIMARY KEY, book INTEGER UNIQUE, pages INTEGER, algorithm INTEGER, format TEXT, format_size INTEGER, needs_scan INTEGER)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO books_pages_link (book, pages, algorithm, format, format_size, needs_scan) VALUES (?, 342, 0, 'TXT', 31, 0)",
+                [id],
+            )
+            .unwrap();
+            drop(conn);
+
+            // Legacy FOLDER_DEVICE config fallback
+            fs::write(
+                cfg.join("device_drivers_FOLDER_DEVICE.py.json"),
+                serde_json::to_vec(&json!({
+                    "save_template": "{author_sort}/{title}"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Pre-existing legacy .driveinfo.calibre should be read as fallback and migrated to driveinfo.calibre
+            let dev = dir.path().join("FolderDev");
+            fs::create_dir_all(&dev).unwrap();
+            let legacy_uuid = "11111111-2222-3333-4444-555555555555";
+            fs::write(
+                dev.join(".driveinfo.calibre"),
+                serde_json::to_vec(&json!({
+                    "device_store_uuid": legacy_uuid,
+                    "device_name": "My Custom Folder"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let profile = folder::Profile::folder();
+            assert_eq!(profile.config, "FOLDER_DEVICE_FOR_CONFIG");
+            assert_eq!(profile.cache, "metadata.calibre");
+            let sent =
+                folder::send_mounted(&dev, &lib, id, &profile, folder::Storage::Main).unwrap();
+            assert!(!dev.join(".bindery-device.lock").exists());
+
+            // driveinfo.calibre written (no leading dot) preserving legacy device_store_uuid
+            let di: serde_json::Value =
+                serde_json::from_slice(&fs::read(dev.join("driveinfo.calibre")).unwrap()).unwrap();
+            assert_eq!(di["device_store_uuid"], legacy_uuid);
+            assert_eq!(di["device_name"], "My Custom Folder");
+
+            // metadata.calibre schema checks: author_sort_map, device_collections, pages, +00:00 timestamps
+            let cache: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
+            assert_eq!(cache.len(), 1);
+            let rec = &cache[0];
+            assert_eq!(rec["author_sort_map"]["Jane Austen"], "Austen, Jane");
+            assert_eq!(rec["author_sort_map"]["Mary Shelley"], "Shelley, Mary");
+            assert_eq!(rec["device_collections"], json!([]));
+            assert_eq!(rec["pages"], json!(342));
+            assert_eq!(rec["last_modified"], "2026-03-15T08:30:00+00:00");
+            assert_eq!(rec["timestamp"], "2026-03-14T07:00:00+00:00");
+            assert!(rec["user_metadata"].get("#shelf").is_some());
+
+            // Remove custom column from library and update_mounted_metadata -> user_metadata cleared to {}
+            bindery_catalogue::custom::delete(&lib, "shelf").unwrap();
+            let updated =
+                folder::update_mounted_metadata(&dev, &lib, &profile, folder::Storage::Main, &[id])
+                    .unwrap();
+            assert_eq!(updated, 1);
+            assert!(!dev.join(".bindery-device.lock").exists());
+            let cache2: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
+            assert_eq!(cache2[0]["user_metadata"], json!({}));
+            assert_eq!(cache2[0]["pages"], json!(342));
+            assert_eq!(cache2[0]["author_sort_map"]["Jane Austen"], "Austen, Jane");
+            assert_eq!(cache2[0]["last_modified"], "2026-03-15T08:30:00+00:00");
+
+            // mounted_books skips individual malformed cache entries instead of aborting
+            let mut mixed = cache2;
+            mixed.push(json!({"title": "Missing lpath"}));
+            fs::write(
+                dev.join("metadata.calibre"),
+                serde_json::to_vec(&mixed).unwrap(),
+            )
+            .unwrap();
+            let listed = folder::mounted_books(&dev, &profile, folder::Storage::Main).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].path, sent.path);
+
+            // mounted_books falls back to empty cache on corrupt JSON
+            fs::write(dev.join("metadata.calibre"), b"{corrupt json!!!").unwrap();
+            let listed_corrupt =
+                folder::mounted_books(&dev, &profile, folder::Storage::Main).unwrap();
+            assert_eq!(listed_corrupt.len(), 1);
+
+            // BOOX writes driveinfo.calibre (NO leading dot) while keeping .metadata.calibre
+            let boox_dev = dir.path().join("BooxDev");
+            fs::create_dir_all(boox_dev.join("MyBooks")).unwrap();
+            let boox_profile = DRIVERS
+                .iter()
+                .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "BOOX"))
+                .unwrap()
+                .profile
+                .clone()
+                .unwrap();
+            folder::send_mounted(&boox_dev, &lib, id, &boox_profile, folder::Storage::Main)
+                .unwrap();
+            assert!(boox_dev.join("driveinfo.calibre").is_file());
+            assert!(!boox_dev.join(".driveinfo.calibre").exists());
+            assert!(boox_dev.join(".metadata.calibre").is_file());
+            assert!(!boox_dev.join(".bindery-device.lock").exists());
+        },
+    );
+}
+
+#[test]
+fn kobo_calibre_compat_connect_mode_null_configs_extended_fallback_css_firmware_dates_and_templates()
+ {
+    run_in_isolated_config(
+        "kobo_calibre_compat_connect_mode_null_configs_extended_fallback_css_firmware_dates_and_templates",
+        "BINDERY_PARITY_KOBO_COMPAT_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Kobo");
+            bindery_catalogue::create(&lib).unwrap();
+            fs::create_dir_all(dev.join("Books")).unwrap();
+
+            // Add an EPUB with custom font, SVG, MathML, footnote, and NCX TOC
+            let epub_path = dir.path().join("rich.epub");
+            {
+                let file = File::create(&epub_path).unwrap();
+                let mut zip = ZipWriter::new(file);
+                let stored =
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+                let deflated = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file("mimetype", stored).unwrap();
+                zip.write_all(b"application/epub+zip").unwrap();
+                zip.start_file("META-INF/container.xml", deflated).unwrap();
+                zip.write_all(
+                    br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+                )
+                .unwrap();
+                zip.start_file("OEBPS/content.opf", deflated).unwrap();
+                zip.write_all(
+                    br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Rich Book</dc:title>
+    <dc:creator>Ada</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:22222222-2222-2222-2222-222222222222</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="font1" href="fonts/custom.ttf" media-type="application/x-font-truetype"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>"#,
+                )
+                .unwrap();
+                zip.start_file("OEBPS/toc.ncx", deflated).unwrap();
+                zip.write_all(b"<ncx><navMap><navPoint id=\"n1\"><navLabel><text>Ch 1</text></navLabel><content src=\"ch1.xhtml\"/></navPoint></navMap></ncx>").unwrap();
+                zip.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+                zip.write_all(
+                    br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math><aside id="fn1">Footnote</aside></body></html>"#,
+                )
+                .unwrap();
+                zip.start_file("OEBPS/style.css", deflated).unwrap();
+                zip.write_all(b"p { color: black; }").unwrap();
+                zip.start_file("OEBPS/fonts/custom.ttf", deflated).unwrap();
+                zip.write_all(b"FAKE-TTF-FONT-BYTES-12345").unwrap();
+                zip.finish().unwrap();
+            }
+
+            let id =
+                bindery_catalogue::add(&lib, &epub_path, &bindery_catalogue::Import::default())
+                    .unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), "Rich Book".into());
+            fields.insert("authors".into(), "Ada".into());
+            fields.insert("series".into(), "Deep Space".into());
+            fields.insert("series_index".into(), "1".into());
+            fields.insert("tags".into(), "Favorites".into());
+            fields.insert("pubdate".into(), "1969-10-15T00:00:00+00:00".into());
+            bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+            // Register a stored template in metadata.db (Calibre's user_template_functions array format)
+            {
+                let conn = Connection::open(lib.join("metadata.db")).unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO preferences (key, val) VALUES ('user_template_functions', ?)",
+                    [serde_json::to_string(&json!([[
+                        "custom_shelf",
+                        "test",
+                        0,
+                        "program: strcat('Stored-', field('series'))"
+                    ]]))
+                    .unwrap()],
+                )
+                .unwrap();
+            }
+
+            // Write ONLY device_drivers_KOBOTOUCHEXTENDED.py.json (no KOBOTOUCH file!)
+            // with explicit nulls, modify_css: false, per_device_css set, kepubify: false,
+            // and support_newer_firmware: true!
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCHEXTENDED.py.json"),
+                serde_json::to_vec(&json!({
+                    "kepubify": false,
+                    "modify_css": false,
+                    "per_device_css": "{\"pid=-1\": \"body { font-size: 1.2em; }\"}",
+                    "override_kobo_replace_existing": null,
+                    "template_for_kepubify": null,
+                    "upload_covers": true,
+                    "upload_grayscale": null,
+                    "letterbox_fs_covers_color": null,
+                    "png_covers": null,
+                    "update_device_metadata": true,
+                    "update_series": null,
+                    "update_core_metadata": true,
+                    "subtitle_template": null,
+                    "manage_collections": true,
+                    "use_collections_columns": false,
+                    "use_collections_template": true,
+                    "collections_template": "program: custom_shelf()",
+                    "create_collections": true,
+                    "support_newer_firmware": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Verify null-tolerant deserialization & KOBOTOUCHEXTENDED fallback across all Kobo structs
+            let send_s = bindery_devices::kobo_send::Settings::load().unwrap();
+            assert!(!send_s.kepubify);
+            assert!(send_s.override_kobo_replace_existing);
+            assert!(!send_s.modify_css);
+            let cover_p = bindery_devices::kobo_covers::Preferences::load(false).unwrap();
+            assert!(cover_p.upload_covers);
+            assert_eq!(cover_p.letterbox_fs_covers_color, "#000000");
+            let meta_s = kobo_metadata::Settings::load().unwrap();
+            assert!(meta_s.update_device_metadata);
+            assert!(meta_s.update_series);
+            assert!(meta_s.update_core_metadata);
+
+            // Place kobo_extra.css on device; because modify_css is false, kobo_extra.css must NOT be injected,
+            // while per_device_css MUST be injected in-place without destroying fonts/SVG/MathML/TOC!
+            fs::write(dev.join("kobo_extra.css"), b"h1 { color: red; }").unwrap();
+            let db_path = create_kobo_db(&dev, true);
+            // Bump DB version to 230 (> 222) to test support_newer_firmware!
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute("UPDATE dbversion SET version = 230", [])
+                    .unwrap();
+            }
+
+            let profile = kobo_profile(0x4236);
+            let sent =
+                folder::send_mounted(&dev, &lib, id, &profile, folder::Storage::Main).unwrap();
+            assert!(sent.path.ends_with(".epub") && !sent.path.ends_with(".kepub.epub"));
+
+            // Inspect sent EPUB: per_device_css injected, kobo_extra.css absent, fonts/SVG/MathML/NCX preserved!
+            let mut archive = ZipArchive::new(File::open(dev.join(&sent.path)).unwrap()).unwrap();
+            let mut style = String::new();
+            archive
+                .by_name("OEBPS/style.css")
+                .unwrap()
+                .read_to_string(&mut style)
+                .unwrap();
+            assert!(style.contains("font-size: 1.2em;"), "{style}");
+            assert!(
+                !style.contains("color: red;"),
+                "kobo_extra.css must respect modify_css=false: {style}"
+            );
+            let mut font_bytes = Vec::new();
+            archive
+                .by_name("OEBPS/fonts/custom.ttf")
+                .unwrap()
+                .read_to_end(&mut font_bytes)
+                .unwrap();
+            assert_eq!(font_bytes, b"FAKE-TTF-FONT-BYTES-12345");
+            let mut ch1 = String::new();
+            archive
+                .by_name("OEBPS/ch1.xhtml")
+                .unwrap()
+                .read_to_string(&mut ch1)
+                .unwrap();
+            assert!(ch1.contains("<svg"), "{ch1}");
+            assert!(ch1.contains("<math"), "{ch1}");
+            assert!(ch1.contains("Footnote"), "{ch1}");
+            assert!(archive.by_name("OEBPS/toc.ncx").is_ok());
+
+            // Register sent book in KoboReader.sqlite
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                let cid = format!("file:///mnt/onboard/{}", sent.path);
+                conn.execute(
+                    "INSERT INTO content (ContentID, BookID, Title, Attribution) VALUES (?, NULL, 'Old', 'Ada')",
+                    [&cid],
+                )
+                .unwrap();
+            }
+
+            // 1. manage_device_metadata == "manual" (and "on_send"): open_mounted_for_library MUST NOT mutate KoboReader.sqlite
+            for mode in ["manual", "on_send"] {
+                fs::write(
+                    cfg.join("global.py.json"),
+                    serde_json::to_vec(&json!({ "manage_device_metadata": mode })).unwrap(),
+                )
+                .unwrap();
+                folder::open_mounted_for_library(&dev, &profile, folder::Storage::Main, Some(&lib))
+                    .unwrap();
+                let conn = Connection::open(&db_path).unwrap();
+                let title: String = conn
+                    .query_row(
+                        "SELECT Title FROM content WHERE ContentID = ?",
+                        [format!("file:///mnt/onboard/{}", sent.path)],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    title, "Old",
+                    "mode {mode} must not mutate KoboReader.sqlite on connect"
+                );
+            }
+
+            // 2. manage_device_metadata == "on_connect": open_mounted_for_library syncs metadata (with UTC Z DateCreated!) AND shelves (with dbversion=230 via support_newer_firmware!)
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({
+                    "manage_device_metadata": "on_connect",
+                    "library_path": lib.to_string_lossy()
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let opened =
+                folder::open_mounted_for_library(&dev, &profile, folder::Storage::Main, Some(&lib))
+                    .unwrap();
+            assert_eq!(opened.len(), 1);
+            let conn = Connection::open(&db_path).unwrap();
+            let (title, date_created): (String, String) = conn
+                .query_row(
+                    "SELECT Title, DateCreated FROM content WHERE ContentID = ?",
+                    [format!("file:///mnt/onboard/{}", sent.path)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(title, "Rich Book");
+            assert!(
+                date_created.starts_with("1969-10-15T") && date_created.ends_with('Z'),
+                "expected UTC Z format for DateCreated, got {date_created}"
+            );
+            let shelf_name: String = conn
+                .query_row(
+                    "SELECT ShelfName FROM ShelfContent WHERE ContentId = ? AND _IsDeleted = 'false'",
+                    [format!("file:///mnt/onboard/{}", sent.path)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(shelf_name, "Stored-Deep Space");
+
+            // 3. kobo_shelves::edit Action::Configured works with stored templates AND uncached books (delete metadata.calibre!)
+            conn.execute("DELETE FROM ShelfContent", []).unwrap();
+            drop(conn);
+            fs::remove_file(dev.join("metadata.calibre")).unwrap();
+            let added = kobo_shelves::edit_for_library(
+                &dev,
+                &profile,
+                folder::Storage::Main,
+                &sent.path,
+                "",
+                kobo_shelves::Action::Configured,
+                Some(&lib),
+            )
+            .unwrap();
+            assert_eq!(added, 1);
+
+            // 4. remove_mounted also honors support_newer_firmware at dbversion=230!
+            let current = folder::mounted_books(&dev, &profile, folder::Storage::Main).unwrap();
+            assert_eq!(current.len(), 1);
+            let after_remove =
+                folder::remove_mounted(&dev, Some(&profile), folder::Storage::Main, &current[0])
+                    .unwrap();
+            assert!(after_remove.is_empty());
+        },
+    );
+}
+
+#[test]
+fn kindle_fresh_sdr_apnx_and_cover_restore_filters_non_thumbnails() {
+    run_in_isolated_config(
+        "kindle_fresh_sdr_apnx_and_cover_restore_filters_non_thumbnails",
+        "BINDERY_PARITY_KINDLE_FRESH_CHILD",
+        |_cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            bindery_catalogue::create(&lib).unwrap();
+
+            let mobi_src = dir.path().join("fresh.mobi");
+            create_minimal_mobi(&mobi_src, 60_000, "B00FRESH01");
+            let id = bindery_catalogue::add(&lib, &mobi_src, &bindery_catalogue::Import::default())
+                .unwrap();
+
+            // 1. Fresh Kindle Paperwhite (product 0x000e > 3) with NO .sdr folders yet -> APNX inside .sdr/
+            let fresh_pw = dir.path().join("FreshPW");
+            fs::create_dir_all(fresh_pw.join("documents")).unwrap();
+            let pw_profile = kindle_profile(0x000e);
+            let sent =
+                folder::send_mounted(&fresh_pw, &lib, id, &pw_profile, folder::Storage::Main)
+                    .unwrap();
+            let sent_path = Path::new(&sent.path);
+            let stem = sent_path.file_stem().unwrap().to_str().unwrap();
+            let sdr_apnx = fresh_pw
+                .join(sent_path.parent().unwrap())
+                .join(format!("{stem}.sdr"))
+                .join(format!("{stem}.apnx"));
+            assert!(sdr_apnx.is_file(), "fresh PW must place APNX in .sdr/");
+
+            // 2. Legacy Kindle Keyboard (product 0x0003 <= 3) -> APNX beside book (not in .sdr/)
+            let old_k3 = dir.path().join("Kindle3");
+            fs::create_dir_all(old_k3.join("documents")).unwrap();
+            let k3_profile = kindle_profile(0x0003);
+            let sent3 = folder::send_mounted(&old_k3, &lib, id, &k3_profile, folder::Storage::Main)
+                .unwrap();
+            let sent3_path = Path::new(&sent3.path);
+            let stem3 = sent3_path.file_stem().unwrap().to_str().unwrap();
+            let flat_apnx = old_k3
+                .join(sent3_path.parent().unwrap())
+                .join(format!("{stem3}.apnx"));
+            assert!(flat_apnx.is_file(), "Kindle 3 must place APNX beside book");
+
+            // 3. Kindle cover restore copies ONLY thumbnail_*_portrait.jpg, skipping SHA1 index / junk files
+            fs::create_dir_all(fresh_pw.join("amazon-cover-bug")).unwrap();
+            fs::create_dir_all(fresh_pw.join("system/thumbnails")).unwrap();
+            fs::write(
+                fresh_pw.join("amazon-cover-bug/thumbnail_B00FRESH01_EBOK_portrait.jpg"),
+                b"JPEG-DATA",
+            )
+            .unwrap();
+            fs::write(
+                fresh_pw.join("amazon-cover-bug/0123456789abcdef0123456789abcdef01234567"),
+                b"thumbnail_B00FRESH01_EBOK_portrait.jpg",
+            )
+            .unwrap();
+            folder::open_mounted(&fresh_pw, &pw_profile, folder::Storage::Main).unwrap();
+            assert!(
+                fresh_pw
+                    .join("system/thumbnails/thumbnail_B00FRESH01_EBOK_portrait.jpg")
+                    .is_file()
+            );
+            assert!(
+                !fresh_pw
+                    .join("system/thumbnails/0123456789abcdef0123456789abcdef01234567")
+                    .exists()
+            );
+        },
+    );
+}
+
+#[test]
+fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
+    run_in_isolated_config(
+        "sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock",
+        "BINDERY_PARITY_SONY_NORM_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            let dev = dir.path().join("Sony");
+            bindery_catalogue::create(&lib).unwrap();
+            fs::create_dir_all(dev.join("Sony_Reader/database")).unwrap();
+
+            let src = dir.path().join("sony.txt");
+            fs::write(&src, "Sony test body").unwrap();
+            let id =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), "Sony Title".into());
+            fields.insert("authors".into(), "Author Sony".into());
+            fields.insert("pubdate".into(), String::new());
+            fields.insert("series".into(), String::new());
+            fields.insert("publisher".into(), String::new());
+            fields.insert("comments".into(), String::new());
+            bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+            // Set naive SQLite last_modified
+            let lib_conn = Connection::open(lib.join("metadata.db")).unwrap();
+            lib_conn
+                .create_scalar_function(
+                    "title_sort",
+                    1,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    |ctx| ctx.get::<String>(0),
+                )
+                .unwrap();
+            lib_conn
+                .execute(
+                    "UPDATE books SET last_modified = '2026-02-10 09:15:00' WHERE id = ?",
+                    [id],
+                )
+                .unwrap();
+            drop(lib_conn);
+
+            // Create minimal PRST1 books.db
+            let sony_db = dev.join("Sony_Reader/database/books.db");
+            let conn = Connection::open(&sony_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT, author TEXT, kana_title TEXT, kana_author TEXT,
+                    title_key TEXT, author_key TEXT, source_id INTEGER, added_date INTEGER,
+                    modified_date INTEGER, reading_time INTEGER, purchased_date INTEGER,
+                    file_path TEXT, file_name TEXT, file_size INTEGER, thumbnail TEXT,
+                    mime_type TEXT, corrupted INTEGER, expiration_date INTEGER,
+                    prevent_delete INTEGER, sony_id TEXT, periodical_name TEXT,
+                    kana_periodical_name TEXT, description TEXT, conforming_ps INTEGER
+                 );
+                 CREATE TABLE collection (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT, kana_title TEXT, source_id INTEGER, uuid TEXT
+                 );
+                 CREATE TABLE collections (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    collection_id INTEGER, content_id INTEGER, added_order INTEGER
+                 );",
+            )
+            .unwrap();
+            drop(conn);
+
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({ "manage_device_metadata": "on_connect" })).unwrap(),
+            )
+            .unwrap();
+
+            let sony_prof = DRIVERS
+                .iter()
+                .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "PRST1"))
+                .unwrap()
+                .profile
+                .clone()
+                .unwrap();
+            folder::send_mounted(&dev, &lib, id, &sony_prof, folder::Storage::Main).unwrap();
+            assert!(!dev.join(".bindery-device.lock").exists());
+
+            // Corrupt metadata.calibre entry with stale series/pubdate so reconnect refreshes from library
+            let mut cache: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
+            cache[0]["series"] = json!("Old Series");
+            cache[0]["pubdate"] = json!("2000-01-01T00:00:00+00:00");
+            fs::write(
+                dev.join("metadata.calibre"),
+                serde_json::to_vec(&cache).unwrap(),
+            )
+            .unwrap();
+
+            folder::open_mounted_for_library(&dev, &sony_prof, folder::Storage::Main, Some(&lib))
+                .unwrap();
+            assert!(!dev.join(".bindery-device.lock").exists());
+
+            let refreshed: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
+            assert_eq!(refreshed[0]["pubdate"], "None");
+            assert_eq!(refreshed[0]["last_modified"], "2026-02-10T09:15:00+00:00");
+            assert!(refreshed[0]["series"].is_null());
+            assert!(refreshed[0]["series_index"].is_null());
+            assert!(refreshed[0]["publisher"].is_null());
+            assert!(refreshed[0]["comments"].is_null());
+        },
+    );
+}

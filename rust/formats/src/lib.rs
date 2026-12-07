@@ -441,8 +441,8 @@ pub fn convert_with_options(
 /// Formats with a native embedded metadata writer. Some device drivers (notably
 /// POBI) intentionally pass formats through when stock has no registered writer.
 pub const WRITABLE_METADATA: &[&str] = &[
-    "pdf", "fb2", "fbz", "odt", "rtf", "pdb", "epub", "kepub", "mobi", "prc", "pobi", "azw",
-    "azw3", "azw4", "docx", "txtz", "htmlz",
+    "azw", "azw3", "azw4", "docx", "epub", "fb2", "fbz", "htmlz", "kepub", "kfx", "mobi", "odt",
+    "pdb", "pdf", "pobi", "prc", "rtf", "txtz",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,6 +510,8 @@ pub fn edit_library_metadata(
         fields.retain(|k, _| rtf_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "pdb" {
         fields.retain(|k, _| pdb_metadata::FIELDS.contains(&k.as_str()));
+    } else if ext == "kfx" {
+        fields.retain(|k, _| kfx_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "docx" {
         fields.retain(|key, _| {
             matches!(
@@ -559,6 +561,7 @@ pub fn edit_metadata(
         "odt" => odt_metadata::edit(path, fields),
         "rtf" => rtf_metadata::edit(path, fields),
         "pdb" => pdb_metadata::edit(path, fields),
+        "kfx" => kfx_metadata::edit(path, fields, cover),
         "mobi" | "prc" | "pobi" | "azw" | "azw3" | "azw4" => {
             kindle_metadata::edit(path, fields, cover, false)
         }

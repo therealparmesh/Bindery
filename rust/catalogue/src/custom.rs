@@ -3,6 +3,7 @@ use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params, types::Value as Sql};
 use serde_json::{Value, json};
 
+#[derive(Clone, Debug)]
 pub struct Column {
     id: i64,
     pub key: String,
@@ -142,10 +143,20 @@ impl Column {
         } else {
             json!({})
         };
-        json!({"table":format!("custom_column_{}",self.id),"column":"value","datatype":self.kind,
+        let (table, column, link_column, category_sort) = if self.kind == "composite" {
+            (Value::Null, Value::Null, Value::Null, Value::Null)
+        } else {
+            (
+                json!(format!("custom_column_{}", self.id)),
+                json!("value"),
+                json!("value"),
+                json!("value"),
+            )
+        };
+        json!({"table":table,"column":column,"datatype":self.kind,
             "is_multiple":self.multiple.then_some(self.cache_separator()),"is_multiple2":seps,"kind":"field","name":self.name,"label":self.key.trim_start_matches('#'),
             "colnum":self.id,"display":self.display,"is_custom":true,"is_category":self.normalized,"search_terms":[self.key],
-            "link_column":"value","category_sort":"value","is_csp":false,"is_editable":self.stored_editable,"#value#":value,"#extra#":index})
+            "link_column":link_column,"category_sort":category_sort,"is_csp":false,"is_editable":self.stored_editable,"#value#":value,"#extra#":index})
     }
     pub(crate) fn field_metadata(&self) -> Value {
         let mut entry = self.opf(Value::Null, Value::Null);
@@ -394,6 +405,17 @@ pub fn create(
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(old_id) = tx
+        .query_row(
+            "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
+            [label],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        purge_column_objects(&tx, old_id)?;
+        tx.execute("DELETE FROM custom_columns WHERE id = ?1", [old_id])?;
+    }
     tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
     let id = tx.last_insert_rowid();
     let table = format!("custom_column_{id}");
@@ -425,6 +447,16 @@ pub fn create(
     Ok(id)
 }
 
+fn purge_column_objects(tx: &Connection, id: i64) -> Result<()> {
+    tx.execute_batch(&format!(
+        "DROP VIEW IF EXISTS tag_browser_custom_column_{id};
+         DROP VIEW IF EXISTS tag_browser_filtered_custom_column_{id};
+         DROP TABLE IF EXISTS books_custom_column_{id}_link;
+         DROP TABLE IF EXISTS custom_column_{id};"
+    ))?;
+    Ok(())
+}
+
 pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     let clean = label.trim().trim_start_matches('#');
     if clean.is_empty() {
@@ -434,27 +466,26 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let row: Option<(i64, bool)> = tx
+    let row: Option<i64> = tx
         .query_row(
-            "SELECT id, normalized FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
+            "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
             [clean],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    let Some((id, normalized)) = row else {
+    let Some(id) = row else {
         return Err(format!("Custom column #{clean} was not found.").into());
     };
-    tx.execute_batch(&format!(
-        "DROP VIEW IF EXISTS tag_browser_custom_column_{id};
-         DROP VIEW IF EXISTS tag_browser_filtered_custom_column_{id};"
-    ))?;
-    if normalized {
-        tx.execute_batch(&format!(
-            "DROP TABLE IF EXISTS books_custom_column_{id}_link;"
-        ))?;
-    }
-    tx.execute_batch(&format!("DROP TABLE IF EXISTS custom_column_{id};"))?;
+    purge_column_objects(&tx, id)?;
     tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO metadata_dirtied(book) SELECT id FROM books",
+        [],
+    )?;
     tx.commit()?;
     crate::recovery::backup_settings(&db, root)?;
     Ok(())

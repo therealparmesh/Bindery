@@ -194,17 +194,49 @@ pub fn apply_with_stored<'a>(
         }
         if field.starts_with('#') {
             let mut wrote_user_metadata = false;
+            let mut stored_value = Value::String(value.clone());
             if let Some(meta) = output
                 .get_mut("user_metadata")
                 .and_then(Value::as_object_mut)
                 .and_then(|m| m.get_mut(field))
                 .and_then(Value::as_object_mut)
             {
-                meta.insert("#value#".into(), Value::String(value.clone()));
+                let is_mult = meta.get("is_multiple").is_some_and(is_multiple_value)
+                    || meta.get("is_multiple2").is_some_and(is_multiple_value);
+                if is_mult {
+                    let is_names = meta
+                        .get("display")
+                        .and_then(|d| d.get("is_names"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let items: Vec<String> = if is_names {
+                        bindery_formats::split_authors(&value)
+                    } else {
+                        let sep = meta
+                            .get("is_multiple")
+                            .and_then(|m| m.get("ui_to_list"))
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                meta.get("is_multiple2")
+                                    .and_then(|m| m.get("ui_to_list"))
+                                    .and_then(Value::as_str)
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(",");
+                        value
+                            .split(sep)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                    stored_value = json!(items);
+                }
+                meta.insert("#value#".into(), stored_value.clone());
                 wrote_user_metadata = true;
             }
             if !wrote_user_metadata || output.get(field).is_some() {
-                output[field] = value.into();
+                output[field] = stored_value;
             }
             continue;
         }
@@ -224,10 +256,20 @@ pub fn apply_with_stored<'a>(
     Ok(Cow::Owned(output))
 }
 
+fn is_multiple_value(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    }
+}
+
 pub const DESTINATIONS: &[&str] = &[
     "authors",
     "author_sort",
     "language",
+    "pubdate",
     "publisher",
     "series",
     "series_index",
@@ -236,6 +278,18 @@ pub const DESTINATIONS: &[&str] = &[
     "title_sort",
     "comments",
 ];
+
+fn is_valid_destination(field: &str) -> bool {
+    if DESTINATIONS.contains(&field) {
+        return true;
+    }
+    if let Some(label) = field.strip_prefix('#') {
+        let mut chars = label.chars();
+        return chars.next().is_some_and(|c| c.is_lowercase())
+            && chars.all(|c| c.is_lowercase() || c.is_numeric() || c == '_');
+    }
+    false
+}
 
 /// Only replace the selected combination of format and reader. Retain concurrent edits to other combinations.
 pub fn save(
@@ -250,10 +304,10 @@ pub fn save(
     }
     if rules
         .iter()
-        .any(|(s, field)| s.trim().is_empty() || !DESTINATIONS.contains(&field.as_str()))
+        .any(|(s, field)| s.trim().is_empty() || !is_valid_destination(field))
     {
         return Err(format!(
-            "Enter a template and a destination field ({})",
+            "Enter a template and a destination field ({}, or #custom)",
             DESTINATIONS.join(", ")
         )
         .into());
@@ -350,5 +404,68 @@ mod tests {
         let out2 = apply(&book_without_um, &boards, "epub", "save_to_disk").unwrap();
         assert_eq!(out2["languages"], json!(["eng", "fra"]));
         assert_eq!(out2["#shelf"], "Dune Shelf");
+    }
+
+    #[test]
+    fn save_accepts_pubdate_and_custom_columns_and_apply_splits_multiple_custom() {
+        let root = tempfile::tempdir().unwrap();
+        crate::create(root.path()).unwrap();
+        let rules = vec![
+            ("{pubdate}".to_owned(), "pubdate".to_owned()),
+            ("Sci-Fi, Classic".to_owned(), "#genres".to_owned()),
+            ("Alice & Bob && Co".to_owned(), "#editors".to_owned()),
+        ];
+        save(root.path(), "epub", "any device", &Value::Null, rules).unwrap();
+        // Invalid custom destination names are still rejected.
+        assert!(
+            save(
+                root.path(),
+                "epub",
+                "other",
+                &Value::Null,
+                vec![("{title}".into(), "#Bad-Name".into())]
+            )
+            .is_err()
+        );
+        assert!(
+            save(
+                root.path(),
+                "epub",
+                "other",
+                &Value::Null,
+                vec![("{title}".into(), "#".into())]
+            )
+            .is_err()
+        );
+
+        let boards = for_library(root.path()).unwrap();
+        let book = json!({
+            "title": "Dune",
+            "pubdate": "1965-08-01",
+            "user_metadata": {
+                "#genres": {
+                    "datatype": "text",
+                    "is_multiple": {"ui_to_list": ",", "list_to_ui": ", ", "cache_to_list": "|"},
+                    "display": {"is_names": false},
+                    "#value#": []
+                },
+                "#editors": {
+                    "datatype": "text",
+                    "is_multiple": {"ui_to_list": "&", "list_to_ui": " & ", "cache_to_list": "|"},
+                    "display": {"is_names": true},
+                    "#value#": []
+                }
+            }
+        });
+        let out = apply(&book, &boards, "epub", "any device").unwrap();
+        assert_eq!(out["pubdate"], "1965-08-01");
+        assert_eq!(
+            out["user_metadata"]["#genres"]["#value#"],
+            json!(["Sci-Fi", "Classic"])
+        );
+        assert_eq!(
+            out["user_metadata"]["#editors"]["#value#"],
+            json!(["Alice", "Bob & Co"])
+        );
     }
 }

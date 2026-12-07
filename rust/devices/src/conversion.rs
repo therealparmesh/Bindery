@@ -213,7 +213,7 @@ mod tests {
         let dir = folder::config_dir().unwrap();
         std::fs::write(dir.join("gui.json"), r#"{"other_key": 42}"#).unwrap();
         set_auto_confirm(true).unwrap();
-        assert!(dir.join(".bindery-gui-prefs.lock").is_file());
+        assert!(!dir.join(".bindery-gui-prefs.lock").exists());
         assert!(auto_confirm().unwrap());
         let raw: Value =
             serde_json::from_slice(&std::fs::read(dir.join("gui.json")).unwrap()).unwrap();

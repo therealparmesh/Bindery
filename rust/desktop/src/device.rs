@@ -328,7 +328,11 @@ impl State {
                 self.devices.password = TextEdit::new(p).secure();
             }
             if prefs.get(4).and_then(|v| v.as_bool()) == Some(true)
-                && let Some(p) = prefs.get(5).and_then(|v| v.as_str())
+                && let Some(p) = prefs.get(5).and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
             {
                 self.devices.port = TextEdit::new(p);
             }
@@ -477,6 +481,11 @@ impl State {
                 .unwrap_or_else(|| Arc::new(|| {})),
         )
         .map_err(|e| e.to_string())?;
+        let _ = bindery_devices::wireless::preferences::set_connection(
+            &self.devices.password.text,
+            &self.devices.port.text,
+            &self.devices.bind.text,
+        );
         self.devices.status.clear();
         self.devices.wireless = Some(service);
         Ok(())
@@ -626,9 +635,22 @@ impl State {
             };
             let kobo_updated = if profile.kobo() {
                 let kobo_root = profile.main_storage.as_deref().unwrap_or(&dir);
-                let report = bindery_devices::kobo_metadata::sync(kobo_root, &lib, &current_books)
-                    .map_err(|e| e.to_string())?;
-                Some(report.updated)
+                let report = bindery_devices::kobo_metadata::sync_for_device(
+                    kobo_root,
+                    &lib,
+                    &current_books,
+                    &profile.config,
+                )
+                .map_err(|e| e.to_string())?;
+                let shelves = bindery_devices::kobo_shelves::sync_all_for_device(
+                    kobo_root,
+                    profile.usb_product,
+                    &lib,
+                    &current_books,
+                    &profile.config,
+                )
+                .unwrap_or(0);
+                Some((report.updated, shelves))
             } else {
                 None
             };
@@ -638,7 +660,12 @@ impl State {
             }
             .map_err(|e| e.to_string())?;
             let msg = match kobo_updated {
-                Some(kobo) => {
+                Some((kobo, shelves)) if shelves > 0 => {
+                    format!(
+                        "Updated cached metadata ({updated_cache} cache, {kobo} Kobo database, {shelves} shelf changes)"
+                    )
+                }
+                Some((kobo, _)) => {
                     format!("Updated cached metadata ({updated_cache} cache, {kobo} Kobo database)")
                 }
                 None => format!("Updated cached metadata for {updated_cache} book(s)"),

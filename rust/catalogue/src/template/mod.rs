@@ -8,6 +8,10 @@ pub use stored::Stored;
 mod syntax;
 use syntax::Expr;
 
+pub(crate) fn validate_program(source: &str) -> Result<()> {
+    syntax::parse(source).map(|_| ())
+}
+
 pub struct Context<'a> {
     pub metadata: &'a Value,
     pub stored: Option<&'a Stored>,
@@ -55,7 +59,14 @@ impl Context<'_> {
         let mut values = vec![current.to_owned()];
         if matches!(
             name,
-            "ifempty" | "field" | "list_count" | "count" | "select" | "format_number"
+            "ifempty"
+                | "field"
+                | "list_count"
+                | "count"
+                | "select"
+                | "format_number"
+                | "format_date"
+                | "format_date_field"
         ) {
             values.push(args.into());
         } else if !args.is_empty() || functions::has_empty_argument(name) {
@@ -535,6 +546,26 @@ impl State<'_, '_> {
                     }
                 }
                 self.eval(default)
+            }
+            ("list_split", [list_expr, sep_expr, prefix_expr]) => {
+                let list_val = self.eval(list_expr)?;
+                let sep = self.eval(sep_expr)?;
+                if sep.is_empty() {
+                    return Err("Empty template list separator".into());
+                }
+                let prefix = self.eval(prefix_expr)?;
+                let parts: Vec<&str> = if list_val.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    list_val.split(&sep).map(str::trim).collect()
+                };
+                for (idx, item) in parts.iter().enumerate() {
+                    self.vars
+                        .insert(format!("{prefix}_{idx}"), (*item).to_owned());
+                }
+                let count = parts.len().to_string();
+                self.vars.insert(format!("{prefix}_count"), count.clone());
+                Ok(count)
             }
             ("switch", [value, rest @ ..]) if rest.len() % 2 == 1 => {
                 let value = self.eval(value)?;

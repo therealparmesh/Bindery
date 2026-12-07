@@ -1030,12 +1030,31 @@ fn modify_fields(
                                 &serialized,
                             ));
                         } else {
-                            for (col, col_val) in parsed {
+                            for (col, mut col_val) in parsed {
                                 let col_key = if col.starts_with('#') {
                                     col
                                 } else {
                                     format!("#{col}")
                                 };
+                                if let Some(obj) = col_val.as_object_mut()
+                                    && !obj.contains_key("is_multiple2")
+                                    && let Some(mult_obj) =
+                                        obj.get("is_multiple").and_then(|v| v.as_object()).cloned()
+                                {
+                                    let legacy_multiple = if mult_obj.is_empty() {
+                                        serde_json::Value::Null
+                                    } else {
+                                        mult_obj
+                                            .get("cache_to_list")
+                                            .cloned()
+                                            .unwrap_or(serde_json::Value::Null)
+                                    };
+                                    obj.insert(
+                                        "is_multiple2".to_owned(),
+                                        serde_json::Value::Object(mult_obj),
+                                    );
+                                    obj.insert("is_multiple".to_owned(), legacy_multiple);
+                                }
                                 let serialized =
                                     serde_json::to_string(&col_val).map_err(|e| e.to_string())?;
                                 added.push_meta(&meta_node(

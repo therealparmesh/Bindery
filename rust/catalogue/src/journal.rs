@@ -60,14 +60,9 @@ fn duplicate(src: &Path, dst: &Path) -> Result<()> {
 pub(crate) struct LibraryLock(fs::File);
 impl LibraryLock {
     pub(crate) fn take(root: &Path) -> Result<Self> {
-        let path = path_inside(root, Path::new(".bindery.lock"))?;
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
-        f.lock()?;
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let hash = crate::preferences::fnv1a64(canon.as_os_str().as_encoded_bytes());
+        let f = crate::preferences::acquire_state_lock(&format!("lib-{hash:016x}.lock"))?;
         Ok(Self(f))
     }
 }
@@ -417,5 +412,33 @@ mod tests {
             );
             assert!(!dir.exists());
         }
+    }
+
+    #[test]
+    fn library_lock_never_creates_file_inside_library_and_serializes_concurrent_locks() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        crate::create(root).unwrap();
+        assert!(!root.join(".bindery.lock").exists());
+
+        let guard = LibraryLock::take(root).unwrap();
+        assert!(!root.join(".bindery.lock").exists());
+
+        let root_copy = root.to_path_buf();
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_bg = acquired.clone();
+        let handle = std::thread::spawn(move || {
+            let _g2 = LibraryLock::take(&root_copy).unwrap();
+            acquired_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !acquired.load(std::sync::atomic::Ordering::SeqCst),
+            "second LibraryLock must block while first lock is held"
+        );
+        drop(guard);
+        handle.join().unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!root.join(".bindery.lock").exists());
     }
 }

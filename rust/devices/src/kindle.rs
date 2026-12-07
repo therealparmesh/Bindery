@@ -59,7 +59,14 @@ pub(crate) fn restore(root: &Path) -> io::Result<()> {
         if !e.file_type()?.is_file() {
             continue;
         }
-        let dst = dest.join(e.file_name());
+        let name = e.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("thumbnail_") || !name_str.ends_with("_portrait.jpg") {
+            continue;
+        }
+        let dst = dest.join(name);
         if dst.symlink_metadata().is_ok_and(|m| {
             m.file_type().is_file() && m.len() == e.metadata().map(|m| m.len()).unwrap_or(u64::MAX)
         }) {
@@ -317,7 +324,7 @@ pub(crate) fn upload(
         let stem = rel
             .file_stem()
             .ok_or_else(|| io::Error::other("Invalid Kindle filename"))?;
-        if (product == 0 || product > 3) && has_sidecars(root) {
+        if product > 3 || (product == 0 && has_sidecars(root)) {
             let mut name = stem.to_os_string();
             name.push(".sdr");
             dir.push(name);

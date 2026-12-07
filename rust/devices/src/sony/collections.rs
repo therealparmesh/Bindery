@@ -329,16 +329,26 @@ pub(crate) fn plan(
                     "authors",
                     "author_sort",
                     "tags",
-                    "series",
-                    "series_index",
-                    "publisher",
                     "languages",
                     "identifiers",
-                    "comments",
-                    "pubdate",
-                    "last_modified",
                 ] {
                     m[k] = fields[k].clone();
+                }
+                for k in ["series", "publisher", "comments"] {
+                    m[k] = match fields[k].as_str() {
+                        Some(s) if !s.trim().is_empty() => Value::String(s.to_owned()),
+                        _ => Value::Null,
+                    };
+                }
+                m["series_index"] = if m["series"].is_null() {
+                    Value::Null
+                } else {
+                    fields["series_index"].clone()
+                };
+                for k in ["pubdate", "last_modified"] {
+                    m[k] = Value::String(folder::format_sqlite_timestamp(
+                        fields[k].as_str().map(str::to_owned),
+                    ));
                 }
                 m["rating"] = fields["rating"]
                     .as_f64()

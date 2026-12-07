@@ -312,13 +312,14 @@ async fn extras(
     {
         let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;
         let cache = directory(storage, &["amazon-cover-bug".into()], true).await?;
+        let index_dir = directory(storage, &[".bindery-cover-index".into()], true).await?;
         put_bytes(storage, sys, &key, t.jpeg.clone(), supports_rename).await?;
         put_bytes(storage, cache, &key, t.jpeg, supports_rename).await?;
         let hash = format!(
             "{:x}",
             Sha1::digest(path.join("/").to_lowercase().as_bytes())
         );
-        put_bytes(storage, cache, &hash, key.into_bytes(), supports_rename).await?;
+        put_bytes(storage, index_dir, &hash, key.into_bytes(), supports_rename).await?;
     }
     let prefs = folder::config_file("device_drivers_KINDLE2.py.json")?;
     let opts = &prefs["extra_customization"];
@@ -355,18 +356,32 @@ async fn extras(
 }
 
 pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()> {
-    let Some(cache) = directory(storage, &["amazon-cover-bug".into()], false).await? else {
-        return Ok(());
-    };
-    let files = storage
-        .list_objects(Some(cache))
-        .await
-        .map_err(io::Error::other)?;
     let index_name = format!("{:x}", Sha1::digest(path.to_lowercase().as_bytes()));
-    let Some(index) = files
+    let index_dir = directory(storage, &[".bindery-cover-index".into()], false).await?;
+    let cache = directory(storage, &["amazon-cover-bug".into()], false).await?;
+    let mut index_files = Vec::new();
+    if let Some(dir) = index_dir {
+        index_files.extend(
+            storage
+                .list_objects(Some(dir))
+                .await
+                .map_err(io::Error::other)?,
+        );
+    }
+    let cache_files = if let Some(dir) = cache {
+        storage
+            .list_objects(Some(dir))
+            .await
+            .map_err(io::Error::other)?
+    } else {
+        Vec::new()
+    };
+    let index = index_files
         .iter()
+        .chain(cache_files.iter())
         .find(|f| f.is_file() && f.filename == index_name)
-    else {
+        .cloned();
+    let Some(index) = index else {
         return Ok(());
     };
     if index.size > 512 {
@@ -395,7 +410,7 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
         return Err(io::Error::other("Invalid Kindle cover index"));
     }
     // Another edition can share the same cover identity. Keep its artwork.
-    for other in files.iter().filter(|o| {
+    for other in index_files.iter().chain(cache_files.iter()).filter(|o| {
         o.is_file()
             && o.handle != index.handle
             && o.filename.len() == 40
@@ -437,7 +452,10 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
             .await
             .map_err(io::Error::other)?;
     }
-    if let Some(cover) = files.iter().find(|f| f.is_file() && f.filename == key) {
+    if let Some(cover) = cache_files
+        .iter()
+        .find(|f| f.is_file() && f.filename == key)
+    {
         storage
             .delete(cover.handle)
             .await

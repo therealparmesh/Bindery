@@ -152,16 +152,31 @@ fn dither(x: u32, y: u32, v: u8) -> u8 {
     (((t / 64 + u32::from(t % 64 >= u32::from(threshold))) * 17).min(255)) as u8
 }
 
+fn nullable_letterbox_color<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(<Option<String> as serde::Deserialize>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "#000000".into()))
+}
+
 /// Native editor for the original Kobo and KoboTouch driver configuration files.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub upload_covers: bool,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub upload_grayscale: bool,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub keep_cover_aspect: bool,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub dithered_covers: bool,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub letterbox_fs_covers: bool,
+    #[serde(deserialize_with = "nullable_letterbox_color")]
     pub letterbox_fs_covers_color: String,
+    #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub png_covers: bool,
 }
 impl Default for Preferences {

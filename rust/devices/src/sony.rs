@@ -292,13 +292,7 @@ fn lock_main(root: &Path, main: Option<&Path>) -> io::Result<Option<fs::File>> {
         if main == root {
             return Err(io::Error::other("Choose distinct main and card volumes"));
         }
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(main.join(".bindery-device.lock"))?;
-        f.lock()?;
-        Some(f)
+        Some(crate::folder::device_lock(main)?)
     } else {
         None
     })
@@ -659,13 +653,7 @@ pub(crate) fn reconnect(
     if !cache.canonicalize()?.starts_with(root) {
         return Err(io::Error::other("Sony cache points outside the reader"));
     }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(".bindery-device.lock"))?;
-    lock.lock()?;
+    let _lock = crate::folder::device_lock(root)?;
     let raw = fs::read(&cache)?;
     let mut rows: Vec<Value> = serde_json::from_slice(&raw)?;
     if rows.is_empty() {

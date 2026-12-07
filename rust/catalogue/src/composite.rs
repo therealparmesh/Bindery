@@ -6,7 +6,7 @@ use std::{cell::RefCell, collections::BTreeMap};
 struct Evaluator<'a> {
     data: &'a Value,
     columns: &'a [Column],
-    stored: &'a crate::template::Stored,
+    stored: Option<&'a crate::template::Stored>,
     rendered: RefCell<BTreeMap<String, String>>,
 }
 
@@ -23,6 +23,9 @@ impl Evaluator<'_> {
         };
         let column = self.columns.iter().find(|c| c.key == key);
         if let Some(c) = column.filter(|c| c.kind == "composite") {
+            if let Some(existing) = self.data.get(key).and_then(Value::as_str) {
+                return Ok(existing.to_owned());
+            }
             if let Some(s) = self.rendered.borrow().get(key) {
                 return Ok(s.clone());
             }
@@ -36,7 +39,7 @@ impl Evaluator<'_> {
             let lookup = |field: &str| self.field(field, depth + 1);
             let value = Context {
                 metadata: self.data,
-                stored: Some(self.stored),
+                stored: self.stored,
                 field: &lookup,
             }
             .render(c.display["composite_template"].as_str().unwrap_or_default())
@@ -73,15 +76,12 @@ impl Evaluator<'_> {
                     || key == "last_modified"
                     || column.is_some_and(|c| c.kind == "datetime") =>
             {
-                let date = s
-                    .get(..10)
-                    .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-                date.filter(|d| chrono::Datelike::year(d) > 101)
-                    .map(|d| {
+                parse_calibre_datetime(s)
+                    .map(|(dt, offset)| {
                         let pattern = column
                             .and_then(|c| c.display["date_format"].as_str())
                             .unwrap_or("dd MMM yyyy");
-                        format_date(d, pattern)
+                        format_qt_datetime(dt, offset, pattern)
                     })
                     .unwrap_or_default()
             }
@@ -146,7 +146,7 @@ pub(crate) fn evaluate(data: &mut Value, columns: &[Column], stored: &crate::tem
     }
     let stored = stored.for_composite();
     let evaluator = Evaluator {
-        stored: &stored,
+        stored: Some(&stored),
         data,
         columns,
         rendered: Default::default(),
@@ -162,15 +162,12 @@ pub(crate) fn evaluate(data: &mut Value, columns: &[Column], stored: &crate::tem
     }
 }
 
-/// Build the renderer input from the bulk-loaded snapshot, without querying SQLite once per book.
-pub(crate) fn book_fields(
-    book: &mut crate::library::Book,
+/// Build a JSON metadata snapshot from an in-memory `library::Book`.
+pub(crate) fn book_value(
+    book: &crate::library::Book,
     columns: &[Column],
-    stored: &crate::template::Stored,
-) {
-    if !columns.iter().any(|c| c.kind == "composite") {
-        return;
-    }
+    include_composites: bool,
+) -> Value {
     let mut data = json!({
         "id": book.id,
         "title": book.title,
@@ -182,7 +179,8 @@ pub(crate) fn book_fields(
         "formats": book.formats.iter().map(|f| &f.name).collect::<Vec<_>>(),
         "languages": [],
         "has_cover": false,
-        "identifiers": {}
+        "identifiers": {},
+        "annotation_count": book.extra.get("annotations").map_or(0usize, Vec::len),
     });
     for key in [
         "publisher",
@@ -211,7 +209,7 @@ pub(crate) fn book_fields(
                 }
             }
             "date" => data["timestamp"] = first.into(),
-            "languages" => data[key] = json!(values),
+            "languages" | "annotations" => data[key] = json!(values),
             "size" | "rating" | "series_index" | "pages" => {
                 data[key] = json!(first.parse::<f64>().ok())
             }
@@ -227,7 +225,15 @@ pub(crate) fn book_fields(
             ("int" | "rating", Some(v)) => json!(v.parse::<i64>().ok()),
             ("float", Some(v)) => json!(v.parse::<f64>().ok()),
             ("bool", Some(v)) => json!(v != "0"),
-            ("composite", _) => Value::Null,
+            ("composite", _) if !include_composites => Value::Null,
+            ("composite", _) => {
+                if c.multiple {
+                    let joined = items.map(|v| v.join(c.separator())).unwrap_or_default();
+                    json!(joined)
+                } else {
+                    json!(first.map(String::as_str).unwrap_or(""))
+                }
+            }
             (_, _) if c.multiple => json!(items.cloned().unwrap_or_default()),
             _ => json!(first),
         };
@@ -241,6 +247,41 @@ pub(crate) fn book_fields(
             );
         }
     }
+    data
+}
+
+/// Evaluate an arbitrary Calibre template (simple or GPM `program:...`) against a book's metadata.
+pub(crate) fn render_book_template(
+    data: &Value,
+    columns: &[Column],
+    stored: Option<&crate::template::Stored>,
+    template: &str,
+) -> Result<String> {
+    let evaluator = Evaluator {
+        stored,
+        data,
+        columns,
+        rendered: Default::default(),
+    };
+    let lookup = |field: &str| evaluator.field(field, 0);
+    Context {
+        metadata: data,
+        stored,
+        field: &lookup,
+    }
+    .render(template)
+}
+
+/// Build the renderer input from the bulk-loaded snapshot, without querying SQLite once per book.
+pub(crate) fn book_fields(
+    book: &mut crate::library::Book,
+    columns: &[Column],
+    stored: &crate::template::Stored,
+) {
+    if !columns.iter().any(|c| c.kind == "composite") {
+        return;
+    }
+    let mut data = book_value(book, columns, false);
     evaluate(&mut data, columns, stored);
     for c in columns.iter().filter(|c| c.kind == "composite") {
         let text = data[&c.key].as_str().unwrap_or_default();
@@ -263,20 +304,262 @@ pub(crate) fn book_fields(
     }
 }
 
-fn format_date(d: chrono::NaiveDate, pattern: &str) -> String {
-    let pattern = pattern
-        .replace('%', "%%")
-        .replace("yyyy", "%Y")
-        .replace("MMMM", "%B")
-        .replace("MMM", "%b")
-        .replace("MM", "%m")
-        .replace("dd", "%d");
-    let mut out = String::new();
-    if std::fmt::Write::write_fmt(&mut out, format_args!("{}", d.format(&pattern))).is_ok() {
-        out
-    } else {
-        d.format("%d %b %Y").to_string()
+pub(crate) fn parse_calibre_datetime(
+    raw: &str,
+) -> Option<(chrono::NaiveDateTime, Option<chrono::FixedOffset>)> {
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime};
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return None;
     }
+    let iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
+        format!("{}T{}", &s[..10], &s[11..])
+    } else {
+        s.to_owned()
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+        let naive = dt.naive_local();
+        return (naive.year() > 101).then_some((naive, Some(*dt.offset())));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(&iso, fmt) {
+            let naive = dt.naive_local();
+            return (naive.year() > 101).then_some((naive, Some(*dt.offset())));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, fmt) {
+            return (dt.year() > 101).then_some((dt, None));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+    ] {
+        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            return (d.year() > 101).then(|| (d.and_hms_opt(0, 0, 0).expect("midnight"), None));
+        }
+    }
+    if s.len() == 7
+        && let Ok(d) = NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d")
+    {
+        return (d.year() > 101).then(|| (d.and_hms_opt(0, 0, 0).expect("midnight"), None));
+    }
+    if s.len() == 4
+        && let Ok(year) = s.parse::<i32>()
+        && year > 101
+        && let Some(d) = NaiveDate::from_ymd_opt(year, 1, 1)
+    {
+        return Some((d.and_hms_opt(0, 0, 0).expect("midnight"), None));
+    }
+    None
+}
+
+fn pattern_uses_ampm(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote {
+            if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+                i += 2;
+                continue;
+            }
+            if pattern[i..].starts_with("ap") || pattern[i..].starts_with("AP") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn format_qt_datetime(
+    dt: chrono::NaiveDateTime,
+    offset: Option<chrono::FixedOffset>,
+    pattern: &str,
+) -> String {
+    use chrono::{Datelike, Timelike};
+    let pattern = if pattern.is_empty() {
+        "dd MMM yyyy"
+    } else {
+        pattern
+    };
+    if pattern.eq_ignore_ascii_case("iso") {
+        let base = dt.format("%Y-%m-%dT%H:%M:%S");
+        return match offset {
+            Some(off) => format!("{base}{off}"),
+            None => format!("{base}+00:00"),
+        };
+    }
+    const MONTHS_FULL: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAYS_FULL: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const DAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+    let use_12h = pattern_uses_ampm(pattern);
+    let hour24 = dt.hour();
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let is_pm = hour24 >= 12;
+    let month_idx = (dt.month() - 1) as usize;
+    let weekday_idx = dt.weekday().num_days_from_monday() as usize;
+
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if let Some(after_quote) = rest.strip_prefix('\'') {
+            if let Some(after_escaped) = after_quote.strip_prefix('\'') {
+                out.push('\'');
+                rest = after_escaped;
+                continue;
+            }
+            if let Some(end) = after_quote.find('\'') {
+                out.push_str(&after_quote[..end]);
+                rest = &after_quote[end + 1..];
+                continue;
+            }
+        }
+        // Keep strftime-style `%X` sequences literal so strings like `%H:%M:%S` never panic or corrupt.
+        if rest.starts_with('%') {
+            let mut chars = rest.chars();
+            let pct = chars.next().unwrap();
+            if let Some(next) = chars.next()
+                && next.is_ascii_alphabetic()
+            {
+                out.push(pct);
+                out.push(next);
+                rest = chars.as_str();
+                continue;
+            }
+        }
+        let matched = if let Some(r) = rest.strip_prefix("yyyy") {
+            out.push_str(&format!("{:04}", dt.year()));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("yy") {
+            out.push_str(&format!("{:02}", dt.year().rem_euclid(100)));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("MMMM") {
+            out.push_str(MONTHS_FULL[month_idx]);
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("MMM") {
+            out.push_str(MONTHS_SHORT[month_idx]);
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("MM") {
+            out.push_str(&format!("{:02}", dt.month()));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix('M') {
+            out.push_str(&dt.month().to_string());
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("dddd") {
+            out.push_str(DAYS_FULL[weekday_idx]);
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("ddd") {
+            out.push_str(DAYS_SHORT[weekday_idx]);
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("dd") {
+            out.push_str(&format!("{:02}", dt.day()));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix('d') {
+            out.push_str(&dt.day().to_string());
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("HH") {
+            out.push_str(&format!("{hour24:02}"));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix('H') {
+            out.push_str(&hour24.to_string());
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("hh") {
+            let h = if use_12h { hour12 } else { hour24 };
+            out.push_str(&format!("{h:02}"));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix('h') {
+            let h = if use_12h { hour12 } else { hour24 };
+            out.push_str(&h.to_string());
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("mm") {
+            out.push_str(&format!("{:02}", dt.minute()));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix('m') {
+            out.push_str(&dt.minute().to_string());
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("ss") {
+            out.push_str(&format!("{:02}", dt.second()));
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix('s') {
+            out.push_str(&dt.second().to_string());
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("AP") {
+            out.push_str(if is_pm { "PM" } else { "AM" });
+            Some(r)
+        } else if let Some(r) = rest.strip_prefix("ap") {
+            out.push_str(if is_pm { "pm" } else { "am" });
+            Some(r)
+        } else {
+            None
+        };
+        if let Some(next_rest) = matched {
+            rest = next_rest;
+        } else {
+            let mut chars = rest.chars();
+            if let Some(ch) = chars.next() {
+                out.push(ch);
+                rest = chars.as_str();
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn format_date(d: chrono::NaiveDate, pattern: &str) -> String {
+    format_qt_datetime(d.and_hms_opt(0, 0, 0).expect("midnight"), None, pattern)
 }
 
 #[cfg(test)]
@@ -291,6 +574,22 @@ mod tests {
         assert_eq!(format_date(d, "MMMM dd, yyyy"), "March 05, 2024");
         assert_eq!(format_date(d, "yyyy %H:%M:%S %Q %"), "2024 %H:%M:%S %Q %");
         assert_eq!(format_date(d, "100% dd/MM/yyyy"), "100% 05/03/2024");
+
+        let (dt, off) = parse_calibre_datetime("2024-03-05 14:07:09+02:00").unwrap();
+        assert_eq!(format_qt_datetime(dt, off, "yy/M/d"), "24/3/5");
+        assert_eq!(
+            format_qt_datetime(dt, off, "yyyy-MM-dd HH:mm:ss"),
+            "2024-03-05 14:07:09"
+        );
+        assert_eq!(format_qt_datetime(dt, off, "hh:mm:ss ap"), "02:07:09 pm");
+        assert_eq!(format_qt_datetime(dt, off, "hh:mm AP"), "02:07 PM");
+        assert_eq!(format_qt_datetime(dt, off, "hh:mm"), "14:07");
+        assert_eq!(
+            format_qt_datetime(dt, off, "iso"),
+            "2024-03-05T14:07:09+02:00"
+        );
+        let (midnight, off0) = parse_calibre_datetime("2024-03-05 00:05:00+00:00").unwrap();
+        assert_eq!(format_qt_datetime(midnight, off0, "hh:mm AP"), "12:05 AM");
     }
 
     #[test]

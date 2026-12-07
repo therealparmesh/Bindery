@@ -102,12 +102,7 @@ fn iso_from_epoch(epoch: f64) -> String {
 }
 
 fn normalize_format(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches('.').to_ascii_uppercase();
-    if trimmed.is_empty() {
-        "ALL".to_owned()
-    } else {
-        trimmed
-    }
+    raw.trim().trim_start_matches('.').to_ascii_uppercase()
 }
 
 fn normalize_kind(raw: &str) -> &'static str {
@@ -180,14 +175,21 @@ fn build_annot_data(item: &NewAnnotation, annot_id: &str, kind: &str, epoch: f64
             } else {
                 "Bookmark"
             };
-            json!({
-                "type": "bookmark",
-                "title": title,
-                "notes": item.notes.trim(),
-                "pos_type": "loc",
-                "pos": item.location.trim(),
-                "timestamp": ts_iso,
-            })
+            let pos = item.location.trim();
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("bookmark"));
+            obj.insert("title".into(), json!(title));
+            obj.insert("notes".into(), json!(item.notes.trim()));
+            if pos.starts_with("epubcfi(") {
+                obj.insert("pos_type".into(), json!("epubcfi"));
+            } else if pos.contains('.')
+                && pos.parse::<f64>().is_ok_and(|f| (0.0..=1.0).contains(&f))
+            {
+                obj.insert("pos_type".into(), json!("frac"));
+            }
+            obj.insert("pos".into(), json!(pos));
+            obj.insert("timestamp".into(), json!(ts_iso));
+            Value::Object(obj)
         }
         "underline" => {
             let which = match item.color.trim().to_ascii_lowercase().as_str() {
@@ -570,19 +572,56 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
     Ok(())
 }
 
-/// Delete an annotation by row id.
+/// Soft-delete an annotation by row id using stock Calibre's tombstone format
+/// (`{"removed": true, ...}` with empty `searchable_text`) so stock Calibre's viewer
+/// respects the deletion instead of resurrecting it from cached book metadata.
 pub fn delete(root: &Path, id: i64) -> Result<()> {
     crate::journal::recover(root)?;
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
     let tx = db.transaction()?;
-    let book_id: Option<i64> = tx
-        .query_row("SELECT book FROM annotations WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
+    let row: Option<(i64, String, String, String)> = tx
+        .query_row(
+            "SELECT book, annot_id, annot_type, annot_data FROM annotations WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .optional()?;
-    tx.execute("DELETE FROM annotations WHERE id = ?1", [id])?;
-    if let Some(book_id) = book_id {
+    if let Some((book_id, annot_id, annot_type, raw_str)) = row {
+        let now = now_epoch();
+        let ts_iso = iso_from_epoch(now);
+        let db_type = normalize_db_type(&annot_type);
+        let raw_data: Value = serde_json::from_str(&raw_str).unwrap_or_else(|_| json!({}));
+        let tombstone = if db_type == "bookmark" {
+            let title = raw_data["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&annot_id);
+            json!({
+                "removed": true,
+                "timestamp": ts_iso,
+                "type": "bookmark",
+                "title": title,
+            })
+        } else {
+            let uuid = raw_data["uuid"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&annot_id);
+            json!({
+                "removed": true,
+                "timestamp": ts_iso,
+                "type": "highlight",
+                "uuid": uuid,
+            })
+        };
+        let tombstone_str = serde_json::to_string(&tombstone)?;
+        tx.execute(
+            "UPDATE annotations SET timestamp = ?1, annot_type = ?2, annot_data = ?3, searchable_text = '' WHERE id = ?4",
+            params![now, db_type, tombstone_str, id],
+        )?;
         tx.execute(
             "INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (?1)",
             [book_id],
@@ -931,6 +970,19 @@ fn import_extracted(
     items: &[ExtractedAnnotation],
     user: &str,
 ) -> Result<usize> {
+    // Count duplicate bookmark titles so we only append ` ({loc})` when needed for uniqueness.
+    let mut bookmark_title_counts = std::collections::HashMap::<String, usize>::new();
+    for item in items {
+        if item.kind == AnnotationKind::Bookmark {
+            let base = if item.text.trim().is_empty() {
+                "Bookmark"
+            } else {
+                item.text.trim()
+            };
+            *bookmark_title_counts.entry(base.to_owned()).or_default() += 1;
+        }
+    }
+    let mut used_bookmark_ids = std::collections::HashSet::<String>::new();
     let mut count = 0usize;
     for item in items {
         let (title, text) = if item.kind == AnnotationKind::Bookmark {
@@ -941,14 +993,42 @@ fn import_extracted(
         if text.trim().is_empty() && item.note.trim().is_empty() && title.trim().is_empty() {
             continue;
         }
-        let id_text = if title.is_empty() { &text } else { &title };
-        let stable_id = format!(
-            "{}:{}:{}:{}",
-            item.kind.as_label(),
-            item.location,
-            id_text.chars().take(64).collect::<String>(),
-            item.note.chars().take(64).collect::<String>()
-        );
+        let (final_title, stable_id) = if item.kind == AnnotationKind::Bookmark {
+            let base = if title.trim().is_empty() {
+                "Bookmark".to_owned()
+            } else {
+                title.trim().to_owned()
+            };
+            let mut candidate = if bookmark_title_counts.get(&base).copied().unwrap_or(0) > 1
+                && !item.location.trim().is_empty()
+            {
+                format!("{base} ({})", item.location.trim())
+            } else {
+                base
+            };
+            if !used_bookmark_ids.insert(candidate.clone()) {
+                let mut n = 2usize;
+                loop {
+                    let next = format!("{candidate} #{n}");
+                    if used_bookmark_ids.insert(next.clone()) {
+                        candidate = next;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            (candidate.clone(), candidate)
+        } else {
+            let id_text = if title.is_empty() { &text } else { &title };
+            let sid = format!(
+                "{}:{}:{}:{}",
+                item.kind.as_label(),
+                item.location,
+                id_text.chars().take(64).collect::<String>(),
+                item.note.chars().take(64).collect::<String>()
+            );
+            (title, sid)
+        };
         add(
             root,
             &NewAnnotation {
@@ -957,7 +1037,7 @@ fn import_extracted(
                 annot_type: item.kind.as_label().to_owned(),
                 highlighted_text: text,
                 notes: item.note.clone(),
-                title,
+                title: final_title,
                 color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
                 location: item.location.clone(),
                 annot_id: Some(stable_id),

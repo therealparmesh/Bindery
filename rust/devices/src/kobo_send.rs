@@ -1,27 +1,49 @@
 //! KOBOTOUCH.upload_books preparation and post-transfer firmware updates.
-use crate::folder::{self, Profile, Storage, TransferBook};
+use crate::folder::{
+    self, Profile, Storage, TransferBook, nullable_bool_false, nullable_bool_true, nullable_text,
+};
 use crate::kobo_covers::{self, image_id, screen, version_info};
 use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::{
-    fs, io,
+    fs::{self, File},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format_map: Option<Vec<String>>,
+    #[serde(deserialize_with = "nullable_bool_true")]
     pub kepubify: bool,
     #[serde(deserialize_with = "nullable_text")]
     pub template_for_kepubify: String,
+    #[serde(deserialize_with = "nullable_bool_true")]
     pub override_kobo_replace_existing: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
     pub modify_css: bool,
+    #[serde(deserialize_with = "nullable_per_device_css")]
     pub per_device_css: String,
 }
-fn nullable_text<'a, D: serde::Deserializer<'a>>(d: D) -> Result<String, D::Error> {
-    Ok(<Option<String> as serde::Deserialize>::deserialize(d)?.unwrap_or_default())
+fn nullable_per_device_css<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let val = <Option<Value> as serde::Deserialize>::deserialize(d)?;
+    match val {
+        None | Some(Value::Null) => Ok("{}".into()),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                Ok("{}".into())
+            } else {
+                Ok(s)
+            }
+        }
+        Some(Value::Object(map)) => Ok(Value::Object(map).to_string()),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid per_device_css value: {other}"
+        ))),
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -86,12 +108,11 @@ pub fn effective_product(product: u16, main: Option<&Path>) -> u16 {
     .unwrap_or(product)
 }
 fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<String> {
-    if !prefs.modify_css {
-        return Ok(String::new());
-    }
     let mut all = Vec::new();
     let pid = effective_product(product, main);
-    if let Some(main) = main {
+    if prefs.modify_css
+        && let Some(main) = main
+    {
         let extra = main.join("kobo_extra.css");
         if extra
             .symlink_metadata()
@@ -102,7 +123,7 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
         }
     }
     let css: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(if prefs.per_device_css.is_empty() {
+        serde_json::from_str(if prefs.per_device_css.trim().is_empty() {
             "{}"
         } else {
             &prefs.per_device_css
@@ -114,6 +135,90 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
         }
     }
     Ok(all.join("\n\n"))
+}
+
+fn is_html_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn inject_css_in_place(source: &Path, dest: &Path, extra_css: &str) -> io::Result<bool> {
+    let mut archive = ZipArchive::new(File::open(source)?).map_err(io::Error::other)?;
+    let mut has_css = false;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(io::Error::other)?;
+        if !entry.is_dir()
+            && entry
+                .name()
+                .map_err(io::Error::other)?
+                .to_ascii_lowercase()
+                .ends_with(".css")
+        {
+            has_css = true;
+            break;
+        }
+    }
+    let mut writer = ZipWriter::new(File::create(dest)?);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut modified = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(io::Error::other)?;
+        let name = entry.name().map_err(io::Error::other)?.into_owned();
+        if !entry.is_dir() && has_css && name.to_ascii_lowercase().ends_with(".css") {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            if !data.is_empty() && !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            data.push(b'\n');
+            data.extend_from_slice(extra_css.as_bytes());
+            if !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            writer
+                .start_file(&name, deflated)
+                .map_err(io::Error::other)?;
+            writer.write_all(&data)?;
+            modified = true;
+        } else if !entry.is_dir() && !has_css && is_html_entry(&name) {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            if let Ok(text) = std::str::from_utf8(&data)
+                && let Some(pos) = find_ascii_case_insensitive(text, "</head>")
+            {
+                let safe_css = extra_css.replace("</style", "<\\/style");
+                let mut updated = String::with_capacity(text.len() + safe_css.len() + 48);
+                updated.push_str(&text[..pos]);
+                updated.push_str("\n<style type=\"text/css\">\n");
+                updated.push_str(&safe_css);
+                updated.push_str("\n</style>\n");
+                updated.push_str(&text[pos..]);
+                writer
+                    .start_file(&name, deflated)
+                    .map_err(io::Error::other)?;
+                writer.write_all(updated.as_bytes())?;
+                modified = true;
+            } else {
+                writer
+                    .start_file(&name, deflated)
+                    .map_err(io::Error::other)?;
+                writer.write_all(&data)?;
+            }
+        } else {
+            writer.raw_copy_file(entry).map_err(io::Error::other)?;
+        }
+    }
+    writer.finish().map_err(io::Error::other)?;
+    Ok(modified)
 }
 pub(super) struct Copy {
     pub dir: tempfile::TempDir,
@@ -172,6 +277,9 @@ pub(super) fn prepare(
         kepub: convert,
         output_kepub: convert || book.format == "kepub",
     };
+    if !convert && inject_css_in_place(source, &new.file(), &css).unwrap_or(false) {
+        return Ok(Some(new));
+    }
     let opts = bindery_formats::ConvertOptions {
         extra_css: (!css.trim().is_empty()).then_some(css),
         ..Default::default()

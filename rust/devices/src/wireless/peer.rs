@@ -67,6 +67,71 @@ pub(super) struct Peer {
     library: String,
 }
 
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.trunc() as u64)
+    })
+}
+
+fn extract_timestamp_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(map) => {
+            if map.get("__class__").and_then(Value::as_str) == Some("datetime.datetime") {
+                map.get("__value__").and_then(Value::as_str)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-01-01") {
+        return None;
+    }
+    let iso = s.replace(' ', "T");
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(naive.and_utc());
+    }
+    None
+}
+
+fn last_modified_matches(cached: &Value, index: &Value) -> bool {
+    let Some(idx_raw) = extract_timestamp_str(index).map(str::trim) else {
+        return false;
+    };
+    if idx_raw.is_empty()
+        || idx_raw.eq_ignore_ascii_case("none")
+        || idx_raw.starts_with("0101-01-01")
+    {
+        return false;
+    }
+    let Some(cached_raw) = extract_timestamp_str(cached).map(str::trim) else {
+        return false;
+    };
+    if cached_raw.is_empty()
+        || cached_raw.eq_ignore_ascii_case("none")
+        || cached_raw.starts_with("0101-01-01")
+    {
+        return false;
+    }
+    if cached_raw == idx_raw {
+        return true;
+    }
+    match (parse_timestamp(cached_raw), parse_timestamp(idx_raw)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn parse_compression_quality(settings: &Value) -> u8 {
     let raw = &settings["extra_customization"][13];
     let parsed = raw
@@ -190,11 +255,10 @@ impl Peer {
             "canStreamBooks",
             "canStreamMetadata",
             "canReceiveBookBinary",
-            "canDeleteMultipleBooks",
         ]
         .iter()
         .all(|key| info[key].as_bool() == Some(true))
-            || info["maxBookContentPacketLen"].as_u64().unwrap_or(0) == 0
+            || json_u64(&info["maxBookContentPacketLen"]).unwrap_or(0) == 0
         {
             return Err(io::Error::other(
                 "The reader does not support calibre wireless protocol version 1",
@@ -226,7 +290,10 @@ impl Peer {
             .into_iter()
             .flatten()
             .filter_map(|(ext, v)| {
-                Some((ext.to_ascii_lowercase(), usize::try_from(v.as_u64()?).ok()?))
+                Some((
+                    ext.to_ascii_lowercase(),
+                    usize::try_from(json_u64(v)?).ok()?,
+                ))
             })
             .collect();
         peer.uuid_filenames = info["useUuidFileNames"] == true;
@@ -441,7 +508,13 @@ impl Peer {
     }
     pub(super) fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
         cache.select(&self.device_id, &self.library);
-        let count=self.call(6,json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}))?["count"].as_u64().ok_or_else(||io::Error::other("Reader omitted book count"))?;
+        let count = json_u64(
+            &self.call(
+                6,
+                json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}),
+            )?["count"],
+        )
+        .ok_or_else(|| io::Error::other("Reader omitted book count"))?;
         if count > 1_000_000 {
             return Err(io::Error::other("Reader reported too many books"));
         }
@@ -476,8 +549,7 @@ impl Peer {
                 if let Some(book) = known.filter(|book| {
                     book["uuid"].as_str().is_some()
                         && book["uuid"] == index["uuid"]
-                        && index["last_modified"].as_str().is_some_and(|s| s != "None")
-                        && book["last_modified"] == index["last_modified"]
+                        && last_modified_matches(&book["last_modified"], &index["last_modified"])
                 }) {
                     let mut book = book.clone();
                     for key in [
@@ -503,11 +575,8 @@ impl Peer {
                 }
             }
             self.write(12, json!({"count":missing.len()}))?;
-            for key in &missing {
-                self.write(12, json!({"priKey":key}))?;
-            }
-            for _ in missing {
-                metadata.push(self.receive()?);
+            for key in missing {
+                metadata.push(self.call(12, json!({"priKey":key}))?);
             }
         } else {
             for _ in 0..count {
@@ -767,9 +836,8 @@ impl Peer {
         .as_bool()
         .unwrap_or(false);
         if !ignore_space {
-            let available = self.call(5, json!({}))?["free_space_on_device"]
-                .as_u64()
-                .unwrap_or(0);
+            let available =
+                json_u64(&self.call(5, json!({}))?["free_space_on_device"]).unwrap_or(0);
             if available < len.saturating_add(2 * 1024 * 1024) {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
@@ -815,7 +883,13 @@ impl Peer {
             .parent()
             .ok_or_else(|| io::Error::other("Select a destination file"))?;
         let mut file = NamedTempFile::new_in(parent)?;
-        let length=self.call(14,json!({"lpath":lpath,"position":0,"thisBook":0,"totalBooks":1,"canStream":true,"canStreamBinary":true}))?["fileLength"].as_u64().ok_or_else(||io::Error::other("Reader omitted the file length"))?;
+        let length = json_u64(
+            &self.call(
+                14,
+                json!({"lpath":lpath,"position":0,"thisBook":0,"totalBooks":1,"canStream":true,"canStreamBinary":true}),
+            )?["fileLength"],
+        )
+        .ok_or_else(|| io::Error::other("Reader omitted the file length"))?;
         if io::copy(&mut (&mut self.input).take(length), &mut file)? != length {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

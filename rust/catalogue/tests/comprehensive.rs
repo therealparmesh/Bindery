@@ -3535,3 +3535,610 @@ fn round2_regressions_rename_merge_composites_plugboard_restore_title_sort_and_p
         );
     }
 }
+
+#[test]
+fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
+    use bindery_catalogue::{annotations, check, custom, recovery, template};
+
+    // 1. No `.bindery.lock` inside library root; check::library tolerates legacy `.bindery.lock`.
+    {
+        let (dir, lib) = new_library();
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "lock.txt",
+            "hello",
+            import("Lock Free", &["Author"], &[]),
+        );
+        edit(&lib, id, &fields(&[("tags", "clean")]), None).unwrap();
+        assert!(!lib.join(".bindery.lock").exists());
+        assert!(check::library(&lib).unwrap().is_empty());
+
+        // Legacy `.bindery.lock` left behind by older Bindery is still tolerated by check::library.
+        fs::write(lib.join(".bindery.lock"), b"").unwrap();
+        assert!(check::library(&lib).unwrap().is_empty());
+    }
+
+    // 2. Calibre 9 `books_pages_link.needs_scan` on add/attach/replace/remove/restore/recovery.
+    {
+        let (dir, lib) = new_library();
+        let empty_id = add_checked(&lib, None, &import("No Format Yet", &["Author"], &[]), true)
+            .unwrap()
+            .unwrap();
+        let with_fmt_id = add_txt(
+            &lib,
+            dir.path(),
+            "book.txt",
+            "contents",
+            import("Has Format", &["Author"], &[]),
+        );
+
+        let read_pages_row = |id: i64| -> (i64, String, i64, i64) {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.query_row(
+                "SELECT pages, format, format_size, needs_scan FROM books_pages_link WHERE book=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(read_pages_row(empty_id).3, 0);
+        assert_eq!(read_pages_row(with_fmt_id).3, 1);
+
+        // Simulate Calibre scanning with_fmt_id and setting pages/format/size/needs_scan=0.
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE books_pages_link SET pages=250, format='TXT', format_size=8, needs_scan=0 WHERE book=?1",
+                [with_fmt_id],
+            )
+            .unwrap();
+        }
+        assert_eq!(read_pages_row(with_fmt_id), (250, "TXT".into(), 8, 0));
+
+        // Attaching a second format sets needs_scan=1.
+        let md_src = dir.path().join("extra.md");
+        fs::write(&md_src, "# Markdown\n").unwrap();
+        attach_format(&lib, with_fmt_id, &md_src, false).unwrap();
+        assert_eq!(read_pages_row(with_fmt_id).3, 1);
+
+        // Reset needs_scan=0, remove one of two formats -> needs_scan=1, keeps pages until rescan.
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE books_pages_link SET needs_scan=0 WHERE book=?1",
+                [with_fmt_id],
+            )
+            .unwrap();
+        }
+        remove_format(&lib, with_fmt_id, "MD").unwrap();
+        assert_eq!(read_pages_row(with_fmt_id), (250, "TXT".into(), 8, 1));
+
+        // Reset needs_scan=0, remove last remaining format -> resets pages=0, format='', format_size=0, needs_scan=1.
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE books_pages_link SET needs_scan=0 WHERE book=?1",
+                [with_fmt_id],
+            )
+            .unwrap();
+        }
+        remove_format(&lib, with_fmt_id, "TXT").unwrap();
+        assert_eq!(read_pages_row(with_fmt_id), (0, String::new(), 0, 1));
+
+        // Restore format sets needs_scan=1.
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE books_pages_link SET needs_scan=0 WHERE book=?1",
+                [with_fmt_id],
+            )
+            .unwrap();
+        }
+        restore_format(&lib, with_fmt_id, "TXT").unwrap();
+        assert_eq!(read_pages_row(with_fmt_id).3, 1);
+
+        // recovery::restore marks rebuilt books needs_scan=1.
+        backup_metadata(&lib, true).unwrap();
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute("UPDATE books_pages_link SET needs_scan=0", [])
+                .unwrap();
+        }
+        recovery::restore(&lib).unwrap();
+        assert_eq!(read_pages_row(with_fmt_id).3, 1);
+    }
+
+    // 3. Custom column delete sets update_all_last_mod_dates_on_start + dirties all books,
+    //    and custom::create purges stale mark_for_delete=1 columns.
+    {
+        let (dir, lib) = new_library();
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "c.txt",
+            "hi",
+            import("Custom Book", &["Author"], &[]),
+        );
+        custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+        edit(&lib, id, &fields(&[("#shelf", "Top")]), None).unwrap();
+        backup_metadata(&lib, true).unwrap();
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "DELETE FROM preferences WHERE key='update_all_last_mod_dates_on_start'",
+                [],
+            )
+            .unwrap();
+        }
+
+        custom::delete(&lib, "shelf").unwrap();
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            let flag: String = db
+                .query_row(
+                    "SELECT val FROM preferences WHERE key='update_all_last_mod_dates_on_start'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(flag, "true");
+            let dirty: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM metadata_dirtied WHERE book=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dirty, 1);
+        }
+
+        // Simulate stock Calibre deferred deletion (mark_for_delete = 1) and recreate same label.
+        let old_id = custom::create(&lib, "reborn", "Reborn", "text", false, json!({})).unwrap();
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE custom_columns SET mark_for_delete = 1 WHERE id = ?1",
+                [old_id],
+            )
+            .unwrap();
+        }
+        let new_id = custom::create(&lib, "reborn", "Reborn v2", "int", false, json!({})).unwrap();
+        assert_ne!(new_id, old_id);
+        edit(&lib, id, &fields(&[("#reborn", "42")]), None).unwrap();
+        assert_eq!(metadata(&lib, id).unwrap()["#reborn"], 42);
+    }
+
+    // 4. `.caltrash/b/{id}` collision on `metadata::remove` replaces stale trash cleanly.
+    {
+        let (dir, lib) = new_library();
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "trash.txt",
+            "fresh copy",
+            import("Trash Test", &["Author"], &[]),
+        );
+        let stale_dir = lib.join(format!(".caltrash/b/{id}"));
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("stale.txt"), b"leftover").unwrap();
+
+        remove(&lib, id).unwrap();
+        assert!(!stale_dir.join("stale.txt").exists());
+        assert!(stale_dir.join("metadata.opf").is_file());
+        restore_book(&lib, id).unwrap();
+        assert_eq!(metadata(&lib, id).unwrap()["title"], "Trash Test");
+    }
+
+    // 5. Annotations tombstone on delete, bookmark pos_type & annot_id, empty format,
+    //    and draining `annotations_dirtied` in `backup_metadata`.
+    {
+        let (dir, lib) = new_library();
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "ann.txt",
+            "text",
+            import("Annotated", &["Author"], &[]),
+        );
+
+        let hl = annotations::add(
+            &lib,
+            &annotations::NewAnnotation {
+                book_id: id,
+                format: "epub".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: "To be tombstoned".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bm_loc = annotations::add(
+            &lib,
+            &annotations::NewAnnotation {
+                book_id: id,
+                format: String::new(), // empty format -> ""
+                annot_type: "bookmark".into(),
+                title: "Page Bookmark".into(),
+                location: "page:42".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bm_cfi = annotations::add(
+            &lib,
+            &annotations::NewAnnotation {
+                book_id: id,
+                format: "epub".into(),
+                annot_type: "bookmark".into(),
+                title: "CFI Bookmark".into(),
+                location: "epubcfi(/6/4!/4/2)".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bm_frac = annotations::add(
+            &lib,
+            &annotations::NewAnnotation {
+                book_id: id,
+                format: "epub".into(),
+                annot_type: "bookmark".into(),
+                title: "Frac Bookmark".into(),
+                location: "0.42".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(bm_loc.format, "");
+        assert_eq!(bm_loc.annot_id, "Page Bookmark");
+        assert!(bm_loc.raw_data.get("pos_type").is_none());
+        assert_eq!(bm_loc.raw_data["pos"], "page:42");
+        assert_eq!(bm_cfi.raw_data["pos_type"], "epubcfi");
+        assert_eq!(bm_frac.raw_data["pos_type"], "frac");
+
+        // Duplicate-title imported bookmarks via Kindle clippings get disambiguated with ` ({loc})`.
+        let clippings = dir.path().join("My Clippings.txt");
+        fs::write(
+            &clippings,
+            "Annotated (Author)\n- Your Bookmark on Location 10 | Added on Monday, January 1, 2024\n\n\n==========\nAnnotated (Author)\n- Your Bookmark on Location 20 | Added on Monday, January 1, 2024\n\n\n==========\n",
+        )
+        .unwrap();
+        let imported = annotations::import_from_file(&lib, id, "MOBI", &clippings).unwrap();
+        assert_eq!(imported, 2);
+        let mobi_bms = annotations::list(&lib, Some(id), Some("MOBI"), Some("bookmark")).unwrap();
+        assert_eq!(mobi_bms.len(), 2);
+        for bm in &mobi_bms {
+            assert_eq!(bm.annot_id, bm.title);
+            assert!(bm.raw_data.get("pos_type").is_none());
+        }
+
+        // Delete writes stock Calibre tombstone row instead of hard DELETE.
+        annotations::delete(&lib, hl.id).unwrap();
+        annotations::delete(&lib, bm_loc.id).unwrap();
+        assert!(
+            annotations::search(&lib, "tombstoned", false, Some(id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            annotations::list(&lib, Some(id), None, None)
+                .unwrap()
+                .iter()
+                .all(|a| a.id != hl.id && a.id != bm_loc.id)
+        );
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            let (hl_json, hl_search): (String, String) = db
+                .query_row(
+                    "SELECT annot_data, searchable_text FROM annotations WHERE id=?1",
+                    [hl.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let hl_val: serde_json::Value = serde_json::from_str(&hl_json).unwrap();
+            assert_eq!(hl_val["removed"], true);
+            assert_eq!(hl_val["type"], "highlight");
+            assert_eq!(hl_val["uuid"], hl.annot_id);
+            assert_eq!(hl_search, "");
+
+            let (bm_json, bm_search): (String, String) = db
+                .query_row(
+                    "SELECT annot_data, searchable_text FROM annotations WHERE id=?1",
+                    [bm_loc.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let bm_val: serde_json::Value = serde_json::from_str(&bm_json).unwrap();
+            assert_eq!(bm_val["removed"], true);
+            assert_eq!(bm_val["type"], "bookmark");
+            assert_eq!(bm_val["title"], "Page Bookmark");
+            assert_eq!(bm_search, "");
+        }
+
+        // backup_metadata drains annotations_dirtied and preserves existing calibre:annotation meta.
+        let book_dir = lib.join(metadata(&lib, id).unwrap()["path"].as_str().unwrap());
+        let opf_path = book_dir.join("metadata.opf");
+        let existing_opf = fs::read_to_string(&opf_path).unwrap();
+        fs::write(
+            &opf_path,
+            existing_opf.replace(
+                "</metadata>",
+                r#"<meta name="calibre:annotation" content="keep-me"/></metadata>"#,
+            ),
+        )
+        .unwrap();
+        backup_metadata(&lib, false).unwrap();
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        let remaining_dirty: i64 = db
+            .query_row("SELECT COUNT(*) FROM annotations_dirtied", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_dirty, 0);
+        let refreshed_opf = fs::read_to_string(&opf_path).unwrap();
+        assert!(refreshed_opf.contains(r#"calibre:annotation"#));
+    }
+
+    // 6. Composite field_metadata null table/column/link_column/category_sort,
+    //    series custom column `#<label>_index` in rebuild_field_metadata,
+    //    and OPF `calibre:author_link_map` emitted & updated.
+    {
+        let (dir, lib) = new_library();
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            "meta.txt",
+            "hello",
+            import("OPF Check", &["Frank Herbert"], &[]),
+        );
+        custom::create(
+            &lib,
+            "comp",
+            "Computed",
+            "composite",
+            false,
+            json!({"composite_template": "{title}"}),
+        )
+        .unwrap();
+        custom::create(&lib, "subseries", "Subseries", "series", false, json!({})).unwrap();
+
+        let prefs: serde_json::Value =
+            serde_json::from_slice(&fs::read(lib.join("metadata_db_prefs_backup.json")).unwrap())
+                .unwrap();
+        let comp_fm = &prefs["field_metadata"]["#comp"];
+        assert!(comp_fm["table"].is_null());
+        assert!(comp_fm["column"].is_null());
+        assert!(comp_fm["link_column"].is_null());
+        assert!(comp_fm["category_sort"].is_null());
+
+        let idx_fm = &prefs["field_metadata"]["#subseries_index"];
+        assert_eq!(idx_fm["datatype"], "float");
+        assert_eq!(idx_fm["is_custom"], false);
+        assert!(idx_fm["table"].is_null());
+
+        // Set author link in SQLite and verify OPF emits & updates `calibre:author_link_map`.
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE authors SET link = 'https://example.com/herbert' WHERE name = 'Frank Herbert'",
+                [],
+            )
+            .unwrap();
+        }
+        let opf_xml = String::from_utf8(backup_opf(&lib, id).unwrap()).unwrap();
+        assert!(opf_xml.contains("calibre:author_link_map"));
+        assert!(opf_xml.contains("https://example.com/herbert"));
+
+        // Changing author replaces stale `calibre:author_link_map`.
+        edit(&lib, id, &fields(&[("authors", "Ursula K. Le Guin")]), None).unwrap();
+        let opf_xml2 = String::from_utf8(backup_opf(&lib, id).unwrap()).unwrap();
+        assert!(opf_xml2.contains("Ursula K. Le Guin"));
+        assert!(!opf_xml2.contains("https://example.com/herbert"));
+    }
+
+    // 10. Search `template:"program:..."` & `has_note:false`, plus new GPM functions.
+    {
+        let (dir, lib) = new_library();
+        let id1 = add_txt(
+            &lib,
+            dir.path(),
+            "dune.txt",
+            "The spice must flow across Arrakis.",
+            import(
+                "Dune",
+                &["Frank Herbert"],
+                &[
+                    ("series", "The Dune Chronicles"),
+                    ("series_index", "1"),
+                    ("rating", "4.5"),
+                    ("tags", "SciFi.Classic, Desert.Ecology"),
+                    ("languages", "eng, fra"),
+                    ("pubdate", "1965-08-01"),
+                    ("identifiers", "isbn:9780441172719, goodreads:44767458"),
+                ],
+            ),
+        );
+        let id2 = add_txt(
+            &lib,
+            dir.path(),
+            "short.txt",
+            "Hi",
+            import(
+                "Short Story",
+                &["Jane Doe"],
+                &[("rating", "2"), ("pubdate", "2022-05-10")],
+            ),
+        );
+        annotations::add(
+            &lib,
+            &annotations::NewAnnotation {
+                book_id: id1,
+                format: "TXT".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: "The spice must flow".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        saved::update_virtual_library(&lib, "Classics", Some("tags:Classic")).unwrap();
+
+        let opened = Library::open(&lib).unwrap();
+        let matching = |q: &str| -> Vec<i64> {
+            let s = opened.search_checked(q).unwrap();
+            opened
+                .books
+                .iter()
+                .filter(|b| s.matches(b))
+                .map(|b| b.id)
+                .collect()
+        };
+
+        // has_note:false / has_note:true work gracefully without crashing.
+        let mut all_ids = matching("has_note:false");
+        all_ids.sort();
+        assert_eq!(all_ids, vec![id1, id2]);
+        assert!(matching("has_note:true").is_empty());
+
+        // template: search (bare truthy, numeric, text, date, bool, invalid error).
+        assert_eq!(matching(r##"template:"program: $series""##), vec![id1]);
+        assert_eq!(
+            matching(r##"template:"program: $rating"#@#:n:>3"##),
+            vec![id1]
+        );
+        assert_eq!(
+            matching(r##"template:"program: $rating#@#:n:>3""##),
+            vec![id1]
+        );
+        assert_eq!(
+            matching(r##"template:"program: $rating"#@#:n:<=2"##),
+            vec![id2]
+        );
+        assert_eq!(
+            matching(r##"template:"program: $title"#@#:t:=Dune"##),
+            vec![id1]
+        );
+        assert_eq!(
+            matching(r##"template:"program: format_date($pubdate, 'yyyy-MM-dd')"#@#:d:>2020"##),
+            vec![id2]
+        );
+        assert_eq!(
+            matching(r##"template:"program: if $series then 'true' else 'false' fi"#@#:b:true"##),
+            vec![id1]
+        );
+        assert!(
+            opened
+                .search_checked(r##"not template:"program: invalid((""##)
+                .is_err()
+        );
+
+        // Test all new GPM functions against book 1's metadata + stored library.
+        let meta = metadata(&lib, id1).unwrap();
+        let stored = template::Stored::for_library(&lib).unwrap();
+        let lookup = |k: &str| -> bindery_catalogue::Result<String> {
+            Ok(match k {
+                "title" => meta["title"].as_str().unwrap_or_default().into(),
+                "series" => meta["series"].as_str().unwrap_or_default().into(),
+                "series_sort" => meta["series_sort"].as_str().unwrap_or_default().into(),
+                "pubdate" => meta["pubdate"].as_str().unwrap_or_default().into(),
+                "tags" => "SciFi.Classic, Desert.Ecology".into(),
+                "identifiers" => "isbn:9780441172719, goodreads:44767458".into(),
+                _ => String::new(),
+            })
+        };
+        let ctx = template::Context {
+            metadata: &meta,
+            stored: Some(&stored),
+            field: &lookup,
+        };
+        let eval = |prog: &str| ctx.program(prog, "").unwrap();
+
+        // Dates
+        assert_eq!(
+            eval("format_date('2024-03-05 14:07:09+00:00', 'yy/M/d hh:mm ap')"),
+            "24/3/5 02:07 pm"
+        );
+        assert_eq!(
+            eval("format_date('2024-03-05 14:07:09+00:00', 'iso')"),
+            "2024-03-05T14:07:09+00:00"
+        );
+        assert_eq!(eval("format_date_field('pubdate', 'yyyy')"), "1965");
+        assert_eq!(eval("days_between('2024-03-10', '2024-03-05')"), "5.0");
+        assert_eq!(eval("days_between('2024-03-05', '2024-03-10')"), "-5.0");
+        assert_eq!(eval("strlen(today())"), "10");
+
+        // Book / metadata helpers
+        assert_eq!(eval("series_sort()"), "Dune Chronicles, The");
+        assert_eq!(eval("has_cover()"), "");
+        assert!(eval("booksize()").parse::<i64>().unwrap() > 0);
+        assert_eq!(eval("rating_to_stars('4.5', '1')"), "★★★★⯨");
+        assert_eq!(eval("rating_to_stars('4.5', '0')"), "★★★★");
+        assert_eq!(eval("language_codes('English, French')"), "eng, fra");
+        assert_eq!(eval("language_strings('eng, fra', '0')"), "English, French");
+        assert_eq!(
+            eval("identifier_in_list($identifiers, 'isbn', 'YES', 'NO')"),
+            "YES"
+        );
+        assert_eq!(
+            eval("identifier_in_list($identifiers, 'goodreads:4476', 'YES', 'NO')"),
+            "YES"
+        );
+        assert_eq!(
+            eval("identifier_in_list($identifiers, 'doi', 'YES', 'NO')"),
+            "NO"
+        );
+        assert_eq!(eval("annotation_count()"), "1");
+        assert_eq!(eval("virtual_libraries()"), "Classics");
+
+        // Lists
+        assert_eq!(
+            eval("in_list('a, b, c', ',', 'b', 'FOUND', 'MISS')"),
+            "FOUND"
+        );
+        assert_eq!(eval("in_list('aa, bb', ',', 'a', 'FOUND', 'MISS')"), "MISS");
+        assert_eq!(
+            eval("list_re('foo1, bar2, foo3', ',', 'foo([0-9])', 'X\\1')"),
+            "X1, X3"
+        );
+        assert_eq!(
+            eval(
+                "list_re_group('cat, dog, cow', ',', '^c', '^(c)(.*)$', 'program: uppercase($)', '$')"
+            ),
+            "Cat, Cow"
+        );
+        assert_eq!(
+            eval("list_equals('b, a, A', ',', 'a:b', ':', 'EQ', 'NE')"),
+            "EQ"
+        );
+        assert_eq!(
+            eval("list_remove_duplicates('a, B, a, c, b', ',')"),
+            "a, B, c"
+        );
+        assert_eq!(
+            eval("list_split('alpha, beta, gamma', ',', 'p'); strcat(p_count, ':', p_0, '-', p_2)"),
+            "3:alpha-gamma"
+        );
+        assert_eq!(
+            eval("subitems('History.Military.WWII, Fiction.SciFi', 0, 2)"),
+            "History.Military, Fiction.SciFi"
+        );
+        assert_eq!(
+            eval(
+                "re_group('hello world', '(hello) (world)', 'program: uppercase($)', 'program: capitalize($)')"
+            ),
+            "HELLOWorld"
+        );
+
+        // Math
+        assert_eq!(eval("add(1, 2, 3.5)"), "6.5");
+        assert_eq!(eval("subtract(10, 3.5)"), "6.5");
+        assert_eq!(eval("multiply(2, 3, 4)"), "24");
+        assert_eq!(eval("divide(9, 2)"), "4.5");
+        assert_eq!(eval("floor(3.9)"), "3");
+        assert_eq!(eval("ceiling(3.1)"), "4");
+        assert_eq!(eval("round(3.6)"), "4");
+        assert_eq!(eval("round(3.14159, 2)"), "3.14");
+        assert_eq!(eval("mod(10, 3)"), "1");
+        assert_eq!(eval("mod(-1, 5)"), "4");
+        assert_eq!(eval("min(5, 2, 9, -1)"), "-1");
+        assert_eq!(eval("max(5, 2, 9, -1)"), "9");
+    }
+}

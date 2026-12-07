@@ -566,6 +566,10 @@ pub(super) fn format_change(
             fresh.as_file().sync_all()?;
             fresh.persist(&target)?;
             db.execute("INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?) ON CONFLICT(book,format) DO UPDATE SET uncompressed_size=excluded.uncompressed_size",params![id,fmt,stem,i64::try_from(size)?])?;
+            let _ = db.execute(
+                "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
+                [id],
+            );
         }
         if matches!(change, FormatChange::Restore) {
             let trash = journal::stage_format_trash(root, next, id)?;
@@ -576,6 +580,21 @@ pub(super) fn format_change(
                 "DELETE FROM data WHERE book=? AND format=?",
                 params![id, fmt],
             )?;
+            let remaining: i64 =
+                db.query_row("SELECT COUNT(*) FROM data WHERE book = ?1", [id], |r| {
+                    r.get(0)
+                })?;
+            if remaining == 0 {
+                let _ = db.execute(
+                    "UPDATE books_pages_link SET pages = 0, format = '', format_size = 0, needs_scan = 1 WHERE book = ?1",
+                    [id],
+                );
+            } else {
+                let _ = db.execute(
+                    "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
+                    [id],
+                );
+            }
         }
         if let FormatChange::Update {
             cover: Some(bytes), ..
@@ -785,6 +804,10 @@ fn add_with_policy_and_identifiers(
                 "INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?)",
                 params![id, ext.to_ascii_uppercase(), stem, i64::try_from(size)?],
             )?;
+            let _ = db.execute(
+                "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
+                [id],
+            );
         }
         crate::opf::save(db, id, next)?;
         Ok((id, None, dest))
@@ -1007,7 +1030,18 @@ pub fn remove(root: &Path, id: i64) -> Result<()> {
             )?;
         }
         db.execute("DELETE FROM books WHERE id=?", [id])?;
-        Ok(((), Some(old), PathBuf::from(format!(".caltrash/b/{id}"))))
+        let trash_rel = PathBuf::from(format!(".caltrash/b/{id}"));
+        if old != trash_rel {
+            let stale_trash = path_inside(root, &trash_rel)?;
+            if stale_trash.exists() {
+                if stale_trash.is_dir() {
+                    fs::remove_dir_all(&stale_trash)?;
+                } else {
+                    fs::remove_file(&stale_trash)?;
+                }
+            }
+        }
+        Ok(((), Some(old), trash_rel))
     })
 }
 pub fn restore_book(root: &Path, id: i64) -> Result<()> {

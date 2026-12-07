@@ -22,6 +22,8 @@ pub(crate) struct Fields {
     categories: BTreeMap<String, Vec<(String, String, u32)>>,
     grouped_categories: Vec<String>,
     limits: Vec<String>,
+    columns: Vec<crate::custom::Column>,
+    stored: Option<crate::template::Stored>,
     tristate: bool,
     sensitive: bool,
     primary: bool,
@@ -67,6 +69,8 @@ impl Default for Fields {
             virtual_libraries: BTreeMap::new(),
             limits: Vec::new(),
             grouped_categories: Vec::new(),
+            columns: Vec::new(),
+            stored: None,
             tristate: true,
             sensitive: false,
             primary: true,
@@ -139,7 +143,11 @@ impl Fields {
                     .insert(format!("{}_index", c.key), Kind::Number(NumberKind::Float));
             }
         }
+        f.columns = columns.to_vec();
         Ok(f)
+    }
+    pub(crate) fn set_stored(&mut self, stored: crate::template::Stored) {
+        self.stored = Some(stored);
     }
 }
 
@@ -188,6 +196,22 @@ fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
 }
 
 #[derive(Debug)]
+enum TemplateMatch {
+    Truthy,
+    Presence(bool),
+    Text(Text),
+    Number(Number),
+    Date(Date),
+    Bool(String),
+}
+#[derive(Debug)]
+struct TemplateTest {
+    template: String,
+    matcher: TemplateMatch,
+    columns: Vec<crate::custom::Column>,
+    stored: Option<crate::template::Stored>,
+}
+#[derive(Debug)]
 enum Test {
     Text(Text),
     Presence(bool, Kind),
@@ -206,6 +230,7 @@ enum Test {
         key: String,
         present: bool,
     },
+    Template(Box<TemplateTest>),
 }
 #[derive(Debug)]
 pub struct Term {
@@ -264,6 +289,35 @@ impl Term {
                         s.split_once(':')
                             .is_some_and(|(k, v)| (key.is_empty() || key == k) && !v.is_empty())
                     })
+            }
+            Test::Template(t) => {
+                let data = crate::composite::book_value(book, &t.columns, true);
+                let Ok(rendered) = crate::composite::render_book_template(
+                    &data,
+                    &t.columns,
+                    t.stored.as_ref(),
+                    &t.template,
+                ) else {
+                    return false;
+                };
+                let trimmed = rendered.trim();
+                match &t.matcher {
+                    TemplateMatch::Truthy => !trimmed.is_empty(),
+                    TemplateMatch::Presence(wanted) => *wanted == !trimmed.is_empty(),
+                    TemplateMatch::Text(m) => m.test(trimmed),
+                    TemplateMatch::Number(n) => trimmed.parse::<f64>().is_ok_and(|x| n.test(x)),
+                    TemplateMatch::Date(d) => d.test(trimmed),
+                    TemplateMatch::Bool(wanted) => {
+                        let low = trimmed.to_ascii_lowercase();
+                        let is_true =
+                            !trimmed.is_empty() && !matches!(low.as_str(), "false" | "no" | "0");
+                        match wanted.as_str() {
+                            "true" | "yes" | "checked" => is_true,
+                            "blank" | "empty" => trimmed.is_empty(),
+                            _ => !is_true,
+                        }
+                    }
+                }
             }
         }
     }
@@ -382,6 +436,87 @@ fn compile(field: &str, raw: &str, f: &Fields) -> Result<Search, String> {
 fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Search, String> {
     let normalized = raw.to_lowercase();
     let canonical = canonical(field);
+    if canonical == "has_note" {
+        return Ok(if normalized == "false" {
+            Search::All
+        } else {
+            Search::None
+        });
+    }
+    if canonical == "template" {
+        let (template_str, matcher) = if let Some((tmpl, spec)) = raw.split_once("#@#") {
+            let spec = spec.strip_prefix(':').unwrap_or(spec);
+            let matcher = if let Some((ty, val)) = spec.split_once(':') {
+                let val_lower = val.to_lowercase();
+                match ty.to_ascii_lowercase().as_str() {
+                    "n" => {
+                        if let Some(b) = bool_word(&val_lower) {
+                            TemplateMatch::Presence(b)
+                        } else {
+                            TemplateMatch::Number(Number::parse(&val_lower, NumberKind::Float)?)
+                        }
+                    }
+                    "d" => {
+                        if let Some(b) = bool_word(&val_lower) {
+                            TemplateMatch::Presence(b)
+                        } else {
+                            TemplateMatch::Date(Date::parse(&val_lower)?)
+                        }
+                    }
+                    "b" => {
+                        let wanted = val_lower.trim_start_matches('_');
+                        if !matches!(
+                            wanted,
+                            "true"
+                                | "false"
+                                | "yes"
+                                | "no"
+                                | "checked"
+                                | "unchecked"
+                                | "blank"
+                                | "empty"
+                        ) {
+                            return Err(format!("Invalid boolean template query: {val}"));
+                        }
+                        TemplateMatch::Bool(wanted.to_owned())
+                    }
+                    "t" | "s" => {
+                        if let Some(b) = bool_word(&val_lower) {
+                            TemplateMatch::Presence(b)
+                        } else {
+                            TemplateMatch::Text(Text::new(val, f.sensitive, f.primary)?)
+                        }
+                    }
+                    _ => TemplateMatch::Text(Text::new(spec, f.sensitive, f.primary)?),
+                }
+            } else if let Some(b) = bool_word(&spec.to_lowercase()) {
+                TemplateMatch::Presence(b)
+            } else {
+                TemplateMatch::Text(Text::new(spec, f.sensitive, f.primary)?)
+            };
+            (tmpl, matcher)
+        } else {
+            (raw, TemplateMatch::Truthy)
+        };
+        if template_str.trim().is_empty() {
+            return Err("Empty template search expression".into());
+        }
+        if template_str.trim_start().starts_with("python:") {
+            return Err("Python templates are not supported".into());
+        }
+        if let Some(prog) = template_str.strip_prefix("program:") {
+            crate::template::validate_program(prog).map_err(|e| e.to_string())?;
+        }
+        return Ok(Search::Term(Term {
+            field: "template".to_owned(),
+            test: Test::Template(Box::new(TemplateTest {
+                template: template_str.to_owned(),
+                matcher,
+                columns: f.columns.clone(),
+                stored: f.stored.clone(),
+            })),
+        }));
+    }
     let mut group = canonical;
     if let Some(name) = canonical.strip_prefix('@')
         && f.grouped_categories

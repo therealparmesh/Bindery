@@ -126,8 +126,12 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
     };
     let db = tx(&main, ".kobo/KoboReader.sqlite")?;
     let ver: i64 = db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
-    let max = if profile.config == "KOBO" { 170 } else { 222 };
-    if !(53..=max).contains(&ver) {
+    let legacy = profile.config == "KOBO";
+    let prefs = crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))
+        .unwrap_or(serde_json::Value::Null);
+    let max = if legacy { 170 } else { 222 };
+    let allow_newer = crate::kobo_shelves::allows_newer_firmware(&prefs, legacy);
+    if ver < 53 || (!allow_newer && ver > max) {
         return Err(
             format!("Unsupported Kobo removal database version {ver} (expected 53–{max})").into(),
         );

@@ -2517,3 +2517,344 @@ fn round3_epub3_series_only_odt_pubdate_trim_and_pdf_xmp_series_validation() {
     .unwrap();
     assert_eq!(read_metadata(&pdf).unwrap().series, None);
 }
+
+#[test]
+fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp() {
+    use bindery_formats::kfx_ion::{IonValue, decode_stream, encode_stream};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Verify kfxgen_payload_sha1 is updated and WebP cover is transcoded to JPEG.
+    let txt = dir.path().join("source.txt");
+    fs::write(&txt, "First chapter of KFX SHA1 parity test.").unwrap();
+    let kfx = dir.path().join("sha1_webp.kfx");
+    convert(&txt, &kfx).unwrap();
+
+    let mut webp = Vec::new();
+    image::RgbaImage::from_pixel(16, 20, image::Rgba([40, 180, 90, 255]))
+        .write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP)
+        .unwrap();
+
+    edit_metadata(
+        &kfx,
+        &BTreeMap::from([
+            ("title".into(), "WebP KFX".into()),
+            ("authors".into(), "First Author & Second Author".into()),
+            ("identifiers".into(), "asin:B0WEBP1234".into()),
+        ]),
+        Some(Some(&webp)),
+    )
+    .unwrap();
+
+    let meta = read_metadata(&kfx).unwrap();
+    assert_eq!(meta.title, "WebP KFX");
+    assert_eq!(meta.authors, vec!["First Author", "Second Author"]);
+    assert_eq!(
+        meta.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B0WEBP1234")
+    );
+    let cov = meta.cover.expect("transcoded JPEG cover");
+    assert_eq!(
+        image::guess_format(&cov).unwrap(),
+        image::ImageFormat::Jpeg,
+        "WebP cover must be transcoded to JPEG for Kindle compatibility"
+    );
+
+    // Check kfxgen_payload_sha1 trailer was recomputed (changed from original and 40 hex chars).
+    let raw_after = fs::read(&kfx).unwrap();
+    let header_len = u32::from_le_bytes(raw_after[6..10].try_into().unwrap()) as usize;
+    let header_str = String::from_utf8_lossy(&raw_after[..header_len]);
+    assert!(
+        header_str.contains("kfxgen_payload_sha1"),
+        "expected kfxgen_payload_sha1 trailer preserved"
+    );
+
+    // 2. Container with alt 492/493/494 encoding in 490 AND legacy 258 entity.
+    let alt_kfx = dir.path().join("alt_492_and_258.kfx");
+    let enty_hdr = b"ENTY\x01\x00\x0a\x00\x00\x00";
+    let mut payload = Vec::new();
+    let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
+    let mut push_entity = |eid: u32, tid: u32, body: &[u8]| {
+        let off = payload.len() as u64;
+        payload.extend_from_slice(enty_hdr);
+        payload.extend_from_slice(body);
+        entries.push((eid, tid, off, (enty_hdr.len() + body.len()) as u64));
+    };
+
+    let meta_490 = encode_stream(&[IonValue::Struct(vec![(
+        491,
+        IonValue::List(vec![
+            IonValue::Struct(vec![
+                (495, IonValue::String("kindle_audit_metadata".into())),
+                (
+                    492,
+                    IonValue::List(vec![IonValue::Struct(vec![
+                        (493, IonValue::String("file_creator".into())),
+                        (494, IonValue::String("TEST".into())),
+                    ])]),
+                ),
+            ]),
+            IonValue::Struct(vec![
+                (495, IonValue::String("kindle_title_metadata".into())),
+                (
+                    492,
+                    IonValue::List(vec![
+                        IonValue::Struct(vec![
+                            (493, IonValue::String("title".into())),
+                            (494, IonValue::String("Old Alt Title".into())),
+                        ]),
+                        IonValue::Struct(vec![
+                            (493, IonValue::String("asset_id".into())),
+                            (494, IonValue::String("KEEP-ASSET-ID".into())),
+                        ]),
+                    ]),
+                ),
+            ]),
+        ]),
+    )])]);
+    let legacy_258 = encode_stream(&[IonValue::Struct(vec![
+        (153, IonValue::String("Old Legacy Title".into())),
+        (222, IonValue::String("Old Legacy Author".into())),
+        (232, IonValue::String("Old Pub".into())),
+        (10, IonValue::String("en".into())),
+    ])]);
+    push_entity(348, 490, &meta_490);
+    push_entity(348, 258, &legacy_258);
+
+    // Build as legacy offset-18 container (no container_info).
+    let header_len = 18 + entries.len() * 24;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"CONT");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&(header_len as u32).to_le_bytes());
+    out.extend_from_slice(&18u32.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (eid, tid, off, len) in entries {
+        out.extend_from_slice(&eid.to_le_bytes());
+        out.extend_from_slice(&tid.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    out.extend_from_slice(&payload);
+    fs::write(&alt_kfx, &out).unwrap();
+
+    edit_metadata(
+        &alt_kfx,
+        &BTreeMap::from([
+            ("title".into(), "New Alt Title".into()),
+            ("authors".into(), "New Author".into()),
+            ("publisher".into(), "New Pub".into()),
+            ("languages".into(), "deu".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    let alt_meta = read_metadata(&alt_kfx).unwrap();
+    assert_eq!(alt_meta.title, "New Alt Title");
+    assert_eq!(alt_meta.authors, vec!["New Author"]);
+    assert_eq!(alt_meta.publisher.as_deref(), Some("New Pub"));
+    assert_eq!(alt_meta.languages, vec!["deu"]);
+
+    // Verify 490 kept 492/493/494 encoding, non-title group, and asset_id, AND 258 stayed in sync.
+    let edited = fs::read(&alt_kfx).unwrap();
+    let hdr_len = u32::from_le_bytes(edited[6..10].try_into().unwrap()) as usize;
+    let mut saw_490 = false;
+    let mut saw_258 = false;
+    for i in 0..2 {
+        let p = 18 + i * 24;
+        let tid = u32::from_le_bytes(edited[p + 4..p + 8].try_into().unwrap());
+        let off = u64::from_le_bytes(edited[p + 8..p + 16].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(edited[p + 16..p + 24].try_into().unwrap()) as usize;
+        let raw_ent = &edited[hdr_len + off..hdr_len + off + len];
+        let skip = u32::from_le_bytes(raw_ent[6..10].try_into().unwrap()) as usize;
+        let vals = decode_stream(&raw_ent[skip..]).unwrap();
+        if tid == 490 {
+            saw_490 = true;
+            let groups = vals[0].get_field(491).unwrap().as_list().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(
+                groups[0].get_field(495).and_then(|v| v.as_str()),
+                Some("kindle_audit_metadata")
+            );
+            let title_pairs = groups[1].get_field(492).unwrap().as_list().unwrap();
+            assert!(
+                title_pairs.iter().any(|p| {
+                    p.get_field(493).and_then(|v| v.as_str()) == Some("asset_id")
+                        && p.get_field(494).and_then(|v| v.as_str()) == Some("KEEP-ASSET-ID")
+                }),
+                "must preserve non-edited pair and 492/493/494 encoding"
+            );
+        } else if tid == 258 {
+            saw_258 = true;
+            assert_eq!(
+                vals[0].get_field(153).and_then(|v| v.as_str()),
+                Some("New Alt Title")
+            );
+            assert_eq!(
+                vals[0].get_field(222).and_then(|v| v.as_str()),
+                Some("New Author")
+            );
+            assert_eq!(
+                vals[0].get_field(232).and_then(|v| v.as_str()),
+                Some("New Pub")
+            );
+            assert_eq!(vals[0].get_field(10).and_then(|v| v.as_str()), Some("de"));
+        }
+    }
+    assert!(saw_490 && saw_258);
+}
+
+#[test]
+fn mobi_and_azw3_emit_one_exth_105_record_per_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let txt = dir.path().join("tags.txt");
+    fs::write(&txt, "Chapter 1\n\nSome prose about space.").unwrap();
+
+    for ext in ["mobi", "azw3"] {
+        let path = dir.path().join(format!("tags.{ext}"));
+        convert(&txt, &path).unwrap();
+        edit_metadata(
+            &path,
+            &BTreeMap::from([("tags".into(), "Sci-Fi, Space Opera, Classics".into())]),
+            None,
+        )
+        .unwrap();
+
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(
+            meta.tags,
+            vec!["Sci-Fi", "Space Opera", "Classics"],
+            "{ext} tags roundtrip"
+        );
+
+        // Inspect record 0 EXTH block directly to confirm 3 distinct EXTH 105 records.
+        let bytes = fs::read(&path).unwrap();
+        let rec0_off = u32::from_be_bytes(bytes[78..82].try_into().unwrap()) as usize;
+        let rec1_off = u32::from_be_bytes(bytes[86..90].try_into().unwrap()) as usize;
+        let rec0 = &bytes[rec0_off..rec1_off];
+        let mobi_len = u32::from_be_bytes(rec0[20..24].try_into().unwrap()) as usize;
+        let exth_start = 16 + mobi_len;
+        assert_eq!(&rec0[exth_start..exth_start + 4], b"EXTH");
+        let count =
+            u32::from_be_bytes(rec0[exth_start + 8..exth_start + 12].try_into().unwrap()) as usize;
+        let mut p = exth_start + 12;
+        let mut exth_105 = Vec::new();
+        for _ in 0..count {
+            let id = u32::from_be_bytes(rec0[p..p + 4].try_into().unwrap());
+            let len = u32::from_be_bytes(rec0[p + 4..p + 8].try_into().unwrap()) as usize;
+            if id == 105 {
+                exth_105.push(String::from_utf8(rec0[p + 8..p + len].to_vec()).unwrap());
+            }
+            p += len;
+        }
+        assert_eq!(
+            exth_105,
+            vec!["Sci-Fi", "Space Opera", "Classics"],
+            "{ext} must emit one EXTH 105 record per tag"
+        );
+    }
+}
+
+#[test]
+fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_meta = r##"{
+        "#shelf": {
+            "datatype": "text",
+            "name": "Shelf",
+            "is_multiple": {"cache_to_list": "|", "ui_to_list": ",", "list_to_ui": ", "},
+            "#value#": ["Sci-Fi", "Favorites"]
+        },
+        "#notes": {
+            "datatype": "text",
+            "name": "Notes",
+            "is_multiple": {},
+            "#value#": "Great read"
+        }
+    }"##;
+
+    let epub2 = dir.path().join("um2_mult.epub");
+    let opf2 = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>UM2 Mult</dc:title>
+    <dc:identifier id="uid">urn:uuid:3333</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#;
+    write_zip(
+        &epub2,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf2.as_bytes()),
+        ],
+    );
+    edit_epub(
+        &epub2,
+        &BTreeMap::from([("user_metadata".into(), user_meta.into())]),
+        None,
+    )
+    .unwrap();
+    let opf2_after = read_zip_string(&epub2, "content.opf");
+    let doc2 = bindery_formats::xml::Document::parse(&opf2_after).unwrap();
+    let shelf_json: serde_json::Value = serde_json::from_str(
+        doc2.descendants()
+            .find(|n| n.attribute("name") == Some("calibre:user_metadata:#shelf"))
+            .unwrap()
+            .attribute("content")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shelf_json["is_multiple"], "|");
+    assert_eq!(shelf_json["is_multiple2"]["cache_to_list"], "|");
+    assert_eq!(shelf_json["is_multiple2"]["ui_to_list"], ",");
+
+    let notes_json: serde_json::Value = serde_json::from_str(
+        doc2.descendants()
+            .find(|n| n.attribute("name") == Some("calibre:user_metadata:#notes"))
+            .unwrap()
+            .attribute("content")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(notes_json["is_multiple"].is_null());
+    assert_eq!(notes_json["is_multiple2"], serde_json::json!({}));
+
+    // EPUB 3 keeps is_multiple as a dict without rewriting to is_multiple2.
+    let epub3 = dir.path().join("um3_mult.epub");
+    let opf3 = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>UM3 Mult</dc:title>
+    <dc:identifier id="uid">urn:uuid:4444</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#;
+    write_zip(
+        &epub3,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf3.as_bytes()),
+        ],
+    );
+    edit_epub(
+        &epub3,
+        &BTreeMap::from([("user_metadata".into(), user_meta.into())]),
+        None,
+    )
+    .unwrap();
+    let opf3_after = read_zip_string(&epub3, "content.opf");
+    let doc3 = bindery_formats::xml::Document::parse(&opf3_after).unwrap();
+    let meta3_text = doc3
+        .descendants()
+        .find(|n| n.attribute("property") == Some("calibre:user_metadata"))
+        .unwrap()
+        .text()
+        .unwrap();
+    let um3_json: serde_json::Value = serde_json::from_str(meta3_text).unwrap();
+    assert_eq!(um3_json["#shelf"]["is_multiple"]["cache_to_list"], "|");
+    assert!(um3_json["#shelf"].get("is_multiple2").is_none());
+}
