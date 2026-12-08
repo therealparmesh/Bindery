@@ -85,6 +85,9 @@ impl Editor {
     pub(crate) fn set_message(&mut self, msg: String) {
         self.message = msg;
     }
+    pub(crate) fn clear_message(&mut self) {
+        self.message.clear();
+    }
 }
 
 fn existing_plugboards(root: &std::path::Path) -> Vec<(String, String, usize)> {
@@ -114,7 +117,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
         .center_y()
         .gap(8.)
         .child(headline("Export settings", p).grow(1.))
-        .child(button("close-export-prefs", "Close", p, true, |s, _| {
+        .child(button("close-export-prefs", "Close", p, !busy, |s, _| {
             s.export_editor = None
         }));
 
@@ -137,6 +140,12 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                 ),
                 p,
             ));
+        if r.rows.is_empty() {
+            rules_card = rules_card.child(muted(
+                "No plugboard rules configured yet. Choose Add rule below to create one.",
+                p,
+            ));
+        }
         for (i, (template, dest)) in r.rows.iter().enumerate() {
             rules_card = rules_card.child(
                 col()
@@ -209,7 +218,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                         &format!("remove-rule-{i}"),
                         "Remove rule",
                         p,
-                        true,
+                        !busy,
                         false,
                         move |s, _| {
                             if let Some(rules) =
@@ -226,7 +235,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
             row()
                 .gap(8.)
                 .pt(4.)
-                .child(tonal_button("add-rule", "Add rule", p, true, |s, _| {
+                .child(tonal_button("add-rule", "Add rule", p, !busy, |s, _| {
                     if let Some(rules) = s.export_editor.as_mut().and_then(|e| e.rules.as_mut()) {
                         rules.rows.push((TextEdit::new(""), TextEdit::new("title")));
                     }
@@ -257,7 +266,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                         });
                     },
                 ))
-                .child(button("cancel-rules", "Cancel", p, true, |s, _| {
+                .child(button("cancel-rules", "Cancel", p, !busy, |s, _| {
                     if let Some(ed) = s.export_editor.as_mut() {
                         ed.rules = None;
                     }
@@ -283,7 +292,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                 label,
                 value,
                 p,
-                true,
+                !busy,
                 move |s| {
                     if let Some(ed) = s.export_editor.as_mut() {
                         let v = field(&mut ed.prefs);
@@ -371,19 +380,25 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                 "Transform metadata fields when exporting or transferring books. Enter a format (e.g. epub or any format) and destination (e.g. save_to_disk, SMART_DEVICE_APP, or any device).",
                 p,
             ));
-        if !e.existing.is_empty() {
+        if e.existing.is_empty() {
+            plugboard_card = plugboard_card.child(muted(
+                "No saved metadata plugboards in this library yet.",
+                p,
+            ));
+        } else {
             let mut saved_row = row().w_full().gap(6.).flex_wrap();
             for (i, (fmt, dev, count)) in e.existing.iter().enumerate() {
                 let f = fmt.clone();
                 let d = dev.clone();
                 let label = format!(
-                    "{fmt} → {dev} ({count} rule{})",
-                    if *count == 1 { "" } else { "s" }
+                    "{fmt} → {dev} ({})",
+                    crate::theme::plural(*count, "rule", "rules")
                 );
                 saved_row = saved_row.child(
                     rune_kit::Button::new(&label)
                         .variant(rune_kit::ButtonVariant::Outline)
                         .control_size(rune_kit::ControlSize::Small)
+                        .disabled(busy)
                         .on_press(move |s: &mut State| {
                             if let Some(ed) = s.export_editor.as_mut() {
                                 ed.target = [TextEdit::new(&f), TextEdit::new(&d)];
@@ -450,15 +465,19 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                             .min_w(0.),
                     ),
             )
-            .child(
-                row().child(tonal_button("edit-rules", "Edit rules", p, true, |s, _| {
+            .child(row().child(tonal_button(
+                "edit-rules",
+                "Edit rules",
+                p,
+                !busy,
+                |s, _| {
                     if let Some(ed) = s.export_editor.as_mut()
                         && let Err(err) = ed.load_rules()
                     {
                         ed.message = err.to_string();
                     }
-                })),
-            );
+                },
+            )));
         content = content.child(save_card).child(plugboard_card);
     }
 
@@ -467,7 +486,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
             row()
                 .key("export-status")
                 .w_full()
-                .child(status_banner(&e.message, false, p)),
+                .child(status_banner(&e.message, busy, p)),
         );
     }
 
@@ -476,6 +495,22 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
         .fill(p.surface)
         .w_full()
         .h_full()
+        .key_layer(|s: &mut State, k, _| {
+            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
+                return false;
+            }
+            if matches!(k.key, rune::Key::Escape) {
+                if let Some(ed) = s.export_editor.as_mut()
+                    && ed.rules.is_some()
+                {
+                    ed.rules = None;
+                    return true;
+                }
+                s.export_editor = None;
+                return true;
+            }
+            false
+        })
         .child(top_bar(bar, p))
         .child(
             col()

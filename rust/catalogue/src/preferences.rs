@@ -61,37 +61,91 @@ pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+                normal_depth = 0;
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+                normal_depth = 0;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
 fn canonicalize_for_lock(path: &Path) -> PathBuf {
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     if let Ok(canon) = path.canonicalize() {
         return canon;
     }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        match cur.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                if let Ok(mut canon) = parent.canonicalize() {
-                    for part in tail.into_iter().rev() {
-                        canon.push(part);
-                    }
-                    return canon;
-                }
-                cur = parent;
-            }
-            Some(_) => {
-                if let Ok(mut canon) = Path::new(".").canonicalize() {
-                    for part in tail.into_iter().rev() {
-                        canon.push(part);
-                    }
-                    return canon;
-                }
-                break;
-            }
-            None => break,
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let mut probe = PathBuf::new();
+    let mut existing: Option<(PathBuf, usize)> = None;
+    for (i, comp) in comps.iter().enumerate() {
+        probe.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_)) {
+            continue;
+        }
+        if let Ok(canon) = probe.canonicalize() {
+            existing = Some((canon, i + 1));
+        } else {
+            break;
         }
     }
-    path.to_path_buf()
+    let (mut base, rest) = match existing {
+        Some((canon, idx)) => (canon, &comps[idx..]),
+        None => {
+            let has_anchor = comps
+                .iter()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+            if !has_anchor && let Ok(canon) = Path::new(".").canonicalize() {
+                (canon, comps.as_slice())
+            } else {
+                return normalize_lexical(path);
+            }
+        }
+    };
+    let mut tail_path = PathBuf::new();
+    for comp in rest {
+        tail_path.push(comp.as_os_str());
+    }
+    let normalized_tail = normalize_lexical(&tail_path);
+    for comp in normalized_tail.components() {
+        match comp {
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(part) => base.push(part),
+            Component::Prefix(p) => base.push(p.as_os_str()),
+        }
+    }
+    base.canonicalize().unwrap_or(base)
 }
 
 /// Acquire an exclusive advisory lock for `path` inside Bindery's state `locks/`
@@ -1396,5 +1450,30 @@ next"""
                 .unwrap()
                 .join("nonexistent-catalogue-lock.json")
         );
+
+        let missing_dotdot = dir.path().join("missing/sub/../file.json");
+        let missing_direct = dir.path().join("missing/file.json");
+        assert_eq!(
+            canonicalize_for_lock(&missing_dotdot),
+            canonicalize_for_lock(&missing_direct)
+        );
+
+        let tmp_missing_dotdot = PathBuf::from("/tmp/bindery-missing-catalogue/sub/../file.json");
+        let tmp_missing_direct = PathBuf::from("/tmp/bindery-missing-catalogue/file.json");
+        assert_eq!(
+            canonicalize_for_lock(&tmp_missing_dotdot),
+            canonicalize_for_lock(&tmp_missing_direct)
+        );
+
+        // Tail `..` climbing above the missing directory into the canonicalized ancestor.
+        let climb = dir.path().join("missing/../../sibling.json");
+        let expected_climb = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("sibling.json");
+        assert_eq!(canonicalize_for_lock(&climb), expected_climb);
     }
 }

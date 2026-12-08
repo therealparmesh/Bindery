@@ -151,7 +151,7 @@ impl State {
             .take()
             .is_none_or(|t| t.load(Ordering::Relaxed));
         if cancelled {
-            self.message = "Lookup cancelled.".into();
+            self.message = "Lookup canceled.".into();
             return;
         }
         if self.root() != Some(path) || !self.tools_visible {
@@ -160,7 +160,10 @@ impl State {
         }
         match result {
             Ok(rows) => {
-                self.message = format!("Reviewed {} books", rows.len());
+                self.message = format!(
+                    "Reviewed {}.",
+                    crate::theme::plural(rows.len(), "book", "books")
+                );
                 self.tools.repair.previews = rows;
                 self.repair_page(0);
             }
@@ -201,9 +204,9 @@ impl State {
                     }
                 }
             }
-            let mut status = format!("Repaired {count} books");
+            let mut status = format!("Repaired {}.", crate::theme::plural(count, "book", "books"));
             if !errors.is_empty() {
-                status += &format!(". {}", errors.join(" · "));
+                status += &format!(" {}", errors.join(" · "));
             }
             Ok(Update::Catalogue(crate::Library::open(&root)?, status))
         })
@@ -280,10 +283,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         };
         let scope = match effective_scope {
             RepairScope::Matching => format!(
-                "Checking all {} matching books in this library.",
-                s.matches.len()
+                "Checking all {} in this library.",
+                crate::theme::plural(s.matches.len(), "matching book", "matching books")
             ),
-            RepairScope::Checked => format!("Checking {} checked book(s).", checked_count),
+            RepairScope::Checked => format!(
+                "Checking {}.",
+                crate::theme::plural(checked_count, "checked book", "checked books")
+            ),
             RepairScope::Selected => s
                 .book()
                 .map(|book| format!("Selected book: {}", book.title))
@@ -380,7 +386,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     if let Some(token) = &s.tools.repair.cancel {
                         token.store(true, Ordering::Relaxed);
                     }
-                    s.message = "Cancelling lookup…".into();
+                    s.message = "Canceling lookup…".into();
                 },
             ));
         }
@@ -433,7 +439,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ))
                     .child(filled_button(
                         "repair-apply",
-                        &format!("Apply {count} reviewed repairs"),
+                        &format!(
+                            "Apply {}",
+                            crate::theme::plural(count, "reviewed repair", "reviewed repairs")
+                        ),
                         p,
                         ready && count > 0,
                         |s, _| s.commit_repair(),

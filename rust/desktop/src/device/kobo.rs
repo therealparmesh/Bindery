@@ -20,7 +20,7 @@ impl State {
             move |s: &mut State, answer, _| {
                 if let Some(main) = s.picked(answer) {
                     if !main.join(".kobo/KoboReader.sqlite").is_file() {
-                        s.message = "Select the main Kobo reader storage".into();
+                        s.message = "Select the main Kobo reader storage.".into();
                         return;
                     }
                     let mut model = model;
@@ -56,14 +56,18 @@ impl State {
                 .map_err(|e| e.to_string())?;
             let msg = if matches!(action, Action::Remove) {
                 if n == 0 {
-                    "The book was already off this shelf".into()
+                    "This book is not on that shelf.".into()
                 } else {
-                    format!("Removed {} from {}", book.title, name)
+                    format!("Removed “{}” from “{name}”.", book.title)
                 }
             } else if n == 0 {
-                "No matching configured shelves for this book".into()
+                "No matching configured shelves for this book.".into()
             } else {
-                format!("{} is on {n} selected shelf or shelves", book.title)
+                format!(
+                    "Updated {} for “{}”.",
+                    crate::theme::plural(n, "shelf", "shelves"),
+                    book.title
+                )
             };
             Ok(Update::Folder(root, books, Some(model), msg))
         })
@@ -293,21 +297,29 @@ fn visibility(s: &State, p: Palette) -> El {
             },
         ));
     }
-    panel.child(filled_button(
-        "kobo-save-visibility",
-        "Apply catalogue settings",
-        p,
-        !s.busy,
-        |s, _| {
-            let Some(vis) = s.devices.kobo_visibility else {
-                return;
-            };
-            s.run("Saving Kobo catalogue settings…", move || {
-                vis.save().map_err(|e| e.to_string())?;
-                Ok(Update::KoboVisibilitySaved)
-            });
-        },
-    ))
+    panel
+        .child(filled_button(
+            "kobo-save-visibility",
+            "Apply catalogue settings",
+            p,
+            !s.busy,
+            |s, _| {
+                let Some(vis) = s.devices.kobo_visibility else {
+                    return;
+                };
+                s.run("Saving Kobo catalogue settings…", move || {
+                    vis.save().map_err(|e| e.to_string())?;
+                    Ok(Update::KoboVisibilitySaved)
+                });
+            },
+        ))
+        .child(button(
+            "kobo-cancel-visibility",
+            "Cancel",
+            p,
+            !s.busy,
+            |s, _| s.devices.kobo_visibility = None,
+        ))
 }
 
 fn shelves(s: &State, p: Palette) -> Option<El> {

@@ -2131,6 +2131,9 @@ pub fn config_file(name: &str) -> io::Result<Value> {
     };
     let read_one = |filename: &str| -> io::Result<Option<Value>> {
         match fs::read(dir.join(filename)) {
+            Ok(v) if v.iter().all(u8::is_ascii_whitespace) => {
+                Ok(Some(Value::Object(serde_json::Map::new())))
+            }
             Ok(v) => Ok(Some(serde_json::from_slice(&v).map_err(io::Error::other)?)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -2262,5 +2265,35 @@ mod driver_prefs_tests {
             std::os::unix::fs::symlink(&inside_dir, root.join("link_dir")).unwrap();
             assert!(verify_no_symlinks_within(&root, &root.join("link_dir/book.epub")).is_err());
         }
+    }
+
+    #[test]
+    fn config_file_treats_empty_and_whitespace_files_as_empty_object() {
+        let child = "BINDERY_CONFIG_FILE_EMPTY_JSON_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "folder::driver_prefs_tests::config_file_treats_empty_and_whitespace_files_as_empty_object",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = bindery_catalogue::preferences::config_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("empty.json"), b"").unwrap();
+        fs::write(dir.join("whitespace.json"), b" \t\r\n ").unwrap();
+        fs::write(dir.join("corrupt.json"), b"{bad").unwrap();
+
+        assert_eq!(config_file("empty.json").unwrap(), json!({}));
+        assert_eq!(config_file("whitespace.json").unwrap(), json!({}));
+        assert!(config_file("corrupt.json").is_err());
+        assert_eq!(config_file("missing.json").unwrap(), Value::Null);
     }
 }

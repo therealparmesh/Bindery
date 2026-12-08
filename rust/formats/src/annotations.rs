@@ -230,7 +230,7 @@ fn extract_kindle_marker(part: &str, needles: &[&str]) -> Option<String> {
     None
 }
 
-fn parse_kindle_timestamp(raw: &str) -> String {
+fn parse_kindle_timestamp(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     let date_part = if let Some(pos) = lower.find("added on") {
@@ -238,6 +238,9 @@ fn parse_kindle_timestamp(raw: &str) -> String {
     } else {
         trimmed
     };
+    if date_part.is_empty() {
+        return None;
+    }
     let without_weekday = date_part.split_once(',').and_then(|(head, rest)| {
         let h = head.trim();
         (!h.is_empty() && h.bytes().all(|b| b.is_ascii_alphabetic())).then(|| rest.trim())
@@ -261,27 +264,29 @@ fn parse_kindle_timestamp(raw: &str) -> String {
     const DATE_FORMATS: &[&str] = &[
         "%A, %B %d, %Y",
         "%A, %B %e, %Y",
+        "%A, %b %d, %Y",
         "%A, %d %B %Y",
         "%B %d, %Y",
         "%B %e, %Y",
+        "%b %d, %Y",
         "%d %B %Y",
         "%Y-%m-%d",
     ];
     for candidate in std::iter::once(date_part).chain(without_weekday) {
         for fmt in DATETIME_FORMATS {
             if let Ok(dt) = NaiveDateTime::parse_from_str(candidate, fmt) {
-                return dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                return Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
             }
         }
         for fmt in DATE_FORMATS {
             if let Ok(date) = NaiveDate::parse_from_str(candidate, fmt)
                 && let Some(dt) = date.and_hms_opt(0, 0, 0)
             {
-                return dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                return Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
             }
         }
     }
-    date_part.to_owned()
+    Some(date_part.to_owned())
 }
 
 /// Parse Kindle `My Clippings.txt` highlights, notes, and bookmarks.
@@ -331,7 +336,7 @@ pub fn parse_kindle_clippings(raw: &str) -> Vec<ExtractedAnnotation> {
         let timestamp = parts
             .iter()
             .find(|p| p.to_ascii_lowercase().contains("added on"))
-            .map(|s| parse_kindle_timestamp(s));
+            .and_then(|s| parse_kindle_timestamp(s));
         let body = if lines.len() > 2 {
             lines[2..].join("\n")
         } else {
@@ -1241,16 +1246,25 @@ Litany against fear.\r\n\
         assert_eq!(parsed[1].location, "Location 185");
         assert_eq!(parsed[1].timestamp.as_deref(), Some("2026-04-01T10:01:00Z"));
         assert_eq!(
-            parse_kindle_timestamp("Added on Monday, April 1, 2026"),
-            "2026-04-01T00:00:00Z"
+            parse_kindle_timestamp("Added on Monday, April 1, 2026").as_deref(),
+            Some("2026-04-01T00:00:00Z")
         );
         assert_eq!(
-            parse_kindle_timestamp("Added on 2026-04-01"),
-            "2026-04-01T00:00:00Z"
+            parse_kindle_timestamp("Added on Apr 1, 2026").as_deref(),
+            Some("2026-04-01T00:00:00Z")
         );
         assert_eq!(
-            parse_kindle_timestamp("Added on Unknown Date Format"),
-            "Unknown Date Format"
+            parse_kindle_timestamp("Added on Monday, Apr 1, 2026").as_deref(),
+            Some("2026-04-01T00:00:00Z")
+        );
+        assert_eq!(
+            parse_kindle_timestamp("Added on 2026-04-01").as_deref(),
+            Some("2026-04-01T00:00:00Z")
+        );
+        assert_eq!(parse_kindle_timestamp("Added on   "), None);
+        assert_eq!(
+            parse_kindle_timestamp("Added on Unknown Date Format").as_deref(),
+            Some("Unknown Date Format")
         );
 
         let lua = r#"-- KOReader sidecar with comments, nested pboxes/pos0, single-quoted and long strings

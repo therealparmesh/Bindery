@@ -329,19 +329,13 @@ fn resolve_config_dir(
 pub(crate) fn platform_config_base() -> Option<PathBuf> {
     let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
     if cfg!(target_os = "macos") {
-        non_empty("HOME")
-            .map(PathBuf::from)
-            .or_else(dirs::home_dir)
-            .map(|path| path.join("Library/Preferences"))
+        non_empty("HOME").map(|path| PathBuf::from(path).join("Library/Preferences"))
     } else if cfg!(target_os = "windows") {
-        non_empty("APPDATA")
-            .map(PathBuf::from)
-            .or_else(dirs::config_dir)
+        non_empty("APPDATA").map(PathBuf::from)
     } else {
         non_empty("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| non_empty("HOME").map(|path| PathBuf::from(path).join(".config")))
-            .or_else(dirs::config_dir)
     }
 }
 
@@ -388,6 +382,28 @@ mod tests {
             resolve_config_dir(None, Some(OsString::new()), Some(base.path().to_path_buf()),),
             Some(expected_default),
         );
+    }
+
+    #[test]
+    fn platform_config_base_returns_none_when_env_vars_are_unset() {
+        let child = "BINDERY_PROVIDERS_UNSET_ENV_CHILD";
+        if env::var_os(child).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "http::tests::platform_config_base_returns_none_when_env_vars_are_unset",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env_remove("HOME")
+                .env_remove("APPDATA")
+                .env_remove("XDG_CONFIG_HOME")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(platform_config_base(), None);
     }
 
     struct DummyWire;

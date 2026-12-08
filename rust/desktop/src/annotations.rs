@@ -28,6 +28,7 @@ pub struct Pane {
     pub new_location: TextEdit,
     pub new_note: TextEdit,
     pub editing: Option<(i64, TextEdit)>,
+    pub confirm_delete: Option<i64>,
 }
 
 const TYPE_FILTERS: [&str; 4] = ["All", "Highlights", "Bookmarks", "Notes"];
@@ -62,6 +63,7 @@ impl Pane {
             new_location: TextEdit::new(""),
             new_note: TextEdit::new(""),
             editing: None,
+            confirm_delete: None,
         }
     }
 
@@ -135,6 +137,7 @@ impl State {
         if let Some(pane) = self.annotations.as_mut() {
             pane.items = items;
             pane.editing = None;
+            pane.confirm_delete = None;
             if clear_draft {
                 pane.new_text = TextEdit::new("");
                 pane.new_location = TextEdit::new("");
@@ -279,7 +282,10 @@ impl State {
                 let items = load_annotations(&root, &filter)?;
                 Ok(Update::Annotations(
                     items,
-                    Some(format!("Imported {n} annotation(s).")),
+                    Some(format!(
+                        "Imported {}.",
+                        theme::plural(n, "annotation", "annotations")
+                    )),
                     false,
                 ))
             });
@@ -298,10 +304,15 @@ impl State {
             let items = load_annotations(&root, &filter)?;
             let msg = if unmatched > 0 {
                 format!(
-                    "Imported {imported} annotation(s) from reader ({unmatched} unmatched title(s))."
+                    "Imported {} from reader ({}).",
+                    theme::plural(imported, "annotation", "annotations"),
+                    theme::plural(unmatched, "unmatched title", "unmatched titles")
                 )
             } else {
-                format!("Imported {imported} annotation(s) from reader.")
+                format!(
+                    "Imported {} from reader.",
+                    theme::plural(imported, "annotation", "annotations")
+                )
             };
             Ok(Update::Annotations(items, Some(msg), false))
         });
@@ -346,7 +357,7 @@ impl State {
                 };
                 std::fs::write(&dest, text).map_err(|e| e.to_string())?;
                 Ok(Update::Notice(format!(
-                    "Exported annotations to {}",
+                    "Exported annotations to {}.",
                     dest.display()
                 )))
             });
@@ -402,7 +413,7 @@ fn annotations_controls_card(
                 s.refresh_annotations();
             },
         ))
-        .child(filled_button("ann-go", "Search", p, ready, |s, _| {
+        .child(tonal_button("ann-go", "Search", p, ready, |s, _| {
             s.refresh_annotations()
         }));
 
@@ -471,7 +482,10 @@ fn annotations_controls_card(
                     let items = load_annotations(&root, &filter)?;
                     Ok(Update::Annotations(
                         items,
-                        Some(format!("Imported {n} PDF annotation(s).")),
+                        Some(format!(
+                            "Imported {}.",
+                            theme::plural(n, "PDF annotation", "PDF annotations")
+                        )),
                         false,
                     ))
                 });
@@ -653,6 +667,16 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
         )))
 }
 
+fn display_annot_type(raw: &str) -> &str {
+    match raw.to_ascii_lowercase().as_str() {
+        "highlight" => "Highlight",
+        "bookmark" => "Bookmark",
+        "note" => "Note",
+        "underline" => "Underline",
+        _ => raw,
+    }
+}
+
 fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) -> El {
     let id = ann.id;
     let mut item_card = card(p).key(format!("ann-item-{id}")).padding(14.).gap(6.);
@@ -662,7 +686,11 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
         .gap(6.)
         .child(title_sm(ann.book_title.clone(), p).grow(1.))
         .child(badge(&ann.format, BadgeTone::Primary, p))
-        .child(badge(&ann.annot_type, BadgeTone::Neutral, p));
+        .child(badge(
+            display_annot_type(&ann.annot_type),
+            BadgeTone::Neutral,
+            p,
+        ));
     if !ann.location.is_empty() {
         hdr = hdr.child(badge(&ann.location, BadgeTone::Subtle, p));
     }
@@ -732,29 +760,55 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             item_card = item_card.child(muted(&ann.notes, p));
         }
         let existing_note = ann.notes.clone();
-        item_card.child(
-            row()
-                .gap(6.)
-                .child(button(
-                    &format!("ann-edit-{id}"),
-                    "Edit note",
+        let confirming = pane.confirm_delete == Some(id);
+        let mut actions = row().gap(6.).child(button(
+            &format!("ann-edit-{id}"),
+            "Edit note",
+            p,
+            ready,
+            move |s, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.editing = Some((id, TextEdit::new(&existing_note)));
+                    a.confirm_delete = None;
+                }
+            },
+        ));
+        if confirming {
+            actions = actions
+                .child(danger_button(
+                    &format!("ann-del-confirm-{id}"),
+                    "Confirm delete",
                     p,
                     ready,
-                    move |s, _| {
+                    true,
+                    move |s, _| s.delete_annotation_entry(id),
+                ))
+                .child(button(
+                    &format!("ann-del-cancel-{id}"),
+                    "Cancel",
+                    p,
+                    ready,
+                    |s, _| {
                         if let Some(a) = s.annotations.as_mut() {
-                            a.editing = Some((id, TextEdit::new(&existing_note)));
+                            a.confirm_delete = None;
                         }
                     },
-                ))
-                .child(danger_button(
-                    &format!("ann-del-{id}"),
-                    "Delete",
-                    p,
-                    ready,
-                    false,
-                    move |s, _| s.delete_annotation_entry(id),
-                )),
-        )
+                ));
+        } else {
+            actions = actions.child(danger_button(
+                &format!("ann-del-{id}"),
+                "Delete…",
+                p,
+                ready,
+                false,
+                move |s, _| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        a.confirm_delete = Some(id);
+                    }
+                },
+            ));
+        }
+        item_card.child(actions)
     }
 }
 
@@ -807,10 +861,48 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
 
     let mut list = col().w_full().gap(8.).shrink_by(0.);
     if pane.items.is_empty() {
-        list = list.child(card(p).padding(20.).child(muted(
-            "No annotations match yet. Add a highlight, bookmark, or note above, or import from a PDF, Kindle My Clippings.txt, Kobo reader, KOReader sidecar, or Calibre JSON.",
-            p,
-        )));
+        let filtered = !pane.query.text.trim().is_empty() || pane.type_filter != 0;
+        let mut empty_card = card(p)
+            .key("ann-empty")
+            .center()
+            .py(28.)
+            .px(20.)
+            .gap(8.)
+            .child(title_sm(
+                if filtered {
+                    "No matching annotations"
+                } else {
+                    "No annotations yet"
+                },
+                p,
+            ))
+            .child(
+                muted(
+                    if filtered {
+                        "Try broadening your search query or clearing active annotation filters."
+                    } else {
+                        "Add a highlight, bookmark, or note above, or import from a PDF, Kindle My Clippings.txt, Kobo reader, KOReader sidecar, or Calibre JSON."
+                    },
+                    p,
+                )
+                .align(rune::Align::Center),
+            );
+        if filtered {
+            empty_card = empty_card.child(row().pt(4.).child(tonal_button(
+                "ann-clear-filters",
+                "Clear filters",
+                p,
+                ready,
+                |s, _| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        a.query.replace_text("");
+                        a.type_filter = 0;
+                    }
+                    s.refresh_annotations();
+                },
+            )));
+        }
+        list = list.child(empty_card);
     } else {
         for ann in &pane.items {
             list = list.child(annotation_item_card(pane, ann, ready, p));
@@ -833,6 +925,27 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .w_full()
         .h_full()
         .fill(p.surface)
+        .key_layer(|s: &mut State, k, _| {
+            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
+                return false;
+            }
+            if matches!(k.key, rune::Key::Escape) {
+                if let Some(a) = s.annotations.as_mut() {
+                    if a.editing.is_some() {
+                        a.editing = None;
+                        return true;
+                    }
+                    if a.confirm_delete.is_some() {
+                        a.confirm_delete = None;
+                        return true;
+                    }
+                }
+                s.annotations = None;
+                s.refresh();
+                return true;
+            }
+            false
+        })
         .child(top_bar(bar, p))
         .child(
             row()

@@ -309,6 +309,11 @@ pub fn kit_ref(p: Palette) -> &'static Kit {
     &cached_kits(p.dark).base
 }
 
+/// Borrow the cached tonal [`rune_kit::Kit`] for medium-emphasis neutral buttons.
+pub(crate) fn tonal_kit_ref(p: Palette) -> &'static Kit {
+    &cached_kits(p.dark).tonal
+}
+
 pub fn display(value: impl Into<String>, p: Palette) -> El {
     text(value.into())
         .font(TextStyle::new(28., 650.))
@@ -350,6 +355,11 @@ pub fn muted(value: impl Into<String>, p: Palette) -> El {
         .font(type_::BODY)
         .color(p.on_surface_variant)
         .wrap()
+}
+
+/// Format a count with proper singular/plural noun.
+pub(crate) fn plural(n: usize, singular: &str, plural_word: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural_word })
 }
 
 /// Sanitize an arbitrary string for safe use as a Rune element key segment (no `/` or spaces).
@@ -448,7 +458,7 @@ pub fn filled_button(
 ) -> El {
     Button::new(label)
         .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::ExtraLarge)
+        .control_size(ControlSize::Large)
         .disabled(!enabled)
         .on_press_tx(action)
         .build(kit_ref(p))
@@ -505,7 +515,7 @@ pub fn danger_button(
         (
             &kits.danger_solid,
             ButtonVariant::Contrast,
-            ControlSize::ExtraLarge,
+            ControlSize::Large,
         )
     } else {
         (
@@ -721,14 +731,33 @@ pub fn is_error_message(message: &str) -> bool {
         || lower.contains("could not")
         || lower.contains("invalid")
         || lower.contains("error")
-        || lower.contains("disconnected")
+        || lower.contains("reader disconnected")
+        || lower.contains("storage disconnected")
+        || lower.contains("disconnected before")
         || lower.contains("unavailable")
         || lower.contains("outside the managed library")
         || lower.contains("must be")
+        || lower.contains("must lie")
         || lower.contains("enter ")
         || lower.contains("no results")
         || lower.contains("not found")
         || lower.contains("stopped at")
+        || lower.contains("choose at least")
+        || lower.contains("choose an existing")
+        || lower.contains("select a book")
+        || lower.contains("fill in at least")
+        || lower.contains("clipboard does not")
+        || lower.contains("no cover image")
+        || lower.contains("no embedded cover")
+        || lower.contains("no matching usb")
+        || lower.contains("no books targeted")
+        || lower.contains("no matching books")
+        || lower.contains("none of the selected")
+        || lower.contains("no supported ebook")
+        || lower.contains("open a library before")
+        || lower.contains("has no match")
+        || lower.contains("library file issue")
+        || lower.contains("no bindery settings directory")
 }
 
 /// Semantic status/feedback banner for the bottom of any screen, with a live
@@ -750,6 +779,23 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
             || lower.starts_with("opened")
             || lower.starts_with("copied")
             || lower.starts_with("revealed")
+            || lower.starts_with("replaced")
+            || lower.starts_with("exported")
+            || lower.starts_with("imported")
+            || lower.starts_with("recovered")
+            || lower.starts_with("merged")
+            || lower.starts_with("converted")
+            || lower.starts_with("embedded")
+            || lower.starts_with("moved")
+            || lower.starts_with("renamed")
+            || lower.starts_with("pasted")
+            || lower.starts_with("preferred output format set")
+            || lower.starts_with("no duplicate books found")
+            || lower.starts_with("book restored")
+            || lower.starts_with("format replaced")
+            || lower.starts_with("format added")
+            || lower.starts_with("loaded embedded metadata")
+            || lower.starts_with("extracted cover")
             || lower.contains("saved.")
             || lower.contains("no problems found"));
     let (fill, fg, border) = if busy {
@@ -780,6 +826,28 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
             .wrap()
             .grow(1.),
     );
+    if !busy {
+        content = content.child(
+            row()
+                .key("status-dismiss")
+                .role("button")
+                .label("Dismiss message")
+                .focusable(true)
+                .focus_highlight(fg.alpha(0.2))
+                .w(22.)
+                .h(22.)
+                .radius(6.)
+                .center()
+                .hover(fg.alpha(0.14))
+                .on_press(|s: &mut State| {
+                    s.message.clear();
+                    if let Some(ed) = s.export_editor.as_mut() {
+                        ed.clear_message();
+                    }
+                })
+                .child(rune::icon(k.glyph.close, 12.).color(fg)),
+        );
+    }
     col()
         .key("status")
         .role("status")

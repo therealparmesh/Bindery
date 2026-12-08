@@ -163,8 +163,9 @@ impl State {
             }
             let warning = (!failures.is_empty()).then(|| {
                 format!(
-                    "Converted {} of {total} books; {} failed ({})",
+                    "Converted {} of {}; {} failed ({}).",
                     total - failures.len(),
+                    crate::theme::plural(total, "book", "books"),
                     failures.len(),
                     failures.join("; ")
                 )
@@ -202,7 +203,7 @@ impl State {
     }
 }
 
-pub(super) fn mount_dialog(prompt: &Prompt, p: Palette, overlays: &mut Vec<El>) {
+pub(super) fn mount_dialog(prompt: &Prompt, busy: bool, p: Palette, overlays: &mut Vec<El>) {
     let kit = crate::theme::kit_ref(p);
     let question = if let [item] = prompt.offers.as_slice() {
         let source = item.offer.input.to_uppercase();
@@ -213,8 +214,8 @@ pub(super) fn mount_dialog(prompt: &Prompt, p: Palette, overlays: &mut Vec<El>) 
         )
     } else {
         format!(
-            "Convert {} selected books to formats accepted by this reader, save the new formats in your library, and send them?",
-            prompt.offers.len()
+            "Convert {} to formats accepted by this reader, save the new formats in your library, and send them?",
+            crate::theme::plural(prompt.offers.len(), "selected book", "selected books")
         )
     };
     rune_kit::Dialog::new("device-convert", "Convert before sending?")
@@ -222,6 +223,7 @@ pub(super) fn mount_dialog(prompt: &Prompt, p: Palette, overlays: &mut Vec<El>) 
         .fit()
         .width(520.)
         .description(question)
+        .close_disabled(busy)
         .on_close(|s: &mut State| s.devices.conversion = None)
         .child(
             row()
@@ -231,22 +233,19 @@ pub(super) fn mount_dialog(prompt: &Prompt, p: Palette, overlays: &mut Vec<El>) 
                 .pb(16.)
                 .gap(8.)
                 .flex_wrap()
-                .child(filled_button(
-                    "device-convert-once",
-                    "Convert and send",
+                .child(rune::el().grow(1.))
+                .child(button(
+                    "device-convert-cancel",
+                    "Cancel",
                     p,
-                    true,
-                    |s, _| {
-                        if let Some(pr) = s.devices.conversion.take() {
-                            s.convert_then_send(pr, false)
-                        }
-                    },
+                    !busy,
+                    |s, _| s.devices.conversion = None,
                 ))
                 .child(tonal_button(
                     "device-convert-always",
                     "Always convert and send",
                     p,
-                    true,
+                    !busy,
                     |s, _| {
                         s.devices.auto_convert = true;
                         s.tools.prefs.auto_convert = true;
@@ -255,12 +254,16 @@ pub(super) fn mount_dialog(prompt: &Prompt, p: Palette, overlays: &mut Vec<El>) 
                         }
                     },
                 ))
-                .child(button(
-                    "device-convert-cancel",
-                    "Cancel",
+                .child(filled_button(
+                    "device-convert-once",
+                    "Convert and send",
                     p,
-                    true,
-                    |s, _| s.devices.conversion = None,
+                    !busy,
+                    |s, _| {
+                        if let Some(pr) = s.devices.conversion.take() {
+                            s.convert_then_send(pr, false)
+                        }
+                    },
                 )),
         )
         .build(kit, overlays);

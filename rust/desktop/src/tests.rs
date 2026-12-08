@@ -2689,3 +2689,200 @@ fn grid_covers_reload_on_inplace_overwrite_and_dialogs_mount_as_modals() {
     assert!(rt.find("apply-bulk").is_some());
     assert!(rt.find("cancel-bulk").is_some());
 }
+
+#[test]
+fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
+    let (_dir, lib_path) = make_library(2);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "score",
+        "Score",
+        "float",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "status",
+        "Status",
+        "enumeration",
+        false,
+        serde_json::json!({"enum_values": ["Unread", "Finished"]}),
+    )
+    .unwrap();
+    let lib = Library::open(&lib_path).unwrap();
+    let book_id = lib.books[0].id;
+    bindery_catalogue::edit(
+        &lib_path,
+        book_id,
+        &std::collections::BTreeMap::from([("#score".to_owned(), "2.0".to_owned())]),
+        None,
+    )
+    .unwrap();
+    // Simulate a pre-existing legacy enumeration value in SQLite not present in enum_values.
+    {
+        let conn = rusqlite::Connection::open(lib_path.join("metadata.db")).unwrap();
+        let col_id: i64 = conn
+            .query_row(
+                "SELECT id FROM custom_columns WHERE label = 'status'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            &format!("INSERT INTO custom_column_{col_id}(value) VALUES ('LegacyValue')"),
+            [],
+        )
+        .unwrap();
+        let val_id = conn.last_insert_rowid();
+        conn.execute(
+            &format!("INSERT INTO books_custom_column_{col_id}_link(book, value) VALUES (?1, ?2)"),
+            rusqlite::params![book_id, val_id],
+        )
+        .unwrap();
+    }
+    bindery_catalogue::annotations::add(
+        &lib_path,
+        &bindery_catalogue::annotations::NewAnnotation {
+            book_id,
+            format: "TXT".into(),
+            annot_type: "highlight".into(),
+            highlighted_text: "A memorable line.".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 1600.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Status banner classification & dismiss button.
+    assert!(!crate::theme::is_error_message("Disconnected folder."));
+    assert!(crate::theme::is_error_message(
+        "Choose at least one book format."
+    ));
+    assert!(crate::theme::is_error_message(
+        "Clipboard does not contain an image."
+    ));
+    assert!(crate::theme::is_error_message(
+        "Found 2 library file issues."
+    ));
+    rt.state.message = "Saved preferences.".into();
+    click(&mut rt, "status-dismiss");
+    assert!(rt.state.message.is_empty());
+
+    // 2. Prefs dirty/loaded guard prevents stale PrefsLoaded or tab switching from wiping edits.
+    rt.state.open_tools();
+    for _ in 0..400 {
+        if rt.state.poll_background_loads() && rt.state.tools.prefs.loaded {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(rt.state.tools.prefs.loaded);
+    click(&mut rt, "prefs-adding");
+    let before = rt.state.tools.prefs.auto_convert;
+    click(&mut rt, "pref-auto-convert-send");
+    assert_eq!(rt.state.tools.prefs.auto_convert, !before);
+    assert!(rt.state.tools.prefs.dirty);
+    // Switching tabs must not wipe the unsaved edit.
+    click(&mut rt, "prefs-metadata");
+    click(&mut rt, "prefs-adding");
+    assert_eq!(rt.state.tools.prefs.auto_convert, !before);
+    // Stale PrefsLoaded result must be ignored while dirty.
+    let stale = crate::prefs_ui::LoadedPrefs::load(true);
+    rt.state
+        .apply_update(Ok(crate::Update::PrefsLoaded(Box::new(stale))));
+    assert_eq!(rt.state.tools.prefs.auto_convert, !before);
+
+    // 3. Metadata editor: numeric equality ("2.0" vs "2"), uncommitted invalid NumberField text,
+    //    legacy enumeration option preserved, and Escape respects open popovers.
+    rt.state.tools_visible = false;
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    {
+        let ed = rt.state.editor.as_ref().unwrap();
+        assert!(
+            !ed.is_dirty(),
+            "float 2.0 formatted as 2 must not be stuck dirty"
+        );
+        assert_eq!(ed.value("#status"), "LegacyValue");
+    }
+    // Uncommitted invalid text typed into #score NumberField must mark dirty and error in changes().
+    {
+        let ed = rt.state.editor.as_mut().unwrap();
+        ed.custom
+            .iter_mut()
+            .find(|c| c.key == "#score")
+            .unwrap()
+            .number
+            .as_mut()
+            .unwrap()
+            .edit_mut()
+            .replace_text("abc");
+        assert!(ed.is_dirty());
+        assert!(ed.changes().is_err());
+        let score = ed.custom.iter_mut().find(|c| c.key == "#score").unwrap();
+        score.number.as_mut().unwrap().set_value(Some(2.0));
+        score.draft = TextEdit::new("2.0");
+    }
+    // Open enumeration Select: legacy value is included; Escape closes popover without closing editor.
+    click(&mut rt, "custom-#status-trigger");
+    assert!(
+        rt.state
+            .editor
+            .as_ref()
+            .unwrap()
+            .custom
+            .iter()
+            .find(|c| c.key == "#status")
+            .unwrap()
+            .select_open
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(0.5);
+    assert!(
+        rt.state.editor.is_some(),
+        "Escape must close open popover first instead of leaving metadata editor"
+    );
+    // Close editor cleanly.
+    rt.state.editor = None;
+
+    // 4. Annotations inline delete confirmation requires two clicks (Delete… -> Confirm delete).
+    rt.state.open_annotations(Some(book_id));
+    for _ in 0..400 {
+        if rt.state.poll_job() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let ann_id = rt.state.annotations.as_ref().unwrap().items[0].id;
+    click(&mut rt, &format!("ann-del-{ann_id}"));
+    assert_eq!(
+        rt.state.annotations.as_ref().unwrap().confirm_delete,
+        Some(ann_id)
+    );
+    assert!(rt.find(&format!("ann-del-confirm-{ann_id}")).is_some());
+    click(&mut rt, &format!("ann-del-cancel-{ann_id}"));
+    assert_eq!(rt.state.annotations.as_ref().unwrap().confirm_delete, None);
+    assert_eq!(rt.state.annotations.as_ref().unwrap().items.len(), 1);
+}

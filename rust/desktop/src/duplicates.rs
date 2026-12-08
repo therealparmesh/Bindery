@@ -91,12 +91,21 @@ impl Batch {
         Ok(())
     }
     pub fn summary(&self) -> String {
-        let mut msg = format!("Added {} books.", self.added);
+        let mut msg = format!(
+            "Added {}.",
+            crate::theme::plural(self.added, "book", "books")
+        );
         if self.updated != 0 {
-            msg.push_str(&format!(" Updated {} existing books.", self.updated));
+            msg.push_str(&format!(
+                " Updated {}.",
+                crate::theme::plural(self.updated, "existing book", "existing books")
+            ));
         }
         if self.skipped != 0 {
-            msg.push_str(&format!(" Skipped {} duplicates.", self.skipped));
+            msg.push_str(&format!(
+                " Skipped {}.",
+                crate::theme::plural(self.skipped, "duplicate", "duplicates")
+            ));
         }
         for note in &self.notes {
             msg.push('\n');
@@ -105,7 +114,7 @@ impl Batch {
         msg
     }
     fn apply(&mut self, root: &Path, choice: Choice) -> bindery_catalogue::Result<()> {
-        let input = self.pending.front().ok_or("No duplicate selected")?;
+        let input = self.pending.front().ok_or("No duplicate selected.")?;
         if matches!(choice, Choice::Skip) {
             self.skipped += 1;
         } else {
@@ -121,7 +130,7 @@ impl Batch {
                 }
                 Choice::Update(id, uuid) => {
                     if !input.candidates.contains(&(id, uuid.clone())) {
-                        return Err("Choose a matching edition".into());
+                        return Err("Choose a matching edition.".into());
                     }
                     update_duplicate(
                         root,
@@ -178,11 +187,10 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             .h_full();
     };
     let remaining = batch.pending.len();
-    let count_badge = if remaining == 1 {
-        "1 book to review".to_string()
-    } else {
-        format!("{remaining} books to review")
-    };
+    let count_badge = format!(
+        "{} to review",
+        crate::theme::plural(remaining, "book", "books")
+    );
 
     let bar = row()
         .w_full()

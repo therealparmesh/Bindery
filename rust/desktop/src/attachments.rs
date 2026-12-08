@@ -3,7 +3,7 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        button, danger_button, elevated_card, filled_button, heading, muted, section, text_field,
+        button, danger_button, filled_button, heading, muted, section, text_field, title_sm,
         tonal_button,
     },
 };
@@ -72,12 +72,17 @@ impl State {
 pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let ready = !s.busy;
-    let outer = elevated_card(p)
+    let outer = rune::col()
         .key("attachments-scroll")
         .w_full()
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
+        .padding(16.)
+        .gap(10.)
+        .radius(14.)
+        .fill(p.surface_container_low)
+        .border(1., p.outline_variant)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -96,13 +101,32 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 })),
         )
         .child(muted(
-            "Companion files stored inside this book's data/ folder.",
+            "Companion files stored inside this book’s data/ folder.",
             p,
         ))
         .child(Divider::horizontal().build(kit));
 
     if pane.entries.is_empty() {
-        el = el.child(muted("No data files attached.", p));
+        el = el.child(
+            rune::col()
+                .key("data-empty")
+                .w_full()
+                .py(18.)
+                .px(12.)
+                .gap(4.)
+                .radius(10.)
+                .fill(p.surface_container)
+                .border(1., p.outline_variant)
+                .center()
+                .child(title_sm("No data files attached", p))
+                .child(
+                    muted(
+                        "Add companion files such as notes, maps, or fonts to keep them alongside this book.",
+                        p,
+                    )
+                    .align(rune::Align::Center),
+                ),
+        );
     } else {
         el = el.child(section("Attached files", p));
         for (i, file) in pane.entries.iter().enumerate() {
@@ -110,7 +134,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             let active = pane.selected.as_deref() == Some(file.name.as_str());
             el = el.child(
                 rune_kit::SidebarRow::new(&file.name)
-                    .detail(format!("{} bytes", file.size))
+                    .detail(crate::ui::format_file_size(file.size))
                     .selected(active)
                     .on_select(move |s: &mut State, _| {
                         if !s.busy
@@ -251,9 +275,9 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         el = el.child(danger_button(
             "data-remove",
             if pane.confirm {
-                "Confirm move to Trash"
+                "Confirm move to library trash"
             } else {
-                "Move to Trash"
+                "Move to library trash"
             },
             p,
             ready,
@@ -264,7 +288,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 };
                 if a.confirm {
                     let file = name.clone();
-                    s.change_attachment("Moving data file to Trash…", move |book| {
+                    s.change_attachment("Moving data file to library trash…", move |book| {
                         book.remove(&file, false)
                     });
                 } else {
@@ -307,11 +331,11 @@ impl State {
                 FormatChange::Replace { root, id, file, .. } => {
                     bindery_catalogue::attach_format(&root, id, &file, true)
                         .map_err(|e| e.to_string())?;
-                    (root, "Format replaced")
+                    (root, "Format replaced.")
                 }
                 FormatChange::Remove { root, id, fmt } => {
                     bindery_catalogue::remove_format(&root, id, &fmt).map_err(|e| e.to_string())?;
-                    (root, "Format moved to library trash")
+                    (root, "Format moved to library trash.")
                 }
             };
             Ok(Update::Catalogue(

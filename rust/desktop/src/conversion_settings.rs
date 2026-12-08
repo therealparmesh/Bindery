@@ -174,7 +174,7 @@ pub fn view(s: &State, p: Palette) -> El {
         ),
         (
             "conv-optimize-epub",
-            "Optimize EPUB output (minify & deduplicate assets)",
+            "Optimize EPUB file size (compress and deduplicate assets)",
             lf.optimize_epub,
             |p| &mut p.look_and_feel.optimize_epub,
         ),
@@ -349,7 +349,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 .center_y()
                 .gap(8.)
                 .child(field_label("Search & replace regex rules", p).grow(1.))
-                .child(button("conv-sr-add", "+ Add rule", p, ready, |s, _| {
+                .child(button("conv-sr-add", "Add rule", p, ready, |s, _| {
                     if let Some(ed) = s.conversion_editor.as_mut() {
                         ed.sr_rules.push((TextEdit::new(""), TextEdit::new("")));
                     }

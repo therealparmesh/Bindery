@@ -133,8 +133,14 @@ impl State {
         self.tools.duplicate_groups = None;
         self.tools.confirm_empty_trash = false;
         self.message.clear();
-        self.reload_prefs();
+        if !self.tools.prefs.loaded && !self.tools.prefs.dirty {
+            self.reload_prefs();
+        }
         self.refresh_trash();
+    }
+    pub(crate) fn mark_prefs_dirty(&mut self) {
+        self.tools.prefs.dirty = true;
+        self.prefs_loader.cancel();
     }
     pub(crate) fn reload_prefs(&mut self) {
         let has_migrated = !self.tools.prefs.migrated_libraries.is_empty();
@@ -162,7 +168,10 @@ impl State {
         };
         self.run("Rebuilding library database…", move || {
             let report = bindery_catalogue::recovery::restore(&path).map_err(|e| e.to_string())?;
-            let mut message = format!("Recovered {} books.", report.books);
+            let mut message = format!(
+                "Recovered {}.",
+                theme::plural(report.books, "book", "books")
+            );
             if let Some(backup) = report.previous {
                 message.push_str(&format!(
                     " Previous database saved at {}.",
@@ -171,9 +180,9 @@ impl State {
             }
             if !report.problems.is_empty() {
                 message.push_str(&format!(
-                    " {} recovery issues: {}",
-                    report.problems.len(),
-                    report.problems.join(" • ")
+                    " {}: {}.",
+                    theme::plural(report.problems.len(), "recovery issue", "recovery issues"),
+                    report.problems.join(" · ")
                 ));
             }
             Ok(Update::Catalogue(crate::Library::open(&path)?, message))
@@ -287,9 +296,15 @@ impl State {
                 bindery_catalogue::bulk::rename_category(&root, &field, &old, new_val.as_deref())
                     .map_err(|e| e.to_string())?;
             let msg = if let Some(rep) = &new_val {
-                format!("Renamed “{old}” to “{rep}” across {count} book(s).")
+                format!(
+                    "Renamed “{old}” to “{rep}” across {}.",
+                    theme::plural(count, "book", "books")
+                )
             } else {
-                format!("Removed “{old}” from {count} book(s).")
+                format!(
+                    "Removed “{old}” from {}.",
+                    theme::plural(count, "book", "books")
+                )
             };
             Ok(Update::Catalogue(crate::Library::open(&root)?, msg))
         });
@@ -488,7 +503,9 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::AddingPrefs,
                         ready,
                         |s| {
-                            s.reload_prefs();
+                            if !s.tools.prefs.loaded && !s.tools.prefs.dirty {
+                                s.reload_prefs();
+                            }
                             s.tools.tab = Tab::AddingPrefs;
                         },
                     ))
@@ -498,7 +515,9 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::ConversionPrefs,
                         ready,
                         |s| {
-                            s.reload_prefs();
+                            if !s.tools.prefs.loaded && !s.tools.prefs.dirty {
+                                s.reload_prefs();
+                            }
                             s.tools.tab = Tab::ConversionPrefs;
                         },
                     ))
@@ -508,7 +527,9 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::MetadataPrefs,
                         ready,
                         |s| {
-                            s.reload_prefs();
+                            if !s.tools.prefs.loaded && !s.tools.prefs.dirty {
+                                s.reload_prefs();
+                            }
                             s.tools.tab = Tab::MetadataPrefs;
                         },
                     ))
@@ -535,7 +556,10 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
                 .gap(8.)
                 .child(heading("Generate catalogue", 18., p).grow(1.))
                 .child(badge(
-                    format!("{} books in current search", s.matches.len()),
+                    format!(
+                        "{} in current search",
+                        theme::plural(s.matches.len(), "book", "books")
+                    ),
                     BadgeTone::Neutral,
                     p,
                 )),
@@ -600,7 +624,7 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
                         let options = rune::FileDialogOptions {
                             file_name: Some("Catalogue.csv".to_owned()),
                             ..crate::dialog(
-                                "Save catalogue as CSV, XML, BIB, EPUB, KEPUB, AZW3, MOBI or PDF",
+                                "Save catalogue as CSV, XML, BIB, EPUB, KEPUB, AZW3, MOBI, or PDF",
                             )
                         };
                         tx.save_file(options, move |s: &mut State, answer, _| {
@@ -611,8 +635,8 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
                                     )
                                     .map_err(|e| e.to_string())?;
                                     Ok(Update::Notice(format!(
-                                        "Saved catalogue of {} books to {}",
-                                        ids.len(),
+                                        "Saved catalogue of {} to {}.",
+                                        theme::plural(ids.len(), "book", "books"),
                                         out.display()
                                     )))
                                 });
@@ -637,7 +661,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .gap(12.)
         .child(heading("Maintenance & integrity", 17., p))
         .child(muted(
-            "Verify book files on disk, back up metadata OPFs, generate catalogues, or repair bibliographic metadata.",
+            "Verify book files on disk, back up book metadata, generate catalogues, or repair bibliographic metadata.",
             p,
         ))
         .child(
@@ -674,7 +698,14 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                     .map_err(|e| e.to_string())?;
                                 Ok(Update::Catalogue(
                                     crate::Library::open(&root)?,
-                                    format!("Wrote {} metadata backups", saved.len()),
+                                    format!(
+                                        "Wrote {}.",
+                                        theme::plural(
+                                            saved.len(),
+                                            "metadata backup",
+                                            "metadata backups"
+                                        )
+                                    ),
                                 ))
                             });
                         }
@@ -706,7 +737,14 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                             s.message = if groups.is_empty() {
                                 "No duplicate books found.".into()
                             } else {
-                                format!("Found {} duplicate group(s).", groups.len())
+                                format!(
+                                    "Found {}.",
+                                    theme::plural(
+                                        groups.len(),
+                                        "duplicate group",
+                                        "duplicate groups"
+                                    )
+                                )
                             };
                             s.tools.duplicate_groups = Some(groups);
                         }
@@ -742,9 +780,9 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                         .child(
                             muted(
                                 format!(
-                                    "{} ({} books: {})",
+                                    "{} ({}: {})",
                                     group.reason,
-                                    ids.len(),
+                                    theme::plural(ids.len(), "book", "books"),
                                     ids.iter()
                                         .map(|id| format!("#{id}"))
                                         .collect::<Vec<_>>()
@@ -823,7 +861,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .gap(12.)
         .child(heading("Create, clone, or recover libraries", 17., p))
         .child(muted(
-            "Start an empty library, copy your custom columns and preferences to a new folder, or rebuild a database from OPF backups.",
+            "Start an empty library, copy your custom columns and preferences to a new folder, or rebuild a database from book metadata backups.",
             p,
         ));
     if let Some(path) = &s.tools.recover_folder {
@@ -924,7 +962,19 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
     }
     cards.push(libraries_card);
 
-    if !s.tools.removed_formats.is_empty() || !s.tools.removed.is_empty() {
+    if s.tools.removed_formats.is_empty() && s.tools.removed.is_empty() {
+        cards.push(
+            card(p)
+                .key("library-trash-empty")
+                .padding(18.)
+                .gap(6.)
+                .child(heading("Library trash is empty", 16., p))
+                .child(muted(
+                    "Removed books and formats appear here so you can restore or permanently purge them later.",
+                    p,
+                )),
+        );
+    } else {
         let mut trash = card(p)
             .padding(18.)
             .gap(10.)
@@ -950,7 +1000,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 .map_err(|e| e.to_string())?;
                             Ok(Update::Catalogue(
                                 crate::Library::open(&root)?,
-                                format!("Restored {fmt} for book {id}"),
+                                format!("Restored {fmt} for book #{id}."),
                             ))
                         })
                     }
@@ -986,7 +1036,10 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                         .map_err(|e| e.to_string())?;
                                     Ok(Update::Catalogue(
                                         crate::Library::open(&root)?,
-                                        format!("Permanently removed {n} trashed item(s)."),
+                                        format!(
+                                            "Permanently removed {}.",
+                                            theme::plural(n, "trashed item", "trashed items")
+                                        ),
                                     ))
                                 });
                             }
@@ -1025,7 +1078,10 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                     }
                                     Ok(Update::Catalogue(
                                         crate::Library::open(&root)?,
-                                        format!("Restored {restored} item(s) from trash."),
+                                        format!(
+                                            "Restored {} from library trash.",
+                                            theme::plural(restored, "item", "items")
+                                        ),
                                     ))
                                 });
                             }
@@ -1111,80 +1167,107 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .child(actions);
     cards.push(form);
 
-    if let Some(lib) = &s.library
-        && !lib.saved_searches.is_empty()
-    {
-        let mut list = card(p).padding(18.).child(section("Saved expressions", p));
-        for (idx, (name, query)) in lib.saved_searches.iter().enumerate() {
-            let (label, value) = (name.clone(), query.clone());
-            let apply = query.clone();
-            list = list.child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(tonal_button(
-                        &format!("open-search-{idx}"),
-                        name,
+    if let Some(lib) = &s.library {
+        if lib.saved_searches.is_empty() {
+            cards.push(
+                card(p)
+                    .key("saved-searches-empty")
+                    .padding(18.)
+                    .gap(6.)
+                    .child(section("Saved expressions", p))
+                    .child(muted(
+                        "No saved searches yet. Name a search expression above to save it for quick filtering.",
                         p,
-                        ready,
-                        move |s, _| {
-                            s.query = TextEdit::new(&apply);
-                            s.tools_visible = false;
-                            s.page = 0;
-                            s.filter();
-                        },
-                    ))
-                    .child(muted(query, p).truncate().grow(1.))
-                    .child(button(
-                        &format!("edit-search-{idx}"),
-                        "Edit",
-                        p,
-                        ready,
-                        move |s, _| {
-                            s.tools.search_name = TextEdit::new(&label);
-                            s.tools.search_query = TextEdit::new(&value);
-                        },
                     )),
             );
+        } else {
+            let mut list = card(p).padding(18.).child(section("Saved expressions", p));
+            for (idx, (name, query)) in lib.saved_searches.iter().enumerate() {
+                let (label, value) = (name.clone(), query.clone());
+                let apply = query.clone();
+                list = list.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(tonal_button(
+                            &format!("open-search-{idx}"),
+                            name,
+                            p,
+                            ready,
+                            move |s, _| {
+                                s.query = TextEdit::new(&apply);
+                                s.tools_visible = false;
+                                s.page = 0;
+                                s.filter();
+                            },
+                        ))
+                        .child(muted(query, p).truncate().grow(1.))
+                        .child(button(
+                            &format!("edit-search-{idx}"),
+                            "Edit",
+                            p,
+                            ready,
+                            move |s, _| {
+                                s.tools.search_name = TextEdit::new(&label);
+                                s.tools.search_query = TextEdit::new(&value);
+                            },
+                        )),
+                );
+            }
+            cards.push(list);
         }
-        cards.push(list);
     }
     cards
+}
+
+const CUSTOM_COLUMN_TYPES: [(&str, &str); 10] = [
+    ("text", "Text"),
+    ("series", "Series"),
+    ("rating", "Rating"),
+    ("bool", "Yes / No"),
+    ("int", "Whole number"),
+    ("float", "Decimal number"),
+    ("datetime", "Date"),
+    ("comments", "Long text"),
+    ("enumeration", "Fixed choices"),
+    ("composite", "Computed template"),
+];
+
+pub(crate) fn custom_column_type_label(kind: &str) -> &str {
+    CUSTOM_COLUMN_TYPES
+        .iter()
+        .find_map(|&(k, label)| (k == kind).then_some(label))
+        .unwrap_or(kind)
 }
 
 fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>) -> Vec<El> {
     let kit = theme::kit_ref(p);
     let mut cards = Vec::new();
-    let col_types = [
-        "text",
-        "series",
-        "rating",
-        "bool",
-        "int",
-        "float",
-        "datetime",
-        "comments",
-        "enumeration",
-        "composite",
-    ];
-    let current_kind = s.tools.kind.trim();
-    let type_select = rune_kit::Select::new("col-type", &col_types)
+    let col_labels: [&str; 10] = CUSTOM_COLUMN_TYPES.map(|(_, label)| label);
+    let current_kind = if s.tools.kind.trim().is_empty() {
+        "text"
+    } else {
+        s.tools.kind.trim()
+    };
+    let current_label = custom_column_type_label(current_kind);
+    let type_select = rune_kit::Select::new("col-type", &col_labels)
         .label("Column type")
-        .current(Some(if current_kind.is_empty() {
-            "text"
-        } else {
-            current_kind
-        }))
+        .current(Some(current_label))
         .appearance(rune_kit::SelectAppearance::Field)
-        .width(150.)
+        .width(176.)
         .open(s.tools.kind_select_open)
         .disabled(!ready)
         .on_toggle(|s: &mut State| s.tools.kind_select_open = !s.tools.kind_select_open)
         .on_close(|s: &mut State| s.tools.kind_select_open = false)
         .on_choose(|s: &mut State, picked: &str, _| {
             s.tools.kind_select_open = false;
-            s.tools.kind = picked.to_owned();
+            if let Some(&(kind, _)) = CUSTOM_COLUMN_TYPES.iter().find(|&&(_, lbl)| lbl == picked) {
+                s.tools.kind = kind.to_owned();
+                if kind != "text" {
+                    s.tools.multiple = false;
+                }
+            }
         })
         .build(kit, overlays);
     let mut create_card = card(p)
@@ -1228,7 +1311,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                         .label("Type")
                         .control(type_select)
                         .build(kit)
-                        .w(150.),
+                        .w(176.),
                 ),
         );
     if current_kind == "enumeration" {
@@ -1250,89 +1333,98 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
             p,
         ));
     }
-    cards.push(
-        create_card.child(
-            row()
-                .gap(14.)
-                .center_y()
-                .child(theme::switch_control(
-                    "multiple-values",
-                    "Multiple text values",
-                    s.tools.multiple,
-                    p,
-                    ready,
-                    |s| s.tools.multiple = !s.tools.multiple,
-                ))
-                .child(filled_button(
-                    "save-column",
-                    "Create column",
-                    p,
-                    ready && !s.tools.name.text.is_empty() && !s.tools.label.text.is_empty(),
-                    |s, _| s.create_column(),
-                )),
-        ),
-    );
-    if let Some(lib) = &s.library
-        && !lib.custom_columns.is_empty()
-    {
-        let mut existing = card(p)
-            .key("existing-custom-columns")
-            .padding(18.)
-            .gap(10.)
-            .child(section("Existing custom columns", p));
-        for col_info in &lib.custom_columns {
-            let key_del = col_info.key.clone();
-            let confirming =
-                s.tools.confirm_delete_column.as_deref() == Some(col_info.key.as_str());
-            let mut line = row()
-                .key(format!("col-row-{}", col_info.key))
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(badge(&col_info.key, BadgeTone::Neutral, p))
-                .child(
-                    muted(
-                        format!(
-                            "{} · {}{}",
-                            col_info.name,
-                            col_info.kind,
-                            if col_info.multiple { " (multi)" } else { "" }
-                        ),
+    let mut create_actions = row().gap(14.).center_y();
+    if current_kind == "text" {
+        create_actions = create_actions.child(theme::switch_control(
+            "multiple-values",
+            "Multiple text values",
+            s.tools.multiple,
+            p,
+            ready,
+            |s| s.tools.multiple = !s.tools.multiple,
+        ));
+    }
+    create_actions = create_actions.child(filled_button(
+        "save-column",
+        "Create column",
+        p,
+        ready && !s.tools.name.text.is_empty() && !s.tools.label.text.is_empty(),
+        |s, _| s.create_column(),
+    ));
+    cards.push(create_card.child(create_actions));
+    if let Some(lib) = &s.library {
+        if lib.custom_columns.is_empty() {
+            cards.push(
+                card(p)
+                    .key("existing-custom-columns-empty")
+                    .padding(18.)
+                    .gap(6.)
+                    .child(section("Existing custom columns", p))
+                    .child(muted(
+                        "No custom columns yet. Create one above to track extra fields like reading status, shelf location, or word count.",
                         p,
-                    )
-                    .grow(1.),
-                );
-            if confirming {
-                let k = key_del;
-                line = line
-                    .child(danger_button(
-                        &format!("confirm-del-col-{}", col_info.key),
-                        "Confirm delete",
+                    )),
+            );
+        } else {
+            let mut existing = card(p)
+                .key("existing-custom-columns")
+                .padding(18.)
+                .gap(10.)
+                .child(section("Existing custom columns", p));
+            for col_info in &lib.custom_columns {
+                let key_del = col_info.key.clone();
+                let confirming =
+                    s.tools.confirm_delete_column.as_deref() == Some(col_info.key.as_str());
+                let mut line = row()
+                    .key(format!("col-row-{}", col_info.key))
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(badge(&col_info.key, BadgeTone::Neutral, p))
+                    .child(
+                        muted(
+                            format!(
+                                "{} · {}{}",
+                                col_info.name,
+                                custom_column_type_label(&col_info.kind),
+                                if col_info.multiple { " (multiple)" } else { "" }
+                            ),
+                            p,
+                        )
+                        .grow(1.),
+                    );
+                if confirming {
+                    let k = key_del;
+                    line = line
+                        .child(danger_button(
+                            &format!("confirm-del-col-{}", col_info.key),
+                            "Confirm delete",
+                            p,
+                            ready,
+                            true,
+                            move |s, _| s.delete_column(k.clone()),
+                        ))
+                        .child(button(
+                            &format!("cancel-del-col-{}", col_info.key),
+                            "Cancel",
+                            p,
+                            ready,
+                            |s, _| s.tools.confirm_delete_column = None,
+                        ));
+                } else {
+                    line = line.child(danger_button(
+                        &format!("del-col-{}", col_info.key),
+                        "Delete…",
                         p,
                         ready,
-                        true,
-                        move |s, _| s.delete_column(k.clone()),
-                    ))
-                    .child(button(
-                        &format!("cancel-del-col-{}", col_info.key),
-                        "Cancel",
-                        p,
-                        ready,
-                        |s, _| s.tools.confirm_delete_column = None,
+                        false,
+                        move |s, _| s.tools.confirm_delete_column = Some(key_del.clone()),
                     ));
-            } else {
-                line = line.child(danger_button(
-                    &format!("del-col-{}", col_info.key),
-                    "Delete…",
-                    p,
-                    ready,
-                    false,
-                    move |s, _| s.tools.confirm_delete_column = Some(key_del.clone()),
-                ));
+                }
+                existing = existing.child(line);
             }
-            existing = existing.child(line);
+            cards.push(existing);
         }
-        cards.push(existing);
     }
     cards
 }
@@ -1430,7 +1522,16 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
             "publisher" => &cats.publishers,
             _ => &cats.tags,
         };
-        if !items.is_empty() {
+        if items.is_empty() {
+            cards.push(
+                card(p)
+                    .key("manage-categories-empty")
+                    .padding(18.)
+                    .gap(6.)
+                    .child(section("Existing values", p))
+                    .child(muted("No values found for this category yet.", p)),
+            );
+        } else {
             let mut chips = row().w_full().gap(6.).flex_wrap();
             for (i, (val, count)) in items.iter().take(60).enumerate() {
                 let picked = val.clone();
@@ -1496,7 +1597,7 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .gap(12.)
         .child(heading("Virtual libraries", 17., p))
         .child(muted(
-            "Create named subsets of your library using any search expression. Active virtual libraries scope both the book list and Tag Browser.",
+            "Create named subsets of your library using any search expression. Active virtual libraries scope both the book list and Tag browser.",
             p,
         ))
         .child(
@@ -1531,54 +1632,66 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .child(actions);
     cards.push(form);
 
-    if let Some(lib) = &s.library
-        && !lib.virtual_libraries.is_empty()
-    {
-        let mut list = card(p)
-            .padding(18.)
-            .child(section("Saved virtual libraries", p));
-        for (idx, (name, query)) in lib.virtual_libraries.iter().enumerate() {
-            let (label, value) = (name.clone(), query.clone());
-            let apply_name = name.clone();
-            let active = s.active_virtual_library.as_deref() == Some(name.as_str());
-            list = list.child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(
-                        rune_kit::Button::new(name)
-                            .variant(if active {
-                                rune_kit::ButtonVariant::Neutral
-                            } else {
-                                rune_kit::ButtonVariant::Outline
-                            })
-                            .control_size(rune_kit::ControlSize::Small)
-                            .pressed(active)
-                            .disabled(!ready)
-                            .on_press(move |s: &mut State| {
-                                s.active_virtual_library = Some(apply_name.clone());
-                                s.tools_visible = false;
-                                s.page = 0;
-                                s.filter();
-                            })
-                            .build(kit)
-                            .key(format!("open-vl-{idx}")),
-                    )
-                    .child(muted(query, p).truncate().grow(1.))
-                    .child(button(
-                        &format!("edit-vl-{idx}"),
-                        "Edit",
+    if let Some(lib) = &s.library {
+        if lib.virtual_libraries.is_empty() {
+            cards.push(
+                card(p)
+                    .key("virtual-libraries-empty")
+                    .padding(18.)
+                    .gap(6.)
+                    .child(section("Saved virtual libraries", p))
+                    .child(muted(
+                        "No virtual libraries yet. Save one above to switch between focused subsets of your books.",
                         p,
-                        ready,
-                        move |s, _| {
-                            s.tools.vl_name = TextEdit::new(&label);
-                            s.tools.vl_query = TextEdit::new(&value);
-                        },
                     )),
             );
+        } else {
+            let mut list = card(p)
+                .padding(18.)
+                .child(section("Saved virtual libraries", p));
+            for (idx, (name, query)) in lib.virtual_libraries.iter().enumerate() {
+                let (label, value) = (name.clone(), query.clone());
+                let apply_name = name.clone();
+                let active = s.active_virtual_library.as_deref() == Some(name.as_str());
+                list = list.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(
+                            rune_kit::Button::new(name)
+                                .variant(if active {
+                                    rune_kit::ButtonVariant::Neutral
+                                } else {
+                                    rune_kit::ButtonVariant::Outline
+                                })
+                                .control_size(rune_kit::ControlSize::Small)
+                                .pressed(active)
+                                .disabled(!ready)
+                                .on_press(move |s: &mut State| {
+                                    s.active_virtual_library = Some(apply_name.clone());
+                                    s.tools_visible = false;
+                                    s.page = 0;
+                                    s.filter();
+                                })
+                                .build(kit)
+                                .key(format!("open-vl-{idx}")),
+                        )
+                        .child(muted(query, p).truncate().grow(1.))
+                        .child(button(
+                            &format!("edit-vl-{idx}"),
+                            "Edit",
+                            p,
+                            ready,
+                            move |s, _| {
+                                s.tools.vl_name = TextEdit::new(&label);
+                                s.tools.vl_query = TextEdit::new(&value);
+                            },
+                        )),
+                );
+            }
+            cards.push(list);
         }
-        cards.push(list);
     }
     cards
 }

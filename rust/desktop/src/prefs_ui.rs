@@ -25,6 +25,8 @@ pub(crate) struct PrefsState {
     pub(crate) calibre_dir: Option<PathBuf>,
     pub(crate) bindery_dir: Option<PathBuf>,
     pub(crate) migrated_libraries: Vec<PathBuf>,
+    pub(crate) loaded: bool,
+    pub(crate) dirty: bool,
 }
 
 impl Default for PrefsState {
@@ -56,6 +58,8 @@ impl Default for PrefsState {
             calibre_dir: None,
             bindery_dir: None,
             migrated_libraries: Vec::new(),
+            loaded: false,
+            dirty: false,
         }
     }
 }
@@ -107,6 +111,7 @@ impl PrefsState {
         self.adding = loaded.adding;
         self.auto_convert = loaded.auto_convert;
         self.output_format = loaded.output_format;
+        self.output_format_combo = rune_kit::ComboboxState::default();
         self.input_order = TextEdit::new(loaded.input_order);
         self.calibre_dir = loaded.calibre_dir;
         self.bindery_dir = loaded.bindery_dir;
@@ -119,6 +124,8 @@ impl PrefsState {
             self.max_tags = NumberFieldState::new(Some(f64::from(metadata.max_tags)));
             self.metadata = metadata;
         }
+        self.loaded = true;
+        self.dirty = false;
     }
 }
 
@@ -140,6 +147,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         ready && st.adding.add_formats_to_existing,
         move |s, idx, _| {
             if let Some(&val) = automerge_values.get(idx) {
+                s.mark_prefs_dirty();
                 s.tools.prefs.adding.automerge = val.to_owned();
             }
         },
@@ -151,7 +159,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .gap(12.)
         .child(heading("Adding books & devices", 18., p))
         .child(muted(
-            "Essential import and device-transfer preferences. All other adding options use standard calibre defaults.",
+            "Essential import and device-transfer preferences. All other adding options use standard Calibre defaults.",
             p,
         ))
         .child(section("Duplicate handling on Add books", p))
@@ -162,6 +170,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s| {
+                s.mark_prefs_dirty();
                 s.tools.prefs.adding.add_formats_to_existing =
                     !s.tools.prefs.adding.add_formats_to_existing
             },
@@ -186,7 +195,10 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             st.auto_convert,
             p,
             ready,
-            |s| s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert,
+            |s| {
+                s.mark_prefs_dirty();
+                s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert;
+            },
         )))
         .child(row().pt(4.).child(filled_button(
             "pref-save-adding",
@@ -194,6 +206,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s, _| {
+                s.prefs_loader.cancel();
                 let adding = s.tools.prefs.adding.clone();
                 let auto_convert = s.tools.prefs.auto_convert;
                 s.run("Saving preferences…", move || {
@@ -207,7 +220,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
 
     let mut migrate_actions = row().w_full().gap(8.).flex_wrap();
     if let (Some(src), Some(dst)) = (st.calibre_dir.clone(), st.bindery_dir.clone()) {
-        migrate_actions = migrate_actions.child(filled_button(
+        migrate_actions = migrate_actions.child(tonal_button(
             "pref-migrate-detected",
             "Import detected Calibre settings",
             p,
@@ -215,7 +228,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             move |s, _| {
                 let src = src.clone();
                 let dst = dst.clone();
-                s.run("Migrating Calibre preferences…", move || {
+                s.run("Importing Calibre settings…", move || {
                     let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
                         .map_err(|e| e.to_string())?;
                     Ok(Update::CalibreMigrated(report))
@@ -240,10 +253,10 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 return;
             };
             tx.open_folder(
-                crate::dialog("Choose Calibre settings folder to migrate"),
+                crate::dialog("Choose Calibre settings folder to import"),
                 move |s: &mut State, answer, _| {
                     if let Some(src) = s.picked(answer) {
-                        s.run("Migrating Calibre preferences…", move || {
+                        s.run("Importing Calibre settings…", move || {
                             let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
                                 .map_err(|e| e.to_string())?;
                             Ok(Update::CalibreMigrated(report))
@@ -329,10 +342,11 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
     )
     .label("Preferred output format")
     .current(Some(current_fmt.as_str()))
-    .search_placeholder("Search 28 output formats…")
+    .search_placeholder(format!("Search {} output formats…", output_options.len()))
     .width(240.)
     .disabled(!ready)
     .on_choose(|s: &mut State, picked: &str, _| {
+        s.prefs_loader.cancel();
         let ext = picked.to_owned();
         s.run("Saving preferred output format…", move || {
             cat_prefs::set_output_format(&ext).map_err(|e| e.to_string())?;
@@ -374,10 +388,13 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                                         &st.input_order,
                                         "pref-input-format-order",
                                         "Preferred input format order",
-                                        "EPUB, AZW3, MOBI, DOCX, ...",
+                                        "EPUB, AZW3, MOBI, DOCX, …",
                                         p,
                                         ready,
-                                        |s: &mut State| &mut s.tools.prefs.input_order,
+                                        |s: &mut State| {
+                                            s.mark_prefs_dirty();
+                                            &mut s.tools.prefs.input_order
+                                        },
                                     )
                                     .grow(1.),
                                 )
@@ -387,6 +404,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                                     p,
                                     ready,
                                     |s, _| {
+                                        s.prefs_loader.cancel();
                                         let items: Vec<String> = s
                                             .tools
                                             .prefs
@@ -428,6 +446,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             p,
             ready,
             move |s| {
+                s.mark_prefs_dirty();
                 let entry = s
                     .tools
                     .prefs
@@ -459,6 +478,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .on_choose(|s: &mut State, picked: &str, _| {
             s.tools.prefs.amazon_domain_open = false;
             if let Some(dom) = picked.strip_prefix("amazon.") {
+                s.mark_prefs_dirty();
                 s.tools.prefs.metadata.amazon_domain = dom.to_owned();
             }
         })
@@ -487,7 +507,8 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             p,
             ready,
             |s| {
-                s.tools.prefs.metadata.append_comments = !s.tools.prefs.metadata.append_comments
+                s.mark_prefs_dirty();
+                s.tools.prefs.metadata.append_comments = !s.tools.prefs.metadata.append_comments;
             },
         )))
         .child(
@@ -505,7 +526,10 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                         .width(Some(120.))
                         .caret_color(p.primary)
                         .disabled(!ready)
-                        .on_edit(|s: &mut State| &mut s.tools.prefs.max_tags)
+                        .on_edit(|s: &mut State| {
+                            s.mark_prefs_dirty();
+                            &mut s.tools.prefs.max_tags
+                        })
                         .on_focus_change(|s: &mut State, focused, _| {
                             s.set_input_focus("pref-md-max-tags", focused)
                         })
@@ -529,6 +553,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                             return;
                         }
                     };
+                    s.prefs_loader.cancel();
                     s.tools.prefs.metadata.max_tags = max_tags;
                     let metadata = s.tools.prefs.metadata.clone();
                     s.run("Saving metadata download preferences…", move || {

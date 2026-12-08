@@ -636,9 +636,12 @@ impl State {
             Ok(Update::LibraryCheck(report)) => {
                 let count: usize = report.values().map(Vec::len).sum();
                 self.message = if count == 0 {
-                    "No problems found in library files".into()
+                    "No problems found in library files.".into()
                 } else {
-                    format!("Found {count} library file issue(s)")
+                    format!(
+                        "Found {}.",
+                        theme::plural(count, "library file issue", "library file issues")
+                    )
                 };
                 self.tools.check_report = Some(report);
             }
@@ -677,21 +680,23 @@ impl State {
                 let n_files = report.files_migrated.len();
                 let n_libs = report.libraries_found.len();
                 self.tools.prefs.migrated_libraries = report.libraries_found;
+                self.tools.prefs.dirty = false;
+                self.tools.prefs.loaded = false;
                 self.reload_prefs();
                 self.message = match (n_files, n_libs) {
                     (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
                     (0, l) => format!(
-                        "Settings already share this folder; found {l} Calibre librar{}.",
-                        if l == 1 { "y" } else { "ies" }
+                        "Settings already share this folder; found {}.",
+                        theme::plural(l, "Calibre library", "Calibre libraries")
                     ),
                     (f, 0) => format!(
-                        "Imported {f} Calibre settings file{}.",
-                        if f == 1 { "" } else { "s" }
+                        "Imported {}.",
+                        theme::plural(f, "Calibre settings file", "Calibre settings files")
                     ),
                     (f, l) => format!(
-                        "Imported {f} Calibre settings file{} and found {l} Calibre librar{}.",
-                        if f == 1 { "" } else { "s" },
-                        if l == 1 { "y" } else { "ies" }
+                        "Imported {} and found {}.",
+                        theme::plural(f, "Calibre settings file", "Calibre settings files"),
+                        theme::plural(l, "Calibre library", "Calibre libraries")
                     ),
                 };
             }
@@ -701,11 +706,11 @@ impl State {
             }
             Ok(Update::KoboCoverSaved) => {
                 self.devices.kobo_cover = None;
-                self.message = "Kobo cover settings saved".into();
+                self.message = "Kobo cover settings saved.".into();
             }
             Ok(Update::KoboEpubSaved) => {
                 self.devices.kobo_epub = None;
-                self.message = "Kobo EPUB settings saved".into();
+                self.message = "Kobo EPUB settings saved.".into();
             }
             Ok(Update::KoboVisibilitySaved) => {
                 self.devices.kobo_visibility = None;
@@ -745,7 +750,7 @@ impl State {
                 self.message.clear();
             }
             Ok(Update::XteinkMatch(None)) => {
-                self.message = "This reader book has no match in the open library".into();
+                self.message = "This reader book has no match in the open library.".into();
             }
             Ok(Update::FolderFilesFound(dir, files)) => {
                 if files.is_empty() {
@@ -791,8 +796,10 @@ impl State {
                 }
             }
             Ok(Update::PrefsLoaded(loaded)) => {
-                self.tools.prefs.apply_loaded(*loaded);
-                self.devices.auto_convert = self.tools.prefs.auto_convert;
+                if !self.tools.prefs.dirty {
+                    self.tools.prefs.apply_loaded(*loaded);
+                    self.devices.auto_convert = self.tools.prefs.auto_convert;
+                }
             }
             Ok(Update::Repair(path, result)) => self.received_repair(path, result),
             Ok(Update::RepairKeySaved(cleared)) => self.on_repair_key_saved(cleared),
@@ -1029,13 +1036,16 @@ impl State {
                     .map_err(|e| e.to_string())?;
             let msg = if delete_others {
                 format!(
-                    "Merged {} book(s) ({} format(s) added, {} moved to trash).",
-                    rep.merged_books, rep.added_formats, rep.removed_books
+                    "Merged {} ({} added, {} moved to library trash).",
+                    theme::plural(rep.merged_books, "book", "books"),
+                    theme::plural(rep.added_formats, "format", "formats"),
+                    rep.removed_books
                 )
             } else {
                 format!(
-                    "Merged {} book(s) ({} format(s) added; source records kept).",
-                    rep.merged_books, rep.added_formats
+                    "Merged {} ({} added; source records kept).",
+                    theme::plural(rep.merged_books, "book", "books"),
+                    theme::plural(rep.added_formats, "format", "formats")
                 )
             };
             Ok(Update::Catalogue(Library::open(&root)?, msg))
@@ -1201,14 +1211,15 @@ impl State {
                     .map_err(|e| e.to_string())?;
                 let msg = if rep.errors.is_empty() {
                     format!(
-                        "Embedded metadata into {} format(s) ({} skipped).",
-                        rep.updated_formats, rep.skipped_formats
+                        "Embedded metadata into {} ({} skipped).",
+                        theme::plural(rep.updated_formats, "format", "formats"),
+                        rep.skipped_formats
                     )
                 } else {
                     format!(
-                        "Embedded {} format(s) with {} error(s): {}",
-                        rep.updated_formats,
-                        rep.errors.len(),
+                        "Embedded {} with {}: {}",
+                        theme::plural(rep.updated_formats, "format", "formats"),
+                        theme::plural(rep.errors.len(), "error", "errors"),
                         rep.errors.join("; ")
                     )
                 };
@@ -1247,15 +1258,15 @@ impl State {
                         .map_err(|e| e.to_string())?;
                         let msg = if delete_after {
                             format!(
-                                "Moved {} book(s) to {} ({} moved to trash).",
-                                rep.copied_books,
+                                "Moved {} to {} ({} moved to library trash).",
+                                theme::plural(rep.copied_books, "book", "books"),
                                 dst_root.display(),
                                 rep.deleted_books
                             )
                         } else {
                             format!(
-                                "Copied {} book(s) to {}.",
-                                rep.copied_books,
+                                "Copied {} to {}.",
+                                theme::plural(rep.copied_books, "book", "books"),
                                 dst_root.display()
                             )
                         };
@@ -1389,9 +1400,12 @@ impl State {
         let next_pos =
             (current_pos as isize + delta).clamp(0, (self.matches.len() - 1) as isize) as usize;
         let next_id = lib.books[self.matches[next_pos]].id;
+        let prev_page = self.page;
         self.page = next_pos / PAGE_SIZE;
         self.select(Some(next_id));
-        self.refresh_grid_covers();
+        if self.page != prev_page {
+            self.refresh_grid_covers();
+        }
     }
 
     fn filter(&mut self) {
@@ -1658,7 +1672,7 @@ impl State {
                 bindery_catalogue::restore_book(&root, id).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     Library::open(&root)?,
-                    "Book restored".into(),
+                    "Book restored.".into(),
                 ))
             })
         }
@@ -1699,7 +1713,7 @@ impl State {
                                 .map_err(|e| e.to_string())?;
                             Ok(Update::Catalogue(
                                 Library::open(&root)?,
-                                "Format added".into(),
+                                "Format added.".into(),
                             ))
                         });
                     }
@@ -1721,7 +1735,7 @@ impl State {
                             .save_book(&root, &book, &out)
                             .map_err(|e| e.to_string())?;
                         Ok(Update::Notice(format!(
-                            "Saved {} to {}",
+                            "Saved “{}” to {}.",
                             book.title,
                             out.display()
                         )))
@@ -1745,7 +1759,7 @@ impl State {
             if let Some(out) = s.picked(answer) {
                 s.run("Saving a copy…", move || {
                     actions::export_copy(&root, id, &src, &out)?;
-                    Ok(Update::Notice(format!("Saved {}", out.display())))
+                    Ok(Update::Notice(format!("Saved {}.", out.display())))
                 });
             }
         });
@@ -1763,7 +1777,7 @@ impl State {
             bindery_catalogue::remove(&root, id).map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 Library::open(&root)?,
-                "Book removed".into(),
+                "Moved book to library trash.".into(),
             ))
         });
     }
@@ -1789,9 +1803,16 @@ impl State {
                 }
             }
             let msg = if errors.is_empty() {
-                format!("Moved {removed} books to the library trash.")
+                format!(
+                    "Moved {} to library trash.",
+                    theme::plural(removed, "book", "books")
+                )
             } else {
-                format!("Removed {removed} books ({} errors).", errors.len())
+                format!(
+                    "Moved {} to library trash ({}).",
+                    theme::plural(removed, "book", "books"),
+                    theme::plural(errors.len(), "error", "errors")
+                )
             };
             Ok(Update::Catalogue(Library::open(&root)?, msg))
         });
@@ -1823,7 +1844,8 @@ impl State {
                             saved += 1;
                         }
                         Ok(Update::Notice(format!(
-                            "Saved {saved} books to {}",
+                            "Saved {} to {}.",
+                            theme::plural(saved, "book", "books"),
                             out.display()
                         )))
                     });
@@ -1868,12 +1890,17 @@ impl State {
                 }
             }
             let msg = if errors.is_empty() {
-                format!("Converted {converted} books to {}.", ext.to_uppercase())
+                format!(
+                    "Converted {} to {}.",
+                    theme::plural(converted, "book", "books"),
+                    ext.to_uppercase()
+                )
             } else {
                 format!(
-                    "Converted {converted} books to {} ({} error(s): {}).",
+                    "Converted {} to {} ({}: {}).",
+                    theme::plural(converted, "book", "books"),
                     ext.to_uppercase(),
-                    errors.len(),
+                    theme::plural(errors.len(), "error", "errors"),
                     errors.join("; ")
                 )
             };
@@ -1899,7 +1926,7 @@ impl State {
             let verb = if replace { "Updated" } else { "Added" };
             Ok(Update::Catalogue(
                 Library::open(&root)?,
-                format!("{verb} {} for this book", ext.to_uppercase()),
+                format!("{verb} {} for this book.", ext.to_uppercase()),
             ))
         });
     }
@@ -1924,7 +1951,7 @@ impl State {
             if let Some(out) = s.picked(answer) {
                 s.run("Converting book…", move || {
                     actions::convert(&root, id, &src, &out)?;
-                    Ok(Update::Notice(format!("Saved {}", out.display())))
+                    Ok(Update::Notice(format!("Saved {}.", out.display())))
                 });
             }
         });
@@ -2221,6 +2248,37 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         |s, tx| {
             if !s.busy && s.selected.is_some() {
                 s.copy_book_metadata(tx);
+            }
+        },
+    ),
+    menu_entry(
+        "Book",
+        "menu-annotations",
+        "Annotations…",
+        None,
+        |s, _| {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                let book_id = s.selected;
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.open_annotations(book_id);
+            }
+        },
+    ),
+    NativeMenuEntry::Separator("Book"),
+    menu_entry(
+        "Book",
+        "menu-remove-book",
+        "Remove from Library…",
+        None,
+        |s, _| {
+            if !s.busy && s.selected.is_some() && s.can_leave_editor() {
+                s.leave_transient_screens();
+                s.tools_visible = false;
+                s.close_devices();
+                s.details_visible = true;
+                s.confirming_removal = true;
             }
         },
     ),

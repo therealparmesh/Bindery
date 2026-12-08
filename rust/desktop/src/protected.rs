@@ -35,7 +35,10 @@ impl State {
         self.protected.source = Some(source);
         self.protected.selected.clear();
         self.protected.page = 0;
-        self.message = format!("Found {} Kobo titles.", books.len());
+        self.message = format!(
+            "Found {}.",
+            crate::theme::plural(books.len(), "Kobo title", "Kobo titles")
+        );
         self.protected.books = books
     }
     fn import_selected_kobo(&mut self) {
@@ -67,7 +70,11 @@ impl State {
                     Err(e) => errors.push(format!("{}: {e}", book.title)),
                 }
             }
-            let mut msg = format!("Imported {added} books. Skipped {duplicates} duplicates.");
+            let mut msg = format!(
+                "Imported {}. Skipped {}.",
+                crate::theme::plural(added, "book", "books"),
+                crate::theme::plural(duplicates, "duplicate", "duplicates")
+            );
             if !errors.is_empty() {
                 msg.push_str(&format!("\n{}", errors.join("\n")))
             }
@@ -90,6 +97,16 @@ pub fn view(s: &State, p: Palette) -> El {
         .min_h(0.)
         .grow(1.)
         .gap(12.)
+        .key_layer(|s: &mut State, k, _| {
+            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
+                return false;
+            }
+            if matches!(k.key, rune::Key::Escape) {
+                s.protected = Pane::default();
+                return true;
+            }
+            false
+        })
         .child(
             row()
                 .w_full()
@@ -276,7 +293,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 |s, _| s.import_selected_kobo(),
             ))
             .child(badge(
-                format!("{} titles", pane.books.len()),
+                crate::theme::plural(pane.books.len(), "title", "titles"),
                 BadgeTone::Neutral,
                 p,
             )),
@@ -324,23 +341,31 @@ pub fn view(s: &State, p: Palette) -> El {
         })
         .child(list_inner)
         .scroll_bar(kit);
-    body.child(list).child(
-        row()
-            .key("kobo-pager")
-            .gap(8.)
-            .child(button(
-                "kobo-prev",
-                "Previous",
-                p,
-                ready && pane.page > 0,
-                |s, _| s.protected.page = s.protected.page.saturating_sub(1),
-            ))
-            .child(button(
-                "kobo-next",
-                "Next",
-                p,
-                ready && (pane.page + 1) * 50 < pane.books.len(),
-                |s, _| s.protected.page += 1,
-            )),
-    )
+    let body = body.child(list);
+    if pane.books.len() > 50 {
+        let total_pages = pane.books.len().div_ceil(50);
+        body.child(
+            row()
+                .key("kobo-pager")
+                .center_y()
+                .gap(8.)
+                .child(button(
+                    "kobo-prev",
+                    "Previous",
+                    p,
+                    ready && pane.page > 0,
+                    |s, _| s.protected.page = s.protected.page.saturating_sub(1),
+                ))
+                .child(muted(format!("Page {} of {total_pages}", pane.page + 1), p))
+                .child(button(
+                    "kobo-next",
+                    "Next",
+                    p,
+                    ready && (pane.page + 1) * 50 < pane.books.len(),
+                    |s, _| s.protected.page += 1,
+                )),
+        )
+    } else {
+        body
+    }
 }

@@ -39,14 +39,14 @@ impl Editor {
         {
             let fmt = token.trim().to_ascii_lowercase();
             if fmt.is_empty() || !fmt.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Err("Enter book format extensions separated by commas".into());
+                return Err("Enter book format extensions separated by commas.".into());
             }
             if !formats.contains(&fmt) {
                 formats.push(fmt);
             }
         }
         if formats.is_empty() {
-            return Err("Choose at least one book format".into());
+            return Err("Choose at least one book format.".into());
         }
         options.format_map = Some(formats);
         options.template_for_kepubify = self.condition.text.clone();

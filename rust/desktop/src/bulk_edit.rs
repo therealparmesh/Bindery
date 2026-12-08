@@ -222,10 +222,10 @@ impl BulkState {
             spec.languages = Some(v);
         }
         if self.clear_pubdate {
-            summary.push("clear pubdate".into());
+            summary.push("clear publication date".into());
             spec.clear_pubdate = true;
         } else if let Some(v) = non_empty(&self.pubdate) {
-            summary.push(format!("pubdate → {v}"));
+            summary.push(format!("publication date → {v}"));
             spec.pubdate = Some(v);
         }
         if self.clear_comments {
@@ -394,12 +394,15 @@ impl State {
         self.run("Applying bulk metadata changes…", move || {
             let report = bulk::apply(&root, &ids, &spec).map_err(|e| e.to_string())?;
             let msg = if report.errors.is_empty() {
-                format!("Updated {} books.", report.updated)
+                format!(
+                    "Updated {}.",
+                    theme::plural(report.updated, "book", "books")
+                )
             } else {
                 format!(
-                    "Updated {} books with {} error(s): {}",
-                    report.updated,
-                    report.errors.len(),
+                    "Updated {} with {}: {}.",
+                    theme::plural(report.updated, "book", "books"),
+                    theme::plural(report.errors.len(), "error", "errors"),
                     report.errors.join("; ")
                 )
             };
@@ -570,13 +573,19 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         },
     ));
 
-    let case_options = ["Keep case", "Title Case", "Sentence case", "UPPER", "lower"];
+    let case_options = [
+        "Keep case",
+        "Title Case",
+        "Sentence case",
+        "UPPERCASE",
+        "lowercase",
+    ];
     let case_current = match bulk.title_case {
         None => "Keep case",
         Some(TitleCase::Title) => "Title Case",
         Some(TitleCase::Sentence) => "Sentence case",
-        Some(TitleCase::Upper) => "UPPER",
-        Some(TitleCase::Lower) => "lower",
+        Some(TitleCase::Upper) => "UPPERCASE",
+        Some(TitleCase::Lower) => "lowercase",
     };
     let case_row = row().child(
         rune_kit::Select::new("bulk-case", &case_options)
@@ -595,8 +604,8 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 s.tools.bulk.title_case = match picked {
                     "Title Case" => Some(TitleCase::Title),
                     "Sentence case" => Some(TitleCase::Sentence),
-                    "UPPER" => Some(TitleCase::Upper),
-                    "lower" => Some(TitleCase::Lower),
+                    "UPPERCASE" => Some(TitleCase::Upper),
+                    "lowercase" => Some(TitleCase::Lower),
                     _ => None,
                 };
             })
@@ -606,14 +615,14 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let cover_options = [
         "Keep covers",
         "Generate covers",
-        "From ebook",
+        "Extract from ebook",
         "Trim borders",
         "Remove covers",
     ];
     let cover_current = match bulk.cover {
         None => "Keep covers",
         Some(CoverAction::Generate) => "Generate covers",
-        Some(CoverAction::FromEbook) => "From ebook",
+        Some(CoverAction::FromEbook) => "Extract from ebook",
         Some(CoverAction::Trim) => "Trim borders",
         Some(CoverAction::Remove) => "Remove covers",
     };
@@ -633,7 +642,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 s.tools.bulk.cover_select_open = false;
                 s.tools.bulk.cover = match picked {
                     "Generate covers" => Some(CoverAction::Generate),
-                    "From ebook" => Some(CoverAction::FromEbook),
+                    "Extract from ebook" => Some(CoverAction::FromEbook),
                     "Trim borders" => Some(CoverAction::Trim),
                     "Remove covers" => Some(CoverAction::Remove),
                     _ => None,
@@ -943,7 +952,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                         )
                         .child(
                             rune_kit::Checkbox::new(bulk.clear_pubdate)
-                                .label("Clear pubdate")
+                                .label("Clear publication date")
                                 .disabled(!ready)
                                 .on_toggle(|s: &mut State| {
                                     s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate;
@@ -1018,7 +1027,11 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .center_y()
             .gap(6.)
             .child(field_label(&format!("{} ({})", col_info.name, col_info.key), p).grow(1.))
-            .child(badge(&col_info.kind, BadgeTone::Subtle, p))
+            .child(badge(
+                crate::tools::custom_column_type_label(&col_info.kind),
+                BadgeTone::Subtle,
+                p,
+            ))
             .child(
                 rune_kit::Checkbox::new(clearing)
                     .label("Clear")
@@ -1395,35 +1408,6 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let bulk = &s.tools.bulk;
     let (target_ids, scope_label) = s.bulk_target_ids();
 
-    if let Some((ids, _, summary)) = &bulk.confirm {
-        Dialog::new("bulk-confirm", "Confirm bulk metadata update")
-            .open(true)
-            .fit()
-            .width(480.)
-            .description(format!("Apply to {} books: {summary}?", ids.len()))
-            .close_disabled(s.busy)
-            .on_close(|s: &mut State| s.tools.bulk.confirm = None)
-            .child(
-                row()
-                    .key("bulk-confirm-card")
-                    .w_full()
-                    .px(18.)
-                    .pb(16.)
-                    .gap(8.)
-                    .child(filled_button(
-                        "apply-bulk",
-                        "Apply changes",
-                        p,
-                        ready,
-                        |s, _| s.apply_bulk_edit(),
-                    ))
-                    .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
-                        s.tools.bulk.confirm = None
-                    })),
-            )
-            .build(kit, overlays);
-    }
-
     let custom_count = s.library.as_ref().map_or(0, |l| {
         l.custom_columns
             .iter()
@@ -1465,6 +1449,39 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         BulkTab::Custom => custom_tab_view(s, p, overlays),
         BulkTab::SearchReplace => search_replace_tab_view(s, !target_ids.is_empty(), p, overlays),
     };
+
+    if let Some((ids, _, summary)) = &bulk.confirm {
+        Dialog::new("bulk-confirm", "Confirm bulk metadata update")
+            .open(true)
+            .fit()
+            .width(480.)
+            .description(format!(
+                "Apply to {}: {summary}?",
+                theme::plural(ids.len(), "book", "books")
+            ))
+            .close_disabled(s.busy)
+            .on_close(|s: &mut State| s.tools.bulk.confirm = None)
+            .child(
+                row()
+                    .key("bulk-confirm-card")
+                    .w_full()
+                    .px(18.)
+                    .pb(16.)
+                    .gap(8.)
+                    .child(rune::el().grow(1.))
+                    .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
+                        s.tools.bulk.confirm = None
+                    }))
+                    .child(filled_button(
+                        "apply-bulk",
+                        "Apply changes",
+                        p,
+                        ready,
+                        |s, _| s.apply_bulk_edit(),
+                    )),
+            )
+            .build(kit, overlays);
+    }
 
     card(p)
         .key("bulk-editor-card")

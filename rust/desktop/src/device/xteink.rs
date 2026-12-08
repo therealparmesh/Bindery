@@ -253,7 +253,7 @@ impl State {
             .as_ref()
             .is_none_or(|s| s.session.reader.identity != r.identity)
         {
-            self.message = "Reader disconnected during transfer".into();
+            self.message = "Reader disconnected during transfer.".into();
             return;
         }
         x.selection = None;
@@ -295,7 +295,7 @@ impl State {
                     TransferBook::from_library(&root, id, &accepted).map_err(|e| e.to_string())?;
                 let result = session
                     .send(&dir, &b)
-                    .map(|path| format!("Sent and verified {path}"))
+                    .map(|path| format!("Sent and verified {path}."))
                     .map_err(|e| e.to_string());
                 let message = match result {
                     Ok(msg) | Err(msg) => msg,
@@ -343,7 +343,7 @@ impl State {
                     bindery_catalogue::import_file(&root, &book).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     crate::Library::open(&root)?,
-                    warning.unwrap_or_else(|| format!("Added {name}")),
+                    warning.unwrap_or_else(|| format!("Added {name}.")),
                 ))
             });
         } else {
@@ -358,7 +358,7 @@ impl State {
                         let reader = session;
                         s.run("Saving X4 book…", move || {
                             reader.download(&remote, &dest).map_err(|e| e.to_string())?;
-                            Ok(Update::Notice(format!("Saved {}", dest.display())))
+                            Ok(Update::Notice(format!("Saved {}.", dest.display())))
                         });
                     }
                 },
@@ -412,13 +412,23 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         .build(kit)
                         .w(140.),
                 )
-                .child(filled_button(
-                    "xteink-connect",
-                    "Save and connect",
-                    p,
-                    !s.busy,
-                    |s, _| s.save_xteink(),
-                )),
+                .child(if x.state.is_some() {
+                    tonal_button(
+                        "xteink-connect",
+                        "Save and connect",
+                        p,
+                        !s.busy,
+                        |s, _| s.save_xteink(),
+                    )
+                } else {
+                    filled_button(
+                        "xteink-connect",
+                        "Save and connect",
+                        p,
+                        !s.busy,
+                        |s, _| s.save_xteink(),
+                    )
+                }),
         );
     if !x.status.is_empty() {
         section_body = section_body.child(row().key("xteink-status").child(muted(&x.status, p)));
@@ -431,14 +441,20 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .as_u64()
                 .or_else(|| info[k].as_str().and_then(|v| v.parse().ok()))
         };
-        let mut title = format!("{} · {} books", reader.identity, st.books.len());
+        let mut title = format!(
+            "{} · {}",
+            reader.identity,
+            crate::theme::plural(st.books.len(), "book", "books")
+        );
         if let Some(v) = info["version"].as_str() {
             title += &format!(" · {v}")
         }
         if let Some(total) = number("totalBytes") {
+            let free = total.saturating_sub(number("usedBytes").unwrap_or(0));
             title += &format!(
-                " · {} of {total} bytes free",
-                total.saturating_sub(number("usedBytes").unwrap_or(0))
+                " · {} of {} free",
+                crate::ui::format_file_size(free),
+                crate::ui::format_file_size(total)
             )
         }
         let mut connected = col()
@@ -459,7 +475,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         |s, _| s.xteink_send(),
                     ))
                     .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
-                        s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed".into()))
+                        s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed.".into()))
                     }))
                     .child(crate::ui::segmented_control(
                         "xteink-browse",
@@ -484,7 +500,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         }
                         x.selection = None;
                         x.confirm = None;
-                        x.status = "X4 ejected".into();
+                        x.status = "X4 ejected.".into();
                         s.sync_on_device_filter();
                     })),
             );
@@ -522,12 +538,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                         let entry = entry.clone();
                                         s.xteink_work("Deleting from X4…", None, move |r| {
                                             r.remove(&dir, &entry).map_err(|e| e.to_string())?;
-                                            Ok(format!("Deleted {}", entry.name))
+                                            Ok(format!("Removed {}.", entry.name))
                                         });
                                     }
                                 },
                             ))
-                            .child(button("xteink-keep", "Keep", p, !s.busy, |s, _| {
+                            .child(button("xteink-keep", "Cancel", p, !s.busy, |s, _| {
                                 s.devices.xteink.confirm = None
                             })),
                     ),
@@ -586,12 +602,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let selection = (st.dir.clone(), e.clone());
                 browser = browser.child(line.child(danger_button(
                     &format!("xteink-file-remove-{i}"),
-                    "Delete…",
+                    "Remove from reader…",
                     p,
                     !s.busy,
                     false,
                     move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
                 )));
+            }
+            if st.entries.is_empty() {
+                browser = browser.child(muted("This folder is empty.", p));
             }
         } else {
             if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
@@ -599,9 +618,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .key("xteink-selection-actions")
                     .gap(6.)
                     .flex_wrap()
-                    .child(button("xteink-save", "Save copy", p, !s.busy, |s, tx| {
-                        s.xteink_receive(tx, false)
-                    }))
+                    .child(button(
+                        "xteink-save",
+                        "Save copy…",
+                        p,
+                        !s.busy,
+                        |s, tx| s.xteink_receive(tx, false),
+                    ))
                     .child(button(
                         "xteink-match",
                         "Find in library",
@@ -627,7 +650,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     );
                     actions = actions.child(danger_button(
                         "xteink-remove",
-                        "Delete book…",
+                        "Remove from reader…",
                         p,
                         !s.busy,
                         false,
@@ -640,7 +663,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let selected = x.selection == Some(i);
                 browser = browser.child(
                     rune_kit::SidebarRow::new(&b.title)
-                        .detail(b.authors.join(", "))
+                        .detail(b.authors.join(" & "))
                         .selected(selected)
                         .on_select(move |s: &mut State, _| {
                             if !s.busy {
@@ -651,6 +674,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         .build(kit)
                         .key(format!("xteink-book-{i}")),
                 );
+            }
+            if st.books.is_empty() {
+                browser = browser.child(muted("No books on this X4 reader yet.", p));
             }
         }
         section_body = section_body.child(connected.child(browser));

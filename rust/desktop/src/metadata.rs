@@ -5,8 +5,8 @@ use crate::{
     cover, dialog,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading,
-        headline, multiline_field, muted, section, segmented_control, status_banner, text_field,
+        BadgeTone, badge, button, card, danger_button, field_label, filled_button, headline,
+        multiline_field, muted, section, segmented_control, status_banner, text_field,
         tonal_button, top_bar,
     },
 };
@@ -25,19 +25,41 @@ use std::{
 
 const FIELDS: [(&str, &str); 13] = [
     ("title", "Title"),
-    ("authors", "Authors (separate with &)"),
+    ("authors", "Authors"),
     ("series", "Series"),
     ("series_index", "Series number"),
-    ("tags", "Tags (comma-separated)"),
+    ("tags", "Tags"),
     ("publisher", "Publisher"),
-    ("identifiers", "Identifiers (isbn:…, amazon:…, google:…)"),
-    ("languages", "Languages (comma-separated)"),
-    ("rating", "Rating (0–5)"),
+    ("identifiers", "Identifiers"),
+    ("languages", "Languages"),
+    ("rating", "Rating"),
     ("comments", "Description"),
     ("pubdate", "Publication date"),
     ("title_sort", "Title sort"),
     ("author_sort", "Author sort"),
 ];
+
+fn field_placeholder(key: &str) -> &'static str {
+    match key {
+        "authors" => "Separate with &",
+        "tags" => "Comma-separated",
+        "identifiers" => "isbn:…, amazon:…, google:…",
+        "languages" => "Comma-separated, e.g. eng, fra",
+        _ => "",
+    }
+}
+
+fn numeric_eq(a: &str, b: &str) -> bool {
+    let (ta, tb) = (a.trim(), b.trim());
+    if ta == tb {
+        return true;
+    }
+    if let (Ok(fa), Ok(fb)) = (ta.parse::<f64>(), tb.parse::<f64>()) {
+        fa.is_finite() && fb.is_finite() && (fa - fb).abs() < 1e-9
+    } else {
+        false
+    }
+}
 const COMMON_LANGUAGES: [&str; 12] = [
     "eng", "fra", "deu", "spa", "ita", "jpn", "zho", "por", "rus", "nld", "kor", "ara",
 ];
@@ -112,6 +134,7 @@ pub(crate) struct CustomField {
     pub(crate) draft: TextEdit,
     pub(crate) date: Option<DateFieldState>,
     pub(crate) number: Option<NumberFieldState>,
+    number_synced: String,
     pub(crate) select_open: bool,
 }
 
@@ -128,6 +151,10 @@ impl CustomField {
             (kind == "datetime").then(|| DateFieldState::new(theme::parse_date_value(&original)));
         let number = matches!(kind.as_str(), "int" | "float")
             .then(|| NumberFieldState::new(original.trim().parse::<f64>().ok()));
+        let number_synced = number
+            .as_ref()
+            .map(|nf| nf.text().to_owned())
+            .unwrap_or_default();
         Self {
             key,
             name,
@@ -137,6 +164,7 @@ impl CustomField {
             draft,
             date,
             number,
+            number_synced,
             select_open: false,
         }
     }
@@ -147,6 +175,25 @@ impl CustomField {
         }
         if let Some(nf) = self.number.as_mut() {
             nf.set_value(self.draft.text.trim().parse::<f64>().ok());
+            self.number_synced = nf.text().to_owned();
+        }
+    }
+
+    pub(crate) fn live_text(&self) -> &str {
+        if let Some(nf) = &self.number
+            && nf.text() != self.number_synced
+        {
+            return nf.text();
+        }
+        self.draft.text.as_str()
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        let current = self.live_text();
+        if matches!(self.kind.as_str(), "int" | "float") {
+            !numeric_eq(&self.original, current)
+        } else {
+            self.original != current
         }
     }
 }
@@ -191,6 +238,7 @@ pub(crate) struct Editor {
     pub(crate) custom: Vec<CustomField>,
     fields: Vec<TextEdit>,
     series_index_field: NumberFieldState,
+    series_index_synced: String,
     pubdate_field: DateFieldState,
     catalog: CompletionCatalog,
     focused_field: Option<String>,
@@ -454,6 +502,7 @@ impl Editor {
             } else if key == "series_index" {
                 self.series_index_field
                     .set_value(value.trim().parse::<f64>().ok());
+                self.series_index_synced = self.series_index_field.text().to_owned();
             }
             self.fields[i] = TextEdit::new(value);
         } else if let Some(entry) = self.custom.iter_mut().find(|c| c.key == key) {
@@ -462,16 +511,37 @@ impl Editor {
         }
     }
 
+    fn series_index_live_text(&self) -> &str {
+        if self.series_index_field.text() != self.series_index_synced {
+            self.series_index_field.text()
+        } else {
+            self.fields[3].text.as_str()
+        }
+    }
+
     fn field_text(&self, key: &str) -> &str {
-        if let Some(i) = FIELDS.iter().position(|(k, _)| *k == key) {
+        if key == "series_index" {
+            self.series_index_live_text()
+        } else if let Some(i) = FIELDS.iter().position(|(k, _)| *k == key) {
             self.fields[i].text.as_str()
         } else {
             self.custom
                 .iter()
                 .find(|c| c.key == key)
-                .map(|c| c.draft.text.as_str())
+                .map(CustomField::live_text)
                 .unwrap_or_default()
         }
+    }
+
+    fn has_open_popover(&self) -> bool {
+        self.pubdate_field.is_picker_open()
+            || self
+                .pick_combos
+                .values()
+                .any(rune_kit::ComboboxState::is_open)
+            || self.custom.iter().any(|c| {
+                c.select_open || c.date.as_ref().is_some_and(DateFieldState::is_picker_open)
+            })
     }
 
     fn is_multi_custom(&self, key: &str) -> bool {
@@ -666,6 +736,7 @@ impl Editor {
                 .get(3)
                 .and_then(|f| f.text.trim().parse::<f64>().ok()),
         );
+        let series_index_synced = series_index_field.text().to_owned();
         let pubdate_field = DateFieldState::new(
             fields
                 .get(10)
@@ -676,6 +747,7 @@ impl Editor {
             custom,
             fields,
             series_index_field,
+            series_index_synced,
             pubdate_field,
             catalog: reused_catalog.unwrap_or_else(|| CompletionCatalog::from_library(lib, cats)),
             focused_field: None,
@@ -712,14 +784,17 @@ impl Editor {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        if FIELDS
-            .iter()
-            .zip(&self.fields)
-            .any(|((k, _), f)| self.original.get(*k).map(String::as_str).unwrap_or("") != f.text)
-        {
+        if FIELDS.iter().zip(&self.fields).any(|((k, _), f)| {
+            let orig = self.original.get(*k).map(String::as_str).unwrap_or("");
+            if *k == "series_index" {
+                !numeric_eq(orig, self.series_index_live_text())
+            } else {
+                orig != f.text
+            }
+        }) {
             return true;
         }
-        if self.custom.iter().any(|c| c.original != c.draft.text) {
+        if self.custom.iter().any(CustomField::is_dirty) {
             return true;
         }
         self.cover_path != self.original_cover
@@ -735,6 +810,8 @@ impl Editor {
                 .get(3)
                 .and_then(|f| f.text.trim().parse::<f64>().ok()),
         );
+        self.series_index_synced = self.series_index_field.text().to_owned();
+        self.pubdate_field.close_picker();
         self.pubdate_field.set_value(
             self.fields
                 .get(10)
@@ -743,6 +820,9 @@ impl Editor {
         for c in &mut self.custom {
             c.draft = TextEdit::new(c.original.as_str());
             c.select_open = false;
+            if let Some(df) = c.date.as_mut() {
+                df.close_picker();
+            }
             c.sync_typed_state();
         }
         self.cover_path = self.original_cover.clone();
@@ -783,6 +863,18 @@ impl Editor {
         }
         let mut changes = Vec::new();
         for ((key, _), field) in FIELDS.iter().zip(&self.fields) {
+            if *key == "series_index" {
+                let raw = self.series_index_live_text();
+                if numeric_eq(&self.original[*key], raw) {
+                    continue;
+                }
+                let trimmed = raw.trim();
+                if !trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                    return Err("Enter a numeric series number.".into());
+                }
+                changes.push(OsString::from(format!("{key}:{trimmed}")));
+                continue;
+            }
             if self.original[*key] == field.text {
                 continue;
             }
@@ -795,9 +887,6 @@ impl Editor {
                 {
                     return Err("Enter a rating between 0 and 5.".into());
                 }
-                "series_index" if !field.text.parse::<f64>().is_ok_and(f64::is_finite) => {
-                    return Err("Enter a numeric series number.".into());
-                }
                 "identifiers" if bindery_formats::split_identifier_pairs(&field.text).is_err() => {
                     return Err("Enter identifiers as key:value pairs.".into());
                 }
@@ -806,8 +895,33 @@ impl Editor {
             changes.push(OsString::from(format!("{key}:{}", field.text)));
         }
         for c in &self.custom {
-            if c.original != c.draft.text {
-                changes.push(OsString::from(format!("{}:{}", c.key, c.draft.text)));
+            if c.is_dirty() {
+                let raw = c.live_text();
+                let trimmed = raw.trim();
+                match c.kind.as_str() {
+                    "int" if !trimmed.is_empty() && trimmed.parse::<i64>().is_err() => {
+                        return Err(format!("{} must be a whole number.", c.name));
+                    }
+                    "float"
+                        if c.key.ends_with("_index")
+                            && !trimmed.parse::<f64>().is_ok_and(f64::is_finite) =>
+                    {
+                        return Err(format!("{} must be a number.", c.name));
+                    }
+                    "float"
+                        if !trimmed.is_empty()
+                            && !trimmed.parse::<f64>().is_ok_and(f64::is_finite) =>
+                    {
+                        return Err(format!("{} must be a number.", c.name));
+                    }
+                    _ => {}
+                }
+                let out = if matches!(c.kind.as_str(), "int" | "float") {
+                    trimmed
+                } else {
+                    raw
+                };
+                changes.push(OsString::from(format!("{}:{out}", c.key)));
             }
         }
         if self.cover_path != self.original_cover {
@@ -954,11 +1068,16 @@ impl State {
         }
         let Some(root) = self.root() else { return };
         self.pending_edit_book = Some(target_id);
-        self.run("Saving metadata and opening next book…", move || {
+        let label = if delta < 0 {
+            "Saving metadata and opening previous book…"
+        } else {
+            "Saving metadata and opening next book…"
+        };
+        self.run(label, move || {
             actions::set_fields(&root, current_id, &changes)?;
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
-                "Metadata saved".into(),
+                "Metadata saved.".into(),
             ))
         });
     }
@@ -997,7 +1116,7 @@ impl State {
             actions::set_fields(&root, id, &changes)?;
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
-                "Metadata and cover saved".into(),
+                "Metadata and cover saved.".into(),
             ))
         });
     }
@@ -1008,24 +1127,27 @@ impl State {
                 s.message = "Clipboard does not contain an image.".into();
                 return;
             };
-            let Some(path) = s.editor.as_mut().map(|e| {
+            let Some((book_id, path)) = s.editor.as_mut().map(|e| {
                 e.generation += 1;
                 let gen_id = e.generation;
-                e.scratch_dir().join(format!("pasted-{gen_id}.png"))
+                (
+                    e.book_id,
+                    e.scratch_dir().join(format!("pasted-{gen_id}.png")),
+                )
             }) else {
                 return;
             };
-            if let Err(err) = ensure_parent_dir(&path) {
-                s.message = format!("Could not paste cover: {err}");
-                return;
-            }
-            match std::fs::write(&path, img.png()) {
-                Ok(()) => {
-                    s.set_cover_draft(Some(path));
-                    s.message = "Pasted cover image from clipboard.".into();
-                }
-                Err(err) => s.message = format!("Could not paste cover: {err}"),
-            }
+            let png = img.png().to_vec();
+            s.run("Pasting cover…", move || {
+                ensure_parent_dir(&path)?;
+                std::fs::write(&path, &png)
+                    .map_err(|err| format!("Could not paste cover: {err}"))?;
+                Ok(Update::CoverDraftReady(
+                    book_id,
+                    path,
+                    "Pasted cover image from clipboard.".into(),
+                ))
+            });
         });
     }
 
@@ -1223,7 +1345,7 @@ impl State {
                 let [x, y, w, h] = match parsed.as_deref() {
                     Ok([x, y, w, h]) => [*x, *y, *w, *h],
                     _ => {
-                        self.message = "Enter x, y, width and height in pixels.".into();
+                        self.message = "Enter x, y, width, and height in pixels.".into();
                         return;
                     }
                 };
@@ -1385,6 +1507,7 @@ impl State {
                 } else if *key == "series_index" {
                     e.series_index_field
                         .set_value(field.text.trim().parse::<f64>().ok());
+                    e.series_index_synced = e.series_index_field.text().to_owned();
                 }
                 if field.text != before {
                     e.lookup_diff.push((
@@ -1566,10 +1689,8 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| ed.series_index_field.text().to_owned());
                     ed.fields[3] = TextEdit::new(txt);
+                    ed.series_index_synced = ed.series_index_field.text().to_owned();
                 }
-            })
-            .on_focus_change(move |s: &mut State, focused, _| {
-                s.set_input_focus(&format!("field-{i}"), focused)
             })
             .build(kit)
             .key(format!("field-{i}"))
@@ -1600,7 +1721,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
             &editor.fields[i],
             format!("field-{i}"),
             label,
-            "",
+            field_placeholder(key),
             p,
             ready,
             move |s: &mut State| {
@@ -1778,7 +1899,7 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
         .w_full()
         .min_w(0.)
         .gap(4.)
-        .child(field_label("Rating (0–5)", p))
+        .child(field_label("Rating", p))
         .child(
             row()
                 .w_full()
@@ -1790,8 +1911,8 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
                     text_field(
                         &editor.fields[8],
                         "field-8",
-                        "Rating (0–5)",
-                        "0",
+                        "Rating",
+                        "0–5",
                         p,
                         ready,
                         |s: &mut State| {
@@ -2093,14 +2214,23 @@ fn custom_field_row(
             ))
         }
         "enumeration" => {
-            let mut options = Vec::with_capacity(cf.enum_values.len() + 1);
-            options.push("(none)".to_owned());
+            let none_label = if cf.enum_values.iter().any(|v| v == "None") {
+                "(None)"
+            } else {
+                "None"
+            };
+            let mut options = Vec::with_capacity(cf.enum_values.len() + 2);
+            options.push(none_label.to_owned());
             options.extend(cf.enum_values.iter().cloned());
+            if !cf.draft.text.is_empty() && !cf.enum_values.iter().any(|v| v == &cf.draft.text) {
+                options.push(cf.draft.text.clone());
+            }
             let current = if cf.draft.text.is_empty() {
-                "(none)"
+                none_label
             } else {
                 cf.draft.text.as_str()
             };
+            let options_for_choose = options.clone();
             Select::new(field_key, &options)
                 .appearance(SelectAppearance::Field)
                 .fill()
@@ -2126,7 +2256,8 @@ fn custom_field_row(
                     if let Some(ed) = s.editor.as_mut()
                         && let Some(row) = ed.custom.get_mut(i)
                     {
-                        let val = if picked == "(none)" { "" } else { picked };
+                        let idx = options_for_choose.iter().position(|o| o == picked);
+                        let val = if idx == Some(0) { "" } else { picked };
                         row.draft = TextEdit::new(val);
                         row.select_open = false;
                     }
@@ -2177,7 +2308,6 @@ fn custom_field_row(
             let is_series_index = key.ends_with("_index");
             let empty_num = NumberFieldState::empty();
             let num_state = cf.number.as_ref().unwrap_or(&empty_num);
-            let focus_key = field_key.clone();
             let mut nf = NumberField::new(num_state)
                 .label(name.clone())
                 .step(1.0)
@@ -2209,15 +2339,15 @@ fn custom_field_row(
                             })
                             .unwrap_or_default();
                         row.draft = TextEdit::new(txt);
+                        if let Some(num) = row.number.as_ref() {
+                            row.number_synced = num.text().to_owned();
+                        }
                     }
-                })
-                .on_focus_change(move |s: &mut State, focused, _| {
-                    s.set_input_focus(&focus_key, focused)
                 });
             if is_int {
                 nf = nf.integer();
             } else if is_series_index {
-                nf = nf.min(0.0).decimals(2);
+                nf = nf.min(0.0).decimals(2).allow_empty(false);
             }
             nf.build(kit).key(field_key)
         }
@@ -2553,7 +2683,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                 .w_full()
                 .gap(8.)
                 .child(Divider::horizontal().build(kit).opacity(0.5))
-                .child(heading("From book format", 15., p))
+                .child(section("From book format", p))
                 .child(fmt_picker)
                 .child(
                     row()
@@ -2580,7 +2710,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
             .w_full()
             .gap(12.)
             .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(heading("Download metadata", 15., p))
+            .child(section("Download metadata", p))
             .child(muted(
                 "Look up bibliographic fields and covers from configured sources before saving.",
                 p,
@@ -2633,10 +2763,16 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
         .w_full()
         .center_y()
         .gap(10.)
-        .child(headline("Edit metadata & cover", p));
+        .child(headline("Edit metadata", p));
     if !title_preview.is_empty() {
-        bar = bar.child(row().key("metadata-title-badge").child(badge(
-            title_preview,
+        let shown_title = if title_preview.chars().count() > 36 {
+            let prefix: String = title_preview.chars().take(36).collect();
+            format!("{prefix}…")
+        } else {
+            title_preview.to_owned()
+        };
+        bar = bar.child(row().key("metadata-title-badge").max_w(260.).child(badge(
+            shown_title,
             BadgeTone::Neutral,
             p,
         )));
@@ -2701,7 +2837,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
         .w_full()
         .h_full()
         .fill(p.surface)
-        .on_key_preview(|s: &mut State, k, _| {
+        .key_layer(|s: &mut State, k, _| {
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
@@ -2712,6 +2848,9 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 return true;
             }
             if matches!(k.key, rune::Key::Escape) {
+                if s.editor.as_ref().is_some_and(Editor::has_open_popover) {
+                    return false;
+                }
                 if let Some(ed) = s.editor.as_mut()
                     && ed.is_dirty()
                     && !ed.confirm_discard

@@ -47,7 +47,10 @@ impl State {
     pub fn text_results(&mut self, results: Results) {
         if let Some(p) = &mut self.full_text {
             p.page = 0;
-            self.message = format!("{} matching formats", results.hits.len());
+            self.message = format!(
+                "Found {}.",
+                theme::plural(results.hits.len(), "matching format", "matching formats")
+            );
             p.result = Some(results);
         }
     }
@@ -122,11 +125,16 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     if let Some(results) = &pane.result {
         let n = results.hits.len();
         let status = if results.unreadable == 0 {
-            format!("{n} matching formats")
+            theme::plural(n, "matching format", "matching formats")
         } else {
             format!(
-                "{n} matching formats · {} unreadable formats skipped",
-                results.unreadable
+                "{} · {} skipped",
+                theme::plural(n, "matching format", "matching formats"),
+                theme::plural(
+                    results.unreadable,
+                    "unreadable format",
+                    "unreadable formats"
+                )
             )
         };
         content = content.child(row().center_y().gap(8.).child(badge(
@@ -155,7 +163,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             .gap(8.)
                             .child(button(
                                 &format!("text-hit-{id}-{}", hit.format),
-                                &format!("{title} · {}", hit.format),
+                                title,
                                 p,
                                 ready,
                                 move |s, _| {
@@ -203,8 +211,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             .scroll_bar(theme::kit_ref(p));
         content = content.child(list);
         if n > 25 {
+            let total_pages = n.div_ceil(25);
             content = content.child(
                 row()
+                    .center_y()
                     .gap(8.)
                     .child(button(
                         "book-text-prev",
@@ -217,6 +227,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             }
                         },
                     ))
+                    .child(muted(format!("Page {} of {total_pages}", pane.page + 1), p))
                     .child(button(
                         "book-text-next",
                         "Next",
@@ -236,7 +247,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .center()
                 .py(36.)
                 .gap(6.)
-                .child(title_sm("Search across your entire library's text", p))
+                .child(title_sm("Search across your entire library’s text", p))
                 .child(
                     muted(
                         "Enter words or an exact phrase in double quotes. Newly added formats are indexed automatically.",
@@ -261,6 +272,16 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .fill(p.surface)
         .w_full()
         .h_full()
+        .key_layer(|s: &mut State, k, _| {
+            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
+                return false;
+            }
+            if matches!(k.key, rune::Key::Escape) {
+                s.full_text = None;
+                return true;
+            }
+            false
+        })
         .child(top_bar(bar, p))
         .child(
             row()

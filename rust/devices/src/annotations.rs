@@ -90,9 +90,11 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     };
     let color_expr = if has_color { "b.Color" } else { "NULL" };
     let date_expr = match (has_date_modified, has_date_created) {
-        (true, true) => "COALESCE(NULLIF(b.DateModified, ''), NULLIF(b.DateCreated, ''), '')",
-        (true, false) => "COALESCE(b.DateModified, '')",
-        (false, true) => "COALESCE(b.DateCreated, '')",
+        (true, true) => {
+            "CAST(COALESCE(NULLIF(TRIM(b.DateModified), ''), NULLIF(TRIM(b.DateCreated), ''), '') AS TEXT)"
+        }
+        (true, false) => "CAST(COALESCE(TRIM(b.DateModified), '') AS TEXT)",
+        (false, true) => "CAST(COALESCE(TRIM(b.DateCreated), '') AS TEXT)",
         (false, false) => "''",
     };
     let sql = format!(
@@ -261,16 +263,14 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("sdr"))
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && name.len() > "metadata..lua".len()
-                && name.starts_with("metadata.")
-                && name.ends_with(".lua")
-                && let Ok(raw) = fs::read_to_string(&path)
-            {
-                let fmt = name
+                && let Some(raw_fmt) = name
                     .strip_prefix("metadata.")
                     .and_then(|s| s.strip_suffix(".lua"))
-                    .unwrap_or("epub")
-                    .to_ascii_uppercase();
+                && !raw_fmt.is_empty()
+                && raw_fmt.chars().all(|c| c.is_ascii_alphanumeric())
+                && let Ok(raw) = fs::read_to_string(&path)
+            {
+                let fmt = raw_fmt.to_ascii_uppercase();
                 let stem = dir
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -864,7 +864,7 @@ mod tests {
             "CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Title TEXT, Attribution TEXT);
              CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, Type TEXT, StartContainerPath TEXT, Hidden INTEGER, Color INTEGER, DateCreated TEXT, DateModified TEXT);
              INSERT INTO content VALUES ('file:///mnt/onboard/Dune.kepub.epub', 6, 'Dune', 'Frank Herbert');
-             INSERT INTO Bookmark VALUES ('bm-ts', 'file:///mnt/onboard/Dune.kepub.epub', 'Kobo timestamped quote', '', 'highlight', 'span#kobo.1.1', 0, 0, '2025-05-10T08:15:00Z', '');
+             INSERT INTO Bookmark VALUES ('bm-ts', 'file:///mnt/onboard/Dune.kepub.epub', 'Kobo timestamped quote', '', 'highlight', 'span#kobo.1.1', 0, 0, '2025-05-10T08:15:00Z', '   ');
              INSERT INTO Bookmark VALUES ('bm-dup-1', 'file:///mnt/onboard/Dune.kepub.epub', 'Chapter 1', '', 'bookmark', 'p10', 0, NULL, '2025-05-10T08:20:00Z', '');
              INSERT INTO Bookmark VALUES ('bm-dup-2', 'file:///mnt/onboard/Dune.kepub.epub', 'Chapter 1', '', 'bookmark', 'p20', 0, NULL, '2025-05-10T08:25:00Z', '');",
         )
@@ -881,22 +881,24 @@ mod tests {
         // KOReader sidecar with:
         // - two notes at the same location (must not collide)
         // - an OCR-less empty highlight (must be skipped without aborting batch)
-        // - a bogus `metadata.lua` file (must be ignored)
+        // - bogus `metadata.lua` / `metadata. .lua` / `metadata...lua` files (must be ignored)
         let sdr = dev.join("books/Dune.sdr");
         fs::create_dir_all(&sdr).unwrap();
-        fs::write(
-            sdr.join("metadata.lua"),
-            r#"return {
-                ["annotations"] = {
-                    [1] = {
-                        ["datetime"] = "2026-04-03 09:00:00",
-                        ["text"] = "Should be ignored from metadata.lua",
-                        ["page"] = 1,
+        for bogus in ["metadata.lua", "metadata. .lua", "metadata...lua"] {
+            fs::write(
+                sdr.join(bogus),
+                r#"return {
+                    ["annotations"] = {
+                        [1] = {
+                            ["datetime"] = "2026-04-03 09:00:00",
+                            ["text"] = "Should be ignored from bogus sidecar",
+                            ["page"] = 1,
+                        },
                     },
-                },
-            }"#,
-        )
-        .unwrap();
+                }"#,
+            )
+            .unwrap();
+        }
         fs::write(
             sdr.join("metadata.pdf.lua"),
             r#"return {
@@ -933,11 +935,11 @@ mod tests {
         let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
         assert_eq!(stored.len(), 6);
 
-        // `metadata.lua` must be ignored.
+        // Bogus sidecar names must be ignored.
         assert!(
             !stored
                 .iter()
-                .any(|a| a.highlighted_text.contains("metadata.lua"))
+                .any(|a| a.highlighted_text.contains("bogus sidecar"))
         );
 
         // Both KOReader notes at page 7 must exist with distinct annot_ids and preserved timestamps.

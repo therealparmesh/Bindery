@@ -135,7 +135,7 @@ impl State {
                 self.sync_on_device_filter();
                 self.message =
                     if self.devices.mtp.devices.is_empty() && self.devices.mtp.usb.is_empty() {
-                        "No matching USB readers found".into()
+                        "No matching USB readers found.".into()
                     } else {
                         String::new()
                     };
@@ -242,7 +242,7 @@ impl State {
                     bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
                 Ok(Update::Catalogue(
                     crate::Library::open(&root)?,
-                    warning.unwrap_or_else(|| format!("Added {}", entry.name)),
+                    warning.unwrap_or_else(|| format!("Added “{}”.", entry.name)),
                 ))
             });
             return;
@@ -260,7 +260,7 @@ impl State {
                         reader
                             .download(volume, &entry, &to)
                             .map_err(|e| e.to_string())?;
-                        Ok(Update::Notice(format!("Saved {}", to.display())))
+                        Ok(Update::Notice(format!("Saved {}.", to.display())))
                     })
                 }
             },
@@ -312,7 +312,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             }
             if !profile.standalone() {
                 section_ui = section_ui.child(muted(
-                    format!("{} · dedicated device integration pending", driver.name),
+                    format!("{} · use mounted folder or MTP storage", driver.name),
                     p,
                 ));
                 continue;
@@ -448,7 +448,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                 next.reload()
                             })
                         },
-                    )),
+                    ))
+                    .child(button("mtp-cancel-name", "Cancel", p, !s.busy, |s, _| {
+                        s.devices.mtp.rename = None
+                    })),
             );
         } else if volume.writable {
             section_ui = section_ui.child(button(
@@ -658,7 +661,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         ))
                         .child(button(
                             &format!("mtp-keep-{id}"),
-                            "Keep book",
+                            "Cancel",
                             p,
                             !s.busy,
                             |s, _| {
@@ -670,7 +673,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 } else {
                     actions = actions.child(danger_button(
                         &format!("mtp-remove-{id}"),
-                        "Remove from reader",
+                        "Remove from reader…",
                         p,
                         !s.busy,
                         false,
@@ -684,6 +687,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             }
             section_ui = section_ui.child(actions);
         }
+    }
+    if browser.entries.is_empty() {
+        section_ui = section_ui.child(muted("No books or files found in this location.", p));
     }
     section_ui
 }

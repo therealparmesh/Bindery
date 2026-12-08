@@ -259,13 +259,13 @@ fn package_macos(
     }
     validate_macos_target(target.as_deref())?;
     let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Bindery.app"));
-    if output.exists() {
+    let parent = output_parent(&output)?;
+    if fs::symlink_metadata(&output).is_ok() {
         return Err(format!(
             "output already exists: {} (remove it or pass --output)",
             output.display()
         ));
     }
-    let parent = output_parent(&output)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let app_name = output.file_name().ok_or("invalid output bundle name")?;
@@ -378,13 +378,13 @@ fn package_linux(
     let folder = format!("bindery-standalone-linux-{arch}");
     let archive =
         output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Linux/{folder}.tar.gz")));
-    if archive.exists() {
+    let parent = output_parent(&archive)?;
+    if fs::symlink_metadata(&archive).is_ok() {
         return Err(format!(
             "output already exists: {} (remove it or pass --output)",
             archive.display()
         ));
     }
-    let parent = output_parent(&archive)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let binary = match bin_dir {
@@ -425,13 +425,13 @@ fn package_windows(
     validate_windows_target(&target)?;
     let name = "Bindery-Standalone-Windows-x64";
     let output = output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Windows/{name}.zip")));
-    if output.exists() {
+    let parent = output_parent(&output)?;
+    if fs::symlink_metadata(&output).is_ok() {
         return Err(format!(
             "output already exists: {} (remove it or pass --output)",
             output.display()
         ));
     }
-    let parent = output_parent(&output)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let stage = scratch.path().join(name);
@@ -656,6 +656,7 @@ mod tests {
         );
         assert!(output_parent(Path::new("")).is_err());
         assert!(output_parent(Path::new("/")).is_err());
+        assert!(output_parent(Path::new(".")).is_err());
         assert!(output_parent(Path::new("..")).is_err());
     }
 
@@ -760,5 +761,83 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("output already exists"));
         assert_eq!(fs::read(&existing).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn package_commands_validate_output_path_before_exists_and_refuse_dangling_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        for invalid in ["/", ".", ".."] {
+            let err = package_linux(
+                dir.path(),
+                dir.path(),
+                Some("x86_64-unknown-linux-gnu".into()),
+                Some(dir.path().to_path_buf()),
+                Some(PathBuf::from(invalid)),
+            )
+            .unwrap_err();
+            assert_eq!(err, "invalid output path");
+
+            let err = package_windows(
+                dir.path(),
+                dir.path(),
+                "x86_64-pc-windows-gnu".into(),
+                Some(dir.path().to_path_buf()),
+                Some(PathBuf::from(invalid)),
+            )
+            .unwrap_err();
+            assert_eq!(err, "invalid output path");
+
+            if cfg!(target_os = "macos") {
+                let err = package_macos(
+                    dir.path(),
+                    dir.path(),
+                    Some("aarch64-apple-darwin".into()),
+                    Some(dir.path().to_path_buf()),
+                    Some(PathBuf::from(invalid)),
+                )
+                .unwrap_err();
+                assert_eq!(err, "invalid output path");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.path().join("dangling-output");
+            std::os::unix::fs::symlink(dir.path().join("does-not-exist"), &dangling).unwrap();
+
+            let err = package_linux(
+                dir.path(),
+                dir.path(),
+                Some("x86_64-unknown-linux-gnu".into()),
+                Some(dir.path().to_path_buf()),
+                Some(dangling.clone()),
+            )
+            .unwrap_err();
+            assert!(err.contains("output already exists"));
+
+            let err = package_windows(
+                dir.path(),
+                dir.path(),
+                "x86_64-pc-windows-gnu".into(),
+                Some(dir.path().to_path_buf()),
+                Some(dangling.clone()),
+            )
+            .unwrap_err();
+            assert!(err.contains("output already exists"));
+
+            if cfg!(target_os = "macos") {
+                let err = package_macos(
+                    dir.path(),
+                    dir.path(),
+                    Some("aarch64-apple-darwin".into()),
+                    Some(dir.path().to_path_buf()),
+                    Some(dangling.clone()),
+                )
+                .unwrap_err();
+                assert!(err.contains("output already exists"));
+            }
+
+            assert!(fs::symlink_metadata(&dangling).is_ok());
+        }
     }
 }
