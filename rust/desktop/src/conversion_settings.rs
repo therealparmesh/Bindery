@@ -22,7 +22,7 @@ pub struct Editor {
 }
 
 fn opt_number_state(v: Option<f32>) -> NumberFieldState {
-    NumberFieldState::new(v.map(f64::from))
+    NumberFieldState::new(v.and_then(|x| x.to_string().parse::<f64>().ok()))
 }
 
 fn parse_opt_pt(raw: &str, name: &str) -> Result<Option<f32>, String> {
@@ -36,8 +36,7 @@ fn parse_opt_pt(raw: &str, name: &str) -> Result<Option<f32>, String> {
 }
 
 impl Editor {
-    pub(crate) fn load() -> bindery_catalogue::Result<Self> {
-        let prefs = Defaults::load()?;
+    pub(crate) fn from_defaults(prefs: Defaults) -> Self {
         let extra_css = TextEdit::new(prefs.look_and_feel.extra_css.clone().unwrap_or_default());
         let pdf_width = opt_number_state(prefs.pdf_output.pdf_page_width);
         let pdf_height = opt_number_state(prefs.pdf_output.pdf_page_height);
@@ -50,7 +49,7 @@ impl Editor {
             .into_iter()
             .map(|(pat, rep)| (TextEdit::new(pat), TextEdit::new(rep)))
             .collect();
-        Ok(Self {
+        Self {
             prefs,
             extra_css,
             pdf_width,
@@ -58,7 +57,11 @@ impl Editor {
             pdf_margin,
             pdf_font,
             sr_rules,
-        })
+        }
+    }
+
+    pub(crate) fn load() -> bindery_catalogue::Result<Self> {
+        Ok(Self::from_defaults(Defaults::load()?))
     }
 
     fn prepared(&self) -> Result<Defaults, String> {
@@ -220,36 +223,41 @@ pub fn view(s: &State, p: Palette) -> El {
         },
     );
 
-    let pt_field = |state: &NumberFieldState,
-                    key: &'static str,
-                    label: &'static str,
-                    a11y_label: &'static str,
-                    placeholder: &'static str,
-                    lens: fn(&mut Editor) -> &mut NumberFieldState| {
+    struct PtFieldSpec {
+        key: &'static str,
+        label: &'static str,
+        a11y_label: &'static str,
+        placeholder: &'static str,
+        min: f64,
+        max: Option<f64>,
+        lens: fn(&mut Editor) -> &mut NumberFieldState,
+    }
+    let pt_field = |state: &NumberFieldState, spec: PtFieldSpec| {
+        let key = spec.key;
+        let lens = spec.lens;
+        let mut nf = NumberField::new(state)
+            .label(spec.a11y_label)
+            .placeholder(spec.placeholder)
+            .step(1.0)
+            .decimals(2)
+            .width(None)
+            .caret_color(p.primary)
+            .disabled(!ready)
+            .on_edit(move |s: &mut State| {
+                if let Some(ed) = s.conversion_editor.as_mut() {
+                    lens(ed)
+                } else {
+                    &mut s.scratch_number
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(key, focused));
+        nf = match spec.max {
+            Some(max) => nf.range(spec.min..=max),
+            None => nf.min(spec.min),
+        };
         Field::new()
-            .label(label)
-            .control(
-                NumberField::new(state)
-                    .label(a11y_label)
-                    .placeholder(placeholder)
-                    .min(1.0)
-                    .step(1.0)
-                    .width(None)
-                    .caret_color(p.primary)
-                    .disabled(!ready)
-                    .on_edit(move |s: &mut State| {
-                        if let Some(ed) = s.conversion_editor.as_mut() {
-                            lens(ed)
-                        } else {
-                            &mut s.scratch_number
-                        }
-                    })
-                    .on_focus_change(move |s: &mut State, focused, _| {
-                        s.set_input_focus(key, focused)
-                    })
-                    .build(kit)
-                    .key(key),
-            )
+            .label(spec.label)
+            .control(nf.build(kit).key(key))
             .build(kit)
             .grow(1.)
             .min_w(0.)
@@ -287,35 +295,51 @@ pub fn view(s: &State, p: Palette) -> El {
             .gap(8.)
             .child(pt_field(
                 &edit.pdf_width,
-                "conv-pdf-width",
-                "Width",
-                "PDF page width (pt)",
-                "612",
-                |ed| &mut ed.pdf_width,
+                PtFieldSpec {
+                    key: "conv-pdf-width",
+                    label: "Width",
+                    a11y_label: "PDF page width (pt)",
+                    placeholder: "612",
+                    min: 72.0,
+                    max: None,
+                    lens: |ed| &mut ed.pdf_width,
+                },
             ))
             .child(pt_field(
                 &edit.pdf_height,
-                "conv-pdf-height",
-                "Height",
-                "PDF page height (pt)",
-                "792",
-                |ed| &mut ed.pdf_height,
+                PtFieldSpec {
+                    key: "conv-pdf-height",
+                    label: "Height",
+                    a11y_label: "PDF page height (pt)",
+                    placeholder: "792",
+                    min: 72.0,
+                    max: None,
+                    lens: |ed| &mut ed.pdf_height,
+                },
             ))
             .child(pt_field(
                 &edit.pdf_margin,
-                "conv-pdf-margin",
-                "Margin",
-                "PDF margin (pt)",
-                "54",
-                |ed| &mut ed.pdf_margin,
+                PtFieldSpec {
+                    key: "conv-pdf-margin",
+                    label: "Margin",
+                    a11y_label: "PDF margin (pt)",
+                    placeholder: "54",
+                    min: 0.0,
+                    max: None,
+                    lens: |ed| &mut ed.pdf_margin,
+                },
             ))
             .child(pt_field(
                 &edit.pdf_font,
-                "conv-pdf-font",
-                "Font size",
-                "PDF font size (pt)",
-                "11",
-                |ed| &mut ed.pdf_font,
+                PtFieldSpec {
+                    key: "conv-pdf-font",
+                    label: "Font size",
+                    a11y_label: "PDF font size (pt)",
+                    placeholder: "11",
+                    min: 1.0,
+                    max: Some(100.0),
+                    lens: |ed| &mut ed.pdf_font,
+                },
             )),
     )
     .child({
@@ -395,4 +419,57 @@ pub fn view(s: &State, p: Palette) -> El {
         }
         sr_box
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Runtime};
+
+    #[test]
+    fn borderless_pdf_margin_and_clean_a4_precision() {
+        let mut prefs = Defaults::default();
+        prefs.pdf_output.pdf_page_width = Some(595.28_f32);
+        prefs.pdf_output.pdf_page_height = Some(841.89_f32);
+        prefs.pdf_output.pdf_margin = Some(0.0_f32);
+        prefs.pdf_output.pdf_font_size = Some(11.5_f32);
+
+        let editor = Editor::from_defaults(prefs);
+        assert_eq!(editor.pdf_width.text(), "595.28");
+        assert_eq!(editor.pdf_height.text(), "841.89");
+        assert_eq!(editor.pdf_margin.text(), "0");
+        assert_eq!(editor.pdf_font.text(), "11.5");
+
+        let prepared = editor
+            .prepared()
+            .expect("borderless margin 0 and A4 dims must validate");
+        assert_eq!(prepared.pdf_output.pdf_page_width, Some(595.28_f32));
+        assert_eq!(prepared.pdf_output.pdf_margin, Some(0.0_f32));
+
+        // Interactive NumberField in Rune allows stepping margin down to 0 (borderless) without clamping to 1.
+        let mut state = State::default();
+        let mut live_prefs = Defaults::default();
+        live_prefs.pdf_output.pdf_margin = Some(1.0_f32);
+        state.conversion_editor = Some(Editor::from_defaults(live_prefs));
+        let mut rt = Runtime::new(
+            state,
+            |s, cx| view(s, crate::theme::palette(cx.system_dark())),
+            (960., 700.),
+            Env {
+                scale: 1.,
+                system_dark: false,
+            },
+        );
+        rt.frame(0.5);
+        let (mx, my) = rt.find("conv-pdf-margin").expect("missing conv-pdf-margin");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.5);
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(0.5);
+        let ed = rt.state.conversion_editor.as_ref().unwrap();
+        assert_eq!(ed.pdf_margin.value(), Some(0.0));
+        assert_eq!(ed.pdf_margin.text(), "0");
+        assert_eq!(ed.prepared().unwrap().pdf_output.pdf_margin, Some(0.0));
+    }
 }

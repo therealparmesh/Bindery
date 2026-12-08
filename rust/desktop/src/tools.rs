@@ -117,6 +117,10 @@ impl Tools {
     pub(crate) fn select_preferences_tab(&mut self) {
         self.tab = Tab::AddingPrefs;
     }
+    pub(crate) fn set_trash(&mut self, formats: Vec<(i64, String)>, ids: Vec<i64>) {
+        self.removed_formats = formats;
+        self.removed = ids;
+    }
 }
 impl State {
     pub(crate) fn open_tools(&mut self) {
@@ -128,21 +132,29 @@ impl State {
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
         self.tools.confirm_empty_trash = false;
-        self.tools.prefs.reload();
         self.message.clear();
+        self.reload_prefs();
         self.refresh_trash();
     }
+    pub(crate) fn reload_prefs(&mut self) {
+        let has_migrated = !self.tools.prefs.migrated_libraries.is_empty();
+        self.prefs_loader.request(has_migrated, |has_migrated| {
+            Ok(Update::PrefsLoaded(Box::new(
+                crate::prefs_ui::LoadedPrefs::load(has_migrated),
+            )))
+        });
+    }
     pub(crate) fn refresh_trash(&mut self) {
-        if let Some(root) = self.root() {
-            match bindery_catalogue::removed_formats(&root) {
-                Ok(formats) => self.tools.removed_formats = formats,
-                Err(e) => self.message = e.to_string(),
-            }
-            match bindery_catalogue::removed(&root) {
-                Ok(ids) => self.tools.removed = ids,
-                Err(e) => self.message = e.to_string(),
-            }
-        }
+        let Some(root) = self.root() else {
+            self.tools.set_trash(Vec::new(), Vec::new());
+            self.trash_loader.cancel();
+            return;
+        };
+        self.trash_loader.request(root, |root| {
+            let formats = bindery_catalogue::removed_formats(&root).map_err(|e| e.to_string())?;
+            let ids = bindery_catalogue::removed(&root).map_err(|e| e.to_string())?;
+            Ok(Update::TrashLoaded(root, formats, ids))
+        });
     }
     fn rebuild_library(&mut self) {
         let Some(path) = self.tools.recover_folder.take() else {
@@ -193,9 +205,6 @@ impl State {
         };
         let name = self.tools.vl_name.text.trim().to_owned();
         let query = self.tools.vl_query.text.clone();
-        if delete && self.active_virtual_library.as_deref() == Some(name.as_str()) {
-            self.active_virtual_library = None;
-        }
         self.run("Updating virtual libraries…", move || {
             bindery_catalogue::saved::update_virtual_library(
                 &root,
@@ -479,7 +488,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::AddingPrefs,
                         ready,
                         |s| {
-                            s.tools.prefs.reload();
+                            s.reload_prefs();
                             s.tools.tab = Tab::AddingPrefs;
                         },
                     ))
@@ -489,7 +498,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::ConversionPrefs,
                         ready,
                         |s| {
-                            s.tools.prefs.reload();
+                            s.reload_prefs();
                             s.tools.tab = Tab::ConversionPrefs;
                         },
                     ))
@@ -499,7 +508,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::MetadataPrefs,
                         ready,
                         |s| {
-                            s.tools.prefs.reload();
+                            s.reload_prefs();
                             s.tools.tab = Tab::MetadataPrefs;
                         },
                     ))

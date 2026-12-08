@@ -10,7 +10,7 @@ use crate::{
 };
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
 use rune::{El, TextEdit, col, row};
-use rune_kit::{Card, DateField, DateFieldState, Divider, Field, NumberField, NumberFieldState};
+use rune_kit::{DateField, DateFieldState, Dialog, Divider, Field, NumberField, NumberFieldState};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -437,11 +437,7 @@ fn bulk_field_with_picker(
         key
     };
     let multi = matches!(completion_key, "authors" | "tags" | "languages");
-    let values = s
-        .library
-        .as_ref()
-        .map(|l| l.completion_values(completion_key))
-        .unwrap_or_default();
+    let values = s.completion_values(completion_key);
     let focused = s.tools.bulk.focused_field.as_deref() == Some(key);
 
     let mut hdr = row()
@@ -796,6 +792,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .label("Start numbering at")
                                 .placeholder("1")
                                 .min(0.0)
+                                .allow_empty(false)
                                 .step(1.0)
                                 .stepper(true)
                                 .width(None)
@@ -820,6 +817,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .label("Increment by")
                                 .placeholder("1")
                                 .min(0.0)
+                                .allow_empty(false)
                                 .step(1.0)
                                 .stepper(true)
                                 .width(None)
@@ -948,7 +946,10 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .label("Clear pubdate")
                                 .disabled(!ready)
                                 .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate
+                                    s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate;
+                                    if s.tools.bulk.clear_pubdate {
+                                        s.tools.bulk.pubdate_field.close_picker();
+                                    }
                                 })
                                 .build(kit)
                                 .key("bulk-clear-pubdate"),
@@ -1025,6 +1026,9 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     .on_toggle(move |s: &mut State| {
                         if !s.tools.bulk.custom_clears.remove(&k_clear) {
                             s.tools.bulk.custom_clears.insert(k_clear.clone());
+                            if let Some(df) = s.tools.bulk.custom_dates.get_mut(&k_clear) {
+                                df.close_picker();
+                            }
                         }
                     })
                     .build(kit)
@@ -1129,11 +1133,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .or_insert_with(|| TextEdit::new(""))
                     },
                 ));
-                let existing_vals = s
-                    .library
-                    .as_ref()
-                    .map(|l| l.completion_values(&key))
-                    .unwrap_or_default();
+                let existing_vals = s.completion_values(&key);
                 if !existing_vals.is_empty() {
                     let mut chips = row().w_full().gap(4.).flex_wrap();
                     for (i, val) in existing_vals.into_iter().take(10).enumerate() {
@@ -1396,24 +1396,32 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let (target_ids, scope_label) = s.bulk_target_ids();
 
     if let Some((ids, _, summary)) = &bulk.confirm {
-        return Card::new()
-            .accent(p.primary)
-            .title("Confirm bulk metadata update", None)
+        Dialog::new("bulk-confirm", "Confirm bulk metadata update")
+            .open(true)
+            .fit()
+            .width(480.)
             .description(format!("Apply to {} books: {summary}?", ids.len()))
-            .action(filled_button(
-                "apply-bulk",
-                "Apply changes",
-                p,
-                ready,
-                |s, _| s.apply_bulk_edit(),
-            ))
-            .action(button("cancel-bulk", "Cancel", p, ready, |s, _| {
-                s.tools.bulk.confirm = None
-            }))
-            .build(kit)
-            .fill(p.surface_container)
-            .border(1., p.outline_variant)
-            .key("bulk-confirm-card");
+            .close_disabled(s.busy)
+            .on_close(|s: &mut State| s.tools.bulk.confirm = None)
+            .child(
+                row()
+                    .key("bulk-confirm-card")
+                    .w_full()
+                    .px(18.)
+                    .pb(16.)
+                    .gap(8.)
+                    .child(filled_button(
+                        "apply-bulk",
+                        "Apply changes",
+                        p,
+                        ready,
+                        |s, _| s.apply_bulk_edit(),
+                    ))
+                    .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
+                        s.tools.bulk.confirm = None
+                    })),
+            )
+            .build(kit, overlays);
     }
 
     let custom_count = s.library.as_ref().map_or(0, |l| {

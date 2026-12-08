@@ -80,7 +80,17 @@ fn metadata_and_cover_survive_real_library_round_trip() {
         images: Some(rune::ImageCache::new(Arc::new(|| {}))),
         ..State::default()
     };
+    let wait_cover = |state: &mut State| {
+        for _ in 0..400 {
+            if state.poll_cover_loaders() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Background cover loader timed out");
+    };
     state.set_library(Library::open(&root).unwrap());
+    wait_cover(&mut state);
     let seeded = state.book().unwrap();
     let files: BTreeMap<_, _> = seeded
         .formats
@@ -98,7 +108,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert_eq!(original.value("series_index"), "2.5");
     assert_eq!(original.value("languages"), "fra, eng");
     assert_eq!(original.value("rating"), "3.5");
-    assert_eq!(original.custom[0].3.text, "H-301");
+    assert_eq!(original.custom[0].draft.text, "H-301");
     assert!(original.changes().unwrap().is_empty());
     assert_eq!(original.crop_box.text, "0, 0, 30, 42");
     let original_cover = original.cover_path.clone().unwrap();
@@ -241,6 +251,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert_eq!(fs::read(&original_cover).unwrap(), original_bytes);
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
+    wait_cover(state);
     let updated = state.book().unwrap();
     assert_eq!(updated.authors, ["Second, B.", "First, A."]);
     assert_eq!(updated.formats.len(), 2);
@@ -278,6 +289,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
+    wait_cover(state);
     let refreshed = state.cover.as_ref().unwrap();
     check_preview(refreshed);
     assert_eq!(refreshed.intrinsic_size(), Some([50.0, 35.0]));
@@ -289,6 +301,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert!(new_cover.exists());
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
+    wait_cover(state);
     assert!(state.book().unwrap().cover(&root).is_none());
     assert!(!new_cover.exists());
     assert_eq!(state.book().unwrap().authors, ["Second, B.", "First, A."]);

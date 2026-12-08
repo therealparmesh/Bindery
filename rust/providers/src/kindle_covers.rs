@@ -219,7 +219,7 @@ impl Providers {
             dimensions,
         }))
     }
-    pub fn kindle_covers(&self, query: &Lookup) -> Result<KindleCovers, String> {
+    pub(crate) fn kindle_covers(&self, query: &Lookup) -> Result<KindleCovers, String> {
         let prefs = self.prefs(Path::new("metadata_sources/Kindle hi-res covers.json"));
         let limit = prefs["max_covers"]
             .as_u64()

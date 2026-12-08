@@ -2,7 +2,7 @@
 //! (PDF `/Annots` via `lopdf`, Kindle `My Clippings.txt`, KOReader `.sdr/*.lua`,
 //! W3C Web Annotation JSON-LD, and Markdown).
 
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use lopdf::{Document, Object};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -242,7 +242,7 @@ fn parse_kindle_timestamp(raw: &str) -> String {
         let h = head.trim();
         (!h.is_empty() && h.bytes().all(|b| b.is_ascii_alphabetic())).then(|| rest.trim())
     });
-    const FORMATS: &[&str] = &[
+    const DATETIME_FORMATS: &[&str] = &[
         "%A, %B %d, %Y %I:%M:%S %p",
         "%A, %B %e, %Y %I:%M:%S %p",
         "%A, %d %B %Y %H:%M:%S",
@@ -258,14 +258,30 @@ fn parse_kindle_timestamp(raw: &str) -> String {
         "%d %B %Y %I:%M:%S %p",
         "%Y-%m-%d %H:%M:%S",
     ];
+    const DATE_FORMATS: &[&str] = &[
+        "%A, %B %d, %Y",
+        "%A, %B %e, %Y",
+        "%A, %d %B %Y",
+        "%B %d, %Y",
+        "%B %e, %Y",
+        "%d %B %Y",
+        "%Y-%m-%d",
+    ];
     for candidate in std::iter::once(date_part).chain(without_weekday) {
-        for fmt in FORMATS {
+        for fmt in DATETIME_FORMATS {
             if let Ok(dt) = NaiveDateTime::parse_from_str(candidate, fmt) {
                 return dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
             }
         }
+        for fmt in DATE_FORMATS {
+            if let Ok(date) = NaiveDate::parse_from_str(candidate, fmt)
+                && let Some(dt) = date.and_hms_opt(0, 0, 0)
+            {
+                return dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            }
+        }
     }
-    trimmed.to_owned()
+    date_part.to_owned()
 }
 
 /// Parse Kindle `My Clippings.txt` highlights, notes, and bookmarks.
@@ -1224,6 +1240,18 @@ Litany against fear.\r\n\
         assert_eq!(parsed[1].note, "Litany against fear.");
         assert_eq!(parsed[1].location, "Location 185");
         assert_eq!(parsed[1].timestamp.as_deref(), Some("2026-04-01T10:01:00Z"));
+        assert_eq!(
+            parse_kindle_timestamp("Added on Monday, April 1, 2026"),
+            "2026-04-01T00:00:00Z"
+        );
+        assert_eq!(
+            parse_kindle_timestamp("Added on 2026-04-01"),
+            "2026-04-01T00:00:00Z"
+        );
+        assert_eq!(
+            parse_kindle_timestamp("Added on Unknown Date Format"),
+            "Unknown Date Format"
+        );
 
         let lua = r#"-- KOReader sidecar with comments, nested pboxes/pos0, single-quoted and long strings
 --[[ block comment with { unmatched brace and "quote ]]

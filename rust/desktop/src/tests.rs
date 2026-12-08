@@ -1432,7 +1432,7 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     click(&mut rt, "close-shortcuts");
     assert!(rt.find("shortcuts-overlay").is_none());
 
-    // 3. Tag Browser filter, sort-by-count, match-any mode (SegmentedControl), and rune_kit::Collapsible toggle
+    // 3. Tag Browser filter, sort-by-count, match-any mode (SegmentedControl), and rune_kit::SidebarSection toggle
     click(&mut rt, "toggle-tag-browser");
     assert!(rt.find("tb-filter").is_some());
     click(&mut rt, "tb-sort/segment1");
@@ -1440,7 +1440,7 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     click(&mut rt, "tb-match/segment1");
     assert!(rt.state.tag_browser_match_any);
     let was_expanded = rt.state.tag_browser_expanded.contains("authors");
-    click(&mut rt, "tb-sec-authors/header/trigger");
+    click(&mut rt, "tb-sec-authors/section-header");
     assert_eq!(
         rt.state.tag_browser_expanded.contains("authors"),
         !was_expanded
@@ -1990,6 +1990,7 @@ fn on_device_filter_clears_on_disconnect_and_conversion_prompt_opens_devices() {
         kobo: None,
         collections: vec![],
     }];
+    state.refresh_on_device_ids();
     state.on_device_only = true;
     state.filter();
     assert_eq!(state.matches.len(), 1);
@@ -2165,6 +2166,7 @@ fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
     // Connect folder with only book #1 and enable "On device" filter.
     state.devices.folder = Some(volume.clone());
     state.devices.books = vec![dev_book(id1, "One")];
+    state.refresh_on_device_ids();
     state.on_device_only = true;
     state.filter();
     assert_eq!(state.matches.len(), 1);
@@ -2439,4 +2441,251 @@ fn navigating_away_from_devices_clears_stale_conversion_prompt() {
     rt.frame(0.5);
     assert!(!rt.state.devices.visible && !rt.state.devices.has_conversion());
     assert_eq!(rt.state.selected, Some(hit_book_id));
+}
+
+#[test]
+fn metadata_typed_custom_columns_and_series_index_render_and_round_trip() {
+    let (_dir, lib_path) = make_library(1);
+    let empty_display = serde_json::json!({});
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "read",
+        "Read",
+        "bool",
+        false,
+        empty_display.clone(),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "finished",
+        "Finished",
+        "datetime",
+        false,
+        empty_display.clone(),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "status",
+        "Reading status",
+        "enumeration",
+        false,
+        serde_json::json!({"enum_values": ["Unread", "Reading", "Finished"]}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "myrating",
+        "My rating",
+        "rating",
+        false,
+        empty_display.clone(),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "pages",
+        "Pages",
+        "int",
+        false,
+        empty_display.clone(),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "score",
+        "Score",
+        "float",
+        false,
+        empty_display.clone(),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&lib_path, "note", "Notes", "comments", false, empty_display)
+        .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 2200.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. series_index renders as a NumberField with stepper.
+    click(&mut rt, "field-3/stepper/increment");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("series_index"), "2");
+
+    // 2. bool custom column renders as tri-state SegmentedControl (Unset / Yes / No).
+    click(&mut rt, "custom-#read/segment1");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#read"), "true");
+    click(&mut rt, "custom-#read/segment2");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#read"), "false");
+
+    // 3. datetime custom column renders as DateField with Today & Clear actions.
+    assert!(rt.find("custom-#finished-picker").is_some());
+    click(&mut rt, "custom-today-#finished");
+    let today = bindery_catalogue::local_today();
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#finished"), today);
+
+    // 4. enumeration custom column renders as Select with leading "(none)" + enum_values.
+    click(&mut rt, "custom-#status-trigger");
+    click(&mut rt, "option2");
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("#status"),
+        "Reading"
+    );
+
+    // 5. rating custom column renders as 6-segment SegmentedControl (0..=10 in Calibre DB).
+    click(&mut rt, "custom-#myrating/segment4");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#myrating"), "8");
+
+    // 6. int & float custom columns render as NumberField with steppers.
+    click(&mut rt, "custom-#pages/stepper/increment");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#pages"), "1");
+    click(&mut rt, "custom-#score/stepper/increment");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#score"), "1");
+
+    // 7. comments custom column renders as multiline TextArea.
+    assert!(rt.find("custom-#note").is_some());
+
+    // Round-trip save into SQLite and reopen library.
+    let book_id = rt.state.selected.unwrap();
+    let changes = rt.state.editor.as_ref().unwrap().changes().unwrap();
+    actions::set_fields(&lib_path, book_id, &changes).unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book = rt.state.book().unwrap();
+    assert_eq!(
+        book.extra
+            .get("#read")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        book.extra
+            .get("#status")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        Some("Reading")
+    );
+    assert_eq!(
+        book.extra
+            .get("#myrating")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        Some("8")
+    );
+    assert_eq!(
+        book.extra
+            .get("#pages")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        book.extra
+            .get("#score")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        Some("1.0")
+    );
+    assert!(
+        book.extra
+            .get("#finished")
+            .and_then(|v| v.first())
+            .is_some_and(|d| d.starts_with(&today))
+    );
+}
+
+#[test]
+fn grid_covers_reload_on_inplace_overwrite_and_dialogs_mount_as_modals() {
+    let (_dir, lib_path) = make_library(2);
+    let mut state = State {
+        images: Some(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
+        cover_grid: true,
+        ..State::default()
+    };
+    let lib = Library::open(&lib_path).unwrap();
+    let book = &lib.books[0];
+    let book_id = book.id;
+    let cover_path = lib_path.join(&book.directory).join("cover.jpg");
+
+    let write_cover = |w: u32, h: u32, rgb: [u8; 3]| {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+        img.save(&cover_path).unwrap();
+    };
+    write_cover(40, 60, [20, 40, 180]);
+
+    state.set_library(Library::open(&lib_path).unwrap());
+    let wait_covers = |s: &mut State| {
+        for _ in 0..400 {
+            s.poll_cover_loaders();
+            if s.grid_covers.contains_key(&book_id) && s.cover.is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Cover loaders timed out");
+    };
+    wait_covers(&mut state);
+    let first_grid_id = state.grid_covers[&book_id].id();
+
+    // Overwrite cover.jpg in place with different bytes & dimensions; blake3-addressed load_scaled must update.
+    write_cover(60, 40, [200, 30, 30]);
+    state.set_library(Library::open(&lib_path).unwrap());
+    wait_covers(&mut state);
+    let second_grid_id = state.grid_covers[&book_id].id();
+    assert_ne!(
+        first_grid_id, second_grid_id,
+        "in-place cover.jpg overwrite must refresh Cover Grid thumbnail"
+    );
+
+    // Off-thread trash & prefs loads complete cleanly via poll_background_loads().
+    state.open_tools();
+    let mut drained = false;
+    for _ in 0..400 {
+        if state.poll_background_loads() {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(drained, "background trash/prefs loaders must settle");
+
+    // Modal Dialog renders for bulk confirmation while keeping bulk-confirm-card & actions reachable.
+    let mut rt = rune::Runtime::new(
+        state,
+        ui::view,
+        (1240., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.confirm = Some((
+        vec![book_id],
+        bindery_catalogue::bulk::BulkEdit::default(),
+        "clear tags".into(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-confirm-dialog").is_some());
+    assert!(rt.find("bulk-confirm-card").is_some());
+    assert!(rt.find("apply-bulk").is_some());
+    assert!(rt.find("cancel-bulk").is_some());
 }

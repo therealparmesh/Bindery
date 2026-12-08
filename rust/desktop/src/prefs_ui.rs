@@ -60,22 +60,64 @@ impl Default for PrefsState {
     }
 }
 
-impl PrefsState {
-    pub(crate) fn reload(&mut self) {
-        self.adding = cat_prefs::AddingBooks::load();
-        self.auto_convert = bindery_devices::conversion::auto_confirm().unwrap_or(false);
-        self.output_format = cat_prefs::output_format();
-        self.input_order = TextEdit::new(cat_prefs::input_format_order().join(", "));
-        self.calibre_dir = cat_prefs::detected_calibre_config_dir();
-        self.bindery_dir = cat_prefs::bindery_config_dir();
-        if self.migrated_libraries.is_empty()
-            && let Some(dir) = &self.calibre_dir
-        {
-            self.migrated_libraries = cat_prefs::discover_calibre_libraries(dir);
+pub(crate) struct LoadedPrefs {
+    adding: cat_prefs::AddingBooks,
+    auto_convert: bool,
+    output_format: String,
+    input_order: String,
+    calibre_dir: Option<PathBuf>,
+    bindery_dir: Option<PathBuf>,
+    migrated_libraries: Option<Vec<PathBuf>>,
+    metadata: Option<MetadataSourcePrefs>,
+}
+
+impl LoadedPrefs {
+    pub(crate) fn load(has_migrated: bool) -> Self {
+        let adding = cat_prefs::AddingBooks::load();
+        let auto_convert = bindery_devices::conversion::auto_confirm().unwrap_or(false);
+        let output_format = cat_prefs::output_format();
+        let input_order = cat_prefs::input_format_order().join(", ");
+        let calibre_dir = cat_prefs::detected_calibre_config_dir();
+        let bindery_dir = cat_prefs::bindery_config_dir();
+        let migrated_libraries = if !has_migrated {
+            calibre_dir
+                .as_ref()
+                .map(|dir| cat_prefs::discover_calibre_libraries(dir))
+        } else {
+            None
+        };
+        let metadata = bindery_providers::Providers::new()
+            .ok()
+            .map(|providers| MetadataSourcePrefs::load(&providers));
+        Self {
+            adding,
+            auto_convert,
+            output_format,
+            input_order,
+            calibre_dir,
+            bindery_dir,
+            migrated_libraries,
+            metadata,
         }
-        if let Ok(providers) = bindery_providers::Providers::new() {
-            self.metadata = MetadataSourcePrefs::load(&providers);
-            self.max_tags = NumberFieldState::new(Some(f64::from(self.metadata.max_tags)));
+    }
+}
+
+impl PrefsState {
+    pub(crate) fn apply_loaded(&mut self, loaded: LoadedPrefs) {
+        self.adding = loaded.adding;
+        self.auto_convert = loaded.auto_convert;
+        self.output_format = loaded.output_format;
+        self.input_order = TextEdit::new(loaded.input_order);
+        self.calibre_dir = loaded.calibre_dir;
+        self.bindery_dir = loaded.bindery_dir;
+        if let Some(libs) = loaded.migrated_libraries
+            && self.migrated_libraries.is_empty()
+        {
+            self.migrated_libraries = libs;
+        }
+        if let Some(metadata) = loaded.metadata {
+            self.max_tags = NumberFieldState::new(Some(f64::from(metadata.max_tags)));
+            self.metadata = metadata;
         }
     }
 }
@@ -456,7 +498,8 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                         .label("Maximum tags")
                         .placeholder("20")
                         .integer()
-                        .range(0.0..=500.0)
+                        .min(0.0)
+                        .allow_empty(false)
                         .step(1.0)
                         .stepper(true)
                         .width(Some(120.))

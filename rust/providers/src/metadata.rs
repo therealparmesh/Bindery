@@ -629,7 +629,7 @@ impl Providers {
         self.lookup_with_cover(q, true)
     }
 
-    pub fn lookup_with_cover(
+    pub(crate) fn lookup_with_cover(
         &self,
         q: &Lookup,
         download_cover: bool,
@@ -853,7 +853,7 @@ impl Providers {
         Ok(out)
     }
 
-    pub fn image_covers(&self, q: &Lookup, best: bool) -> Result<Vec<Vec<u8>>, String> {
+    pub(crate) fn image_covers(&self, q: &Lookup, best: bool) -> Result<Vec<Vec<u8>>, String> {
         let prefs = self.prefs(Path::new("metadata_sources/Google Images.json"));
         let size = prefs["size"].as_str().unwrap_or("svga");
         let limit = if best {

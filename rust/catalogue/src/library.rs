@@ -91,6 +91,7 @@ pub struct CustomColumnSummary {
     pub multiple: bool,
     pub editable: bool,
     pub separator: String,
+    pub enum_values: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -402,6 +403,13 @@ impl Library {
                 multiple: c.multiple,
                 editable: c.editable,
                 separator: c.separator().to_owned(),
+                enum_values: c.display["enum_values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
             })
             .collect();
         tx.commit()?;

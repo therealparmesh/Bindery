@@ -617,7 +617,7 @@ pub fn on_reader(path: &Path, root: &Path) -> BookMetadata {
 
 /// The general library reader only opens the selected file. Companion assets
 /// belong to the mounted Kindle driver's layout.
-pub fn library_metadata(path: &Path) -> Result<BookMetadata, String> {
+pub(crate) fn library_metadata(path: &Path) -> Result<BookMetadata, String> {
     let mut magic = [0; 8];
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))

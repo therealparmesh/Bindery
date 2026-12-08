@@ -35,19 +35,11 @@ const STANDARD: &[&str] = &[
 ];
 
 fn xml(s: &str) -> String {
-    s.chars()
-        .filter(|&c| {
-            matches!(c, '\t' | '\r' | '\n') || c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'
-        })
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    bindery_formats::escape_xml_text(s)
 }
 
 fn attr(s: &str) -> String {
-    xml(s)
-        .replace('"', "&quot;")
+    bindery_formats::escape_xml_text(s)
         .replace('\n', "&#10;")
         .replace('\r', "&#13;")
         .replace('\t', "&#9;")

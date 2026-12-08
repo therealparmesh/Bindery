@@ -11,13 +11,17 @@ use crate::{
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
-use rune_kit::{Card, Collapsible, Divider, Field, ScrollBar};
+use rune_kit::{
+    Card, Collapsible, DateField, DateFieldState, Divider, Field, NumberField, NumberFieldState,
+    ScrollBar, Select, SelectAppearance,
+};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::TempDir;
 
 const FIELDS: [(&str, &str); 13] = [
     ("title", "Title"),
@@ -52,10 +56,8 @@ pub(crate) struct CompletionCatalog {
 }
 
 impl CompletionCatalog {
-    fn from_library(lib: &Library) -> Self {
-        let all: Vec<usize> = (0..lib.books.len()).collect();
-        let cats = lib.categories(&all);
-        let mut languages: Vec<String> = cats.languages.into_iter().map(|(v, _)| v).collect();
+    fn from_library(lib: &Library, cats: &bindery_catalogue::library::Categories) -> Self {
+        let mut languages: Vec<String> = cats.languages.iter().map(|(v, _)| v.clone()).collect();
         for code in COMMON_LANGUAGES {
             if !languages.iter().any(|l| l.eq_ignore_ascii_case(code)) {
                 languages.push(code.to_owned());
@@ -63,8 +65,8 @@ impl CompletionCatalog {
         }
         let custom = cats
             .custom
-            .into_iter()
-            .map(|(k, vals)| (k, vals.into_iter().map(|(v, _)| v).collect()))
+            .iter()
+            .map(|(k, vals)| (k.clone(), vals.iter().map(|(v, _)| v.clone()).collect()))
             .collect();
         let custom_multiple = lib
             .custom_columns
@@ -77,10 +79,10 @@ impl CompletionCatalog {
             .map(|c| (c.key.clone(), c.separator == " & "))
             .collect();
         Self {
-            authors: cats.authors.into_iter().map(|(v, _)| v).collect(),
-            series: cats.series.into_iter().map(|(v, _)| v).collect(),
-            tags: cats.tags,
-            publishers: cats.publishers.into_iter().map(|(v, _)| v).collect(),
+            authors: cats.authors.iter().map(|(v, _)| v.clone()).collect(),
+            series: cats.series.iter().map(|(v, _)| v.clone()).collect(),
+            tags: cats.tags.clone(),
+            publishers: cats.publishers.iter().map(|(v, _)| v.clone()).collect(),
             languages,
             custom,
             custom_multiple,
@@ -101,13 +103,95 @@ impl CompletionCatalog {
     }
 }
 
+pub(crate) struct CustomField {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) enum_values: Vec<String>,
+    pub(crate) original: String,
+    pub(crate) draft: TextEdit,
+    pub(crate) date: Option<DateFieldState>,
+    pub(crate) number: Option<NumberFieldState>,
+    pub(crate) select_open: bool,
+}
+
+impl CustomField {
+    fn new(
+        key: String,
+        name: String,
+        kind: String,
+        enum_values: Vec<String>,
+        original: String,
+    ) -> Self {
+        let draft = TextEdit::new(&original);
+        let date =
+            (kind == "datetime").then(|| DateFieldState::new(theme::parse_date_value(&original)));
+        let number = matches!(kind.as_str(), "int" | "float")
+            .then(|| NumberFieldState::new(original.trim().parse::<f64>().ok()));
+        Self {
+            key,
+            name,
+            kind,
+            enum_values,
+            original,
+            draft,
+            date,
+            number,
+            select_open: false,
+        }
+    }
+
+    fn sync_typed_state(&mut self) {
+        if let Some(df) = self.date.as_mut() {
+            df.set_value(theme::parse_date_value(&self.draft.text));
+        }
+        if let Some(nf) = self.number.as_mut() {
+            nf.set_value(self.draft.text.trim().parse::<f64>().ok());
+        }
+    }
+}
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!("bindery-meta-{}-{nanos}-{seq}", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(crate) struct Editor {
     book_id: i64,
     original: Values,
     editions: Option<(LookupQuery, Vec<bindery_providers::BookMetadata>)>,
-    custom: Vec<(String, String, String, TextEdit)>,
+    pub(crate) custom: Vec<CustomField>,
     fields: Vec<TextEdit>,
-    pubdate_field: rune_kit::DateFieldState,
+    series_index_field: NumberFieldState,
+    pubdate_field: DateFieldState,
     catalog: CompletionCatalog,
     focused_field: Option<String>,
     pick_combos: BTreeMap<String, rune_kit::ComboboxState>,
@@ -120,7 +204,7 @@ pub(crate) struct Editor {
     original_cover: Option<PathBuf>,
     preview: Option<rune::Image>,
     crop_box: TextEdit,
-    scratch: Option<TempDir>,
+    scratch: Option<ScratchDir>,
     generation: usize,
     last_lookup: Option<(LookupQuery, std::time::Instant, Downloaded)>,
     lookup_diff: Vec<(String, String, String, String)>,
@@ -359,11 +443,7 @@ pub(crate) fn apply_completion_value_with_sep(
 
 impl Editor {
     pub(crate) fn value(&self, key: &str) -> &str {
-        FIELDS
-            .iter()
-            .position(|(k, _)| *k == key)
-            .map(|i| self.fields[i].text.as_str())
-            .unwrap_or_default()
+        self.field_text(key)
     }
 
     fn set_field_text(&mut self, key: &str, value: String) {
@@ -371,10 +451,14 @@ impl Editor {
             if key == "pubdate" {
                 self.pubdate_field
                     .set_value(theme::parse_date_value(&value));
+            } else if key == "series_index" {
+                self.series_index_field
+                    .set_value(value.trim().parse::<f64>().ok());
             }
             self.fields[i] = TextEdit::new(value);
-        } else if let Some(entry) = self.custom.iter_mut().find(|(k, _, _, _)| k == key) {
-            entry.3 = TextEdit::new(value);
+        } else if let Some(entry) = self.custom.iter_mut().find(|c| c.key == key) {
+            entry.draft = TextEdit::new(value);
+            entry.sync_typed_state();
         }
     }
 
@@ -384,8 +468,8 @@ impl Editor {
         } else {
             self.custom
                 .iter()
-                .find(|(k, _, _, _)| k == key)
-                .map(|(_, _, _, draft)| draft.text.as_str())
+                .find(|c| c.key == key)
+                .map(|c| c.draft.text.as_str())
                 .unwrap_or_default()
         }
     }
@@ -500,6 +584,7 @@ impl Editor {
 
     fn new(
         lib: &Library,
+        cats: &bindery_catalogue::library::Categories,
         book: &Book,
         preview: Option<rune::Image>,
         reused_catalog: Option<CompletionCatalog>,
@@ -544,14 +629,21 @@ impl Editor {
                             "0" | "false" => "false".to_owned(),
                             other => other.to_owned(),
                         }
+                    } else if c.kind == "datetime" {
+                        bindery_catalogue::display_date(raw)
                     } else {
                         raw.to_owned()
                     }
                 }
                 None => String::new(),
             };
-            let draft = TextEdit::new(&value);
-            custom.push((c.key.clone(), c.name.clone(), value, draft));
+            custom.push(CustomField::new(
+                c.key.clone(),
+                c.name.clone(),
+                c.kind.clone(),
+                c.enum_values.clone(),
+                value,
+            ));
             if c.kind == "series" {
                 let idx_key = format!("{}_index", c.key);
                 let idx_val = book
@@ -560,11 +652,21 @@ impl Editor {
                     .and_then(|v| v.first())
                     .cloned()
                     .unwrap_or_default();
-                let idx_draft = TextEdit::new(&idx_val);
-                custom.push((idx_key, format!("{} number", c.name), idx_val, idx_draft));
+                custom.push(CustomField::new(
+                    idx_key,
+                    format!("{} number", c.name),
+                    "float".to_owned(),
+                    Vec::new(),
+                    idx_val,
+                ));
             }
         }
-        let pubdate_field = rune_kit::DateFieldState::new(
+        let series_index_field = NumberFieldState::new(
+            fields
+                .get(3)
+                .and_then(|f| f.text.trim().parse::<f64>().ok()),
+        );
+        let pubdate_field = DateFieldState::new(
             fields
                 .get(10)
                 .and_then(|f| theme::parse_date_value(&f.text)),
@@ -573,8 +675,9 @@ impl Editor {
             book_id: book.id,
             custom,
             fields,
+            series_index_field,
             pubdate_field,
-            catalog: reused_catalog.unwrap_or_else(|| CompletionCatalog::from_library(lib)),
+            catalog: reused_catalog.unwrap_or_else(|| CompletionCatalog::from_library(lib, cats)),
             focused_field: None,
             pick_combos: BTreeMap::new(),
             tag_manager_open: false,
@@ -599,6 +702,15 @@ impl Editor {
         }
     }
 
+    pub(crate) fn sync_loaded_preview(&mut self, book_id: i64, cover: &Option<rune::Image>) {
+        if self.book_id == book_id
+            && self.cover_path == self.original_cover
+            && self.preview.is_none()
+        {
+            self.preview = cover.clone();
+        }
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         if FIELDS
             .iter()
@@ -607,11 +719,7 @@ impl Editor {
         {
             return true;
         }
-        if self
-            .custom
-            .iter()
-            .any(|(_, _, orig, draft)| orig != &draft.text)
-        {
+        if self.custom.iter().any(|c| c.original != c.draft.text) {
             return true;
         }
         self.cover_path != self.original_cover
@@ -622,13 +730,20 @@ impl Editor {
             .iter()
             .map(|(k, _)| TextEdit::new(self.original.get(*k).map(String::as_str).unwrap_or("")))
             .collect();
+        self.series_index_field.set_value(
+            self.fields
+                .get(3)
+                .and_then(|f| f.text.trim().parse::<f64>().ok()),
+        );
         self.pubdate_field.set_value(
             self.fields
                 .get(10)
                 .and_then(|f| theme::parse_date_value(&f.text)),
         );
-        for (_, _, orig, draft) in &mut self.custom {
-            *draft = TextEdit::new(orig.as_str());
+        for c in &mut self.custom {
+            c.draft = TextEdit::new(c.original.as_str());
+            c.select_open = false;
+            c.sync_typed_state();
         }
         self.cover_path = self.original_cover.clone();
         self.preview = self.cover_path.as_deref().and_then(|p| {
@@ -652,20 +767,17 @@ impl Editor {
         self.crop_box = TextEdit::new(crop_box);
     }
 
-    fn scratch_dir(&mut self) -> Result<&Path> {
-        if self.scratch.is_none() {
-            self.scratch = Some(tempfile::tempdir().map_err(|e| e.to_string())?);
-        }
-        Ok(self.scratch.as_ref().expect("scratch initialized").path())
+    fn scratch_dir(&mut self) -> &Path {
+        self.scratch.get_or_insert_with(ScratchDir::new).path()
     }
 
-    fn output(&mut self) -> Result<PathBuf> {
+    fn output(&mut self) -> PathBuf {
         self.generation += 1;
         let gen_id = self.generation;
-        Ok(self.scratch_dir()?.join(format!("cover-{gen_id}.jpg")))
+        self.scratch_dir().join(format!("cover-{gen_id}.jpg"))
     }
 
-    fn changes(&self) -> Result<Vec<OsString>> {
+    pub(crate) fn changes(&self) -> Result<Vec<OsString>> {
         if self.value("title").trim().is_empty() {
             return Err("Enter a book title.".into());
         }
@@ -693,9 +805,9 @@ impl Editor {
             }
             changes.push(OsString::from(format!("{key}:{}", field.text)));
         }
-        for (key, _, original, draft) in &self.custom {
-            if original != &draft.text {
-                changes.push(OsString::from(format!("{key}:{}", draft.text)));
+        for c in &self.custom {
+            if c.original != c.draft.text {
+                changes.push(OsString::from(format!("{}:{}", c.key, c.draft.text)));
             }
         }
         if self.cover_path != self.original_cover {
@@ -794,7 +906,13 @@ impl State {
 
     fn edit_with_catalog(&mut self, catalog: Option<CompletionCatalog>) {
         if let (Some(lib), Some(book)) = (self.library.as_ref(), self.book()) {
-            self.editor = Some(Editor::new(lib, book, self.cover.clone(), catalog));
+            self.editor = Some(Editor::new(
+                lib,
+                self.all_categories(),
+                book,
+                self.cover.clone(),
+                catalog,
+            ));
             self.message.clear();
         }
     }
@@ -890,15 +1008,17 @@ impl State {
                 s.message = "Clipboard does not contain an image.".into();
                 return;
             };
-            let Some(path) = s.editor.as_mut().and_then(|e| {
+            let Some(path) = s.editor.as_mut().map(|e| {
                 e.generation += 1;
                 let gen_id = e.generation;
-                e.scratch_dir()
-                    .ok()
-                    .map(|dir| dir.join(format!("pasted-{gen_id}.png")))
+                e.scratch_dir().join(format!("pasted-{gen_id}.png"))
             }) else {
                 return;
             };
+            if let Err(err) = ensure_parent_dir(&path) {
+                s.message = format!("Could not paste cover: {err}");
+                return;
+            }
             match std::fs::write(&path, img.png()) {
                 Ok(()) => {
                     s.set_cover_draft(Some(path));
@@ -966,14 +1086,8 @@ impl State {
             let Some(to) = self.editor.as_mut().map(Editor::output) else {
                 return;
             };
-            let to = match to {
-                Ok(p) => p,
-                Err(e) => {
-                    self.message = e;
-                    return;
-                }
-            };
             self.run("Extracting cover from format…", move || {
+                ensure_parent_dir(&to)?;
                 let meta = bindery_formats::read_metadata(&path)
                     .map_err(|e| format!("Could not read metadata from {fmt_name}: {e}"))?;
                 let bytes = meta
@@ -1084,17 +1198,12 @@ impl State {
     fn change_cover(&mut self, operation: &str) {
         let Some(e) = &mut self.editor else { return };
         let book_id = e.book_id;
-        let to = match e.output() {
-            Ok(p) => p,
-            Err(err) => {
-                self.message = err;
-                return;
-            }
-        };
+        let to = e.output();
         if operation == "generate" {
             let title = e.value("title").to_owned();
             let authors = e.value("authors").to_owned();
             self.run("Generating cover…", move || {
+                ensure_parent_dir(&to)?;
                 cover::generate(&title, &authors, &to)?;
                 Ok(Update::CoverDraftReady(book_id, to, String::new()))
             });
@@ -1119,19 +1228,23 @@ impl State {
                     }
                 };
                 self.run("Cropping cover…", move || {
+                    ensure_parent_dir(&to)?;
                     cover::crop(&from, &to, x, y, w, h)?;
                     Ok(Update::CoverDraftReady(book_id, to, String::new()))
                 });
             }
             "rotate-left" => self.run("Rotating cover…", move || {
+                ensure_parent_dir(&to)?;
                 cover::rotate(&from, &to, false)?;
                 Ok(Update::CoverDraftReady(book_id, to, String::new()))
             }),
             "trim" => self.run("Trimming cover borders…", move || {
+                ensure_parent_dir(&to)?;
                 cover::trim(&from, &to)?;
                 Ok(Update::CoverDraftReady(book_id, to, String::new()))
             }),
             _ => self.run("Rotating cover…", move || {
+                ensure_parent_dir(&to)?;
                 cover::rotate(&from, &to, true)?;
                 Ok(Update::CoverDraftReady(book_id, to, String::new()))
             }),
@@ -1148,15 +1261,9 @@ impl State {
         };
         let book_id = e.book_id;
         let query = query.clone();
-        let dir = match e.output() {
-            Ok(p) => p.with_extension("edition"),
-            Err(err) => {
-                self.message = err;
-                return;
-            }
-        };
+        let dir = e.output().with_extension("edition");
         self.run("Looking up the selected edition’s cover…", move || {
-            std::fs::create_dir(&dir).map_err(|err| err.to_string())?;
+            std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
             let providers = bindery_providers::Providers::new()?;
             let book = providers.finish_edition(&provider_query(&query), book, true)?;
             let mut result = stage_download(book, &dir)?;
@@ -1183,15 +1290,9 @@ impl State {
             self.apply_lookup(query, result);
             return;
         }
-        let dir = match e.output() {
-            Ok(p) => p.with_extension("lookup"),
-            Err(err) => {
-                self.message = err;
-                return;
-            }
-        };
+        let dir = e.output().with_extension("lookup");
         self.run("Looking up metadata and cover…", move || {
-            std::fs::create_dir(&dir).map_err(|err| err.to_string())?;
+            std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
             let result = lookup(&query, dir)?;
             Ok(Update::Lookup(book_id, query, result))
         });
@@ -1281,6 +1382,9 @@ impl State {
                 if *key == "pubdate" {
                     e.pubdate_field
                         .set_value(theme::parse_date_value(&field.text));
+                } else if *key == "series_index" {
+                    e.series_index_field
+                        .set_value(field.text.trim().parse::<f64>().ok());
                 }
                 if field.text != before {
                     e.lookup_diff.push((
@@ -1437,8 +1541,40 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
                 }
             },
         )
+    } else if key == "series_index" {
+        NumberField::new(&editor.series_index_field)
+            .label(label)
+            .placeholder("1")
+            .min(0.0)
+            .step(1.0)
+            .decimals(2)
+            .allow_empty(false)
+            .stepper(true)
+            .width(None)
+            .caret_color(p.primary)
+            .disabled(!ready)
+            .on_edit(|s: &mut State| {
+                if let Some(ed) = s.editor.as_mut() {
+                    &mut ed.series_index_field
+                } else {
+                    &mut s.scratch_number
+                }
+            })
+            .on_change(|s: &mut State, val: Option<f64>| {
+                if let Some(ed) = s.editor.as_mut() {
+                    let txt = val
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| ed.series_index_field.text().to_owned());
+                    ed.fields[3] = TextEdit::new(txt);
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                s.set_input_focus(&format!("field-{i}"), focused)
+            })
+            .build(kit)
+            .key(format!("field-{i}"))
     } else if key == "pubdate" {
-        let mut date_el = rune_kit::DateField::new(&editor.pubdate_field)
+        let mut date_el = DateField::new(&editor.pubdate_field)
             .key(format!("field-{i}"))
             .label(label)
             .width(None)
@@ -1542,6 +1678,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
             }))
             .child(button("pubdate-clear", "Clear", p, ready, |s, _| {
                 if let Some(ed) = s.editor.as_mut() {
+                    ed.pubdate_field.close_picker();
                     ed.set_field_text("pubdate", String::new());
                 }
             }));
@@ -1677,7 +1814,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
     let kit = theme::kit_ref(p);
     let mut diff_card = Card::new()
         .accent(p.primary)
-        .title("Downloaded metadata changes (click to toggle)", None);
+        .title("Downloaded metadata changes", Some(&theme::INFO_ICON));
     for (i, (key, label, before, after)) in editor.lookup_diff.iter().enumerate() {
         let current = editor.value(key);
         let using_new = current == after;
@@ -1759,8 +1896,8 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
                 }
             }))
             .build(kit)
-            .fill(p.secondary_container.alpha(0.55))
-            .border(1., p.outline_variant)
+            .fill(p.surface_container)
+            .border(1., p.primary.alpha(0.35))
             .key("lookup-diff-box"),
     )
 }
@@ -1839,55 +1976,290 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         fields = fields
             .child(Divider::horizontal().build(kit).key("custom-cols-divider"))
             .child(section("Custom columns", p).key("custom-cols-heading"));
-        for (i, (key, name, _, draft)) in editor.custom.iter().enumerate() {
-            let key_focus = key.clone();
-            let input = text_field(
-                draft,
-                format!("custom-{key}"),
-                name.clone(),
-                "",
-                p,
-                ready,
-                move |s: &mut State| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
-                        &mut row.3
-                    } else {
-                        &mut s.scratch_edit
-                    }
-                },
-            );
-            let mut header = row()
-                .w_full()
-                .center_y()
-                .gap(6.)
-                .child(field_label(name, p).grow(1.));
-            if let Some(picker) = value_picker_combobox(editor, key, name, p, ready, overlays) {
-                header = header.child(picker);
-            }
-            let mut custom_box = col()
-                .key(format!("custom-wrap-{key}"))
-                .w_full()
-                .gap(4.)
-                .on_focus_within_change(move |s: &mut State, within, _| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        if within {
-                            ed.focused_field = Some(key_focus.clone());
-                        } else if ed.focused_field.as_deref() == Some(key_focus.as_str()) {
-                            ed.focused_field = None;
-                        }
-                    }
-                })
-                .child(header)
-                .child(input);
-            if let Some(tray) = suggestion_tray(editor, key, p, ready) {
-                custom_box = custom_box.child(tray);
-            }
-            fields = fields.child(custom_box);
+        for (i, cf) in editor.custom.iter().enumerate() {
+            fields = fields.child(custom_field_row(editor, i, cf, p, ready, overlays));
         }
     }
     fields
+}
+
+fn custom_field_row(
+    editor: &Editor,
+    i: usize,
+    cf: &CustomField,
+    p: Palette,
+    ready: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let kit = theme::kit_ref(p);
+    let key = &cf.key;
+    let name = &cf.name;
+    let field_key = format!("custom-{key}");
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .child(field_label(name, p).grow(1.));
+    let mut supports_suggestions = false;
+
+    let input = match cf.kind.as_str() {
+        "datetime" => {
+            header = header
+                .child(button(
+                    &format!("custom-today-{key}"),
+                    "Today",
+                    p,
+                    ready,
+                    move |s, _| {
+                        if let Some(ed) = s.editor.as_mut()
+                            && let Some(row) = ed.custom.get_mut(i)
+                        {
+                            row.draft = TextEdit::new(bindery_catalogue::local_today());
+                            row.sync_typed_state();
+                        }
+                    },
+                ))
+                .child(button(
+                    &format!("custom-clear-{key}"),
+                    "Clear",
+                    p,
+                    ready,
+                    move |s, _| {
+                        if let Some(ed) = s.editor.as_mut()
+                            && let Some(row) = ed.custom.get_mut(i)
+                        {
+                            if let Some(df) = row.date.as_mut() {
+                                df.close_picker();
+                            }
+                            row.draft = TextEdit::new("");
+                            row.sync_typed_state();
+                        }
+                    },
+                ));
+            let empty_date = DateFieldState::empty();
+            let date_state = cf.date.as_ref().unwrap_or(&empty_date);
+            let mut date_el = DateField::new(date_state)
+                .key(field_key)
+                .label(name.clone())
+                .width(None)
+                .disabled(!ready)
+                .on_edit(move |s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                        && let Some(df) = row.date.as_mut()
+                    {
+                        df
+                    } else {
+                        &mut s.scratch_date
+                    }
+                })
+                .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        row.draft = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
+                    }
+                });
+            if let Some(today) = theme::local_today_date() {
+                date_el = date_el.today(today);
+            }
+            date_el.build(kit, overlays)
+        }
+        "bool" => {
+            let sel = match cf.draft.text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => 1,
+                "false" | "0" | "no" => 2,
+                _ => 0,
+            };
+            row().child(segmented_control(
+                field_key,
+                name.clone(),
+                &["Unset", "Yes", "No"],
+                sel,
+                p,
+                ready,
+                move |s, idx, _| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        let val = match idx {
+                            1 => "true",
+                            2 => "false",
+                            _ => "",
+                        };
+                        row.draft = TextEdit::new(val);
+                    }
+                },
+            ))
+        }
+        "enumeration" => {
+            let mut options = Vec::with_capacity(cf.enum_values.len() + 1);
+            options.push("(none)".to_owned());
+            options.extend(cf.enum_values.iter().cloned());
+            let current = if cf.draft.text.is_empty() {
+                "(none)"
+            } else {
+                cf.draft.text.as_str()
+            };
+            Select::new(field_key, &options)
+                .appearance(SelectAppearance::Field)
+                .fill()
+                .label(name.clone())
+                .current(Some(current))
+                .open(cf.select_open)
+                .disabled(!ready)
+                .on_toggle(move |s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        row.select_open = !row.select_open;
+                    }
+                })
+                .on_close(move |s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        row.select_open = false;
+                    }
+                })
+                .on_choose(move |s: &mut State, picked: &str, _| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        let val = if picked == "(none)" { "" } else { picked };
+                        row.draft = TextEdit::new(val);
+                        row.select_open = false;
+                    }
+                })
+                .build(kit, overlays)
+        }
+        "rating" => {
+            let sel = cf
+                .draft
+                .text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|n| ((n / 2.0).round() as usize).clamp(0, 5))
+                .unwrap_or(0);
+            row().child(segmented_control(
+                field_key,
+                name.clone(),
+                &["None", "★", "★★", "★★★", "★★★★", "★★★★★"],
+                sel,
+                p,
+                ready,
+                move |s, idx, _| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        let val = if idx == 0 {
+                            String::new()
+                        } else {
+                            (idx * 2).to_string()
+                        };
+                        row.draft = TextEdit::new(val);
+                    }
+                },
+            ))
+        }
+        "comments" => multiline_field(&cf.draft, field_key, name.clone(), p, ready, move |s| {
+            if let Some(ed) = s.editor.as_mut()
+                && let Some(row) = ed.custom.get_mut(i)
+            {
+                &mut row.draft
+            } else {
+                &mut s.scratch_edit
+            }
+        }),
+        "int" | "float" => {
+            let is_int = cf.kind == "int";
+            let is_series_index = key.ends_with("_index");
+            let empty_num = NumberFieldState::empty();
+            let num_state = cf.number.as_ref().unwrap_or(&empty_num);
+            let focus_key = field_key.clone();
+            let mut nf = NumberField::new(num_state)
+                .label(name.clone())
+                .step(1.0)
+                .stepper(true)
+                .width(None)
+                .caret_color(p.primary)
+                .disabled(!ready)
+                .on_edit(move |s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                        && let Some(num) = row.number.as_mut()
+                    {
+                        num
+                    } else {
+                        &mut s.scratch_number
+                    }
+                })
+                .on_change(move |s: &mut State, val: Option<f64>| {
+                    if let Some(ed) = s.editor.as_mut()
+                        && let Some(row) = ed.custom.get_mut(i)
+                    {
+                        let txt = val
+                            .map(|v| {
+                                if is_int {
+                                    (v.round() as i64).to_string()
+                                } else {
+                                    v.to_string()
+                                }
+                            })
+                            .unwrap_or_default();
+                        row.draft = TextEdit::new(txt);
+                    }
+                })
+                .on_focus_change(move |s: &mut State, focused, _| {
+                    s.set_input_focus(&focus_key, focused)
+                });
+            if is_int {
+                nf = nf.integer();
+            } else if is_series_index {
+                nf = nf.min(0.0).decimals(2);
+            }
+            nf.build(kit).key(field_key)
+        }
+        _ => {
+            supports_suggestions = true;
+            if let Some(picker) = value_picker_combobox(editor, key, name, p, ready, overlays) {
+                header = header.child(picker);
+            }
+            text_field(&cf.draft, field_key, name.clone(), "", p, ready, move |s| {
+                if let Some(ed) = s.editor.as_mut()
+                    && let Some(row) = ed.custom.get_mut(i)
+                {
+                    &mut row.draft
+                } else {
+                    &mut s.scratch_edit
+                }
+            })
+        }
+    };
+
+    let mut custom_box = col()
+        .key(format!("custom-wrap-{key}"))
+        .w_full()
+        .gap(4.)
+        .child(header)
+        .child(input);
+    if supports_suggestions {
+        let key_focus = key.clone();
+        custom_box = custom_box.on_focus_within_change(move |s: &mut State, within, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                if within {
+                    ed.focused_field = Some(key_focus.clone());
+                } else if ed.focused_field.as_deref() == Some(key_focus.as_str()) {
+                    ed.focused_field = None;
+                }
+            }
+        });
+        if let Some(tray) = suggestion_tray(editor, key, p, ready) {
+            custom_box = custom_box.child(tray);
+        }
+    }
+    custom_box
 }
 
 fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
@@ -2366,7 +2738,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .child(
                     Card::new()
                         .accent(p.error)
-                        .title("Discard unsaved metadata and cover changes?", None)
+                        .title("Discard unsaved changes?", Some(&theme::WARNING_ICON))
+                        .description("Discard unsaved metadata and cover changes?")
                         .action(danger_button(
                             "metadata-discard-yes",
                             "Discard changes",
@@ -2391,8 +2764,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                             },
                         ))
                         .build(kit)
-                        .fill(p.error_container)
-                        .border(1., p.error.alpha(0.35)),
+                        .fill(p.surface_container)
+                        .border(1., p.error.alpha(0.45)),
                 ),
         );
     }

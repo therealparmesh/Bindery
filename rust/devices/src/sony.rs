@@ -117,17 +117,7 @@ pub(crate) fn t1(
     tx.commit().map_err(io::Error::other)
 }
 
-fn xml_escape(s: &str) -> String {
-    s.chars()
-        .filter(|&c| {
-            matches!(c, '\t' | '\n' | '\r') || c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'
-        })
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use bindery_formats::escape_xml_text as xml_escape;
 fn xml_path(root: &Path, rel: &str, create_dirs: bool) -> io::Result<PathBuf> {
     let rel = Path::new(rel);
     let parent = rel.parent().unwrap();

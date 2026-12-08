@@ -419,7 +419,7 @@ impl Defaults {
         Ok(())
     }
 
-    pub fn convert_options(&self) -> Result<ConvertOptions> {
+    pub(crate) fn convert_options(&self) -> Result<ConvertOptions> {
         self.validate()?;
         let lf = &self.look_and_feel;
         let pdf = &self.pdf_output;

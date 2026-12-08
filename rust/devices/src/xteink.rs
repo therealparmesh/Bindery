@@ -17,6 +17,7 @@ const SETTINGS: &str = "plugins/xteink_wifi.json";
 
 fn json_read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     match fs::read(path) {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => Ok(T::default()),
         Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e),

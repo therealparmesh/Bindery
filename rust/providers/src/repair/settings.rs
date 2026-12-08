@@ -1,7 +1,7 @@
 //! The optional key is shared with calibre's Ebook Metadata Repair preferences.
 use serde_json::{Map, Value};
 use std::{
-    fs::{self, File},
+    fs,
     io::{Error, ErrorKind, Write},
     path::Path,
 };
@@ -9,8 +9,9 @@ use std::{
 pub(super) const FILE: &str = "plugins/ebook_metadata_repair.json";
 
 fn read(path: &Path) -> std::io::Result<Map<String, Value>> {
-    match File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(file)?),
+    match fs::read(path) {
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(Map::new()),
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Map::new()),
         Err(e) => Err(e),
     }
@@ -72,5 +73,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
         }
+    }
+
+    #[test]
+    fn empty_and_whitespace_repair_settings_files_are_treated_as_empty_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugins/ebook_metadata_repair.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        fs::write(&path, b"").unwrap();
+        assert!(read(&path).unwrap().is_empty());
+        save(&path, "abc123").unwrap();
+        assert_eq!(read(&path).unwrap()["google_key"], "abc123");
+
+        fs::write(&path, b" \n\t\r\n ").unwrap();
+        assert!(read(&path).unwrap().is_empty());
+        save(&path, "xyz789").unwrap();
+        assert_eq!(read(&path).unwrap()["google_key"], "xyz789");
     }
 }

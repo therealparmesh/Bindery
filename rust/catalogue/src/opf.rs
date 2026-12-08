@@ -10,18 +10,7 @@ const OPF: &str = "http://www.idpf.org/2007/opf";
 const EMPTY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="2.0"><metadata></metadata><guide></guide></package>"#;
 
-fn escaped(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            matches!(*c, '\t' | '\n' | '\r')
-                || (*c >= ' ' && !matches!(*c, '\u{fffe}' | '\u{ffff}'))
-        })
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use bindery_formats::escape_xml_text as escaped;
 fn string<'a>(m: &'a Value, key: &str) -> &'a str {
     m[key].as_str().unwrap_or_default()
 }

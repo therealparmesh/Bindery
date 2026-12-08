@@ -35,8 +35,8 @@ pub struct MetadataSourcePrefs {
 impl MetadataSourcePrefs {
     pub fn load(providers: &Providers) -> Self {
         let customize = providers.prefs(Path::new("customize.py.json"));
-        let enabled_set = read_string_set(&customize, "enabled_plugins");
-        let disabled_set = read_string_set(&customize, "disabled_plugins");
+        let enabled_set = read_string_set(customize.get("enabled_plugins"));
+        let disabled_set = read_string_set(customize.get("disabled_plugins"));
 
         let mut sources = BTreeMap::new();
         for &name in SOURCES {
@@ -77,8 +77,8 @@ impl MetadataSourcePrefs {
 
         // 1. Update customize.py.json (Calibre plugin enable/disable sets)
         edit_json_object(&providers.config.join("customize.py.json"), |obj| {
-            let mut enabled = read_string_set(&Value::Object(obj.clone()), "enabled_plugins");
-            let mut disabled = read_string_set(&Value::Object(obj.clone()), "disabled_plugins");
+            let mut enabled = read_string_set(obj.get("enabled_plugins"));
+            let mut disabled = read_string_set(obj.get("disabled_plugins"));
             for &name in SOURCES {
                 let on = self.sources.get(name).copied().unwrap_or(false);
                 let default_on = !matches!(name, "Google Images" | "Edelweiss");
@@ -129,8 +129,8 @@ impl MetadataSourcePrefs {
     }
 }
 
-fn read_string_set(root: &Value, key: &str) -> BTreeSet<String> {
-    root.get(key)
+fn read_string_set(value: Option<&Value>) -> BTreeSet<String> {
+    value
         .and_then(|v| v.as_array().or_else(|| v["__value__"].as_array()))
         .into_iter()
         .flatten()
@@ -151,8 +151,41 @@ fn bindery_state_dir() -> PathBuf {
     env::var_os("BINDERY_CONFIG_DIRECTORY")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|p| p.join("bindery")))
+        .or_else(|| crate::http::platform_config_base().map(|p| p.join("bindery")))
         .unwrap_or_else(|| env::temp_dir().join("bindery-state"))
+}
+
+fn canonicalize_for_lock(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut canon) = parent.canonicalize() {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                cur = parent;
+            }
+            Some(_) => {
+                if let Ok(mut canon) = Path::new(".").canonicalize() {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                break;
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -167,15 +200,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Acquire an advisory lock for a config file inside Bindery's state `locks/` directory
 /// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of `~/.config/calibre`.
 pub(crate) fn acquire_config_lock(path: &Path) -> std::io::Result<fs::File> {
-    let canonical = path.canonicalize().unwrap_or_else(|_| {
-        match (
-            path.parent().and_then(|p| p.canonicalize().ok()),
-            path.file_name(),
-        ) {
-            (Some(parent), Some(name)) => parent.join(name),
-            _ => path.to_path_buf(),
-        }
-    });
+    let canonical = canonicalize_for_lock(path);
     let hash = fnv1a64(canonical.as_os_str().as_encoded_bytes());
     let filename = format!("prov-{hash:016x}.lock");
     let open_in = |dir: PathBuf| -> std::io::Result<fs::File> {
@@ -338,5 +363,25 @@ mod tests {
         fs::write(&corrupt, b"   {not valid").unwrap();
         assert!(edit_json_object(&corrupt, |_| {}).is_err());
         assert_eq!(fs::read(&corrupt).unwrap(), b"   {not valid");
+    }
+
+    #[test]
+    fn canonicalize_for_lock_resolves_longest_ancestor_and_bare_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("missing_a/missing_b/file.json");
+        let before = canonicalize_for_lock(&nested);
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, b"{}").unwrap();
+        let after = canonicalize_for_lock(&nested);
+        assert_eq!(before, after);
+
+        let bare = canonicalize_for_lock(Path::new("nonexistent-bindery-lock-test.json"));
+        assert_eq!(
+            bare,
+            Path::new(".")
+                .canonicalize()
+                .unwrap()
+                .join("nonexistent-bindery-lock-test.json")
+        );
     }
 }

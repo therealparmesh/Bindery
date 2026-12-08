@@ -1434,7 +1434,7 @@ pub fn display_date(raw: &str) -> String {
 }
 
 impl Import {
-    pub fn into_edit(mut self) -> (BTreeMap<String, String>, Option<Vec<u8>>) {
+    pub(crate) fn into_edit(mut self) -> (BTreeMap<String, String>, Option<Vec<u8>>) {
         if !self.title.trim().is_empty() {
             self.fields.insert("title".into(), self.title);
         }

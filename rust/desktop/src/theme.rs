@@ -3,7 +3,7 @@
 
 use crate::State;
 use rune::{
-    Color, El, ScrollSpec, TextEdit, Tx, col, row, text,
+    Color, El, Icon, ScrollSpec, TextEdit, Tx, col, row, text,
     tok::{TextStyle, type_},
 };
 use rune_kit::{
@@ -12,6 +12,20 @@ use rune_kit::{
     SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput,
 };
 use std::sync::OnceLock;
+
+/// Warning triangle glyph for destructive confirmation cards.
+pub static WARNING_ICON: Icon = Icon {
+    name: "bindery-warning",
+    view: 16.0,
+    body: r#"<path d="M8 2.25L14.25 13.25H1.75L8 2.25Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M8 6.25V9.5M8 11.4V11.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// Information circle glyph for neutral confirmation and notice cards.
+pub static INFO_ICON: Icon = Icon {
+    name: "bindery-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.25"/><path d="M8 7.25V11.25M8 4.8V5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
 
 /// Convert an sRGB channel (`0..=255`) into linear sRGB for Rune's [`Color`].
 #[inline]
@@ -554,6 +568,35 @@ pub fn local_today_date() -> Option<DateValue> {
     parse_date_value(&bindery_catalogue::local_today())
 }
 
+struct SegmentedSpec<'a> {
+    key: String,
+    label: String,
+    options: &'a [&'a str],
+    selected: usize,
+    as_tabs: bool,
+    p: Palette,
+    enabled: bool,
+}
+
+fn segmented_choice(
+    spec: SegmentedSpec<'_>,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    let mut ctrl = SegmentedControl::new(spec.options, Some(spec.selected))
+        .fit()
+        .label(spec.label)
+        .on_pick(on_pick);
+    if spec.as_tabs {
+        ctrl = ctrl.as_tabs();
+    }
+    if !spec.enabled {
+        for i in 0..spec.options.len() {
+            ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
+        }
+    }
+    ctrl.build(kit_ref(spec.p)).key(spec.key)
+}
+
 /// Exclusive segmented choice control backed directly by [`rune_kit::SegmentedControl`].
 pub fn segmented_control(
     key: impl Into<String>,
@@ -564,16 +607,18 @@ pub fn segmented_control(
     enabled: bool,
     on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
 ) -> El {
-    let mut ctrl = SegmentedControl::new(options, Some(selected))
-        .fit()
-        .label(label)
-        .on_pick(on_pick);
-    if !enabled {
-        for i in 0..options.len() {
-            ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
-        }
-    }
-    ctrl.build(kit_ref(p)).key(key.into())
+    segmented_choice(
+        SegmentedSpec {
+            key: key.into(),
+            label: label.into(),
+            options,
+            selected,
+            as_tabs: false,
+            p,
+            enabled,
+        },
+        on_pick,
+    )
 }
 
 /// Tab bar backed directly by [`rune_kit::SegmentedControl::as_tabs`].
@@ -586,17 +631,18 @@ pub fn segmented_tabs(
     enabled: bool,
     on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
 ) -> El {
-    let mut ctrl = SegmentedControl::new(options, Some(selected))
-        .fit()
-        .as_tabs()
-        .label(label)
-        .on_pick(on_pick);
-    if !enabled {
-        for i in 0..options.len() {
-            ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
-        }
-    }
-    ctrl.build(kit_ref(p)).key(key.into())
+    segmented_choice(
+        SegmentedSpec {
+            key: key.into(),
+            label: label.into(),
+            options,
+            selected,
+            as_tabs: true,
+            p,
+            enabled,
+        },
+        on_pick,
+    )
 }
 
 /// Pre-configured [`rune_kit::TextInput`] builder for single-line fields that need extra input

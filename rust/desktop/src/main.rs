@@ -79,6 +79,29 @@ enum Update {
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
     ExtractedMetadata(i64, String, Box<bindery_formats::BookMetadata>),
     CoverDraftReady(i64, PathBuf, String),
+    TrashLoaded(PathBuf, Vec<(i64, String)>, Vec<i64>),
+    PrefsLoaded(Box<prefs_ui::LoadedPrefs>),
+}
+
+struct DetailCoverLoaded {
+    book_id: i64,
+    dims: Option<(u32, u32)>,
+    bytes: Option<std::sync::Arc<[u8]>>,
+}
+
+struct GridCoversLoaded {
+    loaded: Vec<(i64, std::sync::Arc<[u8]>)>,
+}
+
+fn book_cover_candidate(root: &Path, book: &Book) -> Option<PathBuf> {
+    if !book
+        .directory
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(&book.directory).join("cover.jpg"))
 }
 
 struct State {
@@ -155,6 +178,10 @@ struct State {
     page: usize,
     matches: Vec<usize>,
     job: Latest<Result<Update>>,
+    cover_loader: Latest<DetailCoverLoaded>,
+    grid_cover_loader: Latest<GridCoversLoaded>,
+    trash_loader: Latest<Result<Update>>,
+    prefs_loader: Latest<Result<Update>>,
     busy: bool,
     message: String,
 }
@@ -245,6 +272,10 @@ impl Default for State {
             page: 0,
             matches: Vec::new(),
             job: Latest::default(),
+            cover_loader: Latest::default(),
+            grid_cover_loader: Latest::default(),
+            trash_loader: Latest::default(),
+            prefs_loader: Latest::default(),
             busy: false,
             message: String::new(),
         }
@@ -314,6 +345,9 @@ impl State {
             self.tag_browser_filter = TextEdit::new("");
             self.tag_browser_show_all.clear();
             self.grid_covers.clear();
+            self.cover_loader.cancel();
+            self.grid_cover_loader.cancel();
+            self.trash_loader.cancel();
             self.on_device_only = false;
             self.drop_hover_library = false;
             self.active_virtual_library = None;
@@ -435,29 +469,48 @@ impl State {
 
     pub(crate) fn refresh_grid_covers(&mut self) {
         if !self.cover_grid {
+            self.grid_covers.clear();
+            self.grid_cover_loader.cancel();
             return;
         }
-        let (Some(lib), Some(cache)) = (&self.library, &self.images) else {
+        let Some(lib) = &self.library else {
+            self.grid_covers.clear();
+            self.grid_cover_loader.cancel();
             return;
         };
-        let page_ids: Vec<(i64, PathBuf)> = self
+        if self.images.is_none() {
+            self.grid_cover_loader.cancel();
+            return;
+        }
+        let mut page_ids = BTreeSet::new();
+        let mut requests: Vec<(i64, PathBuf)> = Vec::new();
+        for i in self
             .matches
             .iter()
             .copied()
             .skip(self.page * PAGE_SIZE)
             .take(PAGE_SIZE)
-            .filter_map(|i| {
-                let b = &lib.books[i];
-                if self.grid_covers.contains_key(&b.id) {
-                    return None;
-                }
-                Some((b.id, b.cover(&lib.root)?))
-            })
-            .collect();
-        for (id, path) in page_ids {
-            self.grid_covers
-                .insert(id, cache.file_scaled(&path, 140., 2.));
+        {
+            let b = &lib.books[i];
+            page_ids.insert(b.id);
+            if let Some(path) = book_cover_candidate(&lib.root, b) {
+                requests.push((b.id, path));
+            }
         }
+        self.grid_covers.retain(|id, _| page_ids.contains(id));
+        self.grid_cover_loader.request(requests, |items| {
+            let loaded = items
+                .into_iter()
+                .filter_map(|(id, path)| {
+                    if !path.is_file() {
+                        return None;
+                    }
+                    let bytes = std::fs::read(&path).ok()?;
+                    Some((id, std::sync::Arc::<[u8]>::from(bytes)))
+                })
+                .collect();
+            GridCoversLoaded { loaded }
+        });
     }
 
     pub(crate) fn import_folder_recursive(&mut self, dir: &Path) {
@@ -498,6 +551,73 @@ impl State {
             return false;
         };
         self.busy = false;
+        self.apply_update(res);
+        true
+    }
+
+    pub(crate) fn poll_cover_loaders(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(loaded) = self.cover_loader.take()
+            && self.selected == Some(loaded.book_id)
+        {
+            self.cover_natural_size = loaded
+                .dims
+                .map(|(w, h)| [w as f32, h as f32])
+                .unwrap_or([380.0, 560.0]);
+            self.cover = loaded
+                .bytes
+                .and_then(|bytes| self.images.as_ref().map(|c| c.load_scaled(bytes, 190., 2.)));
+            if let Some(ed) = self.editor.as_mut() {
+                ed.sync_loaded_preview(loaded.book_id, &self.cover);
+            }
+            changed = true;
+        }
+        if let Some(grid) = self.grid_cover_loader.take() {
+            if self.cover_grid {
+                let visible: BTreeSet<i64> = self
+                    .library
+                    .as_ref()
+                    .map(|lib| {
+                        self.matches
+                            .iter()
+                            .copied()
+                            .skip(self.page * PAGE_SIZE)
+                            .take(PAGE_SIZE)
+                            .map(|i| lib.books[i].id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut next = BTreeMap::new();
+                if let Some(cache) = &self.images {
+                    for (id, bytes) in grid.loaded {
+                        if visible.contains(&id) {
+                            next.insert(id, cache.load_scaled(bytes, 140., 2.));
+                        }
+                    }
+                }
+                self.grid_covers = next;
+            } else {
+                self.grid_covers.clear();
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn poll_background_loads(&mut self) -> bool {
+        let mut changed = self.poll_cover_loaders();
+        if let Some(res) = self.trash_loader.take() {
+            self.apply_update(res);
+            changed = true;
+        }
+        if let Some(res) = self.prefs_loader.take() {
+            self.apply_update(res);
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_update(&mut self, res: Result<Update>) {
         match res {
             Ok(Update::Duplicates(lib, batch)) => {
                 self.set_library(lib);
@@ -554,11 +674,10 @@ impl State {
                 self.message = "Saved preferred input format order.".into();
             }
             Ok(Update::CalibreMigrated(report)) => {
-                self.tools.prefs.reload();
-                self.devices.auto_convert = self.tools.prefs.auto_convert;
                 let n_files = report.files_migrated.len();
                 let n_libs = report.libraries_found.len();
                 self.tools.prefs.migrated_libraries = report.libraries_found;
+                self.reload_prefs();
                 self.message = match (n_files, n_libs) {
                     (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
                     (0, l) => format!(
@@ -666,6 +785,15 @@ impl State {
             Ok(Update::CoverDraftReady(book_id, path, msg)) => {
                 self.apply_cover_draft(book_id, path, msg)
             }
+            Ok(Update::TrashLoaded(root, formats, ids)) => {
+                if self.root().as_deref() == Some(root.as_path()) {
+                    self.tools.set_trash(formats, ids);
+                }
+            }
+            Ok(Update::PrefsLoaded(loaded)) => {
+                self.tools.prefs.apply_loaded(*loaded);
+                self.devices.auto_convert = self.tools.prefs.auto_convert;
+            }
             Ok(Update::Repair(path, result)) => self.received_repair(path, result),
             Ok(Update::RepairKeySaved(cleared)) => self.on_repair_key_saved(cleared),
             Ok(Update::Attachments(root, id, entries)) => {
@@ -679,32 +807,44 @@ impl State {
                 self.message = m;
             }
         }
-        true
     }
 
     fn load_cover(&mut self) {
         self.cover_natural_size = [380.0, 560.0];
-        let Some(path) = self
+        let Some((book_id, path)) = self
             .library
             .as_ref()
             .zip(self.book())
-            .and_then(|(lib, book)| book.cover(&lib.root))
+            .and_then(|(lib, book)| Some((book.id, book_cover_candidate(&lib.root, book)?)))
         else {
             self.cover = None;
+            self.cover_loader.cancel();
             return;
         };
-        if let Ok((w, h)) = cover::dimensions(&path)
-            && w > 0
-            && h > 0
-        {
-            self.cover_natural_size = [w as f32, h as f32];
+        self.cover = None;
+        if self.images.is_none() {
+            self.cover_loader.cancel();
+            return;
         }
-        // Bindery replaces cover.jpg in place. Key this preview by its bytes so
-        // an older rendered frame cannot keep the previous cover on screen.
-        self.cover = self
-            .images
-            .as_ref()
-            .and_then(|cache| Some(cache.load_scaled(std::fs::read(&path).ok()?, 190., 2.)));
+        self.cover_loader
+            .request((book_id, path), |(book_id, path)| {
+                if !path.is_file() {
+                    return DetailCoverLoaded {
+                        book_id,
+                        dims: None,
+                        bytes: None,
+                    };
+                }
+                let dims = cover::dimensions(&path)
+                    .ok()
+                    .filter(|&(w, h)| w > 0 && h > 0);
+                let bytes = std::fs::read(&path).ok().map(std::sync::Arc::<[u8]>::from);
+                DetailCoverLoaded {
+                    book_id,
+                    dims,
+                    bytes,
+                }
+            });
     }
 
     pub(crate) fn can_leave_editor(&mut self) -> bool {
@@ -1186,6 +1326,23 @@ impl State {
         &self.all_categories
     }
 
+    pub(crate) fn completion_values(&self, field: &str) -> Vec<String> {
+        let cats = self.all_categories();
+        match field {
+            "authors" => cats.authors.iter().map(|(k, _)| k.clone()).collect(),
+            "series" => cats.series.iter().map(|(k, _)| k.clone()).collect(),
+            "tags" => cats.tags.iter().map(|(k, _)| k.clone()).collect(),
+            "publisher" => cats.publishers.iter().map(|(k, _)| k.clone()).collect(),
+            "languages" => cats.languages.iter().map(|(k, _)| k.clone()).collect(),
+            k if k.starts_with('#') => cats
+                .custom
+                .get(k)
+                .map(|v| v.iter().map(|(name, _)| name.clone()).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn scoped_categories(&self) -> &bindery_catalogue::library::Categories {
         if let (Some(vl), Some((cached_vl, cats))) =
             (&self.active_virtual_library, &self.scoped_categories)
@@ -1313,7 +1470,7 @@ impl State {
                 user_query.matches(b)
                     && inc_ok
                     && exclude_queries.iter().all(|q| q.matches(b))
-                    && (!on_device_filter || self.devices.book_on_device(b))
+                    && (!on_device_filter || self.on_device_book_ids.contains(&b.id))
             })
             .collect();
         match self.order {
@@ -1801,15 +1958,21 @@ fn main() {
             s.devices.waker = Some(w.clone());
             s.init_device_connections();
             s.job.set_waker(w.clone());
+            s.cover_loader.set_waker(w.clone());
+            s.grid_cover_loader.set_waker(w.clone());
+            s.trash_loader.set_waker(w.clone());
+            s.prefs_loader.set_waker(w.clone());
             s.images = Some(rune::ImageCache::new(w));
             s.load_cover();
+            s.refresh_grid_covers();
         }),
         poll: Some(|s: &mut State, now, tx| {
             let zoom_changed = s.cover_lightbox && s.cover_zoom.poll(now, tx);
             let wireless_changed = s.poll_devices();
             let job_changed = s.poll_job();
+            let bg_changed = s.poll_background_loads();
             s.sync_window(tx);
-            zoom_changed || wireless_changed || job_changed
+            zoom_changed || wireless_changed || job_changed || bg_changed
         }),
         ..AppSpec::new("Bindery · Library", (1180.0, 760.0), State::init, ui::view)
     };

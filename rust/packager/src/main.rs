@@ -232,6 +232,21 @@ fn validate_windows_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn linux_arch_for_target(target: &str) -> Result<&'static str, String> {
+    match target {
+        "aarch64-unknown-linux-gnu" => Ok("aarch64"),
+        "x86_64-unknown-linux-gnu" => Ok("x86_64"),
+        other => Err(format!("unsupported Linux target: {other}")),
+    }
+}
+
+fn validate_linux_target(target: Option<&str>) -> Result<(), String> {
+    if let Some(t) = target {
+        linux_arch_for_target(t)?;
+    }
+    Ok(())
+}
+
 fn package_macos(
     rust: &Path,
     root: &Path,
@@ -346,9 +361,7 @@ fn package_linux(
     output: Option<PathBuf>,
 ) -> Result<(), String> {
     let arch = match target.as_deref() {
-        Some("aarch64-unknown-linux-gnu") => "aarch64",
-        Some("x86_64-unknown-linux-gnu") => "x86_64",
-        Some(other) => return Err(format!("unsupported Linux target: {other}")),
+        Some(t) => linux_arch_for_target(t)?,
         None => {
             if !cfg!(target_os = "linux") {
                 return Err("specify --target for Linux cross-packaging".into());
@@ -365,6 +378,12 @@ fn package_linux(
     let folder = format!("bindery-standalone-linux-{arch}");
     let archive =
         output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Linux/{folder}.tar.gz")));
+    if archive.exists() {
+        return Err(format!(
+            "output already exists: {} (remove it or pass --output)",
+            archive.display()
+        ));
+    }
     let parent = output_parent(&archive)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
@@ -540,11 +559,14 @@ where
                 output,
             })
         }
-        "linux" => Ok(CliCommand::Linux {
-            target,
-            bin_dir,
-            output,
-        }),
+        "linux" => {
+            validate_linux_target(target.as_deref())?;
+            Ok(CliCommand::Linux {
+                target,
+                bin_dir,
+                output,
+            })
+        }
         "windows" => {
             let target = target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into());
             validate_windows_target(&target)?;
@@ -699,5 +721,44 @@ mod tests {
                 .map(str::to_owned),
         );
         assert!(bad_win.unwrap_err().contains("unsupported Windows target"));
+
+        let linux = parse_args(
+            ["linux", "--target", "aarch64-unknown-linux-gnu"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            linux,
+            CliCommand::Linux {
+                target: Some("aarch64-unknown-linux-gnu".into()),
+                bin_dir: None,
+                output: None,
+            }
+        );
+
+        let bad_linux = parse_args(
+            ["linux", "--target", "x86_64-apple-darwin"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert!(bad_linux.unwrap_err().contains("unsupported Linux target"));
+    }
+
+    #[test]
+    fn package_linux_refuses_to_overwrite_existing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("bindery.tar.gz");
+        fs::write(&existing, b"existing").unwrap();
+        let err = package_linux(
+            dir.path(),
+            dir.path(),
+            Some("x86_64-unknown-linux-gnu".into()),
+            Some(dir.path().to_path_buf()),
+            Some(existing.clone()),
+        )
+        .unwrap_err();
+        assert!(err.contains("output already exists"));
+        assert_eq!(fs::read(&existing).unwrap(), b"existing");
     }
 }

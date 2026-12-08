@@ -326,16 +326,30 @@ fn resolve_config_dir(
         })
 }
 
-fn config_dir() -> Option<PathBuf> {
-    let default_base = if cfg!(target_os = "macos") {
-        dirs::home_dir().map(|p| p.join("Library/Preferences"))
+pub(crate) fn platform_config_base() -> Option<PathBuf> {
+    let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
+    if cfg!(target_os = "macos") {
+        non_empty("HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .map(|path| path.join("Library/Preferences"))
+    } else if cfg!(target_os = "windows") {
+        non_empty("APPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
     } else {
-        dirs::config_dir()
-    };
+        non_empty("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| non_empty("HOME").map(|path| PathBuf::from(path).join(".config")))
+            .or_else(dirs::config_dir)
+    }
+}
+
+fn config_dir() -> Option<PathBuf> {
     resolve_config_dir(
         env::var_os("BINDERY_CONFIG_DIRECTORY"),
         env::var_os("CALIBRE_CONFIG_DIRECTORY"),
-        default_base,
+        platform_config_base(),
     )
 }
 

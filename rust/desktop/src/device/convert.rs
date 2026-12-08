@@ -202,7 +202,8 @@ impl State {
     }
 }
 
-pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
+pub(super) fn mount_dialog(prompt: &Prompt, p: Palette, overlays: &mut Vec<El>) {
+    let kit = crate::theme::kit_ref(p);
     let question = if let [item] = prompt.offers.as_slice() {
         let source = item.offer.input.to_uppercase();
         let output = item.offer.output.to_uppercase();
@@ -216,51 +217,53 @@ pub(super) fn view(prompt: &Prompt, p: Palette) -> El {
             prompt.offers.len()
         )
     };
-    col().w_full().grow(1.).center().child(
-        elevated_card(p)
-            .w(520.)
-            .padding(24.)
-            .gap(12.)
-            .child(heading("Convert before sending?", 20., p))
-            .child(muted(question, p))
-            .child(
-                row()
-                    .gap(8.)
-                    .pt(4.)
-                    .flex_wrap()
-                    .child(filled_button(
-                        "device-convert-once",
-                        "Convert and send",
-                        p,
-                        true,
-                        |s, _| {
-                            if let Some(pr) = s.devices.conversion.take() {
-                                s.convert_then_send(pr, false)
-                            }
-                        },
-                    ))
-                    .child(tonal_button(
-                        "device-convert-always",
-                        "Always convert and send",
-                        p,
-                        true,
-                        |s, _| {
-                            s.devices.auto_convert = true;
-                            s.tools.prefs.auto_convert = true;
-                            if let Some(pr) = s.devices.conversion.take() {
-                                s.convert_then_send(pr, true)
-                            }
-                        },
-                    ))
-                    .child(button(
-                        "device-convert-cancel",
-                        "Cancel",
-                        p,
-                        true,
-                        |s, _| s.devices.conversion = None,
-                    )),
-            ),
-    )
+    rune_kit::Dialog::new("device-convert", "Convert before sending?")
+        .open(true)
+        .fit()
+        .width(520.)
+        .description(question)
+        .on_close(|s: &mut State| s.devices.conversion = None)
+        .child(
+            row()
+                .key("device-convert-actions")
+                .w_full()
+                .px(18.)
+                .pb(16.)
+                .gap(8.)
+                .flex_wrap()
+                .child(filled_button(
+                    "device-convert-once",
+                    "Convert and send",
+                    p,
+                    true,
+                    |s, _| {
+                        if let Some(pr) = s.devices.conversion.take() {
+                            s.convert_then_send(pr, false)
+                        }
+                    },
+                ))
+                .child(tonal_button(
+                    "device-convert-always",
+                    "Always convert and send",
+                    p,
+                    true,
+                    |s, _| {
+                        s.devices.auto_convert = true;
+                        s.tools.prefs.auto_convert = true;
+                        if let Some(pr) = s.devices.conversion.take() {
+                            s.convert_then_send(pr, true)
+                        }
+                    },
+                ))
+                .child(button(
+                    "device-convert-cancel",
+                    "Cancel",
+                    p,
+                    true,
+                    |s, _| s.devices.conversion = None,
+                )),
+        )
+        .build(kit, overlays);
 }
 
 #[cfg(test)]

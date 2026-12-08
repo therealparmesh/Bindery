@@ -6,8 +6,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, danger_button, elevated_card, filled_button, heading,
-        headline, muted, text_field, tonal_button,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
+        text_field, tonal_button,
     },
 };
 use bindery_devices::{
@@ -1210,6 +1210,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                                     .placeholder("9090")
                                     .integer()
                                     .range(0.0..=65535.0)
+                                    .allow_empty(false)
                                     .step(1.0)
                                     .width(None)
                                     .caret_color(p.primary)
@@ -1605,11 +1606,11 @@ fn driver_inventory_card(d: &Devices, p: Palette) -> El {
     )
 }
 
-pub(crate) fn view(s: &State, p: Palette) -> El {
+pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
     if let Some(prompt) = &d.conversion {
-        return convert::view(prompt, p);
+        convert::mount_dialog(prompt, p, overlays);
     }
     let page_viewport = col()
         .key("devices-page-scroll")
@@ -1691,7 +1692,11 @@ mod wireless_storage_tests {
             assert_ne!(state.devices.ignore_reader_space, expected);
             let mut ui = Runtime::new(
                 state,
-                |s, cx| view(s, crate::theme::palette(cx.system_dark())),
+                |s, cx| {
+                    let mut overlays = Vec::new();
+                    let base = view(s, crate::theme::palette(cx.system_dark()), &mut overlays);
+                    rune_kit::root(base, overlays)
+                },
                 (1000., 700.),
                 Env {
                     scale: 1.,

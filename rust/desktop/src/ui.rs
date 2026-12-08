@@ -8,11 +8,11 @@ use rune_kit::{
 };
 
 pub(crate) use crate::theme::{
-    BadgeTone, badge, button, card, danger_button, display, elevated_card, field_label,
-    filled_button, heading, headline, multiline_field, muted, section, segmented_control,
-    segmented_tabs, status_banner, surface_card, text_field, text_input_control, title_sm,
-    tonal_button, top_bar,
+    BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
+    heading, headline, multiline_field, muted, section, segmented_control, segmented_tabs,
+    status_banner, text_field, text_input_control, title_sm, tonal_button, top_bar,
 };
+use crate::theme::{display, surface_card};
 
 const SORT_LABELS: [&str; 6] = ["Title", "Author", "Series", "Date", "Rating", "Format"];
 
@@ -292,7 +292,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.)
             .padding(16.)
             .fill(p.surface)
-            .child(crate::device::view(s, p))
+            .child(crate::device::view(s, p, &mut overlays))
     } else if s.protected.visible && s.library.is_some() {
         col()
             .key("pane-protected")
@@ -407,149 +407,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(p.surface)
-        .on_key_preview(|s: &mut State, k, tx| {
-            // Let Rune's modal stack (Dialog, Menu, Preview) own keys while an overlay is open,
-            // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
-            if s.popup_menu.is_some()
-                || s.shortcuts_open
-                || s.cover_lightbox
-                || s.convert_target_combo.is_open()
-                || s.bulk_convert_combo.is_open()
-                || s.sort_select_open
-            {
-                return false;
-            }
-            if s.busy
-                || s.tools_visible
-                || s.devices.visible
-                || s.protected.visible
-                || s.annotations.is_some()
-                || s.editor.is_some()
-                || s.full_text.is_some()
-                || s.export_editor.is_some()
-                || s.duplicate_review.is_some()
-                || s.library.is_none()
-            {
-                return false;
-            }
-            if (k.mods.cmd || k.mods.ctrl)
-                && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("f"))
-            {
-                tx.focus("search", true);
-                return true;
-            }
-            if s.has_focused_library_input() {
-                return false;
-            }
-            if (k.mods.cmd || k.mods.ctrl)
-                && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("a"))
-            {
-                s.select_all_matching();
-                return true;
-            }
-            if k.mods.ctrl || k.mods.alt || k.mods.cmd || k.mods.logo {
-                return false;
-            }
-            match &k.key {
-                rune::Key::Escape => {
-                    if s.confirming_removal
-                        || s.confirming_bulk_removal
-                        || s.confirming_merge
-                        || s.bulk_convert_visible
-                        || s.conversion_visible
-                        || s.saved_searches_open
-                        || s.format_change.is_some()
-                        || s.attachments.is_some()
-                    {
-                        s.confirming_removal = false;
-                        s.confirming_bulk_removal = false;
-                        s.confirming_merge = false;
-                        s.bulk_convert_visible = false;
-                        s.conversion_visible = false;
-                        s.saved_searches_open = false;
-                        s.format_change = None;
-                        s.attachments = None;
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ch) if ch == "/" => {
-                    tx.focus("search", true);
-                    true
-                }
-                rune::Key::Up => {
-                    s.step_selection(-1);
-                    true
-                }
-                rune::Key::Down => {
-                    s.step_selection(1);
-                    true
-                }
-                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("e") => {
-                    if s.selected_books.len() >= 2 {
-                        s.open_bulk_editor();
-                        return true;
-                    }
-                    if s.selected.is_some() {
-                        s.edit();
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("v") => {
-                    if s.selected.is_some() {
-                        s.view_book(tx);
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => {
-                    if s.book().is_some_and(|b| !b.formats.is_empty()) {
-                        let had_attachments = s.attachments.take().is_some();
-                        if !s.details_visible || had_attachments {
-                            s.details_visible = true;
-                            s.conversion_visible = true;
-                        } else {
-                            s.conversion_visible = !s.conversion_visible;
-                        }
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
-                    if s.selected.is_some() {
-                        s.open_book_folder(tx);
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ch) if ch.eq_ignore_ascii_case("m") => {
-                    if s.selected_books.len() >= 2 {
-                        s.confirming_merge = !s.confirming_merge;
-                        s.confirming_bulk_removal = false;
-                        s.bulk_convert_visible = false;
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Delete | rune::Key::Backspace => {
-                    if !s.selected_books.is_empty() {
-                        s.confirming_bulk_removal = true;
-                        s.confirming_merge = false;
-                        s.bulk_convert_visible = false;
-                        return true;
-                    }
-                    if s.selected.is_some() {
-                        s.attachments = None;
-                        s.details_visible = true;
-                        s.confirming_removal = true;
-                        return true;
-                    }
-                    false
-                }
-                _ => false,
-            }
-        })
+        .key_layer(handle_library_key)
+        .on_key_preview(handle_library_key)
         .child(top_bar(bar, p))
         .child(workspace);
 
@@ -564,6 +423,150 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     mount_overlays(s, cx, p, in_library && !s.protected.visible, root, overlays)
+}
+
+fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    // Let Rune's modal stack (Dialog, Menu, Preview) own keys while an overlay is open,
+    // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
+    if s.popup_menu.is_some()
+        || s.shortcuts_open
+        || s.cover_lightbox
+        || s.convert_target_combo.is_open()
+        || s.bulk_convert_combo.is_open()
+        || s.sort_select_open
+    {
+        return false;
+    }
+    if s.busy
+        || s.tools_visible
+        || s.devices.visible
+        || s.protected.visible
+        || s.annotations.is_some()
+        || s.editor.is_some()
+        || s.full_text.is_some()
+        || s.export_editor.is_some()
+        || s.duplicate_review.is_some()
+        || s.library.is_none()
+    {
+        return false;
+    }
+    if (k.mods.cmd || k.mods.ctrl)
+        && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("f"))
+    {
+        tx.focus("search", true);
+        return true;
+    }
+    if s.has_focused_library_input() {
+        return false;
+    }
+    if (k.mods.cmd || k.mods.ctrl)
+        && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("a"))
+    {
+        s.select_all_matching();
+        return true;
+    }
+    if k.mods.ctrl || k.mods.alt || k.mods.cmd || k.mods.logo {
+        return false;
+    }
+    match &k.key {
+        rune::Key::Escape => {
+            if s.confirming_removal
+                || s.confirming_bulk_removal
+                || s.confirming_merge
+                || s.bulk_convert_visible
+                || s.conversion_visible
+                || s.saved_searches_open
+                || s.format_change.is_some()
+                || s.attachments.is_some()
+            {
+                s.confirming_removal = false;
+                s.confirming_bulk_removal = false;
+                s.confirming_merge = false;
+                s.bulk_convert_visible = false;
+                s.conversion_visible = false;
+                s.saved_searches_open = false;
+                s.format_change = None;
+                s.attachments = None;
+                return true;
+            }
+            false
+        }
+        rune::Key::Text(ch) if ch == "/" => {
+            tx.focus("search", true);
+            true
+        }
+        rune::Key::Up => {
+            s.step_selection(-1);
+            true
+        }
+        rune::Key::Down => {
+            s.step_selection(1);
+            true
+        }
+        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("e") => {
+            if s.selected_books.len() >= 2 {
+                s.open_bulk_editor();
+                return true;
+            }
+            if s.selected.is_some() {
+                s.edit();
+                return true;
+            }
+            false
+        }
+        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("v") => {
+            if s.selected.is_some() {
+                s.view_book(tx);
+                return true;
+            }
+            false
+        }
+        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => {
+            if s.book().is_some_and(|b| !b.formats.is_empty()) {
+                let had_attachments = s.attachments.take().is_some();
+                if !s.details_visible || had_attachments {
+                    s.details_visible = true;
+                    s.conversion_visible = true;
+                } else {
+                    s.conversion_visible = !s.conversion_visible;
+                }
+                return true;
+            }
+            false
+        }
+        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
+            if s.selected.is_some() {
+                s.open_book_folder(tx);
+                return true;
+            }
+            false
+        }
+        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("m") => {
+            if s.selected_books.len() >= 2 {
+                s.confirming_merge = !s.confirming_merge;
+                s.confirming_bulk_removal = false;
+                s.bulk_convert_visible = false;
+                return true;
+            }
+            false
+        }
+        rune::Key::Delete | rune::Key::Backspace => {
+            if !s.selected_books.is_empty() {
+                s.confirming_bulk_removal = true;
+                s.confirming_merge = false;
+                s.bulk_convert_visible = false;
+                return true;
+            }
+            if s.selected.is_some() {
+                s.attachments = None;
+                s.details_visible = true;
+                s.confirming_removal = true;
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El>) {
@@ -721,7 +724,7 @@ fn tag_browser_section(
     title: &str,
     items: &[(String, usize)],
     p: Palette,
-) -> Option<El> {
+) -> Option<rune_kit::SidebarSection> {
     let needle = s.tag_browser_filter.text.trim().to_lowercase();
     let mut filtered: Vec<(String, usize)> = items
         .iter()
@@ -740,10 +743,11 @@ fn tag_browser_section(
     let expanded = !needle.is_empty() || s.tag_browser_expanded.contains(field);
     let field_toggle = field.to_owned();
     let kit = theme::kit_ref(p);
-    let mut section_ctrl = rune_kit::Collapsible::new(title, expanded)
-        .arrow_always()
-        .trailing(muted(format!("{}", filtered.len()), p))
-        .on_toggle(move |s: &mut State| {
+    let mut section_ctrl = rune_kit::SidebarSection::new(title)
+        .key(format!("tb-sec-{field}"))
+        .collapsed(!expanded)
+        .count(filtered.len())
+        .on_toggle(move |s: &mut State, _| {
             if !s.tag_browser_expanded.remove(&field_toggle) {
                 s.tag_browser_expanded.insert(field_toggle.clone());
             }
@@ -753,7 +757,6 @@ fn tag_browser_section(
         let show_all = !needle.is_empty() || s.tag_browser_show_all.contains(field);
         let limit = if show_all { filtered.len() } else { 40 };
         let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
-        let mut items_col = col().w_full().gap(3.);
         for (idx, (val, count)) in filtered.iter().take(limit).enumerate() {
             let state = s.tag_filters.get(&(field.to_owned(), val.clone())).copied();
             let display = if field == "rating" {
@@ -779,7 +782,7 @@ fn tag_browser_section(
             let v_owned = val.clone();
             let f_ctx = field.to_owned();
             let v_ctx = val.clone();
-            items_col = items_col.child(
+            section_ctrl = section_ctrl.row(
                 rune_kit::SidebarRow::new(format!("{prefix}{display}"))
                     .detail(format!("{count}"))
                     .selected(state.is_some())
@@ -837,30 +840,35 @@ fn tag_browser_section(
             } else {
                 format!("Show all ({})", filtered.len())
             };
-            items_col = items_col.child(
-                row().px(8.).pt(2.).child(
-                    rune_kit::Button::new(&more_label)
-                        .variant(rune_kit::ButtonVariant::Outline)
-                        .control_size(rune_kit::ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            if !s.tag_browser_show_all.remove(&f_more) {
-                                s.tag_browser_show_all.insert(f_more.clone());
-                            }
-                        })
-                        .build(kit)
-                        .key(format!("tb-more-{field}")),
-                ),
+            section_ctrl = section_ctrl.row(
+                row()
+                    .key(format!("tb-more-row-{field}"))
+                    .px(8.)
+                    .pt(2.)
+                    .child(
+                        rune_kit::Button::new(&more_label)
+                            .variant(rune_kit::ButtonVariant::Outline)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                if !s.tag_browser_show_all.remove(&f_more) {
+                                    s.tag_browser_show_all.insert(f_more.clone());
+                                }
+                            })
+                            .build(kit)
+                            .key(format!("tb-more-{field}")),
+                    ),
             );
         }
-        section_ctrl = section_ctrl.child(items_col);
     }
-    Some(section_ctrl.build(kit).key(format!("tb-sec-{field}")))
+    Some(section_ctrl)
 }
 
 fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     let cats = s.scoped_categories();
+    let kit = theme::kit_ref(p);
 
     let mut header = row()
+        .key("tb-header")
         .w_full()
         .center_y()
         .gap(6.)
@@ -875,12 +883,13 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
                     s.tag_filters.clear();
                     s.filter();
                 })
-                .build(theme::kit_ref(p))
+                .build(kit)
                 .key("tb-clear-filters"),
         );
     }
 
     let controls = row()
+        .key("tb-controls")
         .w_full()
         .gap(6.)
         .flex_wrap()
@@ -906,7 +915,6 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
             },
         ));
 
-    let kit = theme::kit_ref(p);
     let filter_box = text_input_control(
         &s.tag_browser_filter,
         "Filter categories",
@@ -920,7 +928,17 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     .build(kit)
     .key("tb-filter");
 
-    let mut inner = col().w_full().gap(6.).shrink_by(0.);
+    let mut sidebar = rune_kit::Sidebar::new()
+        .label("Tag browser")
+        .inset(6.)
+        .header_gap(8.)
+        .header_padding(0., 8.)
+        .row_gap(4.)
+        .header(header)
+        .header(filter_box)
+        .header(controls)
+        .header(muted("Click: + include · − exclude · right-click for menu", p).key("tb-hint"))
+        .header(Divider::horizontal().build(kit).opacity(0.5).key("tb-div"));
 
     let sections = [
         ("authors", "Authors", cats.authors.as_slice()),
@@ -934,7 +952,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     let mut any = false;
     for (field, title, items) in sections {
         if let Some(sec) = tag_browser_section(s, field, title, items, p) {
-            inner = inner.child(sec);
+            sidebar = sidebar.section(sec);
             any = true;
         }
     }
@@ -942,44 +960,26 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         if let Some(items) = cats.custom.get(&col_info.key)
             && let Some(sec) = tag_browser_section(s, &col_info.key, &col_info.name, items, p)
         {
-            inner = inner.child(sec);
+            sidebar = sidebar.section(sec);
             any = true;
         }
     }
     if !any {
-        inner = inner.child(muted("No matching categories.", p));
+        sidebar = sidebar.child(muted("No matching categories.", p).key("tb-empty"));
     }
-    let body = col()
-        .key("tag-browser-scroll")
-        .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(inner)
-        .scroll_bar(kit);
 
     col()
         .key("tag-browser")
         .w_full()
+        .h_full()
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
-        .padding(12.)
-        .gap(8.)
+        .padding(8.)
         .radius(14.)
         .fill(p.surface_container_low)
         .border(1., p.outline_variant)
-        .child(header)
-        .child(filter_box)
-        .child(controls)
-        .child(muted(
-            "Click: + include · − exclude · right-click for menu",
-            p,
-        ))
-        .child(Divider::horizontal().build(kit).opacity(0.5))
-        .child(body)
+        .child(sidebar.build(kit).grow(1.))
 }
 
 fn open_columns_menu(s: &State, anchor: impl Into<rune::PopupAnchor>, tx: &mut rune::Tx) {
@@ -1654,7 +1654,7 @@ fn catalogue_filter_bar(
         "Filter books",
         "Search title, author, tag, series, or format…",
         p,
-        true,
+        !s.busy,
         |s: &mut State| &mut s.query,
     )
     .leading_icon(kit.glyph.search)
@@ -1662,7 +1662,7 @@ fn catalogue_filter_bar(
     .on_change(|s: &mut State, _| s.filter());
     if !s.query.text.is_empty() && !s.busy {
         search_input = search_input.clear_button().on_action(|s: &mut State, _| {
-            s.query = rune::TextEdit::new("");
+            s.query.replace_text("");
             s.page = 0;
             s.filter();
         });
@@ -1958,10 +1958,8 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
         bulk_bar = bulk_bar.child(
             Card::new()
                 .accent(p.primary)
-                .title(
-                    format!("Merge {n} selected books into “{target_title}”?"),
-                    None,
-                )
+                .title(format!("Merge {n} books?"), Some(&theme::INFO_ICON))
+                .description(format!("Merge {n} selected books into “{target_title}”?"))
                 .action(filled_button(
                     "bulk-merge-delete",
                     "Merge & trash others",
@@ -1980,8 +1978,8 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
                     s.confirming_merge = false;
                 }))
                 .build(kit)
-                .fill(p.primary_container)
-                .border(1., p.primary.alpha(0.35))
+                .fill(p.surface_container)
+                .border(1., p.primary.alpha(0.45))
                 .key("bulk-confirm-merge"),
         );
     }
@@ -2028,10 +2026,8 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
         bulk_bar = bulk_bar.child(
             Card::new()
                 .accent(p.error)
-                .title(
-                    format!("Move {n} selected books to the library trash?"),
-                    None,
-                )
+                .title(format!("Remove {n} books?"), Some(&theme::WARNING_ICON))
+                .description(format!("Move {n} selected books to the library trash?"))
                 .action(danger_button(
                     "bulk-confirm-remove-yes",
                     "Remove selected",
@@ -2048,8 +2044,8 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
                     |s, _| s.confirming_bulk_removal = false,
                 ))
                 .build(kit)
-                .fill(p.error_container)
-                .border(1., p.error.alpha(0.35))
+                .fill(p.surface_container)
+                .border(1., p.error.alpha(0.45))
                 .key("bulk-confirm-remove"),
         );
     }
@@ -2689,7 +2685,8 @@ fn details_formats_section(
                 .child(
                     Card::new()
                         .accent(p.error)
-                        .title(change.question(), None)
+                        .title("Confirm format change", Some(&theme::WARNING_ICON))
+                        .description(change.question())
                         .action(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
                             s.format_change = None
                         }))
@@ -2702,8 +2699,8 @@ fn details_formats_section(
                             |s, _| s.finish_format_change(),
                         ))
                         .build(kit)
-                        .fill(p.error_container)
-                        .border(1., p.error.alpha(0.35)),
+                        .fill(p.surface_container)
+                        .border(1., p.error.alpha(0.45)),
                 ),
         );
     } else {
@@ -2916,13 +2913,11 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         panel.child(
             Card::new()
                 .accent(p.error)
-                .title(
-                    format!(
-                        "Move “{}” and its formats to the library trash?",
-                        book.title
-                    ),
-                    None,
-                )
+                .title("Remove book?", Some(&theme::WARNING_ICON))
+                .description(format!(
+                    "Move “{}” and its formats to the library trash?",
+                    book.title
+                ))
                 .action(danger_button(
                     "confirm-remove",
                     "Remove",
@@ -2935,8 +2930,8 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
                     s.confirming_removal = false
                 }))
                 .build(kit)
-                .fill(p.error_container)
-                .border(1., p.error.alpha(0.35))
+                .fill(p.surface_container)
+                .border(1., p.error.alpha(0.45))
                 .key("detail-confirm-remove"),
         )
     } else {

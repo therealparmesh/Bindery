@@ -43,6 +43,25 @@ pub fn decode_xml_text(bytes: &[u8], name: &str) -> Result<String, String> {
     metadata::decode_xml(bytes, name).map(|(text, _)| text)
 }
 
+/// Escape text for XML 1.0 element content and attribute values, filtering out
+/// invalid XML 1.0 control characters and noncharacters (`\u{fffe}`, `\u{ffff}`).
+pub fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}') => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// All input formats supported natively by `ebook-rs` (plus zipped FictionBook `fbz`).
 pub const INPUT_FORMATS: &[&str] = &[
     "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docx", "epub", "fb2", "fbz", "htm", "html",
@@ -139,6 +158,7 @@ fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     tmp.write_all(bytes).map_err(|e| e.to_string())?;
     tmp.flush().map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     tmp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -375,6 +395,7 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         tmp.flush().map_err(|e| e.to_string())?;
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
         tmp.persist(destination).map_err(|e| e.to_string())?;
         return Ok(());
     }
@@ -615,5 +636,21 @@ mod tests {
             r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><style>{sanitized}</style></head><body><p>ok</p></body></html>"#
         );
         roxmltree::Document::parse(&xhtml).expect("sanitized style must be valid XML");
+    }
+
+    #[test]
+    fn escape_xml_text_escapes_entities_and_strips_invalid_control_chars() {
+        let input = "A & B <tag attr=\"1\" o='2'>\t\n\r\0\x08\x1f\u{fffe}\u{ffff}ok café";
+        let escaped = escape_xml_text(input);
+        assert_eq!(
+            escaped,
+            "A &amp; B &lt;tag attr=&quot;1&quot; o=&apos;2&apos;&gt;\t\n\rok café"
+        );
+        let xml = format!("<root attr=\"{escaped}\">{escaped}</root>");
+        let doc = roxmltree::Document::parse(&xml).expect("escaped XML must parse cleanly");
+        assert_eq!(
+            doc.root_element().text(),
+            Some("A & B <tag attr=\"1\" o='2'>\t\n\nok café")
+        );
     }
 }

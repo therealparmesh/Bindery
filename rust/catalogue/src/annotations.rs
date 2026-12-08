@@ -95,8 +95,30 @@ fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn datetime_from_epoch(epoch: f64) -> Option<chrono::DateTime<chrono::Utc>> {
+    if !epoch.is_finite() {
+        return None;
+    }
+    let secs_f = epoch.floor();
+    if secs_f < (i64::MIN as f64) || secs_f >= (i64::MAX as f64) {
+        return None;
+    }
+    let mut secs = secs_f as i64;
+    let mut nanos = ((epoch - secs_f) * 1_000_000_000.0).round() as u32;
+    if nanos >= 1_000_000_000 {
+        secs = secs.checked_add(1)?;
+        nanos -= 1_000_000_000;
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)
+}
+
+fn valid_epoch(epoch: f64) -> Option<f64> {
+    datetime_from_epoch(epoch).map(|_| epoch)
+}
+
 fn iso_from_epoch(epoch: f64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch as i64, 0)
+    datetime_from_epoch(epoch)
+        .or_else(|| datetime_from_epoch(now_epoch()))
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_default()
 }
@@ -131,6 +153,12 @@ fn is_removed(raw_data: &Value) -> bool {
     }
 }
 
+/// Parse a timestamp string (RFC 3339, SQLite/KOReader, or Kindle date/datetime)
+/// into a finite, representable UTC epoch timestamp in seconds.
+pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
+    parse_timestamp_str_epoch(raw)
+}
+
 fn parse_timestamp_str_epoch(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -142,32 +170,37 @@ fn parse_timestamp_str_epoch(raw: &str) -> Option<f64> {
         s.to_owned()
     };
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
-        return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-        "%B %d, %Y %I:%M:%S %p",
-        "%B %d, %Y %H:%M:%S",
-        "%d %B %Y %H:%M:%S",
-    ] {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            let utc = dt.and_utc();
-            return Some(utc.timestamp() as f64 + f64::from(utc.timestamp_subsec_nanos()) / 1e9);
-        }
+        return valid_epoch(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
     }
     let without_weekday = s.split_once(',').and_then(|(head, rest)| {
         let h = head.trim();
         (!h.is_empty() && h.bytes().all(|b| b.is_ascii_alphabetic())).then(|| rest.trim())
     });
     for candidate in std::iter::once(s).chain(without_weekday) {
-        for fmt in ["%Y-%m-%d", "%B %d, %Y", "%b %d, %Y"] {
+        for fmt in [
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M",
+            "%B %d, %Y %I:%M:%S %p",
+            "%B %d, %Y, %I:%M %p",
+            "%B %d, %Y %I:%M %p",
+            "%B %d, %Y %H:%M:%S",
+            "%d %B %Y %H:%M:%S",
+            "%d %B %Y %I:%M:%S %p",
+        ] {
+            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(candidate, fmt) {
+                let utc = dt.and_utc();
+                return valid_epoch(
+                    utc.timestamp() as f64 + f64::from(utc.timestamp_subsec_nanos()) / 1e9,
+                );
+            }
+        }
+        for fmt in ["%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%d %B %Y"] {
             if let Ok(d) = chrono::NaiveDate::parse_from_str(candidate, fmt)
                 && let Some(dt) = d.and_hms_opt(0, 0, 0)
             {
-                return Some(dt.and_utc().timestamp() as f64);
+                return valid_epoch(dt.and_utc().timestamp() as f64);
             }
         }
     }
@@ -175,7 +208,7 @@ fn parse_timestamp_str_epoch(raw: &str) -> Option<f64> {
 }
 
 fn parse_timestamp_epoch(value: &Value) -> Option<f64> {
-    if let Some(n) = value.as_f64().filter(|v| v.is_finite()) {
+    if let Some(n) = value.as_f64().and_then(valid_epoch) {
         return Some(n);
     }
     parse_timestamp_str_epoch(value.as_str()?)
@@ -505,7 +538,10 @@ fn upsert_in_tx(tx: &rusqlite::Transaction<'_>, item: &NewAnnotation) -> Result<
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_USER)
         .to_owned();
-    let epoch = item.timestamp.unwrap_or_else(now_epoch);
+    let epoch = item
+        .timestamp
+        .and_then(valid_epoch)
+        .unwrap_or_else(now_epoch);
     let annot_id = item
         .annot_id
         .as_deref()
@@ -699,7 +735,7 @@ pub fn delete(root: &Path, id: i64) -> Result<()> {
 
 /// Copy all annotations for `src_book` in `src_root` onto `dst_book` in `dst_root`
 /// (used by Merge Books and Copy to Library).
-pub fn copy_annotations(
+pub(crate) fn copy_annotations(
     src_root: &Path,
     src_book: i64,
     dst_root: &Path,
@@ -1037,9 +1073,15 @@ fn import_extracted(
     items: &[ExtractedAnnotation],
     user: &str,
 ) -> Result<usize> {
+    // Skip empty items before counting bookmark titles so skipped empty bookmarks
+    // never trigger needless ` ({loc})` disambiguation.
+    let non_empty: Vec<&ExtractedAnnotation> = items
+        .iter()
+        .filter(|item| !(item.text.trim().is_empty() && item.note.trim().is_empty()))
+        .collect();
     // Count duplicate bookmark titles so we only append ` ({loc})` when needed for uniqueness.
     let mut bookmark_title_counts = std::collections::HashMap::<String, usize>::new();
-    for item in items {
+    for item in &non_empty {
         if item.kind == AnnotationKind::Bookmark {
             let base = if item.text.trim().is_empty() {
                 "Bookmark"
@@ -1050,16 +1092,13 @@ fn import_extracted(
         }
     }
     let mut used_bookmark_ids = std::collections::HashSet::<String>::new();
-    let mut batch = Vec::with_capacity(items.len());
-    for item in items {
+    let mut batch = Vec::with_capacity(non_empty.len());
+    for item in non_empty {
         let (title, text) = if item.kind == AnnotationKind::Bookmark {
             (item.text.clone(), String::new())
         } else {
             (String::new(), item.text.clone())
         };
-        if text.trim().is_empty() && item.note.trim().is_empty() && title.trim().is_empty() {
-            continue;
-        }
         let (final_title, stable_id) = if item.kind == AnnotationKind::Bookmark {
             let base = if title.trim().is_empty() {
                 "Bookmark".to_owned()
@@ -1443,6 +1482,95 @@ mod tests {
             copied_list
                 .iter()
                 .any(|a| a.annot_id == "legacy-ul-1" && a.annot_type == "underline")
+        );
+    }
+
+    #[test]
+    fn timestamps_handle_weekday_datetime_subseconds_and_invalid_epochs_and_skip_empty_bookmarks() {
+        // Weekday + datetime parses cleanly.
+        let epoch = parse_timestamp_str("Monday, April 1, 2026 10:01:00 AM").unwrap();
+        assert_eq!(iso_from_epoch(epoch), "2026-04-01T10:01:00+00:00");
+
+        // Subsecond nanos are preserved in ISO serialization.
+        let with_subsec = epoch + 0.25;
+        assert_eq!(iso_from_epoch(with_subsec), "2026-04-01T10:01:00.250+00:00");
+
+        // Non-finite and out-of-range epochs are rejected and fall back safely.
+        assert!(parse_timestamp_epoch(&json!(1e30)).is_none());
+        assert!(valid_epoch(f64::NAN).is_none());
+        assert!(valid_epoch(f64::INFINITY).is_none());
+        assert!(valid_epoch(1e20).is_none());
+        assert!(!iso_from_epoch(f64::NAN).is_empty());
+        assert!(!iso_from_epoch(1e30).is_empty());
+
+        // Skipped empty bookmarks must not cause a single real bookmark to get ` ({loc})`.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("BmLib");
+        crate::create(&lib).unwrap();
+        let f = dir.path().join("book.epub");
+        fs::write(&f, b"epub").unwrap();
+        let book_id = crate::add(
+            &lib,
+            &f,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let extracted = vec![
+            ExtractedAnnotation {
+                kind: AnnotationKind::Bookmark,
+                text: String::new(),
+                note: String::new(),
+                color: None,
+                location: "p1".into(),
+                author: None,
+                timestamp: None,
+                book_title: None,
+                book_author: None,
+            },
+            ExtractedAnnotation {
+                kind: AnnotationKind::Bookmark,
+                text: "Bookmark".into(),
+                note: String::new(),
+                color: None,
+                location: "p2".into(),
+                author: None,
+                timestamp: None,
+                book_title: None,
+                book_author: None,
+            },
+        ];
+        assert_eq!(
+            import_extracted(&lib, book_id, "EPUB", &extracted, "kindle").unwrap(),
+            1
+        );
+        let bms = list(&lib, Some(book_id), None, Some("bookmark")).unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].annot_id, "Bookmark");
+        assert_eq!(bms[0].title, "Bookmark");
+
+        // Non-finite epoch on add falls back to now_epoch() without panicking or storing NaN.
+        let saved = add(
+            &lib,
+            &NewAnnotation {
+                book_id,
+                format: "EPUB".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: "Safe timestamp".into(),
+                timestamp: Some(f64::NAN),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(saved.timestamp.is_finite());
+        assert!(
+            saved.raw_data["timestamp"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
         );
     }
 }

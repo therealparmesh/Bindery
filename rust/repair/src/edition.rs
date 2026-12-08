@@ -99,7 +99,7 @@ pub struct Evidence {
     pub cover: Vec<u8>,
 }
 impl Evidence {
-    pub fn add_ids(&mut self, ids: &BTreeMap<String, String>) {
+    pub(crate) fn add_ids(&mut self, ids: &BTreeMap<String, String>) {
         for (k, v) in ids {
             let val = if k == "isbn" {
                 isbn(v)

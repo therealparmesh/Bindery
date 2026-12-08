@@ -435,7 +435,7 @@ impl TransferBook {
         })
     }
 
-    pub fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
+    pub(crate) fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
         let mut parts = self.template_components(template, Some(160))?;
         if !use_subdirs && let Some(last) = parts.pop() {
             parts = vec![last];

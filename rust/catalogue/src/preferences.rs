@@ -61,17 +61,50 @@ pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
     }
 }
 
+fn canonicalize_for_lock(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut canon) = parent.canonicalize() {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                cur = parent;
+            }
+            Some(_) => {
+                if let Ok(mut canon) = Path::new(".").canonicalize() {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                break;
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Acquire an exclusive advisory lock for `path` inside Bindery's state `locks/`
 /// directory (falling back to `<temp_dir>/bindery-locks`), keyed by FNV-1a hash of
 /// the canonicalized path.
 pub fn acquire_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canon = canonicalize_for_lock(path);
     let hash = fnv1a64(canon.as_os_str().as_encoded_bytes());
     acquire_state_lock(&format!("{prefix}-{hash:016x}.lock"))
 }
 
 pub(crate) fn config_lock(dir: &Path, lock_name: &str) -> io::Result<fs::File> {
-    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let canon = canonicalize_for_lock(dir);
     let mut key = canon.as_os_str().as_encoded_bytes().to_vec();
     key.push(0);
     key.extend_from_slice(lock_name.as_bytes());
@@ -626,6 +659,7 @@ fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination config path"))?;
     fs::create_dir_all(parent)?;
+    let _lock = acquire_path_lock("migrate", dst)?;
     let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(dst) {
         Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
             serde_json::from_slice(&b).unwrap_or_default()
@@ -658,6 +692,7 @@ fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination conversion config path"))?;
     fs::create_dir_all(parent)?;
+    let _lock = acquire_path_lock("migrate", dst)?;
     let mut merged = match fs::read(dst) {
         Ok(b) => crate::conversion_preferences::decode_recommendations(&b).unwrap_or_default(),
         Err(_) => serde_json::Map::new(),
@@ -723,6 +758,7 @@ pub fn migrate_calibre_preferences(
         let parsed = read_tweaks_in(source_calibre_dir);
         if !parsed.is_empty() {
             let dst = dest_bindery_dir.join("tweaks.json");
+            let _lock = acquire_path_lock("migrate", &dst)?;
             let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(&dst) {
                 Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
                     serde_json::from_slice(&b).unwrap_or_default()
@@ -1340,5 +1376,25 @@ next"""
         );
         assert!(state_dir.join("rune-full-text").is_dir());
         assert!(state_dir.join("locks").is_dir());
+    }
+
+    #[test]
+    fn canonicalize_for_lock_matches_before_and_after_directory_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested/sub/global.py.json");
+        let before = canonicalize_for_lock(&target);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"{}").unwrap();
+        let after = canonicalize_for_lock(&target);
+        assert_eq!(before, after);
+
+        let bare = canonicalize_for_lock(Path::new("nonexistent-catalogue-lock.json"));
+        assert_eq!(
+            bare,
+            Path::new(".")
+                .canonicalize()
+                .unwrap()
+                .join("nonexistent-catalogue-lock.json")
+        );
     }
 }

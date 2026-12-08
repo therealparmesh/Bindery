@@ -2,14 +2,18 @@
 //! (Kobo `KoboReader.sqlite`, Kindle `My Clippings.txt`, and KOReader `.sdr` sidecars)
 //! and import them into Bindery's Calibre-compatible `annotations` table.
 
-use bindery_catalogue::annotations::{NewAnnotation, add_many};
+use bindery_catalogue::annotations::{NewAnnotation, add_many, parse_timestamp_str};
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
 };
 use rusqlite::OpenFlags;
-use std::{fs, io, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::Path,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct DeviceAnnotation {
     book_title: String,
     book_author: Option<String>,
@@ -21,6 +25,7 @@ struct DeviceAnnotation {
     color: Option<String>,
     location: String,
     annot_id: Option<String>,
+    timestamp: Option<f64>,
 }
 
 fn format_from_volume_id(volume_id: &str) -> String {
@@ -55,33 +60,45 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     }
     let db = crate::folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(io::Error::other)?;
-    let (has_color, has_type) = db
+    let (has_color, has_type, has_date_created, has_date_modified) = db
         .prepare("PRAGMA table_info(Bookmark)")
         .and_then(|mut s| {
             let mut rows = s.query([])?;
             let mut color = false;
             let mut kind = false;
+            let mut date_created = false;
+            let mut date_modified = false;
             while let Some(r) = rows.next()? {
                 let col: String = r.get(1)?;
                 if col.eq_ignore_ascii_case("Color") {
                     color = true;
                 } else if col.eq_ignore_ascii_case("Type") {
                     kind = true;
+                } else if col.eq_ignore_ascii_case("DateCreated") {
+                    date_created = true;
+                } else if col.eq_ignore_ascii_case("DateModified") {
+                    date_modified = true;
                 }
             }
-            Ok((color, kind))
+            Ok((color, kind, date_created, date_modified))
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false, false));
     let type_expr = if has_type {
         "COALESCE(b.Type, '')"
     } else {
         "''"
     };
     let color_expr = if has_color { "b.Color" } else { "NULL" };
+    let date_expr = match (has_date_modified, has_date_created) {
+        (true, true) => "COALESCE(NULLIF(b.DateModified, ''), NULLIF(b.DateCreated, ''), '')",
+        (true, false) => "COALESCE(b.DateModified, '')",
+        (false, true) => "COALESCE(b.DateCreated, '')",
+        (false, false) => "''",
+    };
     let sql = format!(
         "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
                 COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), {type_expr},
-                COALESCE(b.StartContainerPath, ''), {color_expr}
+                COALESCE(b.StartContainerPath, ''), {color_expr}, {date_expr}
          FROM Bookmark b
          LEFT JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = 6
          WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
@@ -89,34 +106,48 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     let Ok(mut stmt) = db.prepare(&sql) else {
         return Ok(Vec::new());
     };
+    struct KoboRow {
+        bookmark_id: String,
+        volume_id: String,
+        title: String,
+        author: Option<String>,
+        text: String,
+        note: String,
+        kind_str: String,
+        loc: String,
+        color: Option<i64>,
+        date_str: String,
+    }
     let rows = stmt
         .query_map([], |r| {
-            let bookmark_id: String = r.get(0)?;
-            let volume_id: String = r.get(1)?;
-            let title: String = r.get(2)?;
-            let author: Option<String> = r.get(3)?;
-            let text: String = r.get(4)?;
-            let note: String = r.get(5)?;
-            let kind_str: String = r.get(6)?;
-            let loc: String = r.get(7)?;
-            let color: Option<i64> = r.get(8)?;
-            Ok((
-                bookmark_id,
-                volume_id,
-                title,
-                author,
-                text,
-                note,
-                kind_str,
-                loc,
-                color,
-            ))
+            Ok(KoboRow {
+                bookmark_id: r.get(0)?,
+                volume_id: r.get(1)?,
+                title: r.get(2)?,
+                author: r.get(3)?,
+                text: r.get(4)?,
+                note: r.get(5)?,
+                kind_str: r.get(6)?,
+                loc: r.get(7)?,
+                color: r.get(8)?,
+                date_str: r.get(9)?,
+            })
         })
         .map_err(io::Error::other)?;
     let mut out = Vec::new();
     for row in rows {
-        let (bookmark_id, volume_id, title, author, text, note, kind_str, loc, color) =
-            row.map_err(io::Error::other)?;
+        let KoboRow {
+            bookmark_id,
+            volume_id,
+            title,
+            author,
+            text,
+            note,
+            kind_str,
+            loc,
+            color,
+            date_str,
+        } = row.map_err(io::Error::other)?;
         let mut text = text.trim().to_owned();
         let note = note.trim().to_owned();
         let kind = match kind_str.to_ascii_lowercase().as_str() {
@@ -157,6 +188,7 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
             color: kobo_color_name(color),
             location: loc,
             annot_id: Some(format!("kobo:{bookmark_id}")),
+            timestamp: parse_timestamp_str(&date_str),
         });
     }
     Ok(out)
@@ -184,6 +216,7 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
                 item.text.chars().take(48).collect::<String>(),
                 item.note.chars().take(48).collect::<String>(),
             );
+            let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
             Some(DeviceAnnotation {
                 book_title: title,
                 book_author: item.book_author,
@@ -195,6 +228,7 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
                 color: item.color,
                 location: item.location,
                 annot_id: Some(id),
+                timestamp,
             })
         })
         .collect())
@@ -227,6 +261,7 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("sdr"))
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.len() > "metadata..lua".len()
                 && name.starts_with("metadata.")
                 && name.ends_with(".lua")
                 && let Ok(raw) = fs::read_to_string(&path)
@@ -243,11 +278,14 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
                     .to_owned();
                 for item in parse_koreader_lua(&raw) {
                     let id = format!(
-                        "koreader:{}:{}:{}",
+                        "koreader:{}:{}:{}:{}:{}",
                         stem,
+                        item.kind.as_label(),
                         item.location,
-                        item.text.chars().take(48).collect::<String>()
+                        item.text.chars().take(48).collect::<String>(),
+                        item.note.chars().take(48).collect::<String>(),
                     );
+                    let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
                     let book_title = item.book_title.unwrap_or_else(|| stem.clone());
                     out.push(DeviceAnnotation {
                         book_title,
@@ -260,6 +298,7 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
                         color: item.color,
                         location: item.location,
                         annot_id: Some(id),
+                        timestamp,
                     });
                 }
             }
@@ -328,9 +367,17 @@ pub fn import_from_mounted(
         return Ok((0, 0));
     }
     let lib = bindery_catalogue::library::Library::open(library_root)?;
-    let mut batch = Vec::with_capacity(all.len());
+    let mut matched_items = Vec::with_capacity(all.len());
     let mut unmatched = 0usize;
     for ann in all {
+        let (title, text) = if ann.kind == AnnotationKind::Bookmark {
+            (ann.text.clone(), String::new())
+        } else {
+            (String::new(), ann.text.clone())
+        };
+        if text.trim().is_empty() && ann.note.trim().is_empty() && title.trim().is_empty() {
+            continue;
+        }
         let needle = normalize_match(&ann.book_title);
         if needle.is_empty() {
             unmatched += 1;
@@ -397,21 +444,65 @@ pub fn import_from_mounted(
             .map(|f| f.name.to_ascii_uppercase())
             .or_else(|| book.formats.first().map(|f| f.name.to_ascii_uppercase()))
             .unwrap_or_else(|| ann.format.clone());
-        let (title, text) = if ann.kind == AnnotationKind::Bookmark {
-            (ann.text.clone(), String::new())
+        matched_items.push((book.id, format, ann, title, text));
+    }
+    let mut bookmark_title_counts = HashMap::<(i64, String), usize>::new();
+    for (book_id, _, ann, title, _) in &matched_items {
+        if ann.kind == AnnotationKind::Bookmark {
+            let base = if title.trim().is_empty() {
+                "Bookmark"
+            } else {
+                title.trim()
+            };
+            *bookmark_title_counts
+                .entry((*book_id, base.to_owned()))
+                .or_default() += 1;
+        }
+    }
+    let mut used_bookmark_ids = HashSet::<(i64, String)>::new();
+    let mut batch = Vec::with_capacity(matched_items.len());
+    for (book_id, format, ann, title, text) in matched_items {
+        let (final_title, annot_id) = if ann.kind == AnnotationKind::Bookmark {
+            let base = if title.trim().is_empty() {
+                "Bookmark".to_owned()
+            } else {
+                title.trim().to_owned()
+            };
+            let count = bookmark_title_counts
+                .get(&(book_id, base.clone()))
+                .copied()
+                .unwrap_or(0);
+            let mut candidate = if count > 1 && !ann.location.trim().is_empty() {
+                format!("{base} ({})", ann.location.trim())
+            } else {
+                base
+            };
+            if !used_bookmark_ids.insert((book_id, candidate.clone())) {
+                let mut n = 2usize;
+                loop {
+                    let next = format!("{candidate} #{n}");
+                    if used_bookmark_ids.insert((book_id, next.clone())) {
+                        candidate = next;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            (candidate.clone(), Some(candidate))
         } else {
-            (String::new(), ann.text.clone())
+            (title, ann.annot_id)
         };
         batch.push(NewAnnotation {
-            book_id: book.id,
+            book_id,
             format,
             annot_type: ann.kind.as_label().to_owned(),
             highlighted_text: text,
             notes: ann.note,
-            title,
+            title: final_title,
             color: ann.color.unwrap_or_else(|| "yellow".to_owned()),
             location: ann.location,
-            annot_id: ann.annot_id,
+            annot_id,
+            timestamp: ann.timestamp,
             user: Some(ann.source_user),
             ..Default::default()
         });
@@ -743,5 +834,160 @@ mod tests {
         assert_ne!(stored[0].annot_id, stored[1].annot_id);
         assert!(stored.iter().any(|a| a.notes == "First margin thought."));
         assert!(stored.iter().any(|a| a.notes == "Second margin thought."));
+    }
+
+    #[test]
+    fn koreader_edge_cases_timestamps_and_bookmark_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("dune.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Device");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        fs::create_dir_all(dev.join("documents")).unwrap();
+
+        // Kobo with DateCreated/DateModified and duplicate bookmark titles.
+        let db = rusqlite::Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Title TEXT, Attribution TEXT);
+             CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, Type TEXT, StartContainerPath TEXT, Hidden INTEGER, Color INTEGER, DateCreated TEXT, DateModified TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.kepub.epub', 6, 'Dune', 'Frank Herbert');
+             INSERT INTO Bookmark VALUES ('bm-ts', 'file:///mnt/onboard/Dune.kepub.epub', 'Kobo timestamped quote', '', 'highlight', 'span#kobo.1.1', 0, 0, '2025-05-10T08:15:00Z', '');
+             INSERT INTO Bookmark VALUES ('bm-dup-1', 'file:///mnt/onboard/Dune.kepub.epub', 'Chapter 1', '', 'bookmark', 'p10', 0, NULL, '2025-05-10T08:20:00Z', '');
+             INSERT INTO Bookmark VALUES ('bm-dup-2', 'file:///mnt/onboard/Dune.kepub.epub', 'Chapter 1', '', 'bookmark', 'p20', 0, NULL, '2025-05-10T08:25:00Z', '');",
+        )
+        .unwrap();
+        drop(db);
+
+        // Kindle clippings with date-only timestamp.
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            "Dune (Frank Herbert)\n- Your Highlight on Location 99 | Added on Monday, April 1, 2026\n\nKindle dated quote.\n==========\n",
+        )
+        .unwrap();
+
+        // KOReader sidecar with:
+        // - two notes at the same location (must not collide)
+        // - an OCR-less empty highlight (must be skipped without aborting batch)
+        // - a bogus `metadata.lua` file (must be ignored)
+        let sdr = dev.join("books/Dune.sdr");
+        fs::create_dir_all(&sdr).unwrap();
+        fs::write(
+            sdr.join("metadata.lua"),
+            r#"return {
+                ["annotations"] = {
+                    [1] = {
+                        ["datetime"] = "2026-04-03 09:00:00",
+                        ["text"] = "Should be ignored from metadata.lua",
+                        ["page"] = 1,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            sdr.join("metadata.pdf.lua"),
+            r#"return {
+                ["doc_props"] = {
+                    ["title"] = "Dune",
+                    ["authors"] = "Frank Herbert",
+                },
+                ["annotations"] = {
+                    [1] = {
+                        ["datetime"] = "2026-04-03 10:00:00",
+                        ["note"] = "First KOReader note at page 7",
+                        ["page"] = 7,
+                    },
+                    [2] = {
+                        ["datetime"] = "2026-04-03 10:05:00",
+                        ["note"] = "Second KOReader note at page 7",
+                        ["page"] = 7,
+                    },
+                    [3] = {
+                        ["datetime"] = "2026-04-03 10:10:00",
+                        ["drawer"] = "lighten",
+                        ["text"] = "",
+                        ["page"] = 8,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 6);
+        assert_eq!(unmatched, 0);
+
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 6);
+
+        // `metadata.lua` must be ignored.
+        assert!(
+            !stored
+                .iter()
+                .any(|a| a.highlighted_text.contains("metadata.lua"))
+        );
+
+        // Both KOReader notes at page 7 must exist with distinct annot_ids and preserved timestamps.
+        let ko_note_1 = stored
+            .iter()
+            .find(|a| a.notes == "First KOReader note at page 7")
+            .expect("first KOReader note imported");
+        let ko_note_2 = stored
+            .iter()
+            .find(|a| a.notes == "Second KOReader note at page 7")
+            .expect("second KOReader note imported");
+        assert_ne!(ko_note_1.annot_id, ko_note_2.annot_id);
+        assert_eq!(
+            ko_note_1.raw_data["timestamp"].as_str(),
+            Some("2026-04-03T10:00:00+00:00")
+        );
+        assert_eq!(
+            ko_note_2.raw_data["timestamp"].as_str(),
+            Some("2026-04-03T10:05:00+00:00")
+        );
+
+        // Kobo & Kindle timestamps preserved.
+        let kobo_hl = stored
+            .iter()
+            .find(|a| a.highlighted_text == "Kobo timestamped quote")
+            .unwrap();
+        assert_eq!(
+            kobo_hl.raw_data["timestamp"].as_str(),
+            Some("2025-05-10T08:15:00+00:00")
+        );
+        let kindle_hl = stored
+            .iter()
+            .find(|a| a.highlighted_text == "Kindle dated quote.")
+            .unwrap();
+        assert_eq!(
+            kindle_hl.raw_data["timestamp"].as_str(),
+            Some("2026-04-01T00:00:00+00:00")
+        );
+
+        // Mounted device bookmarks preserve annot_id == annot_data["title"] and disambiguate duplicates.
+        let bookmarks: Vec<_> = stored
+            .iter()
+            .filter(|a| a.annot_type == "bookmark")
+            .collect();
+        assert_eq!(bookmarks.len(), 2);
+        for bm in &bookmarks {
+            assert_eq!(bm.annot_id, bm.title);
+            assert_eq!(bm.raw_data["title"].as_str(), Some(bm.annot_id.as_str()));
+        }
+        assert!(bookmarks.iter().any(|b| b.annot_id == "Chapter 1 (p10)"));
+        assert!(bookmarks.iter().any(|b| b.annot_id == "Chapter 1 (p20)"));
     }
 }
