@@ -2,9 +2,17 @@ use super::*;
 use crate::{Library, Result};
 use bindery_devices::conversion::Offer;
 
+#[derive(Clone, Copy)]
+pub(super) enum SendTarget {
+    Mounted,
+    Wireless,
+    Xteink,
+}
+
 type SendJob = Box<dyn FnOnce() -> Result<Update> + Send>;
 pub(crate) struct AfterConversion {
     generation: Option<u64>,
+    xteink: bool,
     send: SendJob,
 }
 pub(super) struct OfferItem {
@@ -65,7 +73,7 @@ impl State {
     pub(super) fn device_send(
         &mut self,
         formats: impl FnOnce() -> std::io::Result<Vec<String>> + Send + 'static,
-        wireless: bool,
+        target: SendTarget,
         label: &'static str,
         send: impl FnOnce() -> Result<Update> + Send + 'static,
     ) {
@@ -73,7 +81,8 @@ impl State {
             return;
         };
         let auto_convert = self.devices.auto_convert;
-        let generation = wireless.then_some(self.devices.generation);
+        let generation = matches!(target, SendTarget::Wireless).then_some(self.devices.generation);
+        let xteink = matches!(target, SendTarget::Xteink);
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
             let Some(offer) = Offer::for_book(&root, &book, &fs).map_err(|e| e.to_string())? else {
@@ -89,6 +98,7 @@ impl State {
                 }],
                 after: AfterConversion {
                     generation,
+                    xteink,
                     send: Box::new(send),
                 },
             };
@@ -103,7 +113,7 @@ impl State {
         &mut self,
         ids: &[i64],
         formats: impl FnOnce() -> std::io::Result<Vec<String>> + Send + 'static,
-        wireless: bool,
+        target: SendTarget,
         label: &'static str,
         send: impl FnOnce() -> Result<Update> + Send + 'static,
     ) {
@@ -115,7 +125,8 @@ impl State {
             .filter_map(|&id| library.books.iter().find(|b| b.id == id).cloned())
             .collect();
         let auto_convert = self.devices.auto_convert;
-        let generation = wireless.then_some(self.devices.generation);
+        let generation = matches!(target, SendTarget::Wireless).then_some(self.devices.generation);
+        let xteink = matches!(target, SendTarget::Xteink);
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
             let mut offers = Vec::new();
@@ -137,6 +148,7 @@ impl State {
                 offers,
                 after: AfterConversion {
                     generation,
+                    xteink,
                     send: Box::new(send),
                 },
             };
@@ -185,8 +197,11 @@ impl State {
         self.run(label, move || run_conversion(prompt, persist_always));
     }
     fn current_reader(&self, job: &AfterConversion) -> bool {
-        job.generation
-            .is_none_or(|g| self.devices.generation == g && self.devices.reader.is_some())
+        let wireless_ok = job
+            .generation
+            .is_none_or(|g| self.devices.generation == g && self.devices.reader.is_some());
+        let xteink_ok = !job.xteink || self.devices.xteink.is_connected();
+        wireless_ok && xteink_ok
     }
     pub(crate) fn device_converted(
         &mut self,

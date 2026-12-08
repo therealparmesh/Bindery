@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rust-port]
+  pull_request:
+    branches: [main, rust-port]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-purity:
+    name: Format, Clippy & Purity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Verify native Rust purity invariants
+        run: |
+          set -euo pipefail
+          py_count=$(git ls-files '*.py' | wc -l)
+          if [ "$py_count" -ne 0 ]; then
+            echo "Unexpected tracked Python files:"
+            git ls-files '*.py'
+            exit 1
+          fi
+          allow_hits=$(grep -rn '#\[allow(' \
+            rust/formats/src rust/catalogue/src rust/providers/src \
+            rust/repair/src rust/devices/src rust/packager/src rust/desktop/src \
+            | grep -v '/vendor/' || true)
+          if [ -n "$allow_hits" ]; then
+            echo "Unexpected #[allow(...)] attributes outside vendor:"
+            echo "$allow_hits"
+            exit 1
+          fi
+
+      - name: Check formatting and strict Clippy
+        run: |
+          set -euo pipefail
+          for crate in formats catalogue providers repair devices packager desktop; do
+            echo "=== Lint $crate ==="
+            (cd "rust/$crate" \
+              && cargo fmt --check \
+              && cargo clippy --all-targets --locked -- \
+                -D warnings \
+                -W clippy::redundant_clone \
+                -W clippy::unused_self \
+                -W clippy::unnecessary_wraps \
+                -W clippy::inefficient_to_string \
+                -W clippy::trivially_copy_pass_by_ref)
+          done
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Run crate test suites (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          for crate in formats catalogue providers repair devices packager protected desktop; do
+            echo "=== Test $crate ==="
+            (cd "rust/$crate" && cargo test --locked)
+          done
+
+      - name: Verify zero Rune layout/key warnings (Unix)
+        if: runner.os != 'Windows'
+        env:
+          RUNE_PERF_WARN: "0"
+        run: |
+          set -euo pipefail
+          warnings=$(cd rust/desktop && cargo test --locked -- --nocapture 2>&1 | grep -i 'rune:' || true)
+          if [ -n "$warnings" ]; then
+            echo "Unexpected Rune warnings:"
+            echo "$warnings"
+            exit 1
+          fi
+
+      - name: Run crate test suites (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($crate in @('formats', 'catalogue', 'providers', 'repair', 'devices', 'packager', 'protected', 'desktop')) {
+            Write-Host "=== Test $crate ==="
+            Push-Location "rust/$crate"
+            try {
+              cargo test --locked
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Pop-Location
+            }
+          }
+
+  package-verify:
+    name: Package & Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Build and verify macOS Bindery.app
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- macos --output dist/Bindery.app
+          plutil -lint dist/Bindery.app/Contents/Info.plist
+          codesign --verify --deep --strict dist/Bindery.app
+          non_sys=$(otool -L dist/Bindery.app/Contents/MacOS/bindery | tail -n +2 | grep -Ev '^\s+(/System/Library/|/usr/lib/)' || true)
+          if [ -n "$non_sys" ]; then
+            echo "Unexpected non-system dynamic libraries:"
+            echo "$non_sys"
+            exit 1
+          fi
+
+      - name: Build and verify Linux standalone tarball in Docker Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
+            linux --target x86_64-unknown-linux-gnu --output dist/bindery-linux-x86_64.tar.gz
+          docker build --platform linux/amd64 -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD/dist/bindery-linux-x86_64.tar.gz:/release.tar.gz:ro" \
+            -v "$PWD/rust/parity/linux_standalone.sh:/check.sh:ro" \
+            bindery-linux-test sh /check.sh /release.tar.gz
+
+      - name: Build and verify Windows x64 standalone archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- `
+            windows --target x86_64-pc-windows-msvc --output dist/bindery-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

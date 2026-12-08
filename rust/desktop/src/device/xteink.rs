@@ -289,7 +289,7 @@ impl State {
         let check_accepted = accepted.clone();
         self.device_send(
             move || Ok(check_accepted),
-            false,
+            super::convert::SendTarget::Xteink,
             "Sending book to X4…",
             move || {
                 let b =

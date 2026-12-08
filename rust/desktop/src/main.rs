@@ -690,8 +690,8 @@ impl State {
             Ok(Update::ExportEditorLoaded(loaded)) => {
                 if self.root().as_deref() == Some(loaded.root()) {
                     self.export_editor = Some(export_settings::Editor::from_loaded(loaded));
-                    self.message.clear();
                 }
+                self.message.clear();
             }
             Ok(Update::PlugboardRulesLoaded(root, format, device, rows, expected)) => {
                 if let Some(ed) = self.export_editor.as_mut()
@@ -842,8 +842,8 @@ impl State {
             Ok(Update::CoverClipboardReady(clip_img)) => {
                 if let Some(tx) = tx {
                     tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
+                    self.message = "Copied cover image to clipboard.".into();
                 }
-                self.message = "Copied cover image to clipboard.".into();
             }
             Ok(Update::AuthorSortComputed(book_id, sort)) => self.apply_author_sort(book_id, sort),
             Ok(Update::TrashLoaded(root, formats, ids)) => {

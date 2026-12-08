@@ -169,7 +169,7 @@ impl State {
         let formats_device = browser.device.clone();
         self.device_send(
             move || formats_device.formats(),
-            false,
+            super::convert::SendTarget::Mounted,
             "Sending MTP book…",
             move || {
                 let book = browser
@@ -559,7 +559,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let formats_device = browser.device.clone();
                 s.device_send(
                     move || formats_device.formats(),
-                    false,
+                    super::convert::SendTarget::Mounted,
                     "Sending book to selected folder…",
                     move || {
                         let book = browser

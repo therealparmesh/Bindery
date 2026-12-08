@@ -1218,29 +1218,34 @@ pub(crate) fn restore_opf_annotations(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_USER);
-        let raw_type = annot["type"].as_str().unwrap_or("highlight");
-        let db_type = normalize_db_type(raw_type);
+        let raw_type = annot["type"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("highlight")
+            .to_ascii_lowercase();
+        let db_type = match raw_type.as_str() {
+            "bookmark" => "bookmark".to_owned(),
+            "highlight" | "note" | "underline" => "highlight".to_owned(),
+            _ => raw_type,
+        };
+        let non_empty_str = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
         let annot_id = if db_type == "bookmark" {
-            annot["title"]
-                .as_str()
-                .or_else(|| annot["uuid"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+            non_empty_str(&annot["title"]).or_else(|| non_empty_str(&annot["uuid"]))
         } else {
-            annot["uuid"]
-                .as_str()
-                .or_else(|| annot["title"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+            non_empty_str(&annot["uuid"]).or_else(|| non_empty_str(&annot["title"]))
         }
         .unwrap_or_else(|| Uuid::new_v4().to_string());
         let timestamp = annot
             .get("timestamp")
             .and_then(parse_timestamp_epoch)
             .unwrap_or_else(now_epoch);
-        let removed = annot["removed"].as_bool().unwrap_or(false);
+        let removed = is_removed(annot);
         let searchable = if removed {
             String::new()
         } else {
@@ -1257,7 +1262,8 @@ pub(crate) fn restore_opf_annotations(
              ON CONFLICT(book, user_type, user, format, annot_type, annot_id)
              DO UPDATE SET timestamp = excluded.timestamp,
                            annot_data = excluded.annot_data,
-                           searchable_text = excluded.searchable_text",
+                           searchable_text = excluded.searchable_text
+             WHERE excluded.timestamp >= annotations.timestamp",
             params![
                 book_id,
                 format,
@@ -1690,5 +1696,103 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         );
+
+        // OPF restore handles empty-string primary IDs, numeric tombstones, last-read types,
+        // duplicate timestamp ordering, and backup_metadata prunes orphan dirtied rows.
+        let mut conn = crate::connect(&lib).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            let entries = vec![
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "bookmark",
+                        "title": "   ",
+                        "uuid": "bm-fallback-uuid",
+                        "timestamp": "2026-04-02T10:00:00Z"
+                    }
+                }),
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "highlight",
+                        "uuid": "dup-id",
+                        "removed": 1,
+                        "highlighted_text": "Should stay tombstoned",
+                        "timestamp": "2026-04-03T10:00:00Z"
+                    }
+                }),
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "highlight",
+                        "uuid": "dup-id",
+                        "highlighted_text": "Older duplicate must not resurrect",
+                        "timestamp": "2026-04-01T10:00:00Z"
+                    }
+                }),
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "last-read",
+                        "uuid": "lr-1",
+                        "pos": "epubcfi(/2/4)",
+                        "timestamp": "2026-04-02T10:00:00Z"
+                    }
+                }),
+            ];
+            restore_opf_annotations(&tx, book_id, &entries).unwrap();
+            tx.execute(
+                "INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (999999)",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let (dup_data, dup_search): (String, String) = conn
+            .query_row(
+                "SELECT annot_data, searchable_text FROM annotations WHERE book=?1 AND annot_id='dup-id'",
+                [book_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(dup_data.contains("\"removed\":1"));
+        assert_eq!(dup_search, "");
+        let bm_id: String = conn
+            .query_row(
+                "SELECT annot_id FROM annotations WHERE book=?1 AND annot_id='bm-fallback-uuid'",
+                [book_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bm_id, "bm-fallback-uuid");
+        let lr_type: String = conn
+            .query_row(
+                "SELECT annot_type FROM annotations WHERE book=?1 AND annot_id='lr-1'",
+                [book_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lr_type, "last-read");
+        drop(conn);
+
+        crate::backup_metadata(&lib, false).unwrap();
+        let conn = crate::connect(&lib).unwrap();
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM annotations_dirtied WHERE book = 999999",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0);
     }
 }

@@ -294,6 +294,15 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
     }
     if all {
         let _ = db.execute("DELETE FROM annotations_dirtied", []);
+    } else {
+        let _ = db.execute(
+            "DELETE FROM annotations_dirtied WHERE book NOT IN (SELECT id FROM books)",
+            [],
+        );
+        let _ = db.execute(
+            "DELETE FROM metadata_dirtied WHERE book NOT IN (SELECT id FROM books)",
+            [],
+        );
     }
     recovery::backup_settings(&db, root)?;
     Ok(saved)

@@ -583,7 +583,7 @@ impl State {
                     |m| m.profile.send_formats(),
                 )
             },
-            false,
+            convert::SendTarget::Mounted,
             "Sending book to reader storage…",
             move || {
                 let (sent, books) = if let Some(m) = &model {
@@ -703,7 +703,7 @@ impl State {
                     |m| m.profile.send_formats(),
                 )
             },
-            false,
+            convert::SendTarget::Mounted,
             "Sending selected books to reader storage…",
             move || {
                 let mut sent = 0usize;
@@ -838,7 +838,12 @@ impl State {
         if metadata_only {
             self.run("Updating book details…", send);
         } else {
-            self.device_send(move || Ok(accepted), true, "Sending book to reader…", send);
+            self.device_send(
+                move || Ok(accepted),
+                convert::SendTarget::Wireless,
+                "Sending book to reader…",
+                send,
+            );
         }
     }
     fn send_selected_wireless(&mut self) {
@@ -856,7 +861,7 @@ impl State {
         self.device_send_batch(
             &ids,
             move || Ok(accepted),
-            true,
+            convert::SendTarget::Wireless,
             "Sending selected books to wireless reader…",
             move || {
                 let mut batch = Vec::new();

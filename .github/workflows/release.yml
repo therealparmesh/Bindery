@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+            target: aarch64-apple-darwin
+            artifact: bindery-macos-arm64.zip
+          - os: ubuntu-latest
+            platform: linux
+            target: x86_64-unknown-linux-gnu
+            docker_platform: linux/amd64
+            artifact: bindery-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            platform: linux
+            target: aarch64-unknown-linux-gnu
+            docker_platform: linux/arm64
+            artifact: bindery-linux-aarch64.tar.gz
+          - os: windows-latest
+            platform: windows
+            target: x86_64-pc-windows-msvc
+            artifact: bindery-windows-x64.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Import macOS signing certificate (optional)
+        if: matrix.platform == 'macos'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERTIFICATE_P12:-}" ]; then
+            echo "MACOS_CERTIFICATE_P12 not configured; using ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/bindery-signing.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -base64 32)
+          CERT_FILE="$RUNNER_TEMP/cert.p12"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_FILE"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$CERT_FILE" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          rm -f "$CERT_FILE"
+
+      - name: Package macOS Bindery.app
+        if: matrix.platform == 'macos'
+        env:
+          BINDERY_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
+            macos --target "${{ matrix.target }}" --output dist/Bindery.app
+          plutil -lint dist/Bindery.app/Contents/Info.plist
+          codesign --verify --deep --strict dist/Bindery.app
+          ditto -c -k --keepParent dist/Bindery.app "dist/${{ matrix.artifact }}"
+
+      - name: Notarize macOS archive (optional)
+        if: matrix.platform == 'macos'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ] || [ -z "${APPLE_APP_PASSWORD:-}" ]; then
+            echo "Apple notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
+          xcrun notarytool submit "dist/${{ matrix.artifact }}" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+          xcrun stapler staple dist/Bindery.app
+          rm -f "dist/${{ matrix.artifact }}"
+          ditto -c -k --keepParent dist/Bindery.app "dist/${{ matrix.artifact }}"
+
+      - name: Package and verify Linux standalone archive
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
+            linux --target "${{ matrix.target }}" --output "dist/${{ matrix.artifact }}"
+          docker build --platform "${{ matrix.docker_platform }}" -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
+          docker run --rm --platform "${{ matrix.docker_platform }}" \
+            -v "$PWD/dist/${{ matrix.artifact }}:/release.tar.gz:ro" \
+            -v "$PWD/rust/parity/linux_standalone.sh:/check.sh:ro" \
+            bindery-linux-test sh /check.sh /release.tar.gz
+
+      - name: Package Windows standalone archive
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- `
+            windows --target "${{ matrix.target }}" --output "dist/${{ matrix.artifact }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate checksums and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" --generate-notes *
