@@ -33,6 +33,72 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>Bindery</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>epub</string>
+				<string>kepub</string>
+				<string>kfx</string>
+				<string>azw</string>
+				<string>azw3</string>
+				<string>azw4</string>
+				<string>mobi</string>
+				<string>prc</string>
+				<string>fb2</string>
+				<string>fbz</string>
+				<string>cbz</string>
+				<string>lit</string>
+				<string>pdb</string>
+				<string>pmlz</string>
+				<string>pobi</string>
+				<string>rb</string>
+				<string>tcr</string>
+				<string>htmlz</string>
+				<string>txtz</string>
+				<string>oeb</string>
+				<string>oebzip</string>
+				<string>opf</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Ebook</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>pdf</string>
+				<string>docx</string>
+				<string>odt</string>
+				<string>rtf</string>
+				<string>pptx</string>
+				<string>txt</string>
+				<string>md</string>
+				<string>markdown</string>
+				<string>html</string>
+				<string>htm</string>
+				<string>xhtml</string>
+				<string>adoc</string>
+				<string>asciidoc</string>
+				<string>rst</string>
+				<string>org</string>
+				<string>tex</string>
+				<string>latex</string>
+				<string>typ</string>
+				<string>typst</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>bindery</string>
 	<key>CFBundleIconFile</key>
@@ -247,12 +313,28 @@ fn validate_linux_target(target: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn codesign_args(identity: &str) -> Vec<&str> {
+    if identity == "-" {
+        vec!["--force", "--sign", "-"]
+    } else {
+        vec![
+            "--force",
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--sign",
+            identity,
+        ]
+    }
+}
+
 fn package_macos(
     rust: &Path,
     root: &Path,
     target: Option<String>,
     bin_dir: Option<PathBuf>,
     output: Option<PathBuf>,
+    sign_identity: Option<String>,
 ) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("macOS app bundles must be built on macOS".into());
@@ -287,10 +369,17 @@ fn package_macos(
         fs::set_permissions(&desktop, fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
     }
+    let identity = sign_identity
+        .or_else(|| {
+            env::var("BINDERY_MACOS_SIGN_IDENTITY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "-".to_owned());
+    let sign_args = codesign_args(&identity);
     run_checked(
-        Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&desktop),
+        Command::new("codesign").args(&sign_args).arg(&desktop),
         "codesign binary",
     )?;
     notices::write_notices(
@@ -337,9 +426,7 @@ fn package_macos(
     )?;
     fs::write(app.join("Contents/Info.plist"), MACOS_INFO_PLIST).map_err(|e| e.to_string())?;
     run_checked(
-        Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&app),
+        Command::new("codesign").args(&sign_args).arg(&app),
         "codesign app",
     )?;
     run_checked(
@@ -507,6 +594,7 @@ enum CliCommand {
         target: Option<String>,
         bin_dir: Option<PathBuf>,
         output: Option<PathBuf>,
+        sign_identity: Option<String>,
     },
     Linux {
         target: Option<String>,
@@ -527,13 +615,14 @@ where
     let mut args = args.into_iter();
     let Some(cmd) = args.next() else {
         return Err(
-            "usage: bindery-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH]"
+            "usage: bindery-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH] [--sign-identity ID]"
                 .into(),
         );
     };
     let mut target = None;
     let mut bin_dir = None;
     let mut output = None;
+    let mut sign_identity = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--target" => target = Some(args.next().ok_or("missing value for --target")?),
@@ -547,6 +636,17 @@ where
                     args.next().ok_or("missing value for --output")?,
                 ))
             }
+            "--sign-identity" => {
+                let id = args
+                    .next()
+                    .ok_or("missing value for --sign-identity")?
+                    .trim()
+                    .to_owned();
+                if id.is_empty() {
+                    return Err("--sign-identity cannot be empty".into());
+                }
+                sign_identity = Some(id);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -557,9 +657,13 @@ where
                 target,
                 bin_dir,
                 output,
+                sign_identity,
             })
         }
         "linux" => {
+            if sign_identity.is_some() {
+                return Err("--sign-identity is only supported for macos".into());
+            }
             validate_linux_target(target.as_deref())?;
             Ok(CliCommand::Linux {
                 target,
@@ -568,6 +672,9 @@ where
             })
         }
         "windows" => {
+            if sign_identity.is_some() {
+                return Err("--sign-identity is only supported for macos".into());
+            }
             let target = target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into());
             validate_windows_target(&target)?;
             Ok(CliCommand::Windows {
@@ -591,7 +698,8 @@ fn run() -> Result<(), String> {
             target,
             bin_dir,
             output,
-        } => package_macos(&rust, &root, target, bin_dir, output),
+            sign_identity,
+        } => package_macos(&rust, &root, target, bin_dir, output, sign_identity),
         CliCommand::Linux {
             target,
             bin_dir,
@@ -682,7 +790,36 @@ mod tests {
                 target: Some("aarch64-apple-darwin".into()),
                 bin_dir: Some(PathBuf::from("prebuilt")),
                 output: Some(PathBuf::from("Bindery.app")),
+                sign_identity: None,
             }
+        );
+
+        let signed_mac = parse_args(
+            [
+                "macos",
+                "--sign-identity",
+                "Developer ID Application: Example",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            signed_mac,
+            CliCommand::Macos {
+                target: None,
+                bin_dir: None,
+                output: None,
+                sign_identity: Some("Developer ID Application: Example".into()),
+            }
+        );
+        assert!(
+            parse_args(
+                ["linux", "--sign-identity", "Developer ID"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
         );
 
         let win = parse_args(
@@ -794,6 +931,7 @@ mod tests {
                     Some("aarch64-apple-darwin".into()),
                     Some(dir.path().to_path_buf()),
                     Some(PathBuf::from(invalid)),
+                    None,
                 )
                 .unwrap_err();
                 assert_eq!(err, "invalid output path");
@@ -832,12 +970,47 @@ mod tests {
                     Some("aarch64-apple-darwin".into()),
                     Some(dir.path().to_path_buf()),
                     Some(dangling.clone()),
+                    None,
                 )
                 .unwrap_err();
                 assert!(err.contains("output already exists"));
             }
 
             assert!(fs::symlink_metadata(&dangling).is_ok());
+        }
+    }
+
+    #[test]
+    fn macos_info_plist_and_codesign_args_are_valid() {
+        assert_eq!(codesign_args("-"), vec!["--force", "--sign", "-"]);
+        assert_eq!(
+            codesign_args("Developer ID Application: Bindery"),
+            vec![
+                "--force",
+                "--options",
+                "runtime",
+                "--timestamp",
+                "--sign",
+                "Developer ID Application: Bindery"
+            ]
+        );
+        for ext in ["epub", "kepub", "kfx", "azw3", "mobi", "pdf", "fb2", "cbz"] {
+            assert!(
+                MACOS_INFO_PLIST.contains(&format!("<string>{ext}</string>")),
+                "missing CFBundleDocumentTypes extension {ext}"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let plist = dir.path().join("Info.plist");
+            fs::write(&plist, MACOS_INFO_PLIST).unwrap();
+            let status = Command::new("plutil")
+                .args(["-lint", "-s"])
+                .arg(&plist)
+                .status()
+                .unwrap();
+            assert!(status.success(), "plutil -lint failed on MACOS_INFO_PLIST");
         }
     }
 }

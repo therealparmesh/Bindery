@@ -166,8 +166,9 @@ impl State {
         else {
             return;
         };
+        let formats_device = browser.device.clone();
         self.device_send(
-            browser.device.formats(),
+            move || formats_device.formats(),
             false,
             "Sending MTP book…",
             move || {
@@ -555,8 +556,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
                     return;
                 };
+                let formats_device = browser.device.clone();
                 s.device_send(
-                    browser.device.formats(),
+                    move || formats_device.formats(),
                     false,
                     "Sending book to selected folder…",
                     move || {

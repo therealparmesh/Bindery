@@ -24,6 +24,7 @@ struct Book {
     fields: BTreeMap<String, String>,
     identifiers: BTreeMap<String, String>,
     custom: BTreeMap<String, Value>,
+    annotations: Vec<Value>,
 }
 fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let path = journal::path_inside(root, &dir.join("metadata.opf"))?;
@@ -48,6 +49,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let mut record = None;
     let mut added = None;
     let mut custom = BTreeMap::new();
+    let mut annotations = Vec::new();
     for node in mi.children().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "identifier" => {
@@ -85,6 +87,12 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                 {
                     custom.insert(k.to_owned(), serde_json::from_str(v)?);
                 }
+                if name == "calibre:annotation"
+                    && let Ok(val) = serde_json::from_str::<Value>(v)
+                    && val.is_object()
+                {
+                    annotations.push(val);
+                }
             }
             _ => (),
         }
@@ -105,6 +113,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
         fields,
         identifiers,
         custom,
+        annotations,
     })
 }
 fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
@@ -342,11 +351,15 @@ fn restore_book(
             )?;
         }
     }
+    if !book.annotations.is_empty() {
+        crate::annotations::restore_opf_annotations(db, book.id, &book.annotations)?;
+    }
     let _ = db.execute(
         "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
         [book.id],
     );
     db.execute("DELETE FROM metadata_dirtied WHERE book=?", [book.id])?;
+    let _ = db.execute("DELETE FROM annotations_dirtied WHERE book=?", [book.id]);
     Ok(())
 }
 fn previous(root: &Path, live: &Path) -> Result<Option<PathBuf>> {

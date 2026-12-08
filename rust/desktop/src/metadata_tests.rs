@@ -117,8 +117,9 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     check_preview(original.preview.as_ref().unwrap());
 
     let wait_job = |state: &mut State| {
+        let mut tx = crate::Tx::default();
         for _ in 0..400 {
-            if state.poll_job() {
+            if state.poll_job(&mut tx) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));

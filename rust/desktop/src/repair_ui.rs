@@ -61,18 +61,34 @@ impl RepairTools {
             self.scope = RepairScope::Checked;
         }
     }
+    pub(crate) fn set_current_cover(&mut self, book_id: i64, image: Option<Image>) -> bool {
+        if self.previews.get(self.page).map(|p| p.id) == Some(book_id)
+            && let Some((current, _)) = self.artwork.as_mut()
+        {
+            *current = image;
+            return true;
+        }
+        false
+    }
 }
 impl State {
+    pub(super) fn reset_repair(&mut self) {
+        let has_checked = !self.selected_books.is_empty();
+        self.repair_cover_loader.cancel();
+        self.tools.repair.reset(has_checked);
+    }
     fn open_repair_settings(&mut self) {
-        match bindery_providers::repair::google_key_configured() {
-            Ok(configured) => {
-                self.tools.repair.settings = Some(Settings {
-                    configured,
-                    key: TextEdit::new("").secure(),
-                });
-            }
-            Err(error) => self.message = error,
-        }
+        self.run("Loading repair settings…", || {
+            let configured = bindery_providers::repair::google_key_configured()?;
+            Ok(Update::RepairSettingsLoaded(configured))
+        });
+    }
+    pub(crate) fn on_repair_settings_loaded(&mut self, configured: bool) {
+        self.tools.repair.settings = Some(Settings {
+            configured,
+            key: TextEdit::new("").secure(),
+        });
+        self.message.clear();
     }
     fn save_repair_key(&mut self, clear: bool) {
         let Some(settings) = &self.tools.repair.settings else {
@@ -132,6 +148,7 @@ impl State {
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
+        self.repair_cover_loader.cancel();
         pane.cancel = Some(token.clone());
         pane.previews.clear();
         pane.artwork = None;
@@ -172,26 +189,46 @@ impl State {
     }
     fn repair_page(&mut self, page: usize) {
         self.tools.repair.page = page;
-        self.tools.repair.artwork = (|| {
-            let preview = self.tools.repair.previews.get(page)?;
-            let proposed = preview.replacement.as_ref()?;
-            let cache = self.images.as_ref()?;
-            let library = self.library.as_ref()?;
-            let current = library
+        self.repair_cover_loader.cancel();
+        let Some(preview) = self.tools.repair.previews.get(page) else {
+            self.tools.repair.artwork = None;
+            return;
+        };
+        let Some(proposed) = preview.replacement.as_ref() else {
+            self.tools.repair.artwork = None;
+            return;
+        };
+        let Some(cache) = self.images.as_ref() else {
+            self.tools.repair.artwork = None;
+            return;
+        };
+        let proposed_img = cache.load_scaled(proposed.clone(), 128., 2.);
+        self.tools.repair.artwork = Some((None, proposed_img));
+        let book_id = preview.id;
+        if let Some(path) = self.library.as_ref().and_then(|library| {
+            library
                 .books
                 .iter()
-                .find(|b| b.id == preview.id)
-                .and_then(|b| b.cover(&library.root))
-                .and_then(|p| std::fs::read(p).ok())
-                .map(|bytes| cache.load_scaled(bytes, 128., 2.));
-            Some((current, cache.load_scaled(proposed.clone(), 128., 2.)))
-        })();
+                .find(|b| b.id == book_id)
+                .and_then(|b| crate::book_cover_candidate(&library.root, b))
+        }) {
+            self.repair_cover_loader
+                .request((book_id, path), |(book_id, path)| {
+                    let bytes = path
+                        .is_file()
+                        .then(|| std::fs::read(&path).ok())
+                        .flatten()
+                        .map(std::sync::Arc::<[u8]>::from);
+                    crate::RepairCoverLoaded { book_id, bytes }
+                });
+        }
     }
     fn commit_repair(&mut self) {
         let Some(root) = self.root() else { return };
         let rows = std::mem::take(&mut self.tools.repair.previews);
         self.tools.repair.page = 0;
         self.tools.repair.artwork = None;
+        self.repair_cover_loader.cancel();
         self.run("Applying reviewed repairs…", move || {
             let mut count = 0;
             let mut errors = vec![];
@@ -452,10 +489,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         "Discard preview",
                         p,
                         ready,
-                        |s, _| {
-                            let has_checked = !s.selected_books.is_empty();
-                            s.tools.repair.reset(has_checked);
-                        },
+                        |s, _| s.reset_repair(),
                     )),
             );
         if let Some(reason) = &preview.skipped {
@@ -509,8 +543,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s, _| {
-                let has_checked = !s.selected_books.is_empty();
-                s.tools.repair.reset(has_checked);
+                s.reset_repair();
                 s.tools.tab = Tab::Library;
             },
         )))
@@ -576,6 +609,14 @@ mod tests {
         bindery_catalogue::create(&root).unwrap();
         let path = work.path().join("text.txt");
         fs::write(&path, b"original text").unwrap();
+        let existing_cover = {
+            let img = image::RgbImage::from_pixel(120, 180, image::Rgb([40, 90, 140]));
+            let mut buf = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut buf, image::ImageFormat::Jpeg)
+                .unwrap();
+            buf.into_inner()
+        };
         bindery_catalogue::add(
             &root,
             &path,
@@ -583,7 +624,7 @@ mod tests {
                 title: "The Harbor".into(),
                 authors: vec!["Ada North".into()],
                 fields: [("identifiers".into(), "isbn:9781736110591".into())].into(),
-                ..Default::default()
+                cover: Some(existing_cover),
             },
         )
         .unwrap();
@@ -622,6 +663,17 @@ mod tests {
         load(&mut rt.state, &mut source);
         rt.invalidate();
         assert!(rt.state.tools.repair.artwork.is_some());
+        assert!(
+            rt.state.tools.repair.artwork.as_ref().unwrap().0.is_none(),
+            "Existing library cover should load asynchronously via repair_cover_loader"
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        while rt.state.tools.repair.artwork.as_ref().unwrap().0.is_none() && Instant::now() < until
+        {
+            rt.state.poll_cover_loaders();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.state.tools.repair.artwork.as_ref().unwrap().0.is_some());
         let img = &rt.state.tools.repair.artwork.as_ref().unwrap().1;
         let until = Instant::now() + Duration::from_secs(15);
         while !img.is_ready() && Instant::now() < until {
@@ -700,24 +752,26 @@ mod tests {
         let value = || {
             serde_json::from_slice::<serde_json::Value>(&fs::read(&prefs).unwrap()).unwrap()["google_key"].as_str().unwrap().to_owned()
         };
-        let enter = |rt: &mut Runtime<State>, text: &str| {
-            click(rt, "repair-settings");
-            let settings = rt.state.tools.repair.settings.as_mut().unwrap();
-            assert!(settings.key.is_secure() && settings.key.is_masked());
-            assert!(settings.key.text.is_empty());
-            settings.key.text.push_str(text);
-            rt.invalidate();
-        };
         let wait = |rt: &mut Runtime<State>| {
+            let mut tx = crate::Tx::default();
             for _ in 0..200 {
-                if rt.state.poll_job() {
+                if rt.state.poll_job(&mut tx) {
                     rt.invalidate();
                     rt.frame(1. / 60.);
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            panic!("Repair key save job did not finish");
+            panic!("Repair job did not finish");
+        };
+        let enter = |rt: &mut Runtime<State>, text: &str| {
+            click(rt, "repair-settings");
+            wait(rt);
+            let settings = rt.state.tools.repair.settings.as_mut().unwrap();
+            assert!(settings.key.is_secure() && settings.key.is_masked());
+            assert!(settings.key.text.is_empty());
+            settings.key.text.push_str(text);
+            rt.invalidate();
         };
         enter(&mut rt, "example-1");
         click(&mut rt, "repair-key-save");

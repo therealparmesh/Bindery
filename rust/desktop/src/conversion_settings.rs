@@ -60,6 +60,7 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn load() -> bindery_catalogue::Result<Self> {
         Ok(Self::from_defaults(Defaults::load()?))
     }
@@ -110,6 +111,15 @@ fn non_empty(raw: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
+impl State {
+    pub(crate) fn open_conversion_settings(&mut self) {
+        self.run("Loading conversion settings…", || {
+            let defaults = Defaults::load().map_err(|e| e.to_string())?;
+            Ok(Update::ConversionEditorLoaded(Box::new(defaults)))
+        });
+    }
+}
+
 pub fn view(s: &State, p: Palette) -> El {
     let ready = !s.busy;
     let Some(edit) = &s.conversion_editor else {
@@ -118,10 +128,7 @@ pub fn view(s: &State, p: Palette) -> El {
             "Conversion settings",
             p,
             ready,
-            |s, _| match Editor::load() {
-                Ok(edit) => s.conversion_editor = Some(edit),
-                Err(e) => s.message = e.to_string(),
-            },
+            |s, _| s.open_conversion_settings(),
         );
     };
     let lf = &edit.prefs.look_and_feel;

@@ -286,8 +286,9 @@ impl State {
         let browse_dir = st.dir.clone();
         let dir = self.devices.xteink.saved.directory.clone();
         let accepted = vec!["epub".into(), "txt".into()];
+        let check_accepted = accepted.clone();
         self.device_send(
-            Ok(accepted.clone()),
+            move || Ok(check_accepted),
             false,
             "Sending book to X4…",
             move || {

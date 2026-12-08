@@ -411,8 +411,9 @@ mod tests {
 
     fn drain(rt: &mut Runtime<State>) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut tx = crate::Tx::default();
         while rt.state.busy && std::time::Instant::now() < deadline {
-            if rt.state.poll_job() {
+            if rt.state.poll_job(&mut tx) {
                 rt.invalidate();
                 rt.frame(1. / 60.);
                 break;

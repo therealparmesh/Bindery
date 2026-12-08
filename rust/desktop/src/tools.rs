@@ -89,6 +89,13 @@ impl Default for Tools {
     }
 }
 impl Tools {
+    pub(crate) fn set_repair_current_cover(
+        &mut self,
+        book_id: i64,
+        image: Option<rune::Image>,
+    ) -> bool {
+        self.repair.set_current_cover(book_id, image)
+    }
     pub(crate) fn open_bulk_tab(&mut self) {
         self.tab = Tab::Bulk;
     }
@@ -681,8 +688,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     p,
                     ready,
                     |s, _| {
-                        let has_checked = !s.selected_books.is_empty();
-                        s.tools.repair.reset(has_checked);
+                        s.reset_repair();
                         s.tools.tab = Tab::Repair;
                     },
                 ))

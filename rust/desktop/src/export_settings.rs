@@ -29,50 +29,95 @@ struct Rules {
     rows: Vec<RuleRow>,
 }
 
+pub(crate) struct Loaded {
+    root: PathBuf,
+    prefs: Options,
+    existing: Vec<(String, String, usize)>,
+}
+
+impl Loaded {
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+}
+
 impl Editor {
     pub fn open(s: &mut State) {
         if let Some(root) = s.root() {
-            let prefs = Options::desktop();
-            let fields = [&prefs.template, &prefs.formats].map(TextEdit::new);
-            let existing = existing_plugboards(&root);
-            s.export_editor = Some(Self {
-                prefs,
-                fields,
-                root,
-                target: ["epub", "save_to_disk"].map(TextEdit::new),
-                existing,
-                rules: None,
-                message: String::new(),
+            s.run("Loading export settings…", move || {
+                let prefs = Options::desktop();
+                let existing = existing_plugboards(&root);
+                Ok(Update::ExportEditorLoaded(Loaded {
+                    root,
+                    prefs,
+                    existing,
+                }))
             });
         }
     }
-    fn load_rules(&mut self) -> bindery_catalogue::Result<()> {
-        let format = self.target[0].text.trim().to_lowercase();
-        let device = self.target[1].text.trim().to_owned();
-        if format.is_empty() || device.is_empty() {
-            return Err("Enter both format and destination.".into());
+    pub(crate) fn from_loaded(loaded: Loaded) -> Self {
+        let fields = [&loaded.prefs.template, &loaded.prefs.formats].map(TextEdit::new);
+        Self {
+            prefs: loaded.prefs,
+            fields,
+            root: loaded.root,
+            target: ["epub", "save_to_disk"].map(TextEdit::new),
+            existing: loaded.existing,
+            rules: None,
+            message: String::new(),
         }
-        let all = plugboard::for_library(&self.root)?;
-        let expected = all[&format][&device].clone();
-        let rows = expected
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|x| {
-                (
-                    TextEdit::new(x[0].as_str().unwrap_or_default()),
-                    TextEdit::new(x[1].as_str().unwrap_or_default()),
-                )
-            })
-            .collect();
+    }
+    pub(crate) fn root_matches(&self, root: &std::path::Path) -> bool {
+        self.root == root
+    }
+    fn load_rules(s: &mut State) {
+        let Some(ed) = s.export_editor.as_mut() else {
+            return;
+        };
+        let format = ed.target[0].text.trim().to_lowercase();
+        let device = ed.target[1].text.trim().to_owned();
+        if format.is_empty() || device.is_empty() {
+            ed.message = "Enter both format and destination.".into();
+            return;
+        }
+        let root = ed.root.clone();
+        ed.message.clear();
+        s.run("Loading metadata rules…", move || {
+            let all = plugboard::for_library(&root).map_err(|e| e.to_string())?;
+            let expected = all[&format][&device].clone();
+            let rows = expected
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| {
+                    (
+                        x[0].as_str().unwrap_or_default().to_owned(),
+                        x[1].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            Ok(Update::PlugboardRulesLoaded(
+                root, format, device, rows, expected,
+            ))
+        });
+    }
+    pub(crate) fn on_rules_loaded(
+        &mut self,
+        format: String,
+        device: String,
+        rows: Vec<(String, String)>,
+        expected: Value,
+    ) {
         self.rules = Some(Rules {
             format,
             device,
             expected,
-            rows,
+            rows: rows
+                .into_iter()
+                .map(|(tpl, dest)| (TextEdit::new(tpl), TextEdit::new(dest)))
+                .collect(),
         });
         self.message.clear();
-        Ok(())
     }
     pub(crate) fn on_prefs_saved(&mut self) {
         self.message = "Saved export settings.".into();
@@ -402,10 +447,8 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                         .on_press(move |s: &mut State| {
                             if let Some(ed) = s.export_editor.as_mut() {
                                 ed.target = [TextEdit::new(&f), TextEdit::new(&d)];
-                                if let Err(err) = ed.load_rules() {
-                                    ed.message = err.to_string();
-                                }
                             }
+                            Editor::load_rules(s);
                         })
                         .build(crate::theme::kit_ref(p))
                         .key(format!("existing-plugboard-{i}")),
@@ -470,13 +513,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                 "Edit rules",
                 p,
                 !busy,
-                |s, _| {
-                    if let Some(ed) = s.export_editor.as_mut()
-                        && let Err(err) = ed.load_rules()
-                    {
-                        ed.message = err.to_string();
-                    }
-                },
+                |s, _| Editor::load_rules(s),
             )));
         content = content.child(save_card).child(plugboard_card);
     }

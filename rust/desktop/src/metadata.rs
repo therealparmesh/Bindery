@@ -641,17 +641,6 @@ impl Editor {
         self.set_field_text("title_sort", sort);
     }
 
-    pub(crate) fn compute_author_sort_in(&mut self, root: Option<&Path>) {
-        let authors: Vec<String> = split_authors_raw(self.value("authors"))
-            .into_iter()
-            .filter(|a| !a.is_empty())
-            .collect();
-        let sort = root
-            .and_then(|r| bindery_catalogue::sort_authors(r, &authors).ok())
-            .unwrap_or_else(|| bindery_catalogue::default_author_sort(&authors));
-        self.set_field_text("author_sort", sort);
-    }
-
     fn new(
         lib: &Library,
         cats: &bindery_catalogue::library::Categories,
@@ -1151,25 +1140,46 @@ impl State {
         });
     }
 
-    pub(crate) fn copy_cover_to_clipboard(&mut self, tx: &mut rune::Tx) {
+    pub(crate) fn compute_author_sort(&mut self) {
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        let book_id = ed.book_id;
+        let authors: Vec<String> = split_authors_raw(ed.value("authors"))
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .collect();
+        let root = self.root();
+        self.run("Computing author sort…", move || {
+            let sort = root
+                .as_deref()
+                .and_then(|r| bindery_catalogue::sort_authors(r, &authors).ok())
+                .unwrap_or_else(|| bindery_catalogue::default_author_sort(&authors));
+            Ok(Update::AuthorSortComputed(book_id, sort))
+        });
+    }
+
+    pub(crate) fn apply_author_sort(&mut self, book_id: i64, sort: String) {
+        if let Some(e) = self.editor.as_mut()
+            && e.book_id == book_id
+        {
+            e.set_field_text("author_sort", sort);
+        }
+        self.message.clear();
+    }
+
+    pub(crate) fn copy_cover_to_clipboard(&mut self) {
         let Some(path) = self.editor.as_ref().and_then(|e| e.cover_path.clone()) else {
             self.message = "No cover image loaded to copy.".into();
             return;
         };
-        let decoded = match cover::load(&path) {
-            Ok(img) => img.to_rgba8(),
-            Err(err) => {
-                self.message = err;
-                return;
-            }
-        };
-        let (w, h) = decoded.dimensions();
-        let Some(clip_img) = rune::ClipboardImage::from_rgba(w, h, decoded.as_raw()) else {
-            self.message = "Could not encode cover image for clipboard.".into();
-            return;
-        };
-        tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
-        self.message = "Copied cover image to clipboard.".into();
+        self.run("Preparing cover for clipboard…", move || {
+            let decoded = cover::load(&path)?.to_rgba8();
+            let (w, h) = decoded.dimensions();
+            let clip_img = rune::ClipboardImage::from_rgba(w, h, decoded.as_raw())
+                .ok_or_else(|| "Could not encode cover image for clipboard.".to_string())?;
+            Ok(Update::CoverClipboardReady(clip_img))
+        });
     }
 
     fn set_cover_draft(&mut self, path: Option<PathBuf>) {
@@ -1765,12 +1775,7 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
             "Auto-compute",
             p,
             ready,
-            |s, _| {
-                let root = s.root();
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.compute_author_sort_in(root.as_deref());
-                }
-            },
+            |s, _| s.compute_author_sort(),
         ));
     }
     if key == "comments"
@@ -2506,7 +2511,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                         "Copy cover",
                         p,
                         ready && editor.preview.is_some(),
-                        |s, tx| s.copy_cover_to_clipboard(tx),
+                        |s, _| s.copy_cover_to_clipboard(),
                     )
                     .grow(1.),
                 ),

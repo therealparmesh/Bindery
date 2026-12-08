@@ -3883,27 +3883,50 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
             assert_eq!(parsed["title"], "Chapter One");
         }
 
-        // backup_metadata leaves annotations_dirtied intact (since OPF doesn't rewrite annotations)
-        // and preserves existing calibre:annotation meta.
+        // backup_metadata serializes annotations (including tombstones) into metadata.opf
+        // in stock Calibre's `calibre:annotation` JSON format and drains annotations_dirtied.
         let book_dir = lib.join(metadata(&lib, id).unwrap()["path"].as_str().unwrap());
         let opf_path = book_dir.join("metadata.opf");
-        let existing_opf = fs::read_to_string(&opf_path).unwrap();
-        fs::write(
-            &opf_path,
-            existing_opf.replace(
-                "</metadata>",
-                r#"<meta name="calibre:annotation" content="keep-me"/></metadata>"#,
-            ),
-        )
-        .unwrap();
-        backup_metadata(&lib, true).unwrap();
-        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
-        let remaining_dirty: i64 = db
-            .query_row("SELECT COUNT(*) FROM annotations_dirtied", [], |r| r.get(0))
-            .unwrap();
-        assert!(remaining_dirty > 0);
+        backup_metadata(&lib, false).unwrap();
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            let remaining_dirty: i64 = db
+                .query_row("SELECT COUNT(*) FROM annotations_dirtied", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining_dirty, 0);
+        }
         let refreshed_opf = fs::read_to_string(&opf_path).unwrap();
-        assert!(refreshed_opf.contains(r#"calibre:annotation"#));
+        assert!(refreshed_opf.contains(r#"name="calibre:annotation""#));
+        assert!(refreshed_opf.contains("Chapter One"));
+        assert!(refreshed_opf.contains("&quot;removed&quot;:true"));
+
+        // Rebuilding metadata.db from metadata.opf recovers live annotations and preserves tombstones.
+        fs::remove_file(lib.join("metadata.db")).unwrap();
+        let recovered = recovery::restore(&lib).unwrap();
+        assert_eq!(recovered.books, 1);
+        let live_after = annotations::list(&lib, Some(id), None, None).unwrap();
+        assert_eq!(live_after.len(), 5);
+        assert!(live_after.iter().any(|a| a.annot_id == "Chapter One"));
+        assert!(live_after.iter().any(|a| a.title == "CFI Bookmark"));
+        {
+            let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+            let total_rows: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM annotations WHERE book=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(total_rows, 7);
+            let bm_loc_fmt: String = db
+                .query_row(
+                    "SELECT format FROM annotations WHERE book=?1 AND annot_id='Page Bookmark'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bm_loc_fmt, "");
+        }
     }
 
     // 6. Composite field_metadata null table/column/link_column/category_sort,

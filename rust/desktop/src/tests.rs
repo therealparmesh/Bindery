@@ -4,6 +4,18 @@ use crate::{
 use rune::TextEdit;
 use std::{ffi::OsString, fs, path::PathBuf};
 
+fn drain_job(state: &mut State) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut tx = rune::Tx::default();
+    while std::time::Instant::now() < deadline {
+        if state.poll_job(&mut tx) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("Background job timed out");
+}
+
 fn make_library(count: usize) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
@@ -217,6 +229,7 @@ fn state_switching_library_clears_transient_panes_and_query() {
     state.filter();
     assert_eq!(state.matches.len(), 1);
     export_settings::Editor::open(&mut state);
+    drain_job(&mut state);
     assert!(state.export_editor.is_some());
 
     state.set_library(Library::open(&lib2).unwrap());
@@ -304,6 +317,7 @@ fn ui_view_switches_between_welcome_library_tools_export_and_devices_panes() {
 
     // Export settings editor open.
     export_settings::Editor::open(&mut rt.state);
+    drain_job(&mut rt.state);
     rt.invalidate();
     rt.frame(0.5);
     assert!(rt.state.export_editor.is_some());
@@ -742,6 +756,9 @@ fn metadata_autocomplete_picker_series_autonumber_tags_stars_sorts_and_stepping(
     // Auto-compute title & author sorts
     click(&mut rt, "compute-title-sort");
     click(&mut rt, "compute-author-sort");
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
     let ed = rt.state.editor.as_ref().unwrap();
     assert_eq!(ed.value("title_sort"), "Unnamed Tale, The");
     assert_eq!(ed.value("author_sort"), "North, Ada");
@@ -870,15 +887,9 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     rt.state.tools.bulk.sr_search = TextEdit::new("Alpha");
     rt.state.tools.bulk.sr_replace = TextEdit::new("Omega");
     click(&mut rt, "bulk-sr-preview");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while rt.state.busy && std::time::Instant::now() < deadline {
-        if rt.state.poll_job() {
-            rt.invalidate();
-            rt.frame(0.5);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
     assert!(!rt.state.busy);
     assert!(!rt.state.tools.bulk.sr_preview.is_empty());
 }
@@ -1034,14 +1045,9 @@ fn metadata_editor_extracts_embedded_metadata_and_sets_pubdate_today() {
     };
 
     click(&mut rt, "extract-meta-format");
-    for _ in 0..400 {
-        if rt.state.poll_job() {
-            rt.invalidate();
-            rt.frame(0.5);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
     assert_ne!(
         rt.state.editor.as_ref().unwrap().value("title"),
         "Overwritten Title"
@@ -1999,6 +2005,7 @@ fn on_device_filter_clears_on_disconnect_and_conversion_prompt_opens_devices() {
     state.select(Some(id1));
     assert!(!state.devices.visible);
     state.send_current_to_connected();
+    drain_job(&mut state);
     assert!(
         state.devices.visible,
         "Conversion prompt must reveal Devices pane"
@@ -2182,9 +2189,7 @@ fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
             "Sent".into(),
         ))
     });
-    while !state.poll_job() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut state);
     assert!(state.on_device_only);
     assert_eq!(state.matches.len(), 2);
 
@@ -2197,9 +2202,7 @@ fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
             "Removed".into(),
         ))
     });
-    while !state.poll_job() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut state);
     assert!(state.on_device_only);
     assert_eq!(state.matches.len(), 0);
 
@@ -2252,6 +2255,7 @@ fn xteink_match_clears_all_filters_and_selects_matched_book() {
     }];
     state.select(Some(other_id));
     state.send_current_to_connected();
+    drain_job(&mut state);
     assert!(state.devices.visible);
     assert!(state.devices.has_conversion());
 
@@ -2270,9 +2274,7 @@ fn xteink_match_clears_all_filters_and_selects_matched_book() {
     state.run("xteink-match", move || {
         Ok(crate::Update::XteinkMatch(Some(target_id)))
     });
-    while !state.poll_job() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut state);
 
     assert!(!state.devices.visible);
     assert!(!state.devices.has_conversion());
@@ -2342,9 +2344,7 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     // Once confirm_discard is already armed, a second open_external_files proceeds with import.
     rt.state.open_external_files(std::slice::from_ref(&extra));
     assert!(rt.state.busy);
-    while !rt.state.poll_job() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut rt.state);
     assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 2);
 }
 
@@ -2382,6 +2382,7 @@ fn navigating_away_from_devices_clears_stale_conversion_prompt() {
         rt.state.full_text = None;
         rt.state.select(Some(first_id));
         rt.state.send_current_to_connected();
+        drain_job(&mut rt.state);
         assert!(rt.state.devices.visible);
         assert!(rt.state.devices.has_conversion());
     };
@@ -2413,9 +2414,7 @@ fn navigating_away_from_devices_clears_stale_conversion_prompt() {
             assert!(crate::trigger_native_menu(s, menu_id, tx));
         });
         if rt.state.busy {
-            while !rt.state.poll_job() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            drain_job(&mut rt.state);
         }
         assert!(
             !rt.state.devices.visible && !rt.state.devices.has_conversion(),
@@ -2810,7 +2809,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
     // Stale PrefsLoaded result must be ignored while dirty.
     let stale = crate::prefs_ui::LoadedPrefs::load(true);
     rt.state
-        .apply_update(Ok(crate::Update::PrefsLoaded(Box::new(stale))));
+        .apply_update(Ok(crate::Update::PrefsLoaded(Box::new(stale))), None);
     assert_eq!(rt.state.tools.prefs.auto_convert, !before);
 
     // 3. Metadata editor: numeric equality ("2.0" vs "2"), uncommitted invalid NumberField text,
@@ -2869,12 +2868,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
 
     // 4. Annotations inline delete confirmation requires two clicks (Delete… -> Confirm delete).
     rt.state.open_annotations(Some(book_id));
-    for _ in 0..400 {
-        if rt.state.poll_job() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    drain_job(&mut rt.state);
     let ann_id = rt.state.annotations.as_ref().unwrap().items[0].id;
     click(&mut rt, &format!("ann-del-{ann_id}"));
     assert_eq!(
@@ -2885,4 +2879,123 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
     click(&mut rt, &format!("ann-del-cancel-{ann_id}"));
     assert_eq!(rt.state.annotations.as_ref().unwrap().confirm_delete, None);
     assert_eq!(rt.state.annotations.as_ref().unwrap().items.len(), 1);
+}
+
+#[test]
+fn offloaded_settings_plugboards_clipboard_and_author_sort_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("AsyncLib");
+    actions::create(&lib).unwrap();
+    let src = dir.path().join("sample.txt");
+    fs::write(&src, "Some prose.").unwrap();
+    let cover_file = dir.path().join("cover.png");
+    image::RgbImage::from_pixel(40, 60, image::Rgb([30, 80, 140]))
+        .save(&cover_file)
+        .unwrap();
+    let book_id = bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Async Book".into(),
+            authors: vec!["Ada North".into()],
+            cover: Some(fs::read(&cover_file).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut state = State {
+        images: Some(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
+        ..State::default()
+    };
+    state.set_library(Library::open(&lib).unwrap());
+    for _ in 0..400 {
+        if state.poll_cover_loaders() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut rt = rune::Runtime::new(
+        state,
+        ui::view,
+        (1200., 860.),
+        rune::Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Opening Export & Plugboards and loading plugboard rules both offload to background jobs.
+    rt.state.open_tools();
+    click(&mut rt, "export-settings");
+    assert!(rt.state.busy);
+    assert!(rt.state.export_editor.is_none());
+    drain_job(&mut rt.state);
+    assert!(rt.state.export_editor.is_some());
+    click(&mut rt, "edit-rules");
+    assert!(rt.state.busy);
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("export-rules-card").is_some());
+    rt.state.export_editor = None;
+    rt.state.tools_visible = false;
+
+    // 2. Opening Conversion settings offloads Defaults::load() onto a background job.
+    rt.state.conversion_visible = true;
+    click(&mut rt, "conversion-options");
+    assert!(rt.state.busy);
+    assert!(rt.state.conversion_editor.is_none());
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.state.conversion_editor.is_some());
+    assert!(rt.find("conversion-editor").is_some());
+    rt.state.conversion_editor = None;
+    rt.state.conversion_visible = false;
+
+    // 3. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
+    rt.state.edit();
+    click(&mut rt, "copy-cover");
+    assert!(rt.state.busy);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut copied = false;
+    while std::time::Instant::now() < deadline {
+        rt.update(|s, tx| {
+            if s.poll_job(tx) {
+                copied = true;
+            }
+        });
+        if copied {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(copied);
+    assert_eq!(rt.state.message, "Copied cover image to clipboard.");
+
+    // 4. AuthorSortComputed ignores stale results for a different book_id.
+    let before = rt
+        .state
+        .editor
+        .as_ref()
+        .unwrap()
+        .value("author_sort")
+        .to_owned();
+    rt.state
+        .apply_author_sort(book_id + 999, "Stale, Author".into());
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("author_sort"),
+        before
+    );
 }

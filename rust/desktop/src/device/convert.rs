@@ -13,61 +13,96 @@ pub(super) struct OfferItem {
     pub(super) offer: Offer,
 }
 
-pub(super) struct Prompt {
+pub(crate) struct Prompt {
     root: PathBuf,
     single_selected: Option<i64>,
     offers: Vec<OfferItem>,
     after: AfterConversion,
 }
 
+fn run_conversion(prompt: Prompt, persist_always: bool) -> Result<Update> {
+    if persist_always {
+        bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
+    }
+    let mut failures = Vec::new();
+    let total = prompt.offers.len();
+    if total == 1 {
+        if let Some(item) = prompt.offers.into_iter().next() {
+            item.offer
+                .attach(&prompt.root, item.id)
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        for item in prompt.offers {
+            if let Err(e) = item.offer.attach(&prompt.root, item.id) {
+                failures.push(format!("{}: {e}", item.title));
+            }
+        }
+        if failures.len() == total {
+            return Err(format!(
+                "Could not convert any selected book: {}",
+                failures.join("; ")
+            ));
+        }
+    }
+    let warning = (!failures.is_empty()).then(|| {
+        format!(
+            "Converted {} of {}; {} failed ({}).",
+            total - failures.len(),
+            crate::theme::plural(total, "book", "books"),
+            failures.len(),
+            failures.join("; ")
+        )
+    });
+    Ok(Update::DeviceConverted(
+        Library::open(&prompt.root)?,
+        prompt.after,
+        warning,
+    ))
+}
+
 impl State {
     pub(super) fn device_send(
         &mut self,
-        formats: std::io::Result<Vec<String>>,
+        formats: impl FnOnce() -> std::io::Result<Vec<String>> + Send + 'static,
         wireless: bool,
         label: &'static str,
         send: impl FnOnce() -> Result<Update> + Send + 'static,
     ) {
-        let (Some(root), Some(book)) = (self.root(), self.book()) else {
+        let (Some(root), Some(book)) = (self.root(), self.book().cloned()) else {
             return;
         };
-        let plan = formats.and_then(|fs| Offer::for_book(&root, book, &fs));
-        match plan {
-            Ok(None) => self.run(label, send),
-            Err(e) => self.message = e.to_string(),
-            Ok(Some(offer)) => {
-                let prompt = Prompt {
-                    root,
-                    single_selected: Some(book.id),
-                    offers: vec![OfferItem {
-                        id: book.id,
-                        title: book.title.clone(),
-                        offer,
-                    }],
-                    after: AfterConversion {
-                        generation: wireless.then_some(self.devices.generation),
-                        send: Box::new(send),
-                    },
-                };
-                if self.devices.auto_convert {
-                    self.convert_then_send(prompt, false)
-                } else {
-                    self.devices.conversion = Some(prompt);
-                    if !self.devices.visible {
-                        self.tools_visible = false;
-                        self.protected = Default::default();
-                        self.devices.visible = true;
-                        self.message =
-                            "Format conversion is required before sending to this reader.".into();
-                    }
-                }
+        let auto_convert = self.devices.auto_convert;
+        let generation = wireless.then_some(self.devices.generation);
+        self.run(label, move || {
+            let fs = formats().map_err(|e| e.to_string())?;
+            let Some(offer) = Offer::for_book(&root, &book, &fs).map_err(|e| e.to_string())? else {
+                return send();
+            };
+            let prompt = Prompt {
+                root,
+                single_selected: Some(book.id),
+                offers: vec![OfferItem {
+                    id: book.id,
+                    title: book.title,
+                    offer,
+                }],
+                after: AfterConversion {
+                    generation,
+                    send: Box::new(send),
+                },
+            };
+            if auto_convert {
+                run_conversion(prompt, false)
+            } else {
+                Ok(Update::DeviceSendPrompt(Box::new(prompt)))
             }
-        }
+        });
     }
     pub(super) fn device_send_batch(
         &mut self,
         ids: &[i64],
-        formats: std::io::Result<Vec<String>>,
+        formats: impl FnOnce() -> std::io::Result<Vec<String>> + Send + 'static,
         wireless: bool,
         label: &'static str,
         send: impl FnOnce() -> Result<Update> + Send + 'static,
@@ -75,50 +110,61 @@ impl State {
         let (Some(root), Some(library)) = (self.root(), self.library.as_ref()) else {
             return;
         };
-        let fs = match formats {
-            Ok(fs) => fs,
-            Err(e) => {
-                self.message = e.to_string();
-                return;
+        let books: Vec<crate::Book> = ids
+            .iter()
+            .filter_map(|&id| library.books.iter().find(|b| b.id == id).cloned())
+            .collect();
+        let auto_convert = self.devices.auto_convert;
+        let generation = wireless.then_some(self.devices.generation);
+        self.run(label, move || {
+            let fs = formats().map_err(|e| e.to_string())?;
+            let mut offers = Vec::new();
+            for book in books {
+                if let Ok(Some(offer)) = Offer::for_book(&root, &book, &fs) {
+                    offers.push(OfferItem {
+                        id: book.id,
+                        title: book.title,
+                        offer,
+                    });
+                }
             }
-        };
-        let mut offers = Vec::new();
-        for &id in ids {
-            let Some(book) = library.books.iter().find(|b| b.id == id) else {
-                continue;
+            if offers.is_empty() {
+                return send();
+            }
+            let prompt = Prompt {
+                root,
+                single_selected: None,
+                offers,
+                after: AfterConversion {
+                    generation,
+                    send: Box::new(send),
+                },
             };
-            if let Ok(Some(offer)) = Offer::for_book(&root, book, &fs) {
-                offers.push(OfferItem {
-                    id: book.id,
-                    title: book.title.clone(),
-                    offer,
-                });
+            if auto_convert {
+                run_conversion(prompt, false)
+            } else {
+                Ok(Update::DeviceSendPrompt(Box::new(prompt)))
             }
-        }
-        if offers.is_empty() {
-            self.run(label, send);
+        });
+    }
+    pub(crate) fn present_conversion_prompt(&mut self, prompt: Prompt) {
+        if self.root().as_ref() != Some(&prompt.root)
+            || prompt
+                .single_selected
+                .is_some_and(|id| self.selected != Some(id))
+            || !self.current_reader(&prompt.after)
+        {
+            self.message = "The selected book or reader changed. Select Send again.".into();
             return;
         }
-        let prompt = Prompt {
-            root,
-            single_selected: None,
-            offers,
-            after: AfterConversion {
-                generation: wireless.then_some(self.devices.generation),
-                send: Box::new(send),
-            },
-        };
-        if self.devices.auto_convert {
-            self.convert_then_send(prompt, false)
+        self.devices.conversion = Some(prompt);
+        if !self.devices.visible {
+            self.tools_visible = false;
+            self.protected = Default::default();
+            self.devices.visible = true;
+            self.message = "Format conversion is required before sending to this reader.".into();
         } else {
-            self.devices.conversion = Some(prompt);
-            if !self.devices.visible {
-                self.tools_visible = false;
-                self.protected = Default::default();
-                self.devices.visible = true;
-                self.message =
-                    "Format conversion is required before sending to this reader.".into();
-            }
+            self.message.clear();
         }
     }
     pub(super) fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
@@ -136,46 +182,7 @@ impl State {
         } else {
             "Converting selected books for the reader…"
         };
-        self.run(label, move || {
-            if persist_always {
-                bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
-            }
-            let mut failures = Vec::new();
-            let total = prompt.offers.len();
-            if total == 1 {
-                if let Some(item) = prompt.offers.into_iter().next() {
-                    item.offer
-                        .attach(&prompt.root, item.id)
-                        .map_err(|e| e.to_string())?;
-                }
-            } else {
-                for item in prompt.offers {
-                    if let Err(e) = item.offer.attach(&prompt.root, item.id) {
-                        failures.push(format!("{}: {e}", item.title));
-                    }
-                }
-                if failures.len() == total {
-                    return Err(format!(
-                        "Could not convert any selected book: {}",
-                        failures.join("; ")
-                    ));
-                }
-            }
-            let warning = (!failures.is_empty()).then(|| {
-                format!(
-                    "Converted {} of {}; {} failed ({}).",
-                    total - failures.len(),
-                    crate::theme::plural(total, "book", "books"),
-                    failures.len(),
-                    failures.join("; ")
-                )
-            });
-            Ok(Update::DeviceConverted(
-                Library::open(&prompt.root)?,
-                prompt.after,
-                warning,
-            ))
-        });
+        self.run(label, move || run_conversion(prompt, persist_always));
     }
     fn current_reader(&self, job: &AfterConversion) -> bool {
         job.generation
@@ -313,6 +320,10 @@ mod tests {
         });
         s.devices.folder = Some(volume.clone());
         s.send_folder();
+        let Update::DeviceSendPrompt(offer) = result(&mut s) else {
+            panic!("Send should offer conversion")
+        };
+        s.present_conversion_prompt(*offer);
         let offer = s
             .devices
             .conversion
@@ -330,6 +341,10 @@ mod tests {
         assert!(fs::read_dir(&volume).unwrap().next().is_none());
         assert_eq!(Library::open(&lib).unwrap().books[0].formats.len(), 1);
         s.send_folder();
+        let Update::DeviceSendPrompt(prompt) = result(&mut s) else {
+            panic!("Second send should offer conversion")
+        };
+        s.present_conversion_prompt(*prompt);
         let prompt = s.devices.conversion.take().unwrap();
         s.convert_then_send(prompt, false);
         let Update::DeviceConverted(library, after, warning) = result(&mut s) else {

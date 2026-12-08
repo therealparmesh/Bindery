@@ -1156,6 +1156,124 @@ fn import_extracted(
     add_many(root, &batch)
 }
 
+/// Serialize all annotations for `book_id` (including tombstones) into stock Calibre's
+/// `metadata.opf` `<meta name="calibre:annotation">` JSON payload format:
+/// `{"format": ..., "user_type": ..., "user": ..., "annotation": {...}}`.
+pub(crate) fn serialize_for_opf(db: &Connection, book_id: i64) -> Result<Vec<String>> {
+    let Ok(mut stmt) = db.prepare(
+        "SELECT format, user_type, user, annot_data
+         FROM annotations
+         WHERE book = ?1
+         ORDER BY id",
+    ) else {
+        return Ok(Vec::new());
+    };
+    let rows = stmt.query_map([book_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (fmt, user_type, user, raw_data) = row?;
+        let Ok(annot) = serde_json::from_str::<Value>(&raw_data) else {
+            continue;
+        };
+        let payload = json!({
+            "format": fmt,
+            "user_type": user_type,
+            "user": user,
+            "annotation": annot,
+        });
+        out.push(serde_json::to_string(&payload)?);
+    }
+    Ok(out)
+}
+
+/// Restore stock Calibre `<meta name="calibre:annotation">` entries from a `metadata.opf`
+/// sidecar into the `annotations` table inside an active database recovery transaction.
+pub(crate) fn restore_opf_annotations(
+    tx: &Connection,
+    book_id: i64,
+    entries: &[Value],
+) -> Result<()> {
+    for entry in entries {
+        let Some(annot) = entry.get("annotation").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let format = entry["format"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let user_type = entry["user_type"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_USER_TYPE);
+        let user = entry["user"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_USER);
+        let raw_type = annot["type"].as_str().unwrap_or("highlight");
+        let db_type = normalize_db_type(raw_type);
+        let annot_id = if db_type == "bookmark" {
+            annot["title"]
+                .as_str()
+                .or_else(|| annot["uuid"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            annot["uuid"]
+                .as_str()
+                .or_else(|| annot["title"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let timestamp = annot
+            .get("timestamp")
+            .and_then(parse_timestamp_epoch)
+            .unwrap_or_else(now_epoch);
+        let removed = annot["removed"].as_bool().unwrap_or(false);
+        let searchable = if removed {
+            String::new()
+        } else {
+            build_searchable_text(
+                annot["highlighted_text"].as_str().unwrap_or_default(),
+                annot["notes"].as_str().unwrap_or_default(),
+                annot["title"].as_str().unwrap_or_default(),
+            )
+        };
+        let data_str = serde_json::to_string(annot)?;
+        tx.execute(
+            "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(book, user_type, user, format, annot_type, annot_id)
+             DO UPDATE SET timestamp = excluded.timestamp,
+                           annot_data = excluded.annot_data,
+                           searchable_text = excluded.searchable_text",
+            params![
+                book_id,
+                format,
+                user_type,
+                user,
+                timestamp,
+                annot_id,
+                db_type,
+                data_str,
+                searchable,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Import annotations from a file (`.pdf`, `.json`/`.calibre-annotations`, Kindle `.txt`,
 /// or KOReader `.lua`) onto a book in the library.
 pub fn import_from_file(

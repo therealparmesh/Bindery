@@ -42,6 +42,7 @@ enum Update {
     Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<bindery_catalogue::protected::kobo::Book>),
     Repair(PathBuf, Result<Vec<bindery_repair::Preview>>),
+    RepairSettingsLoaded(bool),
     RepairKeySaved(bool),
     Xteink(device::xteink::Response),
     XteinkSaved(bindery_devices::xteink::Settings),
@@ -56,8 +57,18 @@ enum Update {
     Catalogue(Library, String),
     CreatedEmptyBook(Library, i64),
     LibraryCheck(bindery_catalogue::check::Report),
+    DeviceSendPrompt(Box<device::convert::Prompt>),
     DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
+    ConversionEditorLoaded(Box<bindery_catalogue::conversion_preferences::Defaults>),
     ConversionSettingsSaved,
+    ExportEditorLoaded(export_settings::Loaded),
+    PlugboardRulesLoaded(
+        PathBuf,
+        String,
+        String,
+        Vec<(String, String)>,
+        serde_json::Value,
+    ),
     ExportPrefsSaved,
     PlugboardsSaved(Vec<(String, String, usize)>),
     AddingPrefsSaved(bool),
@@ -79,6 +90,8 @@ enum Update {
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
     ExtractedMetadata(i64, String, Box<bindery_formats::BookMetadata>),
     CoverDraftReady(i64, PathBuf, String),
+    CoverClipboardReady(rune::ClipboardImage),
+    AuthorSortComputed(i64, String),
     TrashLoaded(PathBuf, Vec<(i64, String)>, Vec<i64>),
     PrefsLoaded(Box<prefs_ui::LoadedPrefs>),
 }
@@ -91,6 +104,11 @@ struct DetailCoverLoaded {
 
 struct GridCoversLoaded {
     loaded: Vec<(i64, std::sync::Arc<[u8]>)>,
+}
+
+struct RepairCoverLoaded {
+    book_id: i64,
+    bytes: Option<std::sync::Arc<[u8]>>,
 }
 
 fn book_cover_candidate(root: &Path, book: &Book) -> Option<PathBuf> {
@@ -180,6 +198,7 @@ struct State {
     job: Latest<Result<Update>>,
     cover_loader: Latest<DetailCoverLoaded>,
     grid_cover_loader: Latest<GridCoversLoaded>,
+    repair_cover_loader: Latest<RepairCoverLoaded>,
     trash_loader: Latest<Result<Update>>,
     prefs_loader: Latest<Result<Update>>,
     busy: bool,
@@ -274,6 +293,7 @@ impl Default for State {
             job: Latest::default(),
             cover_loader: Latest::default(),
             grid_cover_loader: Latest::default(),
+            repair_cover_loader: Latest::default(),
             trash_loader: Latest::default(),
             prefs_loader: Latest::default(),
             busy: false,
@@ -347,6 +367,7 @@ impl State {
             self.grid_covers.clear();
             self.cover_loader.cancel();
             self.grid_cover_loader.cancel();
+            self.repair_cover_loader.cancel();
             self.trash_loader.cancel();
             self.on_device_only = false;
             self.drop_hover_library = false;
@@ -546,12 +567,12 @@ impl State {
         });
     }
 
-    pub(crate) fn poll_job(&mut self) -> bool {
+    pub(crate) fn poll_job(&mut self, tx: &mut Tx) -> bool {
         let Some(res) = self.job.take() else {
             return false;
         };
         self.busy = false;
-        self.apply_update(res);
+        self.apply_update(res, Some(tx));
         true
     }
 
@@ -601,23 +622,31 @@ impl State {
             }
             changed = true;
         }
+        if let Some(loaded) = self.repair_cover_loader.take() {
+            let image = loaded
+                .bytes
+                .and_then(|bytes| self.images.as_ref().map(|c| c.load_scaled(bytes, 128., 2.)));
+            if self.tools.set_repair_current_cover(loaded.book_id, image) {
+                changed = true;
+            }
+        }
         changed
     }
 
     pub(crate) fn poll_background_loads(&mut self) -> bool {
         let mut changed = self.poll_cover_loaders();
         if let Some(res) = self.trash_loader.take() {
-            self.apply_update(res);
+            self.apply_update(res, None);
             changed = true;
         }
         if let Some(res) = self.prefs_loader.take() {
-            self.apply_update(res);
+            self.apply_update(res, None);
             changed = true;
         }
         changed
     }
 
-    fn apply_update(&mut self, res: Result<Update>) {
+    fn apply_update(&mut self, res: Result<Update>, tx: Option<&mut Tx>) {
         match res {
             Ok(Update::Duplicates(lib, batch)) => {
                 self.set_library(lib);
@@ -645,12 +674,32 @@ impl State {
                 };
                 self.tools.check_report = Some(report);
             }
+            Ok(Update::DeviceSendPrompt(prompt)) => self.present_conversion_prompt(*prompt),
             Ok(Update::DeviceConverted(library, job, warning)) => {
                 self.device_converted(library, job, warning)
+            }
+            Ok(Update::ConversionEditorLoaded(defaults)) => {
+                self.conversion_editor =
+                    Some(conversion_settings::Editor::from_defaults(*defaults));
+                self.message.clear();
             }
             Ok(Update::ConversionSettingsSaved) => {
                 self.conversion_editor = None;
                 self.message = "Saved conversion settings.".into();
+            }
+            Ok(Update::ExportEditorLoaded(loaded)) => {
+                if self.root().as_deref() == Some(loaded.root()) {
+                    self.export_editor = Some(export_settings::Editor::from_loaded(loaded));
+                    self.message.clear();
+                }
+            }
+            Ok(Update::PlugboardRulesLoaded(root, format, device, rows, expected)) => {
+                if let Some(ed) = self.export_editor.as_mut()
+                    && ed.root_matches(&root)
+                {
+                    ed.on_rules_loaded(format, device, rows, expected);
+                }
+                self.message.clear();
             }
             Ok(Update::ExportPrefsSaved) => {
                 if let Some(ed) = self.export_editor.as_mut() {
@@ -790,6 +839,13 @@ impl State {
             Ok(Update::CoverDraftReady(book_id, path, msg)) => {
                 self.apply_cover_draft(book_id, path, msg)
             }
+            Ok(Update::CoverClipboardReady(clip_img)) => {
+                if let Some(tx) = tx {
+                    tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
+                }
+                self.message = "Copied cover image to clipboard.".into();
+            }
+            Ok(Update::AuthorSortComputed(book_id, sort)) => self.apply_author_sort(book_id, sort),
             Ok(Update::TrashLoaded(root, formats, ids)) => {
                 if self.root().as_deref() == Some(root.as_path()) {
                     self.tools.set_trash(formats, ids);
@@ -802,6 +858,9 @@ impl State {
                 }
             }
             Ok(Update::Repair(path, result)) => self.received_repair(path, result),
+            Ok(Update::RepairSettingsLoaded(configured)) => {
+                self.on_repair_settings_loaded(configured)
+            }
             Ok(Update::RepairKeySaved(cleared)) => self.on_repair_key_saved(cleared),
             Ok(Update::Attachments(root, id, entries)) => {
                 self.attachment_result(&root, id, entries)
@@ -1987,6 +2046,7 @@ fn main() {
             s.job.set_waker(w.clone());
             s.cover_loader.set_waker(w.clone());
             s.grid_cover_loader.set_waker(w.clone());
+            s.repair_cover_loader.set_waker(w.clone());
             s.trash_loader.set_waker(w.clone());
             s.prefs_loader.set_waker(w.clone());
             s.images = Some(rune::ImageCache::new(w));
@@ -1996,7 +2056,7 @@ fn main() {
         poll: Some(|s: &mut State, now, tx| {
             let zoom_changed = s.cover_lightbox && s.cover_zoom.poll(now, tx);
             let wireless_changed = s.poll_devices();
-            let job_changed = s.poll_job();
+            let job_changed = s.poll_job(tx);
             let bg_changed = s.poll_background_loads();
             s.sync_window(tx);
             zoom_changed || wireless_changed || job_changed || bg_changed

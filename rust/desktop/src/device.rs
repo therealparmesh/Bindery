@@ -575,12 +575,14 @@ impl State {
             return;
         };
         let model = self.devices.model.clone();
-        let formats = model.as_ref().map_or_else(
-            || folder::Profile::folder().send_formats(),
-            |m| m.profile.send_formats(),
-        );
+        let formats_model = model.clone();
         self.device_send(
-            formats,
+            move || {
+                formats_model.as_ref().map_or_else(
+                    || folder::Profile::folder().send_formats(),
+                    |m| m.profile.send_formats(),
+                )
+            },
             false,
             "Sending book to reader storage…",
             move || {
@@ -691,14 +693,16 @@ impl State {
             return;
         }
         let model = self.devices.model.clone();
-        let formats = model.as_ref().map_or_else(
-            || folder::Profile::folder().send_formats(),
-            |m| m.profile.send_formats(),
-        );
+        let formats_model = model.clone();
         let send_ids = ids.clone();
         self.device_send_batch(
             &ids,
-            formats,
+            move || {
+                formats_model.as_ref().map_or_else(
+                    || folder::Profile::folder().send_formats(),
+                    |m| m.profile.send_formats(),
+                )
+            },
             false,
             "Sending selected books to reader storage…",
             move || {
@@ -834,7 +838,7 @@ impl State {
         if metadata_only {
             self.run("Updating book details…", send);
         } else {
-            self.device_send(Ok(accepted), true, "Sending book to reader…", send);
+            self.device_send(move || Ok(accepted), true, "Sending book to reader…", send);
         }
     }
     fn send_selected_wireless(&mut self) {
@@ -848,9 +852,10 @@ impl State {
         let formats = self.devices.accepted.clone();
         let connection = w.connection.clone();
         let send_ids = ids.clone();
+        let accepted = formats.clone();
         self.device_send_batch(
             &ids,
-            Ok(formats.clone()),
+            move || Ok(accepted),
             true,
             "Sending selected books to wireless reader…",
             move || {
@@ -1774,8 +1779,9 @@ mod wireless_storage_tests {
             ui.pointer_up(x, y);
             ui.frame(1. / 60.);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut tx = crate::Tx::default();
             while ui.state.busy && std::time::Instant::now() < deadline {
-                if ui.state.poll_job() {
+                if ui.state.poll_job(&mut tx) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));

@@ -275,12 +275,19 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
             escaped(&serde_json::to_string(&json)?)
         );
     }
+    for annot_json in crate::annotations::serialize_for_opf(db, id)? {
+        contents += &format!(
+            "\n<meta xmlns=\"{OPF}\" name=\"calibre:annotation\" content=\"{}\"/>",
+            escaped(&annot_json)
+        );
+    }
     let mut edits = vec![(
         metadata.range(),
         replace_children(&source, metadata, &contents, |n| {
             managed(n)
-                || n.attribute("name")
-                    .is_some_and(|v| v.starts_with("calibre:user_metadata:"))
+                || n.attribute("name").is_some_and(|v| {
+                    v.starts_with("calibre:user_metadata:") || v == "calibre:annotation"
+                })
         })?,
     )];
     let cover = if dir.join("cover.jpg").is_file() {
