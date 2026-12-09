@@ -1526,7 +1526,7 @@ pub fn empty_trash(root: &Path) -> Result<usize> {
     let trash = crate::journal::path_inside(root, Path::new(".caltrash"))?;
     let mut removed = 0usize;
     for sub in ["b", "f"] {
-        let dir = trash.join(sub);
+        let dir = crate::journal::path_inside(&trash, Path::new(sub))?;
         if !dir.is_dir() {
             continue;
         }
@@ -1939,5 +1939,24 @@ mod tests {
             .list()
             .unwrap();
         assert_eq!(merged_data.len(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_trash_rejects_symlinked_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        std::fs::write(&sentinel, b"do not delete").unwrap();
+
+        let caltrash = root.join(".caltrash");
+        std::fs::create_dir_all(&caltrash).unwrap();
+        std::os::unix::fs::symlink(&outside, caltrash.join("b")).unwrap();
+
+        assert!(empty_trash(&root).is_err());
+        assert!(sentinel.is_file());
     }
 }

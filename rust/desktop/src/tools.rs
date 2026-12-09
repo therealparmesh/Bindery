@@ -1109,26 +1109,39 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 let fmts = s.tools.removed_formats.clone();
                                 s.run("Restoring all trashed items…", move || {
                                     let mut restored = 0usize;
+                                    let mut errors = Vec::new();
                                     for id in books {
-                                        if bindery_catalogue::restore_book(&root, id).is_ok() {
-                                            restored += 1;
+                                        match bindery_catalogue::restore_book(&root, id) {
+                                            Ok(()) => restored += 1,
+                                            Err(e) => errors.push(format!("book #{id}: {e}")),
                                         }
                                     }
                                     for (id, fmt) in fmts {
-                                        if bindery_catalogue::restore_format(&root, id, &fmt)
-                                            .is_ok()
-                                        {
-                                            restored += 1;
+                                        match bindery_catalogue::restore_format(&root, id, &fmt) {
+                                            Ok(()) => restored += 1,
+                                            Err(e) => errors.push(format!("book #{id} {fmt}: {e}")),
                                         }
                                     }
-                                    Ok(Update::Catalogue(
-                                        crate::Library::open(&root)?,
-                                        format!(
-                                            "Restored {} from library trash.",
-                                            theme::plural(restored, "item", "items")
-                                        ),
-                                        theme::StatusLevel::Success,
-                                    ))
+                                    let (msg, level) = if errors.is_empty() {
+                                        (
+                                            format!(
+                                                "Restored {} from library trash.",
+                                                theme::plural(restored, "item", "items")
+                                            ),
+                                            theme::StatusLevel::Success,
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "Restored {} from library trash ({}: {}).",
+                                                theme::plural(restored, "item", "items"),
+                                                theme::plural(errors.len(), "error", "errors"),
+                                                errors.join("; ")
+                                            ),
+                                            theme::StatusLevel::Error,
+                                        )
+                                    };
+                                    Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
                                 });
                             }
                         },

@@ -261,23 +261,36 @@ fn build_annot_data(item: &NewAnnotation, annot_id: &str, kind: &str, epoch: f64
             Value::Object(obj)
         }
         "underline" => {
-            let which = match item.color.trim().to_ascii_lowercase().as_str() {
+            let trimmed_color = item.color.trim();
+            let lower_color = trimmed_color.to_ascii_lowercase();
+            let which = match lower_color.as_str() {
                 "wavy" => "wavy",
                 "strikeout" => "strikeout",
                 _ => "underline",
             };
-            json!({
-                "uuid": annot_id,
-                "type": "highlight",
-                "highlighted_text": item.highlighted_text.trim(),
-                "notes": item.notes.trim(),
-                "style": {
+            let mut obj = serde_json::Map::new();
+            obj.insert("uuid".into(), json!(annot_id));
+            obj.insert("type".into(), json!("highlight"));
+            obj.insert(
+                "highlighted_text".into(),
+                json!(item.highlighted_text.trim()),
+            );
+            obj.insert("notes".into(), json!(item.notes.trim()));
+            obj.insert(
+                "style".into(),
+                json!({
                     "kind": "decoration",
                     "which": which,
-                },
-                "pos": item.location.trim(),
-                "timestamp": ts_iso,
-            })
+                }),
+            );
+            if !trimmed_color.is_empty()
+                && !matches!(lower_color.as_str(), "underline" | "wavy" | "strikeout")
+            {
+                obj.insert("color".into(), json!(trimmed_color));
+            }
+            obj.insert("pos".into(), json!(item.location.trim()));
+            obj.insert("timestamp".into(), json!(ts_iso));
+            Value::Object(obj)
         }
         "note" => json!({
             "uuid": annot_id,
@@ -1312,7 +1325,8 @@ pub fn import_from_file(
             import_calibre_json(root, book_id, default_format, &raw)
         }
         "lua" => {
-            let raw = fs::read_to_string(path)?;
+            let bytes = fs::read(path)?;
+            let raw = String::from_utf8_lossy(&bytes);
             let items = parse_koreader_lua(&raw);
             import_extracted(root, book_id, default_format, &items, "koreader")
         }
@@ -1854,5 +1868,45 @@ mod tests {
         fs::write(&clip_path, raw).unwrap();
         let imported = import_from_file(&lib, book_id, "AZW3", &clip_path).unwrap();
         assert_eq!(imported, 1);
+
+        // Creating an underline with an explicit color preserves both decoration style and color.
+        let colored = add(
+            &lib,
+            &NewAnnotation {
+                book_id,
+                format: "EPUB".into(),
+                annot_type: "underline".into(),
+                highlighted_text: "Colored underline".into(),
+                color: "green".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(colored.annot_type, "underline");
+        assert_eq!(colored.color, "green");
+        assert_eq!(colored.raw_data["style"]["kind"], "decoration");
+        assert_eq!(colored.raw_data["style"]["which"], "underline");
+
+        // Non-UTF-8 bytes in KOReader .lua sidecars decode lossily instead of failing.
+        let lua_path = dir.path().join("metadata.epub.lua");
+        let mut lua_raw = br#"return {
+    ["annotations"] = {
+        [1] = {
+            ["drawer"] = "lighten",
+            ["text"] = "KOReader text "#
+            .to_vec();
+        lua_raw.extend_from_slice(&[0xff, 0xfe]);
+        lua_raw.extend_from_slice(
+            br#" tail",
+            ["note"] = "sidecar note",
+            ["datetime"] = "2024-05-01 10:00:00",
+        },
+    },
+}
+"#,
+        );
+        fs::write(&lua_path, lua_raw).unwrap();
+        let lua_imported = import_from_file(&lib, book_id, "EPUB", &lua_path).unwrap();
+        assert_eq!(lua_imported, 1);
     }
 }

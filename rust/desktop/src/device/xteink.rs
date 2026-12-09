@@ -150,6 +150,7 @@ pub(crate) struct Response {
     identity: String,
     snapshot: io::Result<Snapshot>,
     message: String,
+    level: crate::theme::StatusLevel,
 }
 impl State {
     pub(super) fn init_xteink(&mut self) {
@@ -237,13 +238,15 @@ impl State {
         let dir = directory.unwrap_or_else(|| st.dir.clone());
         self.run(label, move || {
             let result = operation(&s);
-            let message = match result {
-                Ok(msg) | Err(msg) => msg,
+            let (message, level) = match result {
+                Ok(msg) => (msg, crate::theme::StatusLevel::Success),
+                Err(msg) => (msg, crate::theme::StatusLevel::Error),
             };
             Ok(Update::Xteink(Response {
                 identity: s.reader.identity.clone(),
                 snapshot: Snapshot::load(s, dir),
                 message,
+                level,
             }))
         });
     }
@@ -261,11 +264,7 @@ impl State {
         match r.snapshot {
             Ok(s) => {
                 x.state = Some(Box::new(s));
-                if r.message.is_empty() {
-                    self.clear_message();
-                } else {
-                    self.set_info(r.message);
-                }
+                self.set_status(r.message, r.level);
                 self.sync_on_device_filter();
             }
             Err(e) => {
@@ -303,13 +302,15 @@ impl State {
                     .send(&dir, &b)
                     .map(|path| format!("Sent and verified {path}."))
                     .map_err(|e| e.to_string());
-                let message = match result {
-                    Ok(msg) | Err(msg) => msg,
+                let (message, level) = match result {
+                    Ok(msg) => (msg, crate::theme::StatusLevel::Success),
+                    Err(msg) => (msg, crate::theme::StatusLevel::Error),
                 };
                 Ok(Update::Xteink(Response {
                     identity: session.reader.identity.clone(),
                     snapshot: Snapshot::load(session, browse_dir),
                     message,
+                    level,
                 }))
             },
         );

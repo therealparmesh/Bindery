@@ -734,7 +734,7 @@ impl State {
         match res {
             Ok(Update::Duplicates(lib, batch)) => {
                 self.set_library(lib);
-                self.set_success(batch.summary());
+                self.set_status(batch.summary(), batch.status_level());
                 self.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
             }
             Ok(Update::Catalogue(lib, message, level)) => {
@@ -886,6 +886,7 @@ impl State {
             }
             Ok(Update::WirelessAutostart(desired)) => self.apply_wireless_autostart(desired),
             Ok(Update::AutoConvertChanged(enabled)) => {
+                self.prefs_loader.cancel();
                 self.devices.auto_convert = enabled;
                 self.tools.prefs.auto_convert = enabled;
                 self.clear_message();
@@ -987,6 +988,7 @@ impl State {
             Ok(Update::Notice(m, level)) => self.set_status(m, level),
             Err(m) => {
                 self.saving_editor = false;
+                self.pending_edit_book = None;
                 self.set_error(m);
             }
         }
@@ -2300,6 +2302,8 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         Some("mod+o"),
         |s, tx| {
             if !s.busy && s.can_leave_editor() {
+                s.editor = None;
+                s.focused_inputs.clear();
                 State::open(tx, false);
             }
         },
@@ -2311,6 +2315,8 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         Some("mod+shift+n"),
         |s, tx| {
             if !s.busy && s.can_leave_editor() {
+                s.editor = None;
+                s.focused_inputs.clear();
                 State::open(tx, true);
             }
         },

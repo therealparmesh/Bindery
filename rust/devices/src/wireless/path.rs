@@ -68,8 +68,12 @@ fn shorten(parts: &mut [String], limit: usize, extension: bool) -> io::Result<()
                 if ext != "." {
                     name.push_str(ext);
                 }
-                if i == last && protect_ext && name.starts_with('.') {
-                    name.insert(0, part.as_bytes()[0] as char);
+                if i == last
+                    && protect_ext
+                    && name.starts_with('.')
+                    && let Some(first) = part.chars().next()
+                {
+                    name.insert(0, first);
                 }
                 let trimmed = if i == last && protect_ext {
                     name.trim()
@@ -241,5 +245,14 @@ mod tests {
         let out = shortened(s, 7);
         assert!(out.len() < s.len());
         assert!(out.is_char_boundary(out.len()));
+    }
+
+    #[test]
+    fn shorten_preserves_multibyte_utf8_with_extension() {
+        let mut parts = vec!["あいうえお.epub".to_owned()];
+        shorten(&mut parts, 14, true).unwrap();
+        assert!(parts[0].len() <= 14);
+        assert!(parts[0].starts_with('あ'));
+        assert!(parts[0].ends_with(".epub"));
     }
 }

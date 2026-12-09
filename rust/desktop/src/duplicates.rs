@@ -34,6 +34,7 @@ pub struct Batch {
     updated: usize,
     skipped: usize,
     notes: Vec<String>,
+    had_errors: bool,
     replace: bool,
 }
 
@@ -55,6 +56,7 @@ impl Batch {
         let merge = bindery_catalogue::automerge::AutoMerge::configured();
         for file in files {
             if let Err(e) = batch.consider(root, &file, merge.as_ref()) {
+                batch.had_errors = true;
                 batch.notes.push(format!("{}: {e}", file.display()));
             }
         }
@@ -89,6 +91,15 @@ impl Batch {
             });
         }
         Ok(())
+    }
+    pub fn status_level(&self) -> crate::theme::StatusLevel {
+        if self.had_errors {
+            crate::theme::StatusLevel::Error
+        } else if !self.notes.is_empty() && self.added == 0 && self.updated == 0 {
+            crate::theme::StatusLevel::Info
+        } else {
+            crate::theme::StatusLevel::Success
+        }
     }
     pub fn summary(&self) -> String {
         let mut msg = format!(
@@ -168,6 +179,7 @@ impl State {
         };
         self.run("Updating library…", move || {
             if let Err(e) = batch.apply(&root, choice) {
+                batch.had_errors = true;
                 batch.notes.push(e.to_string());
                 batch.skipped += 1;
                 batch.pending.pop_front();

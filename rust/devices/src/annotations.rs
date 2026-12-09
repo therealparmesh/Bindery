@@ -187,11 +187,19 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
             }
         }
         let resolved_title = if title.trim().is_empty() {
-            Path::new(&volume_id)
+            let stem = Path::new(&volume_id)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&volume_id)
-                .to_owned()
+                .unwrap_or(&volume_id);
+            let stem = if volume_id.to_ascii_lowercase().ends_with(".kepub.epub")
+                && stem.len() > 6
+                && stem.as_bytes()[stem.len() - 6..].eq_ignore_ascii_case(b".kepub")
+            {
+                &stem[..stem.len() - 6]
+            } else {
+                stem
+            };
+            stem.to_owned()
         } else {
             title.trim().to_owned()
         };
@@ -1140,5 +1148,42 @@ mod tests {
                 .unwrap();
             assert!(import_from_mounted(&kobo_dev, &lib).is_err());
         }
+    }
+
+    #[test]
+    fn kobo_fallback_title_strips_kepub_epub_double_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("it.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "It".into(),
+                authors: vec!["Stephen King".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("KoboShort");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let db = rusqlite::Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Title TEXT, Attribution TEXT);
+             CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, Type TEXT, StartContainerPath TEXT, Hidden INTEGER, Color INTEGER);
+             INSERT INTO Bookmark VALUES ('bm-it', 'file:///mnt/onboard/It.kepub.epub', 'They all float.', '', 'highlight', 'span#kobo.1.1', 0, 0);",
+        )
+        .unwrap();
+        drop(db);
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(unmatched, 0);
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].highlighted_text, "They all float.");
     }
 }

@@ -3245,3 +3245,100 @@ fn pass2_audit_regressions() {
         "open_bulk_editor must open tools view"
     );
 }
+
+#[test]
+fn pass3_audit_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("alpha.txt");
+    std::fs::write(&src, b"alpha body").unwrap();
+    let (id1, _) = bindery_catalogue::import_file(&root, &src).unwrap();
+
+    let mut s = State::default();
+    s.set_library(Library::open(&root).unwrap());
+
+    // 1. Update::Duplicates sets StatusLevel::Error when any import fails.
+    let missing = dir.path().join("does-not-exist.epub");
+    let batch = crate::duplicates::Batch::read(&root, vec![missing]);
+    assert_eq!(batch.status_level(), crate::theme::StatusLevel::Error);
+    s.apply_update(
+        Ok(crate::Update::Duplicates(
+            Library::open(&root).unwrap(),
+            batch,
+        )),
+        None,
+    );
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+
+    // 2. Job error clears pending_edit_book alongside saving_editor.
+    s.pending_edit_book = Some(id1);
+    s.saving_editor = true;
+    s.apply_update(Err("write failed".into()), None);
+    assert!(!s.saving_editor);
+    assert!(s.pending_edit_book.is_none());
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+
+    // 3. AutoConvertChanged cancels in-flight prefs_loader.
+    s.reload_prefs();
+    s.apply_update(Ok(crate::Update::AutoConvertChanged(true)), None);
+    assert!(s.devices.auto_convert);
+    assert!(s.tools.prefs.auto_convert);
+    // Poll briefly to confirm cancelled prefs_loader produces no stale PrefsLoaded.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(s.prefs_loader.take().is_none());
+
+    // 4. menu-open-library after confirm_discard clears dirty editor and focused_inputs.
+    let mut rt = rune::Runtime::new(
+        s,
+        ui::view,
+        (1100., 1600.),
+        rune::Env {
+            scale: 1.,
+            system_dark: false,
+        },
+    );
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+    rt.frame(0.5);
+    rt.state.select(Some(id1));
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Unsaved".into());
+    rt.state.set_input_focus("field-0", true);
+    rt.update(|st, tx| {
+        assert!(crate::trigger_native_menu(st, "menu-open-library", tx));
+    });
+    assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
+    rt.update(|st, tx| {
+        assert!(crate::trigger_native_menu(st, "menu-open-library", tx));
+    });
+    assert!(
+        rt.state.editor.is_none(),
+        "second menu-open-library after confirm_discard must clear dirty editor"
+    );
+    assert!(rt.state.focused_inputs.is_empty());
+
+    // 5. trash-restore-all reports StatusLevel::Error when a trashed item fails to restore.
+    rt.state.open_tools();
+    rt.state.tools.set_trash(vec![], vec![999_999]);
+    rt.frame(0.5);
+    click(&mut rt, "trash-restore-all");
+    drain_job(&mut rt.state);
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Error,
+        "failed restore-all must report StatusLevel::Error, got: {}",
+        rt.state.message
+    );
+    assert!(rt.state.message.contains("1 error"));
+}

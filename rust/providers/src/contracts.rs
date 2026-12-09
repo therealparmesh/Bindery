@@ -321,7 +321,9 @@ fn retry_after_date_and_redirect_scope() {
 #[test]
 fn google_images_size_limit_and_candidates() {
     let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/image",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/image2",800,1000]]</script>"#;
-    let r = run(vec![ok(page), ok(b"one"), ok(b"two"), ok(page), ok(b"one")]);
+    let one = png_bytes(10, 15);
+    let two = png_bytes(20, 30);
+    let r = run(vec![ok(page), ok(&one), ok(&two), ok(page), ok(&one)]);
     let p = r.dir.path().join("config/metadata_sources");
     fs::create_dir_all(&p).unwrap();
     fs::write(p.join("Google Images.json"), br#"{"max_covers":2}"#).unwrap();
@@ -335,16 +337,18 @@ fn google_images_size_limit_and_candidates() {
     assert_eq!(params["as_q"], "Night Harbor A. Reader");
 }
 #[test]
-fn google_images_skips_failed_or_empty_first_url_for_best_cover() {
-    let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><div data-tbnid="k"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/missing",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/empty",800,1000]];["k",["https://example.com/thumb3",20,30],["https://example.com/valid",800,1000]]</script>"#;
+fn google_images_skips_failed_empty_or_non_image_first_urls_for_best_cover() {
+    let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><div data-tbnid="k"></div><div data-tbnid="l"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/missing",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/empty",800,1000]];["k",["https://example.com/thumb3",20,30],["https://example.com/html",800,1000]];["l",["https://example.com/thumb4",20,30],["https://example.com/valid",800,1000]]</script>"#;
+    let good = png_bytes(120, 180);
     let r = run(vec![
         ok(page),
         response(404, b"", None),
         ok(b""),
-        ok(b"good-image"),
+        ok(b"<html><body>hotlink blocked</body></html>"),
+        ok(&good),
     ]);
     let q = query("Google Images", &[]);
-    assert_eq!(r.api.image_covers(&q, true).unwrap(), vec![b"good-image"]);
+    assert_eq!(r.api.image_covers(&q, true).unwrap(), vec![good]);
 }
 #[test]
 fn kindle_covers_unescapes_ampersands_in_first_author_query() {
@@ -583,12 +587,13 @@ fn nook_product_reads_only_requested_edition_and_optional_cover() {
         identifiers: [("nook".into(), link.into())].into(),
         ..Default::default()
     };
-    let r = run(vec![ok(doc.as_bytes()), ok(b"image")]);
+    let cover = png_bytes(60, 90);
+    let r = run(vec![ok(doc.as_bytes()), ok(&cover)]);
     let m = r.api.lookup(&query).unwrap();
     assert_eq!(m.values["publisher"], "Shelf Press");
     assert_eq!(m.values["authors"], "Iris Park");
     assert_eq!(m.identifiers["isbn"], "9780743273565");
-    assert_eq!(m.cover.unwrap(), b"image");
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
     assert_eq!(r.calls.lock().unwrap().len(), 2);
     let r = run(vec![ok(doc.as_bytes())]);
     let m = r.api.lookup_with_cover(&query, false).unwrap();
@@ -1129,5 +1134,96 @@ fn cached_cover_normalizes_hyphenated_isbn_and_amazon_prefers_isbn13() {
     assert_eq!(
         m.identifiers.get("isbn").map(String::as_str),
         Some("9780743273565")
+    );
+}
+
+#[test]
+fn pass3_image_covers_empty_query_nook_cover_validation_and_empty_ids() {
+    // 1. Empty title+authors skips Google Images without pacing or network calls.
+    let isbn_only = Lookup {
+        identifiers: [("isbn".into(), "9780743273565".into())].into(),
+        ..Default::default()
+    };
+    let r = run(vec![]);
+    assert!(r.api.image_covers(&isbn_only, true).unwrap().is_empty());
+    assert!(r.calls.lock().unwrap().is_empty());
+    assert!(r.waits.lock().unwrap().is_empty());
+
+    // 2. NOOK rejects non-image HTTP 200 response as cover.
+    let link = "https://www.barnesandnoble.com/w/night-harbor/10001?ean=9780743273565";
+    let doc = format!(
+        r#"<div class='product__contributor'><a href='/authors/iris'>Iris Park</a></div><script type='application/ld+json'>{{"@graph":[{{"publisher":"Shelf Press","datePublished":"2020-01-02","hasVariant":[{{"url":"{link}","sku":"9780743273565","bookFormat":"https://schema.org/EBook","name":"Night Harbor","image":"https://images.barnesandnoble.com/cover.jpg"}}]}}]}}</script>"#
+    );
+    let nook_q = Lookup {
+        identifiers: [("nook".into(), link.into())].into(),
+        ..Default::default()
+    };
+    let r = run(vec![
+        ok(doc.as_bytes()),
+        ok(b"<html><body>not an image</body></html>"),
+    ]);
+    let m = r.api.lookup(&nook_q).unwrap();
+    assert!(m.cover.is_none());
+
+    // 3. Google web fallback skips empty id= query param and uses valid volume id.
+    let empty_feed = b"<feed xmlns='http://www.w3.org/2005/Atom'/>";
+    let web_html = b"<a href='https://books.google.com/books?id='>Empty</a><a href='https://books.google.com/books?id=%20%20'>Blank</a><a href='https://books.google.com/books?id=harbor123'>Valid</a>";
+    let r = run(vec![
+        ok(empty_feed),
+        ok(web_html),
+        ok(&fixture("google.xml")),
+    ]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Google", &[]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].as_str(),
+        "https://www.google.com/books/feeds/volumes/harbor123"
+    );
+
+    // 4. cached_cover ignores empty/whitespace direct provider IDs and falls back to ISBN.
+    let cover = png_bytes(40, 60);
+    let r = run(vec![ok(&cover), ok(&cover)]);
+    r.api
+        .remember_cover(
+            "Edelweiss",
+            "SKU1",
+            Some(&"9780743273565".to_owned()),
+            "https://images.example/cover.jpg",
+        )
+        .unwrap();
+    r.api
+        .remember_cover(
+            "Amazon.com",
+            "B012345678",
+            Some(&"9780743273565".to_owned()),
+            "https://images.example/amz.jpg",
+        )
+        .unwrap();
+    let edelweiss_ids = BTreeMap::from([
+        ("edelweiss".into(), "   ".into()),
+        ("isbn".into(), "978-0-7432-7356-5".into()),
+    ]);
+    assert_eq!(
+        r.api
+            .cached_cover("Edelweiss", &edelweiss_ids)
+            .unwrap()
+            .as_deref(),
+        Some(cover.as_slice())
+    );
+    let amazon_ids = BTreeMap::from([
+        ("amazon".into(), "".into()),
+        ("isbn".into(), "9780743273565".into()),
+    ]);
+    assert_eq!(
+        r.api
+            .cached_cover("Amazon.com", &amazon_ids)
+            .unwrap()
+            .as_deref(),
+        Some(cover.as_slice())
     );
 }

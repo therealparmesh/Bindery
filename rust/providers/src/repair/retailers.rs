@@ -132,12 +132,19 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
                     title: string(&item["name"]),
                     ..Default::default()
                 });
-                if let Some(url) = item["image"]
+                let base = Url::parse("https://www.barnesandnoble.com/w/").unwrap();
+                if let Some(raw_url) = item["image"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    && let Ok(mut parsed) = base.join(raw_url)
                 {
-                    record.covers = vec![url.into()];
+                    if parsed.scheme() == "http" {
+                        let _ = parsed.set_scheme("https");
+                    }
+                    if trusted(&parsed) {
+                        record.covers = vec![parsed.into()];
+                    }
                 }
                 return Ok(vec![record]);
             }
@@ -345,5 +352,55 @@ mod tests {
         let editions = barnes(html, "9780743273565").unwrap();
         assert_eq!(editions.len(), 1);
         assert!(editions[0].covers.is_empty());
+    }
+
+    #[test]
+    fn barnes_normalizes_relative_protocol_relative_and_http_image_urls() {
+        let make = |img: &str| {
+            format!(
+                r#"<html><head><script type="application/ld+json">{{
+                    "@graph": [{{
+                        "hasVariant": [{{
+                            "sku": "9780743273565",
+                            "bookFormat": "https://schema.org/EBook",
+                            "name": "Night Harbor",
+                            "image": "{img}"
+                        }}]
+                    }}]
+                }}</script></head><body></body></html>"#
+            )
+        };
+        let proto = barnes(
+            make("//images.barnesandnoble.com/c.jpg").as_bytes(),
+            "9780743273565",
+        )
+        .unwrap();
+        assert_eq!(
+            proto[0].covers,
+            vec!["https://images.barnesandnoble.com/c.jpg"]
+        );
+
+        let rel = barnes(make("/images/c.jpg").as_bytes(), "9780743273565").unwrap();
+        assert_eq!(
+            rel[0].covers,
+            vec!["https://www.barnesandnoble.com/images/c.jpg"]
+        );
+
+        let http = barnes(
+            make("http://images.barnesandnoble.com/c.jpg").as_bytes(),
+            "9780743273565",
+        )
+        .unwrap();
+        assert_eq!(
+            http[0].covers,
+            vec!["https://images.barnesandnoble.com/c.jpg"]
+        );
+
+        let untrusted = barnes(
+            make("https://evil.example/c.jpg").as_bytes(),
+            "9780743273565",
+        )
+        .unwrap();
+        assert!(untrusted[0].covers.is_empty());
     }
 }

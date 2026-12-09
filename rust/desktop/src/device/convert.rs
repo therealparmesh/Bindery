@@ -33,10 +33,6 @@ pub(crate) struct Prompt {
 }
 
 fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
-    if persist_always {
-        bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
-        prompt.after.persisted_auto_convert = true;
-    }
     let mut failures = Vec::new();
     let total = prompt.offers.len();
     if total == 1 {
@@ -57,6 +53,10 @@ fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
                 failures.join("; ")
             ));
         }
+    }
+    if persist_always {
+        bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
+        prompt.after.persisted_auto_convert = true;
     }
     let warning = (!failures.is_empty()).then(|| {
         format!(
@@ -234,6 +234,7 @@ impl State {
         warning: Option<String>,
     ) {
         if job.persisted_auto_convert {
+            self.prefs_loader.cancel();
             self.devices.auto_convert = true;
             self.tools.prefs.auto_convert = true;
         }

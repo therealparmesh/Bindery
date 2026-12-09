@@ -75,6 +75,15 @@ pub(crate) fn split_authors_escaped(s: &str) -> Vec<String> {
     out
 }
 
+pub(crate) fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+        .filter(|&(w, h)| w > 0 && h > 0)
+}
+
 fn search_query_terms(q: &Lookup) -> String {
     let mut parts = Vec::new();
     let title = q.title.trim();
@@ -341,9 +350,10 @@ impl Providers {
                         continue;
                     };
                     if let Some((_, id)) = dest.query_pairs().find(|(k, _)| k == "id")
-                        && seen.insert(id.to_string())
+                        && !id.trim().is_empty()
+                        && seen.insert(id.trim().to_string())
                     {
-                        details.push(google_detail(&id));
+                        details.push(google_detail(id.trim()));
                     }
                 }
             }
@@ -603,14 +613,20 @@ impl Providers {
     ) -> Result<Option<Vec<u8>>, FetchError> {
         let db = self.db()?;
         let id = if matches!(source, "Google" | "Edelweiss") {
-            identifiers.get(&source.to_lowercase()).cloned()
+            identifiers
+                .get(&source.to_lowercase())
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
         } else {
             identifiers
                 .iter()
-                .find(|(k, _)| {
-                    k.as_str() == "amazon" || k.as_str() == "asin" || k.starts_with("amazon_")
+                .find_map(|(k, v)| {
+                    (k.as_str() == "amazon" || k.as_str() == "asin" || k.starts_with("amazon_"))
+                        .then(|| v.trim())
+                        .filter(|v| !v.is_empty())
                 })
-                .map(|(_, v)| v.clone())
+                .map(str::to_owned)
         };
         let id = match (id, identifiers.get("isbn").and_then(|s| isbn(s))) {
             (Some(id), _) => Some(id),
@@ -796,12 +812,7 @@ impl Providers {
                 if data.is_empty() {
                     return;
                 }
-                let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(&data))
-                    .with_guessed_format()
-                    .ok()
-                    .and_then(|r| r.into_dimensions().ok())
-                    .filter(|&(w, h)| w > 0 && h > 0)
-                else {
+                let Some((w, h)) = image_dimensions(&data) else {
                     return;
                 };
                 let priority = prefs["cover_priorities"][source]
@@ -906,6 +917,10 @@ impl Providers {
     }
 
     pub(crate) fn image_covers(&self, q: &Lookup, best: bool) -> Result<Vec<Vec<u8>>, String> {
+        let terms = search_query_terms(q);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
         let prefs = self.prefs(Path::new("metadata_sources/Google Images.json"));
         let size = prefs["size"].as_str().unwrap_or("svga");
         let limit = if best {
@@ -919,7 +934,7 @@ impl Providers {
             pairs
                 .append_pair("as_st", "y")
                 .append_pair("udm", "2")
-                .append_pair("as_q", &search_query_terms(q))
+                .append_pair("as_q", &terms)
                 .append_pair("safe", "images")
                 .append_pair("imgar", "t|xt");
             if size != "any" {
@@ -973,7 +988,7 @@ impl Providers {
                 break;
             }
             match self.get(url) {
-                Ok(data) if !data.is_empty() => out.push(data),
+                Ok(data) if image_dimensions(&data).is_some() => out.push(data),
                 Err(err @ FetchError::Refused(_)) => return Err(err.to_string()),
                 _ => {}
             }

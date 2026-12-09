@@ -126,13 +126,14 @@ impl Providers {
         let (cover_url, mut m) = edition(&url, &doc)?;
         if cover && !cover_url.is_empty() {
             let image = Url::parse(&cover_url).map_err(|e| e.to_string())?;
-            if image.domain().is_some_and(|d| {
-                d == "cdn.shopify.com"
-                    || d == "images.barnesandnoble.com"
-                    || d.ends_with(".barnesandnoble.com")
-            }) {
+            if image
+                .domain()
+                .is_some_and(|d| d == "cdn.shopify.com" || d.ends_with(".barnesandnoble.com"))
+            {
                 match self.get(image) {
-                    Ok(data) if !data.is_empty() => m.cover = Some(data),
+                    Ok(data) if crate::metadata::image_dimensions(&data).is_some() => {
+                        m.cover = Some(data)
+                    }
                     Ok(_) => (),
                     Err(e) => m.notices.push(e.to_string()),
                 }

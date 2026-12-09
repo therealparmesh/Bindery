@@ -1051,7 +1051,7 @@ fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> 
     }
     if profile.config == "FOLDER_DEVICE_FOR_CONFIG"
         && profile.cache == "metadata.calibre"
-        && let Ok(Some(data)) = read_contained_file(root, &root.join(".metadata.calibre"))
+        && let Some(data) = read_contained_file(root, &root.join(".metadata.calibre"))?
     {
         return Ok(parse(&data));
     }
@@ -2279,6 +2279,10 @@ mod driver_prefs_tests {
         std::os::unix::fs::symlink(&outside, dev.join("metadata.calibre")).unwrap();
         assert!(metadata_cache_for(&dev, &Profile::folder()).is_err());
         fs::remove_file(dev.join("metadata.calibre")).unwrap();
+
+        std::os::unix::fs::symlink(&outside, dev.join(".metadata.calibre")).unwrap();
+        assert!(metadata_cache_for(&dev, &Profile::folder()).is_err());
+        fs::remove_file(dev.join(".metadata.calibre")).unwrap();
 
         std::os::unix::fs::symlink(&outside, dev.join("driveinfo.calibre")).unwrap();
         assert!(update_driveinfo(&dev, &Profile::folder(), Storage::Main, None).is_err());

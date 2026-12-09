@@ -5,7 +5,7 @@ use crate::folder::{Profile, Storage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -191,6 +191,10 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         if let Some(image) = image
             && !image.is_empty()
             && !image.contains(['/', '\\'])
+            && matches!(
+                Path::new(image).components().collect::<Vec<_>>().as_slice(),
+                [Component::Normal(_)]
+            )
         {
             let shared: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
@@ -259,4 +263,41 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         db: Some(db),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kobo_removal_skips_parent_dir_image_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Tolino");
+        std::fs::create_dir_all(dev.join(".kobo")).unwrap();
+        std::fs::create_dir_all(dev.join(".kobo-images")).unwrap();
+        let db_path = dev.join(".kobo/KoboReader.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (191);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, ImageID TEXT, Accessibility INTEGER, IsDownloaded TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL, '..', -1, 'true');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap()
+            .clone();
+        profile.usb_product = 0x5238;
+        let root = dev.canonicalize().unwrap();
+        let plan = kobo(&root, &profile, Storage::Main, "Dune.epub").unwrap();
+        assert!(
+            plan.files.is_empty(),
+            "invalid ImageID '..' must be skipped rather than enqueued: {:?}",
+            plan.files
+        );
+    }
 }
