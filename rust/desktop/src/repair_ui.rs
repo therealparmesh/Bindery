@@ -241,10 +241,17 @@ impl State {
                 }
             }
             let mut status = format!("Repaired {}.", crate::theme::plural(count, "book", "books"));
-            if !errors.is_empty() {
+            let level = if errors.is_empty() {
+                crate::theme::StatusLevel::Success
+            } else {
                 status += &format!(" {}", errors.join(" · "));
-            }
-            Ok(Update::Catalogue(crate::Library::open(&root)?, status))
+                crate::theme::StatusLevel::Error
+            };
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                status,
+                level,
+            ))
         })
     }
 }
@@ -699,7 +706,7 @@ mod tests {
             assert!(Instant::now() < until, "Timed out applying review");
             thread::sleep(Duration::from_millis(10));
         };
-        assert!(matches!(result, Ok(Update::Catalogue(_, _))));
+        assert!(matches!(result, Ok(Update::Catalogue(_, _, _))));
         assert_eq!(
             bindery_catalogue::metadata(&root, 1).unwrap()["publisher"],
             "Harbor Press"

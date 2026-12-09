@@ -702,6 +702,17 @@ pub fn sync_all_for_device(
     books: &[DeviceBook],
     device: &str,
 ) -> Result<usize> {
+    sync_all_for_device_storage(root, usb_product, library, books, device, None)
+}
+
+pub(crate) fn sync_all_for_device_storage(
+    root: &Path,
+    usb_product: u16,
+    library: &Path,
+    books: &[DeviceBook],
+    device: &str,
+    storage: Option<Storage>,
+) -> Result<usize> {
     let root = root.canonicalize()?;
     let dbpath = root.join(".kobo/KoboReader.sqlite");
     match fs::symlink_metadata(&dbpath) {
@@ -790,7 +801,7 @@ pub fn sync_all_for_device(
         let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? else {
             continue;
         };
-        let Some(content_id) = kobo_metadata::find_content_id(&tx, book)? else {
+        let Some(content_id) = kobo_metadata::find_content_id(&tx, book, storage)? else {
             continue;
         };
         let desired = shelves_for_book(&prefs, legacy, &meta, Some(&stored), &exclude, false)?;

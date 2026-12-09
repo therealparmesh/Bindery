@@ -69,7 +69,13 @@ impl State {
                     book.title
                 )
             };
-            Ok(Update::Folder(root, books, Some(model), msg))
+            Ok(Update::Folder(
+                root,
+                books,
+                Some(model),
+                msg,
+                crate::theme::StatusLevel::Success,
+            ))
         })
     }
 }

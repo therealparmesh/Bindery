@@ -3248,3 +3248,165 @@ fn odt_oversized_meta_malformed_manifest_and_empty_edit_noop() {
     assert_eq!(read_metadata(&clean_odt).unwrap().title, "Updated Title");
     assert_eq!(read_zip_string(&clean_odt, "extra.txt"), "preserved");
 }
+
+#[test]
+fn kindle_clears_mobi_asin_on_empty_or_library_clear_and_preserves_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_txt = dir.path().join("src.txt");
+    fs::write(&src_txt, "Kindle ASIN clearing test.\n").unwrap();
+    let mobi = dir.path().join("asin_clear.mobi");
+    convert(&src_txt, &mobi).unwrap();
+
+    // Seed both isbn and mobi-asin.
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([(
+            "identifiers".into(),
+            "mobi-asin:B00CLEARME,isbn:9780140449136".into(),
+        )]),
+        None,
+    )
+    .unwrap();
+    let seeded = read_metadata(&mobi).unwrap();
+    assert_eq!(
+        seeded.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B00CLEARME")
+    );
+    assert_eq!(
+        seeded.identifiers.get("isbn").map(String::as_str),
+        Some("9780140449136")
+    );
+
+    // Unsupported-only library identifier clears isbn but preserves existing mobi-asin.
+    edit_library_metadata(
+        &mobi,
+        BTreeMap::from([("identifiers".into(), "goodreads:999".into())]),
+        None,
+        MetadataTarget::Library,
+    )
+    .unwrap();
+    let after_other = read_metadata(&mobi).unwrap();
+    assert_eq!(
+        after_other.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B00CLEARME")
+    );
+    assert!(!after_other.identifiers.contains_key("isbn"));
+
+    // Explicit empty mobi-asin alongside isbn via edit_library_metadata(Library) sets isbn and clears mobi-asin.
+    edit_library_metadata(
+        &mobi,
+        BTreeMap::from([("identifiers".into(), "isbn:9780000000011,mobi-asin:".into())]),
+        None,
+        MetadataTarget::Library,
+    )
+    .unwrap();
+    let after_explicit = read_metadata(&mobi).unwrap();
+    assert!(!after_explicit.identifiers.contains_key("mobi-asin"));
+    assert_eq!(
+        after_explicit.identifiers.get("isbn").map(String::as_str),
+        Some("9780000000011")
+    );
+
+    // Re-seed mobi-asin, then clear all identifiers via edit_library_metadata(Library) with "".
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([("identifiers".into(), "mobi-asin:B00CLEAR2".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&mobi)
+            .unwrap()
+            .identifiers
+            .get("mobi-asin")
+            .map(String::as_str),
+        Some("B00CLEAR2")
+    );
+    edit_library_metadata(
+        &mobi,
+        BTreeMap::from([("identifiers".into(), String::new())]),
+        None,
+        MetadataTarget::Library,
+    )
+    .unwrap();
+    let after_empty_lib = read_metadata(&mobi).unwrap();
+    assert!(!after_empty_lib.identifiers.contains_key("mobi-asin"));
+    assert!(!after_empty_lib.identifiers.contains_key("isbn"));
+
+    // Re-seed mobi-asin, then clear via direct edit_metadata with "".
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([("identifiers".into(), "mobi-asin:B00CLEAR3".into())]),
+        None,
+    )
+    .unwrap();
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([("identifiers".into(), String::new())]),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !read_metadata(&mobi)
+            .unwrap()
+            .identifiers
+            .contains_key("mobi-asin")
+    );
+}
+
+#[test]
+fn pdf_xmp_clears_whitespace_only_calibre_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_txt = dir.path().join("src.txt");
+    fs::write(&src_txt, "PDF XMP whitespace test.\n").unwrap();
+    let pdf = dir.path().join("xmp_ws.pdf");
+    convert(&src_txt, &pdf).unwrap();
+
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([
+            ("rating".into(), "8".into()),
+            ("title_sort".into(), "Sort, Title".into()),
+            ("author_sort".into(), "Sort, Author".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let before = read_metadata(&pdf).unwrap();
+    assert_eq!(before.rating, Some(8.0));
+    assert_eq!(before.title_sort.as_deref(), Some("Sort, Title"));
+    assert_eq!(before.author_sort.as_deref(), Some("Sort, Author"));
+
+    // Whitespace-only values must clear the elements rather than writing blank tags.
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([
+            ("rating".into(), "   ".into()),
+            ("title_sort".into(), " \t ".into()),
+            ("author_sort".into(), "   ".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let after = read_metadata(&pdf).unwrap();
+    assert_eq!(after.rating, None);
+    assert_eq!(after.title_sort, None);
+    assert_eq!(after.author_sort, None);
+
+    // Verify no blank <calibre:rating>, <calibre:title_sort>, or <calibre:author_sort> tags remain in XMP.
+    let raw_pdf = fs::read(&pdf).unwrap();
+    let doc = lopdf::Document::load_mem(&raw_pdf).unwrap();
+    let meta_ref = doc.catalog().unwrap().get(b"Metadata").unwrap();
+    let xmp_bytes = doc
+        .dereference(meta_ref)
+        .unwrap()
+        .1
+        .as_stream()
+        .unwrap()
+        .get_plain_content()
+        .unwrap();
+    let xmp_str = String::from_utf8_lossy(&xmp_bytes);
+    assert!(!xmp_str.contains("calibre:rating"), "xmp: {xmp_str}");
+    assert!(!xmp_str.contains("calibre:title_sort"), "xmp: {xmp_str}");
+    assert!(!xmp_str.contains("calibre:author_sort"), "xmp: {xmp_str}");
+}

@@ -403,6 +403,11 @@ impl Header {
                 ),
                 "identifiers" => {
                     self.set(104, vec![]);
+                    if value.trim().is_empty() {
+                        self.set(113, vec![]);
+                        self.set(504, vec![]);
+                        continue;
+                    }
                     for (kind, val) in crate::edit::split_identifier_pairs(value)? {
                         let codes: &[u32] = match kind.as_str() {
                             "isbn" => &[104],

@@ -654,7 +654,16 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
     if let Some(obj) = data.as_object_mut() {
         obj.insert("notes".into(), Value::String(notes.trim().to_owned()));
         if let Some(c) = color.map(str::trim).filter(|s| !s.is_empty()) {
-            obj.insert("style".into(), json!({ "kind": "color", "which": c }));
+            let is_decoration = obj
+                .get("style")
+                .and_then(|s| s.get("kind"))
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("decoration"));
+            if is_decoration {
+                obj.insert("color".into(), Value::String(c.to_owned()));
+            } else {
+                obj.insert("style".into(), json!({ "kind": "color", "which": c }));
+            }
         }
         obj.insert("timestamp".into(), Value::String(iso_from_epoch(now)));
     }
@@ -1308,7 +1317,8 @@ pub fn import_from_file(
             import_extracted(root, book_id, default_format, &items, "koreader")
         }
         _ => {
-            let raw = fs::read_to_string(path)?;
+            let bytes = fs::read(path)?;
+            let raw = String::from_utf8_lossy(&bytes);
             let items = parse_kindle_clippings(&raw);
             import_extracted(root, book_id, default_format, &items, "kindle")
         }
@@ -1794,5 +1804,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(orphans, 0);
+    }
+
+    #[test]
+    fn update_note_preserves_underline_decoration_and_clippings_decode_lossily() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let book_id = crate::add_checked(
+            &lib,
+            None,
+            &crate::Import {
+                title: "Notes Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        let created = add(
+            &lib,
+            &NewAnnotation {
+                book_id,
+                format: "EPUB".into(),
+                annot_type: "underline".into(),
+                highlighted_text: "Underlined passage".into(),
+                notes: "initial".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.annot_type, "underline");
+
+        update_note(&lib, created.id, "updated note", Some("blue")).unwrap();
+        let items = list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].annot_type, "underline");
+        assert_eq!(items[0].notes, "updated note");
+        assert_eq!(items[0].color, "blue");
+        assert_eq!(items[0].raw_data["style"]["kind"], "decoration");
+
+        // Non-UTF-8 bytes in Kindle My Clippings.txt decode lossily instead of failing.
+        let clip_path = dir.path().join("My Clippings.txt");
+        let mut raw = b"Notes Book (Author)\r\n- Your Highlight on Location 10-12 | Added on Monday, January 1, 2024 12:00:00 PM\r\n\r\nValid text ".to_vec();
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(b" tail\r\n==========\r\n");
+        fs::write(&clip_path, raw).unwrap();
+        let imported = import_from_file(&lib, book_id, "AZW3", &clip_path).unwrap();
+        assert_eq!(imported, 1);
     }
 }

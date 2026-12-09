@@ -339,8 +339,8 @@ pub(super) fn update(
                 "<xmp:MetadataDate>{}</xmp:MetadataDate>",
                 chrono::Utc::now().to_rfc3339()
             ),
-            _ if v.is_empty() => String::new(),
-            _ => format!("<calibre:{tag}>{}</calibre:{tag}>", xml_escape(v)),
+            _ if v.trim().is_empty() => String::new(),
+            _ => format!("<calibre:{tag}>{}</calibre:{tag}>", xml_escape(v.trim())),
         };
     }
     let appended = format!(

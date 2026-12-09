@@ -996,5 +996,17 @@ mod tests {
                 .unwrap()
                 .matches(&book)
         );
+
+        // NaN stored/template values must not match `!=` numeric predicates.
+        book.extra.insert("series_index".into(), vec!["NaN".into()]);
+        assert!(!Search::parse("series_index:!=1").matches(&book));
+        assert!(!Search::parse("template:\"NaN#@#:n:!=1\"").matches(&book));
+
+        // HalfRating scaling overflow (1e308 * 2 -> inf) must be rejected.
+        fields.types.insert(
+            "#hr".into(),
+            super::Kind::Number(super::NumberKind::HalfRating),
+        );
+        assert!(Search::checked("#hr:1e308", &fields, &saved).is_err());
     }
 }

@@ -255,8 +255,10 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             pages.push(p.clone());
         }
     }
-    let blocks = Selector::parse("p,li,td,div,body").unwrap();
-    let nested = Selector::parse(":scope > div, :scope > p").unwrap();
+    static BLOCKS: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("p,li,td,div,body").unwrap());
+    static NESTED: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse(":scope > div, :scope > p").unwrap());
     let mut seen = BTreeSet::new();
     for p in pages.iter().filter(|p| seen.insert(*p)).take(16) {
         if !p.rsplit_once('.').is_some_and(|(_, e)| {
@@ -272,9 +274,9 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         let text = bindery_formats::decode_xml_text(&bytes, p)
             .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
         let html = Html::parse_document(&text);
-        for block in html.select(&blocks) {
+        for block in html.select(&BLOCKS) {
             if block.value().name() == "body" && block.child_elements().next().is_some()
-                || block.value().name() == "div" && block.select(&nested).next().is_some()
+                || block.value().name() == "div" && block.select(&NESTED).next().is_some()
             {
                 continue;
             }

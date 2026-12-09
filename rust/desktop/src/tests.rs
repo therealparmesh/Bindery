@@ -2187,6 +2187,7 @@ fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
             books_two,
             None,
             "Sent".into(),
+            crate::theme::StatusLevel::Success,
         ))
     });
     drain_job(&mut state);
@@ -2200,6 +2201,7 @@ fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
             vec![],
             None,
             "Removed".into(),
+            crate::theme::StatusLevel::Success,
         ))
     });
     drain_job(&mut state);
@@ -2798,7 +2800,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
     let before = rt.state.tools.prefs.auto_convert;
     click(&mut rt, "pref-auto-convert-send");
     assert_eq!(rt.state.tools.prefs.auto_convert, !before);
-    assert!(rt.state.tools.prefs.dirty);
+    assert!(rt.state.tools.prefs.adding_dirty);
     // Switching tabs must not wipe the unsaved edit.
     click(&mut rt, "prefs-metadata");
     click(&mut rt, "prefs-adding");
@@ -3048,11 +3050,11 @@ fn wave4_desktop_regression_guards() {
     assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
     assert_ne!(s.message, "Pasted cover image from clipboard.");
 
-    // 4. PrefsState.dirty clears on save so unloaded tabs can reload.
+    // 4. PrefsState.metadata_dirty clears on save so unloaded tabs can reload.
     s.tools.prefs.loaded = false;
-    s.tools.prefs.dirty = true;
+    s.tools.prefs.metadata_dirty = true;
     s.apply_update(Ok(crate::Update::MetadataPrefsSaved), None);
-    assert!(!s.tools.prefs.dirty);
+    assert!(!s.tools.prefs.metadata_dirty);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 
     // 5. strip_html_description decodes &amp; last (no double-unescaping).
@@ -3079,5 +3081,167 @@ fn wave4_desktop_regression_guards() {
     assert!(
         rt.find("prefs-adding-panel").is_some(),
         "Preferences must render even when no library is open"
+    );
+}
+
+#[test]
+fn pass2_audit_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src1 = dir.path().join("alpha.txt");
+    let src2 = dir.path().join("beta.txt");
+    std::fs::write(&src1, b"alpha body").unwrap();
+    std::fs::write(&src2, b"beta body").unwrap();
+    let (id1, _) = bindery_catalogue::import_file(&root, &src1).unwrap();
+    let (id2, _) = bindery_catalogue::import_file(&root, &src2).unwrap();
+
+    // 1. Cmd+Shift+F and Cmd+Shift+A must NOT be swallowed by handle_library_key.
+    let mut s = State::default();
+    s.set_library(Library::open(&root).unwrap());
+    let mut rt = rune::Runtime::new(
+        s,
+        ui::view,
+        (1100., 760.),
+        rune::Env {
+            scale: 1.,
+            system_dark: false,
+        },
+    );
+    rt.frame(0.5);
+    let shift_cmd = rune::Mods {
+        cmd: true,
+        shift: true,
+        ..Default::default()
+    };
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("f".into()),
+        mods: shift_cmd,
+    });
+    rt.frame(0.5);
+    assert!(
+        !rt.state.focused_inputs.contains("search"),
+        "Cmd+Shift+F must not focus the library search box"
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("a".into()),
+        mods: shift_cmd,
+    });
+    rt.frame(0.5);
+    assert!(
+        rt.state.selected_books.is_empty(),
+        "Cmd+Shift+A must not select all matching books"
+    );
+    let plain_cmd = rune::Mods {
+        cmd: true,
+        ..Default::default()
+    };
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("f".into()),
+        mods: plain_cmd,
+    });
+    rt.frame(0.5);
+    assert!(
+        rt.state.focused_inputs.contains("search"),
+        "plain Cmd+F must focus the library search box"
+    );
+
+    // 2a. set_library must NOT restore a dirty editor if the edited book was deleted.
+    rt.state.focused_inputs.clear();
+    rt.state.select(Some(id1));
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Unsaved Edit".into());
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    bindery_catalogue::remove(&root, id1).unwrap();
+    rt.state.set_library(Library::open(&root).unwrap());
+    assert!(
+        rt.state.editor.is_none(),
+        "dirty editor must not be restored when its book was removed"
+    );
+
+    // 2b. menu-refresh after confirming discard must close the dirty editor instead of restoring it.
+    rt.state.select(Some(id2));
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Unsaved Beta".into());
+    rt.update(|st, tx| {
+        assert!(crate::trigger_native_menu(st, "menu-refresh", tx));
+    });
+    assert!(
+        rt.state.editor.as_ref().unwrap().confirm_discard,
+        "first Cmd+R must ask to confirm discard"
+    );
+    rt.update(|st, tx| {
+        assert!(crate::trigger_native_menu(st, "menu-refresh", tx));
+    });
+    drain_job(&mut rt.state);
+    assert!(
+        rt.state.editor.is_none(),
+        "second Cmd+R after confirm_discard must discard the dirty editor"
+    );
+
+    // 3. StatusLevel propagation on Update::Catalogue / Update::Notice.
+    rt.state.apply_update(
+        Ok(crate::Update::Catalogue(
+            Library::open(&root).unwrap(),
+            "Updated 0 books with 2 errors: boom".into(),
+            crate::theme::StatusLevel::Error,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+    rt.state.apply_update(
+        Ok(crate::Update::Notice(
+            "Sent 0 books (1 error: failed).".into(),
+            crate::theme::StatusLevel::Error,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+
+    // 4. set_library on same-library reload clears pending_refresh.
+    rt.state.pending_refresh = true;
+    rt.state.set_library(Library::open(&root).unwrap());
+    assert!(
+        !rt.state.pending_refresh,
+        "same-library reload must clear pending_refresh"
+    );
+    assert!(!rt.state.flush_pending_refresh());
+
+    // 5. Per-tab PrefsState dirty tracking: saving OutputFormat must not wipe unsaved AddingPrefs.
+    rt.state.tools.prefs.loaded = false;
+    rt.state.tools.prefs.auto_convert = true;
+    rt.state.mark_adding_prefs_dirty();
+    rt.state
+        .apply_update(Ok(crate::Update::OutputFormatSaved("AZW3".into())), None);
+    let stale = crate::prefs_ui::LoadedPrefs::load(true);
+    rt.state
+        .apply_update(Ok(crate::Update::PrefsLoaded(Box::new(stale))), None);
+    assert!(
+        rt.state.tools.prefs.auto_convert,
+        "unsaved AddingPrefs edit must survive OutputFormatSaved + PrefsLoaded"
+    );
+    assert!(rt.state.tools.prefs.adding_dirty);
+
+    // 6. Opening Bulk Edit directly triggers refresh_trash() so removed books are populated.
+    rt.state.open_bulk_editor();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rt.state.poll_background_loads() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for trash_loader"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        rt.state.tools_visible,
+        "open_bulk_editor must open tools view"
     );
 }

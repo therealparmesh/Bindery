@@ -452,6 +452,8 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         return false;
     }
     if (k.mods.cmd || k.mods.ctrl)
+        && !k.mods.shift
+        && !k.mods.alt
         && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("f"))
     {
         tx.focus("search", true);
@@ -461,6 +463,8 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         return false;
     }
     if (k.mods.cmd || k.mods.ctrl)
+        && !k.mods.shift
+        && !k.mods.alt
         && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("a"))
     {
         s.select_all_matching();
@@ -1893,7 +1897,7 @@ fn catalogue_filter_bar(
                 .disabled(s.busy)
                 .on_press(|s: &mut State| {
                     s.full_text = Some(Default::default());
-                    s.message.clear();
+                    s.clear_message();
                 })
                 .build(theme::tonal_kit_ref(p))
                 .key("find-book-text"),

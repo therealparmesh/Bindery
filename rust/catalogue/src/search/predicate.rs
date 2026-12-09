@@ -34,7 +34,7 @@ impl Comparison {
         use Ordering::*;
         match self {
             Self::Equal => cmp == Some(Equal),
-            Self::Different => cmp != Some(Equal),
+            Self::Different => matches!(cmp, Some(Less | Greater)),
             Self::Greater => cmp == Some(Greater),
             Self::AtLeast => matches!(cmp, Some(Greater | Equal)),
             Self::Less => cmp == Some(Less),
@@ -83,13 +83,20 @@ impl Number {
         .filter(|n| n.is_finite())
         .ok_or_else(|| format!("Non-numeric value in query: {s}"))?;
         let wanted = if kind == NumberKind::HalfRating {
-            (wanted * 2.).round_ties_even()
+            let scaled = (wanted * 2.).round_ties_even();
+            if !scaled.is_finite() {
+                return Err(format!("Non-numeric value in query: {s}"));
+            }
+            scaled
         } else {
             wanted
         };
         Ok(Self { op, wanted, kind })
     }
     pub(super) fn test(&self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
         let value = match self.kind {
             NumberKind::Rating => value.floor(),
             NumberKind::CustomRating => (value / 2.).floor(),

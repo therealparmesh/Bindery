@@ -555,7 +555,13 @@ impl State {
                 None => folder::folder_books(&dir),
             }
             .map_err(|e| e.to_string())?;
-            Ok(Update::Folder(dir, books, model, String::new()))
+            Ok(Update::Folder(
+                dir,
+                books,
+                model,
+                String::new(),
+                crate::theme::StatusLevel::Info,
+            ))
         });
     }
     fn remove_mounted(&mut self) {
@@ -580,6 +586,7 @@ impl State {
                 books,
                 model,
                 format!("Removed “{}”.", book.title),
+                crate::theme::StatusLevel::Success,
             ))
         });
     }
@@ -614,6 +621,7 @@ impl State {
                     books.map_err(|e| e.to_string())?,
                     model,
                     format!("Sent “{}”.", sent.title),
+                    crate::theme::StatusLevel::Success,
                 ))
             },
         );
@@ -671,7 +679,7 @@ impl State {
                     &current_books,
                     &profile.config,
                 )
-                .unwrap_or(0);
+                .map_err(|e| e.to_string())?;
                 Some((report.updated, shelves))
             } else {
                 None
@@ -696,7 +704,13 @@ impl State {
                     crate::theme::plural(updated_cache, "book", "books")
                 ),
             };
-            Ok(Update::Folder(dir, books, model, msg))
+            Ok(Update::Folder(
+                dir,
+                books,
+                model,
+                msg,
+                crate::theme::StatusLevel::Success,
+            ))
         });
     }
     fn send_selected_folder(&mut self) {
@@ -739,17 +753,23 @@ impl State {
                 } else {
                     folder::folder_books(&dir)
                 };
-                let msg = if errors.is_empty() {
-                    format!(
-                        "Sent {} to reader storage.",
-                        crate::theme::plural(sent, "book", "books")
+                let (msg, level) = if errors.is_empty() {
+                    (
+                        format!(
+                            "Sent {} to reader storage.",
+                            crate::theme::plural(sent, "book", "books")
+                        ),
+                        crate::theme::StatusLevel::Success,
                     )
                 } else {
-                    format!(
-                        "Sent {} ({}: {}).",
-                        crate::theme::plural(sent, "book", "books"),
-                        crate::theme::plural(errors.len(), "error", "errors"),
-                        errors.join("; ")
+                    (
+                        format!(
+                            "Sent {} ({}: {}).",
+                            crate::theme::plural(sent, "book", "books"),
+                            crate::theme::plural(errors.len(), "error", "errors"),
+                            errors.join("; ")
+                        ),
+                        crate::theme::StatusLevel::Error,
                     )
                 };
                 Ok(Update::Folder(
@@ -757,54 +777,68 @@ impl State {
                     books.map_err(|e| e.to_string())?,
                     model,
                     msg,
+                    level,
                 ))
             },
         );
     }
     fn receive_mounted(&mut self, tx: &mut Tx, import: bool) {
         let (Some(folder), Some(book)) = (
-            &self.devices.folder,
+            self.devices.folder.clone(),
             self.devices
                 .mounted_selected
-                .and_then(|i| self.devices.books.get(i)),
+                .and_then(|i| self.devices.books.get(i))
+                .cloned(),
         ) else {
             return;
         };
-        let Ok(root) = folder.canonicalize() else {
-            self.set_error("Reader storage disconnected.");
-            return;
-        };
-        let Ok(source) = root.join(&book.path).canonicalize() else {
-            self.set_error("Reader book is unavailable.");
-            return;
-        };
-        if !source.starts_with(root) || !source.is_file() {
-            self.set_error("Invalid reader book path.");
-            return;
-        }
-        let mut name = source
+        let mut name = Path::new(&book.path)
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if book.path.starts_with(".kobo/kepub/") && source.extension().is_none() {
+        if book.path.starts_with(".kobo/kepub/") && Path::new(&book.path).extension().is_none() {
             name.push_str(".kepub.epub");
+        }
+        fn resolve_mounted_source(folder: &Path, rel: &str) -> Result<PathBuf, String> {
+            let root = folder
+                .canonicalize()
+                .map_err(|_| "Reader storage disconnected.".to_string())?;
+            let source = root
+                .join(rel)
+                .canonicalize()
+                .map_err(|_| "Reader book is unavailable.".to_string())?;
+            if !source.starts_with(&root) || !source.is_file() {
+                return Err("Invalid reader book path.".into());
+            }
+            Ok(source)
         }
         if import {
             let Some(library) = self.root() else { return };
             let title = book.title.clone();
+            let rel = book.path;
             self.run("Adding mounted reader book…", move || {
+                let source = resolve_mounted_source(&folder, &rel)?;
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let local = temp.path().join(name);
                 std::fs::copy(&source, &local).map_err(|e| e.to_string())?;
                 let (_, warning) =
                     bindery_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
+                let (msg, level) = match warning {
+                    Some(w) => (w, crate::theme::StatusLevel::Info),
+                    None => (
+                        format!("Added “{title}”."),
+                        crate::theme::StatusLevel::Success,
+                    ),
+                };
                 Ok(Update::Catalogue(
                     crate::Library::open(&library)?,
-                    warning.unwrap_or_else(|| format!("Added “{title}”.")),
+                    msg,
+                    level,
                 ))
             });
         } else {
+            let rel = book.path;
             tx.save_file(
                 FileDialogOptions {
                     file_name: Some(name),
@@ -812,7 +846,9 @@ impl State {
                 },
                 move |s: &mut State, answer, _| {
                     if let Some(dest) = s.picked(answer) {
+                        let folder = folder.clone();
                         s.run("Saving reader book…", move || {
+                            let source = resolve_mounted_source(&folder, &rel)?;
                             let parent = dest.parent().ok_or("Select a destination file")?;
                             let mut tmp = tempfile::NamedTempFile::new_in(parent)
                                 .map_err(|e| e.to_string())?;
@@ -821,7 +857,10 @@ impl State {
                             std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
                             tmp.as_file().sync_all().map_err(|e| e.to_string())?;
                             tmp.persist(&dest).map_err(|e| e.to_string())?;
-                            Ok(Update::Notice(format!("Saved {}.", dest.display())))
+                            Ok(Update::Notice(
+                                format!("Saved {}.", dest.display()),
+                                crate::theme::StatusLevel::Success,
+                            ))
                         });
                     }
                 },
@@ -845,10 +884,14 @@ impl State {
                     .map_err(|e| e.to_string())?;
                 return Ok(Update::Notice(
                     "Updated details on the wireless reader.".into(),
+                    crate::theme::StatusLevel::Success,
                 ));
             }
             connection.send(book).map_err(|e| e.to_string())?;
-            Ok(Update::Notice("Sent book to wireless reader.".into()))
+            Ok(Update::Notice(
+                "Sent book to wireless reader.".into(),
+                crate::theme::StatusLevel::Success,
+            ))
         };
         if metadata_only {
             self.run("Updating book details…", send);
@@ -895,20 +938,26 @@ impl State {
                         Err(e) => errors.push(e.to_string()),
                     }
                 }
-                let msg = if errors.is_empty() {
-                    format!(
-                        "Sent {} to wireless reader.",
-                        crate::theme::plural(sent, "book", "books")
+                let (msg, level) = if errors.is_empty() {
+                    (
+                        format!(
+                            "Sent {} to wireless reader.",
+                            crate::theme::plural(sent, "book", "books")
+                        ),
+                        crate::theme::StatusLevel::Success,
                     )
                 } else {
-                    format!(
-                        "Sent {} ({}: {}).",
-                        crate::theme::plural(sent, "book", "books"),
-                        crate::theme::plural(errors.len(), "error", "errors"),
-                        errors.join("; ")
+                    (
+                        format!(
+                            "Sent {} ({}: {}).",
+                            crate::theme::plural(sent, "book", "books"),
+                            crate::theme::plural(errors.len(), "error", "errors"),
+                            errors.join("; ")
+                        ),
+                        crate::theme::StatusLevel::Error,
                     )
                 };
-                Ok(Update::Notice(msg))
+                Ok(Update::Notice(msg, level))
             },
         );
     }
@@ -931,7 +980,10 @@ impl State {
         let path = book.path.clone();
         self.run("Removing selected book from reader…", move || {
             connection.delete(path).map_err(|e| e.to_string())?;
-            Ok(Update::Notice("Removed selected book from reader.".into()))
+            Ok(Update::Notice(
+                "Removed selected book from reader.".into(),
+                crate::theme::StatusLevel::Success,
+            ))
         });
     }
     fn receive_wireless(&mut self, tx: &mut Tx, import: bool) {
@@ -962,10 +1014,14 @@ impl State {
                     .map_err(|e| e.to_string())?;
                 let (_, warning) =
                     bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
-                Ok(Update::Catalogue(
-                    crate::Library::open(&root)?,
-                    warning.unwrap_or_else(|| format!("Added “{}”.", book.title)),
-                ))
+                let (msg, level) = match warning {
+                    Some(w) => (w, crate::theme::StatusLevel::Info),
+                    None => (
+                        format!("Added “{}”.", book.title),
+                        crate::theme::StatusLevel::Success,
+                    ),
+                };
+                Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
             });
         } else {
             tx.save_file(
@@ -980,7 +1036,10 @@ impl State {
                             connection
                                 .download(remote, to.clone())
                                 .map_err(|e| e.to_string())?;
-                            Ok(Update::Notice(format!("Saved {}.", to.display())))
+                            Ok(Update::Notice(
+                                format!("Saved {}.", to.display()),
+                                crate::theme::StatusLevel::Success,
+                            ))
                         })
                     }
                 },
@@ -1093,7 +1152,10 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     let c = w.connection.clone();
                     s.run("Refreshing reader…", move || {
                         c.refresh().map_err(|e| e.to_string())?;
-                        Ok(Update::Notice("Reader refreshed.".into()))
+                        Ok(Update::Notice(
+                            "Reader refreshed.".into(),
+                            crate::theme::StatusLevel::Success,
+                        ))
                     })
                 }));
             if s.selected_books.len() >= 2 {
@@ -1133,7 +1195,10 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     let connection = w.connection.clone();
                     s.run("Ejecting reader…", move || {
                         connection.eject().map_err(|e| e.to_string())?;
-                        Ok(Update::Notice("Reader ejected.".into()))
+                        Ok(Update::Notice(
+                            "Reader ejected.".into(),
+                            crate::theme::StatusLevel::Success,
+                        ))
                     });
                 },
             ));
@@ -1969,7 +2034,7 @@ mod transfer_tests {
         };
         assert!(warning.is_none());
         s.device_converted(library, after, warning);
-        let Update::Folder(_, books, _, msg) = wait_job(&mut s) else {
+        let Update::Folder(_, books, _, msg, _) = wait_job(&mut s) else {
             panic!("Expected folder update after batch send")
         };
         assert_eq!(books.len(), 2, "{msg}");
@@ -1998,7 +2063,7 @@ mod transfer_tests {
         s.devices.books = folder::folder_books(&volume).unwrap();
 
         s.update_mounted_metadata();
-        let Update::Folder(_, books, _, _) = wait_job(&mut s) else {
+        let Update::Folder(_, books, _, _, _) = wait_job(&mut s) else {
             panic!("Expected folder update after metadata sync")
         };
         assert_eq!(books.len(), 1);

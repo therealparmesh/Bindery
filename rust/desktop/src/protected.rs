@@ -76,10 +76,13 @@ impl State {
                 crate::theme::plural(added, "book", "books"),
                 crate::theme::plural(duplicates, "duplicate", "duplicates")
             );
-            if !errors.is_empty() {
-                msg.push_str(&format!("\n{}", errors.join("\n")))
-            }
-            Ok(Update::Catalogue(crate::Library::open(&root)?, msg))
+            let level = if errors.is_empty() {
+                crate::theme::StatusLevel::Success
+            } else {
+                msg.push_str(&format!("\n{}", errors.join("\n")));
+                crate::theme::StatusLevel::Error
+            };
+            Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
         });
     }
 }
@@ -180,14 +183,15 @@ pub fn view(s: &State, p: Palette) -> El {
                                                 }
                                                 s.run("Importing purchased books…", move || {
                                                     let mut rows = Vec::new();
-                                                    for file in files {
+                                                    let mut had_error = false;
+                                                    for file in &files {
                                                         let name = file
                                                             .file_name()
                                                             .unwrap_or_default()
                                                             .to_string_lossy();
                                                         rows.push(
                                                             match protected::import_file(
-                                                                &root, &file, &key,
+                                                                &root, file, &key,
                                                             ) {
                                                                 Ok(Some(id)) => format!(
                                                                     "{name}: added as book {id}"
@@ -195,13 +199,22 @@ pub fn view(s: &State, p: Palette) -> El {
                                                                 Ok(None) => {
                                                                     format!("{name}: duplicate")
                                                                 }
-                                                                Err(e) => format!("{name}: {e}"),
+                                                                Err(e) => {
+                                                                    had_error = true;
+                                                                    format!("{name}: {e}")
+                                                                }
                                                             },
                                                         )
                                                     }
+                                                    let level = if had_error {
+                                                        crate::theme::StatusLevel::Error
+                                                    } else {
+                                                        crate::theme::StatusLevel::Success
+                                                    };
                                                     Ok(Update::Catalogue(
                                                         crate::Library::open(&root)?,
                                                         rows.join("\n"),
+                                                        level,
                                                     ))
                                                 });
                                             },

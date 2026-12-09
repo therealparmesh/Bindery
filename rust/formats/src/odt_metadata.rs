@@ -655,7 +655,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
     };
     let updated_meta = update_meta_xml(&raw_meta, fields)?;
 
-    save_edited(path, |out_file| {
+    save_edited(path, move |out_file| {
         let mut writer = ZipWriter::new(out_file);
         for i in 0..zip.len() {
             let item = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -682,6 +682,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
             .map_err(|e| e.to_string())?;
         writer.write_all(&updated_meta).map_err(|e| e.to_string())?;
         writer.finish().map_err(|e| e.to_string())?;
+        drop(zip);
         Ok(())
     })
 }

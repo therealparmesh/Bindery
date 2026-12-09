@@ -990,3 +990,144 @@ fn corrupt_http_200_cover_never_beats_valid_lower_priority_cover() {
     let m = r.api.lookup(&q).unwrap();
     assert_eq!(m.cover.as_deref(), Some(valid_open_library.as_slice()));
 }
+
+#[test]
+fn nook_desktop_editions_populates_values_identifiers() {
+    let link = "https://www.barnesandnoble.com/w/night-harbor/10001?ean=9780743273565";
+    let doc = format!(
+        r#"<div class='product__contributor'><a href='/authors/iris'>Iris Park</a></div><script type='application/ld+json'>{{"@graph":[{{"publisher":"Shelf Press","datePublished":"2020-01-02","hasVariant":[{{"url":"{link}","sku":"9780743273565","bookFormat":"https://schema.org/EBook","name":"Night Harbor"}}]}}]}}</script>"#
+    );
+    let q = Lookup {
+        identifiers: [("nook".into(), link.into())].into(),
+        ..Default::default()
+    };
+    let r = run(vec![ok(doc.as_bytes())]);
+    let editions = r.api.desktop_editions(&q).unwrap();
+    assert_eq!(editions.len(), 1);
+    let ids = editions[0].values.get("identifiers").unwrap();
+    assert!(ids.contains("isbn:9780743273565"), "got {ids}");
+    assert!(ids.contains(&format!("nook:{link}")), "got {ids}");
+}
+
+#[test]
+fn search_queries_unescape_authors_and_pace_google_images() {
+    let q = Lookup {
+        title: "Night Harbor".into(),
+        authors: "Barnes && Noble & Second Author".into(),
+        sources: vec!["Google".into()],
+        ..Default::default()
+    };
+    // 1. Google web fallback unescapes &&.
+    let empty_feed = b"<feed xmlns='http://www.w3.org/2005/Atom'/>";
+    let r = run(vec![ok(empty_feed), ok(b"<html></html>")]);
+    assert!(r.api.lookup(&q).is_err());
+    let calls = r.calls.lock().unwrap();
+    let web_params = calls[1].query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        web_params["q"],
+        "Night Harbor Barnes & Noble Second Author site:books.google.com"
+    );
+
+    // 2. Amazon search unescapes &&.
+    let mut qa = q.clone();
+    qa.sources = vec!["Amazon.com".into()];
+    let r = run(vec![ok(b"<html></html>")]);
+    assert!(r.api.lookup(&qa).is_err());
+    let calls = r.calls.lock().unwrap();
+    let amz_params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(amz_params["k"], "Night Harbor Barnes & Noble Second Author");
+
+    // 3. Google Images unescapes && and shares google search pacing.
+    let r = run(vec![ok(b"<html></html>"), ok(b"<html></html>")]);
+    assert!(r.api.image_covers(&q, true).unwrap().is_empty());
+    assert!(r.api.image_covers(&q, true).unwrap().is_empty());
+    let calls = r.calls.lock().unwrap();
+    let img_params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        img_params["as_q"],
+        "Night Harbor Barnes & Noble Second Author"
+    );
+    assert_eq!(*r.waits.lock().unwrap(), [Duration::from_secs(2)]);
+}
+
+#[test]
+fn empty_google_id_falls_back_and_malformed_second_detail_preserves_first() {
+    let cover = png_bytes(100, 150);
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&fixture("google.xml")),
+        ok(&cover),
+    ]);
+    let q = query("Google", &[("google", "   "), ("isbn", "9780743273565")]);
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(
+        r.calls.lock().unwrap()[0].domain(),
+        Some("books.google.com")
+    );
+
+    // Two entries in feed: first detail is valid XML, second detail is malformed HTML.
+    let first_xml = String::from_utf8(fixture("google.xml")).unwrap();
+    let second_entry = first_xml
+        .split("<entry>")
+        .nth(1)
+        .unwrap()
+        .split("</entry>")
+        .next()
+        .unwrap()
+        .replace("harbor123", "broken456");
+    let feed = first_xml.replace("</feed>", &format!("<entry>{second_entry}</entry></feed>"));
+    let r = run(vec![
+        ok(feed.as_bytes()),
+        ok(&fixture("google.xml")),
+        ok(b"<html>not xml"),
+        ok(&cover),
+    ]);
+    let m = r
+        .api
+        .lookup(&query("Google", &[("isbn", "9780743273565")]))
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert!(
+        m.notices
+            .iter()
+            .any(|n| n.contains("Invalid Google Books feed")),
+        "expected parse notice, got {:?}",
+        m.notices
+    );
+}
+
+#[test]
+fn cached_cover_normalizes_hyphenated_isbn_and_amazon_prefers_isbn13() {
+    let r = run(vec![ok(b"cover-bytes")]);
+    r.api
+        .remember_cover(
+            "Edelweiss",
+            "SKU1",
+            Some(&"9780743273565".to_owned()),
+            "https://images.example/cover.jpg",
+        )
+        .unwrap();
+    let ids = BTreeMap::from([("isbn".into(), "978-0-7432-7356-5".into())]);
+    assert_eq!(
+        r.api.cached_cover("Edelweiss", &ids).unwrap().as_deref(),
+        Some(b"cover-bytes".as_slice())
+    );
+
+    let html = br#"<html><body>
+        <span id="productTitle">Night Harbor</span>
+        <div id="detailBullets_feature_div"><ul>
+            <li>ISBN-13 : 978-0-7432-7356-5</li>
+            <li>ISBN-10 : 0743273567</li>
+        </ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B012345678")]), false)
+        .unwrap();
+    assert_eq!(
+        m.identifiers.get("isbn").map(String::as_str),
+        Some("9780743273565")
+    );
+}

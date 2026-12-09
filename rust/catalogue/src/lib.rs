@@ -114,7 +114,10 @@ fn connect_read(root: &Path) -> Result<Connection> {
         return Ok(db);
     }
     drop(db);
-    drop(connect(root)?);
+    {
+        let _lock = journal::LibraryLock::take(root)?;
+        drop(connect(root)?);
+    }
     open()
 }
 pub fn create(root: &Path) -> Result<()> {

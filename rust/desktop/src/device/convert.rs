@@ -16,6 +16,7 @@ pub(crate) struct AfterConversion {
     mounted_folder: Option<PathBuf>,
     mtp: bool,
     xteink: bool,
+    persisted_auto_convert: bool,
     send: SendJob,
 }
 pub(super) struct OfferItem {
@@ -31,9 +32,10 @@ pub(crate) struct Prompt {
     after: AfterConversion,
 }
 
-fn run_conversion(prompt: Prompt, persist_always: bool) -> Result<Update> {
+fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
     if persist_always {
         bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
+        prompt.after.persisted_auto_convert = true;
     }
     let mut failures = Vec::new();
     let total = prompt.offers.len();
@@ -108,6 +110,7 @@ impl State {
                     mounted_folder,
                     mtp,
                     xteink,
+                    persisted_auto_convert: false,
                     send: Box::new(send),
                 },
             };
@@ -164,6 +167,7 @@ impl State {
                     mounted_folder,
                     mtp,
                     xteink,
+                    persisted_auto_convert: false,
                     send: Box::new(send),
                 },
             };
@@ -229,6 +233,10 @@ impl State {
         job: AfterConversion,
         warning: Option<String>,
     ) {
+        if job.persisted_auto_convert {
+            self.devices.auto_convert = true;
+            self.tools.prefs.auto_convert = true;
+        }
         if self.root().as_ref() != Some(&library.root) {
             if let Some(w) = warning {
                 self.set_error(w);
@@ -293,8 +301,6 @@ pub(super) fn mount_dialog(prompt: &Prompt, busy: bool, p: Palette, overlays: &m
                     p,
                     !busy,
                     |s, _| {
-                        s.devices.auto_convert = true;
-                        s.tools.prefs.auto_convert = true;
                         if let Some(pr) = s.devices.conversion.take() {
                             s.convert_then_send(pr, true)
                         }
@@ -391,7 +397,7 @@ mod tests {
         };
         assert!(warning.is_none());
         s.device_converted(library, after, warning);
-        let Update::Folder(_, books, _, _) = result(&mut s) else {
+        let Update::Folder(_, books, _, _, _) = result(&mut s) else {
             panic!("Folder transfer missing")
         };
         let attached = s.book().unwrap();
@@ -417,6 +423,7 @@ mod tests {
             mounted_folder: Some(volume),
             mtp: false,
             xteink: false,
+            persisted_auto_convert: false,
             send: Box::new(|| panic!("send closure must not run after folder disconnect")),
         };
         assert!(disconnected.current_reader(&job));

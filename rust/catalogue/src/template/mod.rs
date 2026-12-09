@@ -8,6 +8,34 @@ pub use stored::Stored;
 mod syntax;
 use syntax::Expr;
 
+const MAX_TEMPLATE_NESTING_DEPTH: usize = 32;
+
+thread_local! {
+    static TEMPLATE_NESTING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct TemplateDepthGuard;
+
+impl TemplateDepthGuard {
+    fn enter() -> Result<Self> {
+        TEMPLATE_NESTING_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_TEMPLATE_NESTING_DEPTH {
+                Err("Template nesting is too deep".into())
+            } else {
+                depth.set(current + 1);
+                Ok(Self)
+            }
+        })
+    }
+}
+
+impl Drop for TemplateDepthGuard {
+    fn drop(&mut self) {
+        TEMPLATE_NESTING_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 pub(crate) fn validate_program(source: &str) -> Result<()> {
     syntax::parse(source).map(|_| ())
 }
@@ -43,6 +71,7 @@ impl Context<'_> {
         }
     }
     pub fn program(&self, source: &str, current: &str) -> Result<String> {
+        let _guard = TemplateDepthGuard::enter()?;
         let tree = syntax::parse(source)?;
         let mut state = State {
             ctx: self,
@@ -853,10 +882,11 @@ impl Context<'_> {
         ))
     }
     pub fn render(&self, template: &str) -> Result<String> {
+        let _guard = TemplateDepthGuard::enter()?;
         if template.trim_start().starts_with("python:") {
             return Err("Python templates are not supported".into());
         }
-        if let Some(program) = template.strip_prefix("program:") {
+        if let Some(program) = template.trim_start().strip_prefix("program:") {
             return self
                 .program(program, "")
                 .map(|v| v.trim_matches(' ').to_owned());
@@ -1015,5 +1045,27 @@ mod tests {
         };
         assert_eq!(qctx.render("{title:re('a\"b',_)| [|]}").unwrap(), "[x_y]");
         assert_eq!(qctx.render("{series:re(',_)| (|)}").unwrap(), "(O_Brien)");
+    }
+
+    #[test]
+    fn re_group_recursion_hits_depth_limit_and_leading_space_program_runs() {
+        use serde_json::json;
+        let meta = json!({
+            "title": "program:re_group('a', '(a)', $$title)",
+        });
+        let lookup = |k: &str| Ok(meta[k].as_str().unwrap_or_default().to_owned());
+        let ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: None,
+        };
+        let err = ctx
+            .render("program:re_group('a', '(a)', $$title)")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("too deep"),
+            "expected nesting depth error, got: {err}"
+        );
+        assert_eq!(ctx.render("  program:'ok'").unwrap(), "ok");
     }
 }

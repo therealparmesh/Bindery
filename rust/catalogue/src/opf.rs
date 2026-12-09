@@ -226,7 +226,14 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
     let path = crate::journal::path_inside(dir, Path::new("metadata.opf"))?;
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMPTY.into(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            EMPTY.into()
+        }
         Err(e) => return Err(e.into()),
     };
     let source = match Document::parse(&source) {
@@ -366,5 +373,13 @@ mod tests {
         let repaired = fs::read_to_string(&opf_path).unwrap();
         assert!(Document::parse(&repaired).is_ok());
         assert!(repaired.contains("Press"));
+
+        // Non-UTF-8 corrupt sidecar is also regenerated cleanly.
+        fs::write(&opf_path, [0xff, 0xfe, 0xfd]).unwrap();
+        let fields2 = std::collections::BTreeMap::from([("publisher".into(), "Press 2".into())]);
+        crate::edit(&root, id, &fields2, None).unwrap();
+        let repaired2 = fs::read_to_string(&opf_path).unwrap();
+        assert!(Document::parse(&repaired2).is_ok());
+        assert!(repaired2.contains("Press 2"));
     }
 }

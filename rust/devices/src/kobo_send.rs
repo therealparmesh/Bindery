@@ -298,29 +298,37 @@ pub(super) fn after_send(
     config: &Value,
 ) -> io::Result<()> {
     let main = if slot == Storage::Main {
-        root
+        root.canonicalize()?
     } else if let Some(main) = profile.main_storage.as_deref() {
-        main
+        main.canonicalize()?
     } else {
         return Ok(());
     };
-    let db_dir = main.join(".kobo");
-    let path = db_dir.join("KoboReader.sqlite");
-    if !db_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_dir())
-        || !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_file())
-    {
-        return Ok(());
+    let db_path = main.join(".kobo/KoboReader.sqlite");
+    match fs::symlink_metadata(&db_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::other(
+                "Refusing to follow symlink for KoboReader.sqlite",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     }
+    let path = folder::verify_no_symlinks_within(&main, &db_path)?;
     let mut db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
-    let ver: i64 = db
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(io::Error::other)?;
-    if ver < 53 {
+    let legacy = profile.config == "KOBO";
+    let max = if legacy { 170 } else { 222 };
+    let allow_newer = crate::kobo_shelves::allows_newer_firmware(config, legacy);
+    if ver < 53 || (!allow_newer && ver > max) {
         return Ok(());
     }
     let id = format!(
@@ -333,7 +341,6 @@ pub(super) fn after_send(
         rel.to_string_lossy().replace('\\', "/")
     );
     let size = i64::try_from(size).map_err(io::Error::other)?;
-    let tx = db.transaction().map_err(io::Error::other)?;
     tx.execute(
         "DELETE FROM content WHERE ContentID=? AND Accessibility=1 AND IsDownloaded IN ('false',0)",
         [&id],
@@ -347,7 +354,7 @@ pub(super) fn after_send(
     }
     tx.commit().map_err(io::Error::other)?;
     if config["upload_covers"] != true {
-        let version = version_info(main);
+        let version = version_info(&main);
         let fields: Vec<_> = version.trim().split(',').collect();
         let (full, tolino) = screen(profile.usb_product, fields.last().copied().unwrap_or(""));
         let fw = fields
@@ -370,7 +377,7 @@ pub(super) fn after_send(
             )
         } else {
             (
-                main,
+                main.as_path(),
                 if tree || tolino {
                     ".kobo-images"
                 } else {
@@ -416,4 +423,100 @@ pub(super) fn after_send(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_send_skips_unsupported_dbversion_and_rejects_symlink_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Kobo");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let db_path = dev.join(".kobo/KoboReader.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (999);
+             CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Accessibility INTEGER, IsDownloaded TEXT, ___FileSize INTEGER);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', 6, -1, 'true', 100);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap()
+            .clone();
+        let config = serde_json::json!({
+            "override_kobo_replace_existing": true,
+            "upload_covers": true,
+            "support_newer_firmware": false,
+        });
+        after_send(
+            &dev,
+            Path::new("Dune.epub"),
+            &profile,
+            Storage::Main,
+            999,
+            &config,
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let size: i64 = conn
+            .query_row(
+                "SELECT ___FileSize FROM content WHERE ContentID = 'file:///mnt/onboard/Dune.epub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(size, 100, "unsupported dbversion must not be mutated");
+        drop(conn);
+
+        let allow_config = serde_json::json!({
+            "override_kobo_replace_existing": true,
+            "upload_covers": true,
+            "support_newer_firmware": true,
+        });
+        after_send(
+            &dev,
+            Path::new("Dune.epub"),
+            &profile,
+            Storage::Main,
+            999,
+            &allow_config,
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let updated_size: i64 = conn
+            .query_row(
+                "SELECT ___FileSize FROM content WHERE ContentID = 'file:///mnt/onboard/Dune.epub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_size, 999);
+        drop(conn);
+
+        #[cfg(unix)]
+        {
+            let link_dev = dir.path().join("SymlinkKobo");
+            fs::create_dir_all(link_dev.join(".kobo")).unwrap();
+            std::os::unix::fs::symlink(&db_path, link_dev.join(".kobo/KoboReader.sqlite")).unwrap();
+            assert!(
+                after_send(
+                    &link_dev,
+                    Path::new("Dune.epub"),
+                    &profile,
+                    Storage::Main,
+                    123,
+                    &allow_config,
+                )
+                .is_err()
+            );
+        }
+    }
 }

@@ -347,10 +347,11 @@ impl State {
                 session.download(&path, &book).map_err(|e| e.to_string())?;
                 let (_, warning) =
                     bindery_catalogue::import_file(&root, &book).map_err(|e| e.to_string())?;
-                Ok(Update::Catalogue(
-                    crate::Library::open(&root)?,
-                    warning.unwrap_or_else(|| format!("Added {name}.")),
-                ))
+                let (msg, level) = match warning {
+                    Some(w) => (w, crate::theme::StatusLevel::Info),
+                    None => (format!("Added {name}."), crate::theme::StatusLevel::Success),
+                };
+                Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
             });
         } else {
             tx.save_file(
@@ -364,7 +365,10 @@ impl State {
                         let reader = session;
                         s.run("Saving X4 book…", move || {
                             reader.download(&remote, &dest).map_err(|e| e.to_string())?;
-                            Ok(Update::Notice(format!("Saved {}.", dest.display())))
+                            Ok(Update::Notice(
+                                format!("Saved {}.", dest.display()),
+                                crate::theme::StatusLevel::Success,
+                            ))
                         });
                     }
                 },

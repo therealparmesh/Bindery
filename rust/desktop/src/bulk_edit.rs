@@ -345,6 +345,7 @@ impl State {
             self.tools.bulk.sync_custom_columns(&lib.custom_columns);
         }
         self.tools.open_bulk_tab();
+        self.refresh_trash();
         self.focused_inputs.clear();
         self.clear_message();
     }
@@ -394,20 +395,26 @@ impl State {
         };
         self.run("Applying bulk metadata changes…", move || {
             let report = bulk::apply(&root, &ids, &spec).map_err(|e| e.to_string())?;
-            let msg = if report.errors.is_empty() {
-                format!(
-                    "Updated {}.",
-                    theme::plural(report.updated, "book", "books")
+            let (msg, level) = if report.errors.is_empty() {
+                (
+                    format!(
+                        "Updated {}.",
+                        theme::plural(report.updated, "book", "books")
+                    ),
+                    theme::StatusLevel::Success,
                 )
             } else {
-                format!(
-                    "Updated {} with {}: {}.",
-                    theme::plural(report.updated, "book", "books"),
-                    theme::plural(report.errors.len(), "error", "errors"),
-                    report.errors.join("; ")
+                (
+                    format!(
+                        "Updated {} with {}: {}.",
+                        theme::plural(report.updated, "book", "books"),
+                        theme::plural(report.errors.len(), "error", "errors"),
+                        report.errors.join("; ")
+                    ),
+                    theme::StatusLevel::Error,
                 )
             };
-            Ok(Update::Catalogue(crate::Library::open(&root)?, msg))
+            Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
         });
     }
 }

@@ -113,7 +113,7 @@ fn load_annotations(
 impl State {
     pub fn open_annotations(&mut self, book_id: Option<i64>) {
         self.annotations = Some(Pane::new(book_id));
-        self.message.clear();
+        self.clear_message();
         self.refresh_annotations();
     }
 
@@ -360,10 +360,10 @@ impl State {
                         .map_err(|e| e.to_string())?,
                 };
                 std::fs::write(&dest, text).map_err(|e| e.to_string())?;
-                Ok(Update::Notice(format!(
-                    "Exported annotations to {}.",
-                    dest.display()
-                )))
+                Ok(Update::Notice(
+                    format!("Exported annotations to {}.", dest.display()),
+                    theme::StatusLevel::Success,
+                ))
             });
         });
     }

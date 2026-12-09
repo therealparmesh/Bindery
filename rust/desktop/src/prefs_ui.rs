@@ -26,7 +26,9 @@ pub(crate) struct PrefsState {
     pub(crate) bindery_dir: Option<PathBuf>,
     pub(crate) migrated_libraries: Vec<PathBuf>,
     pub(crate) loaded: bool,
-    pub(crate) dirty: bool,
+    pub(crate) adding_dirty: bool,
+    pub(crate) conversion_dirty: bool,
+    pub(crate) metadata_dirty: bool,
 }
 
 impl Default for PrefsState {
@@ -59,7 +61,9 @@ impl Default for PrefsState {
             bindery_dir: None,
             migrated_libraries: Vec::new(),
             loaded: false,
-            dirty: false,
+            adding_dirty: false,
+            conversion_dirty: false,
+            metadata_dirty: false,
         }
     }
 }
@@ -111,11 +115,15 @@ impl LoadedPrefs {
 
 impl PrefsState {
     pub(crate) fn apply_loaded(&mut self, loaded: LoadedPrefs) {
-        self.adding = loaded.adding;
-        self.auto_convert = loaded.auto_convert;
-        self.output_format = loaded.output_format;
-        self.output_format_combo = rune_kit::ComboboxState::default();
-        self.input_order = TextEdit::new(loaded.input_order);
+        if !self.adding_dirty {
+            self.adding = loaded.adding;
+            self.auto_convert = loaded.auto_convert;
+        }
+        if !self.conversion_dirty {
+            self.output_format = loaded.output_format;
+            self.output_format_combo = rune_kit::ComboboxState::default();
+            self.input_order = TextEdit::new(loaded.input_order);
+        }
         self.calibre_dir = loaded.calibre_dir;
         self.bindery_dir = loaded.bindery_dir;
         if let Some(libs) = loaded.migrated_libraries
@@ -123,12 +131,13 @@ impl PrefsState {
         {
             self.migrated_libraries = libs;
         }
-        if let Some(metadata) = loaded.metadata {
+        if !self.metadata_dirty
+            && let Some(metadata) = loaded.metadata
+        {
             self.max_tags = NumberFieldState::new(Some(f64::from(metadata.max_tags)));
             self.metadata = metadata;
         }
         self.loaded = true;
-        self.dirty = false;
     }
 }
 
@@ -150,7 +159,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         ready && st.adding.add_formats_to_existing,
         move |s, idx, _| {
             if let Some(&val) = automerge_values.get(idx) {
-                s.mark_prefs_dirty();
+                s.mark_adding_prefs_dirty();
                 s.tools.prefs.adding.automerge = val.to_owned();
             }
         },
@@ -173,7 +182,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s| {
-                s.mark_prefs_dirty();
+                s.mark_adding_prefs_dirty();
                 s.tools.prefs.adding.add_formats_to_existing =
                     !s.tools.prefs.adding.add_formats_to_existing
             },
@@ -199,7 +208,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s| {
-                s.mark_prefs_dirty();
+                s.mark_adding_prefs_dirty();
                 s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert;
             },
         )))
@@ -395,7 +404,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                                         p,
                                         ready,
                                         |s: &mut State| {
-                                            s.mark_prefs_dirty();
+                                            s.mark_conversion_prefs_dirty();
                                             &mut s.tools.prefs.input_order
                                         },
                                     )
@@ -449,7 +458,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             p,
             ready,
             move |s| {
-                s.mark_prefs_dirty();
+                s.mark_metadata_prefs_dirty();
                 let entry = s
                     .tools
                     .prefs
@@ -481,7 +490,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .on_choose(|s: &mut State, picked: &str, _| {
             s.tools.prefs.amazon_domain_open = false;
             if let Some(dom) = picked.strip_prefix("amazon.") {
-                s.mark_prefs_dirty();
+                s.mark_metadata_prefs_dirty();
                 s.tools.prefs.metadata.amazon_domain = dom.to_owned();
             }
         })
@@ -510,7 +519,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             p,
             ready,
             |s| {
-                s.mark_prefs_dirty();
+                s.mark_metadata_prefs_dirty();
                 s.tools.prefs.metadata.append_comments = !s.tools.prefs.metadata.append_comments;
             },
         )))
@@ -530,7 +539,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                         .caret_color(p.primary)
                         .disabled(!ready)
                         .on_edit(|s: &mut State| {
-                            s.mark_prefs_dirty();
+                            s.mark_metadata_prefs_dirty();
                             &mut s.tools.prefs.max_tags
                         })
                         .on_focus_change(|s: &mut State, focused, _| {

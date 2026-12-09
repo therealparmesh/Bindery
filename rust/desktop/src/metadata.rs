@@ -232,7 +232,7 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 }
 
 pub(crate) struct Editor {
-    book_id: i64,
+    pub(crate) book_id: i64,
     original: Values,
     editions: Option<(LookupQuery, Vec<bindery_providers::BookMetadata>)>,
     pub(crate) custom: Vec<CustomField>,
@@ -494,7 +494,7 @@ impl Editor {
         self.field_text(key)
     }
 
-    fn set_field_text(&mut self, key: &str, value: String) {
+    pub(crate) fn set_field_text(&mut self, key: &str, value: String) {
         if let Some(i) = FIELDS.iter().position(|(k, _)| *k == key) {
             if key == "pubdate" {
                 self.pubdate_field
@@ -1069,6 +1069,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 "Metadata saved.".into(),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -1110,6 +1111,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 "Metadata and cover saved.".into(),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -2616,10 +2618,10 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                                         let root = s.root();
                                         s.run("Saving cover…", move || {
                                             actions::save_cover_copy(root.as_deref(), &src, &dest)?;
-                                            Ok(Update::Notice(format!(
-                                                "Saved cover to {}.",
-                                                dest.display()
-                                            )))
+                                            Ok(Update::Notice(
+                                                format!("Saved cover to {}.", dest.display()),
+                                                theme::StatusLevel::Success,
+                                            ))
                                         });
                                     }
                                 });
@@ -2857,6 +2859,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 return false;
             }
             if (k.mods.cmd || k.mods.ctrl)
+                && !k.mods.shift
+                && !k.mods.alt
                 && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("s"))
             {
                 s.save_metadata();

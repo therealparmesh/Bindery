@@ -1028,25 +1028,34 @@ impl Profile {
     }
 }
 
-fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
-    let parse = |data: &[u8]| -> Vec<Value> { serde_json::from_slice(data).unwrap_or_default() };
-    match fs::read(root.join(&profile.cache)) {
-        Ok(data) => Ok(parse(&data)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if profile.config == "FOLDER_DEVICE_FOR_CONFIG" && profile.cache == "metadata.calibre" {
-                let legacy = root.join(".metadata.calibre");
-                if legacy
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_file())
-                    && let Ok(data) = fs::read(legacy)
-                {
-                    return Ok(parse(&data));
-                }
-            }
-            Ok(vec![])
+fn read_contained_file(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to follow symlink on reader",
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Ok(None),
+        Ok(_) => {
+            let safe = verify_no_symlinks_within(root, path)?;
+            fs::read(safe).map(Some)
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
+    let parse = |data: &[u8]| -> Vec<Value> { serde_json::from_slice(data).unwrap_or_default() };
+    if let Some(data) = read_contained_file(root, &root.join(&profile.cache))? {
+        return Ok(parse(&data));
+    }
+    if profile.config == "FOLDER_DEVICE_FOR_CONFIG"
+        && profile.cache == "metadata.calibre"
+        && let Ok(Some(data)) = read_contained_file(root, &root.join(".metadata.calibre"))
+    {
+        return Ok(parse(&data));
+    }
+    Ok(vec![])
 }
 
 fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
@@ -1251,16 +1260,12 @@ fn update_driveinfo(
     library: Option<&Path>,
 ) -> io::Result<()> {
     let path = root.join("driveinfo.calibre");
-    let mut info: Value = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match fs::read(root.join(".driveinfo.calibre")) {
-                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
-                Err(e2) if e2.kind() == io::ErrorKind::NotFound => json!({}),
-                Err(e2) => return Err(e2),
-            }
-        }
-        Err(e) => return Err(e),
+    let mut info: Value = match read_contained_file(root, &path)? {
+        Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+        None => match read_contained_file(root, &root.join(".driveinfo.calibre"))? {
+            Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+            None => json!({}),
+        },
     };
     if !info.is_object() {
         info = json!({});
@@ -1336,16 +1341,22 @@ pub fn open_mounted_for_library(
             profile.main_storage.as_deref()
         };
         if let Some(kobo_root) = kobo_root {
-            let meta_changed =
-                crate::kobo_metadata::sync_for_device(kobo_root, lib, &books, &profile.config)?
-                    .updated
-                    > 0;
-            let shelves_changed = crate::kobo_shelves::sync_all_for_device(
+            let meta_changed = crate::kobo_metadata::sync_for_device_storage(
+                kobo_root,
+                lib,
+                &books,
+                &profile.config,
+                Some(storage),
+            )?
+            .updated
+                > 0;
+            let shelves_changed = crate::kobo_shelves::sync_all_for_device_storage(
                 kobo_root,
                 profile.usb_product,
                 lib,
                 &books,
                 &profile.config,
+                Some(storage),
             )
             .map_err(io::Error::other)?
                 > 0;
@@ -2253,5 +2264,23 @@ mod driver_prefs_tests {
         assert_eq!(config_file("whitespace.json").unwrap(), json!({}));
         assert!(config_file("corrupt.json").is_err());
         assert_eq!(config_file("missing.json").unwrap(), Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_cache_and_driveinfo_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.json");
+        fs::write(&outside, b"[]").unwrap();
+        let dev = tmp.path().join("Reader");
+        fs::create_dir_all(&dev).unwrap();
+        let dev = dev.canonicalize().unwrap();
+
+        std::os::unix::fs::symlink(&outside, dev.join("metadata.calibre")).unwrap();
+        assert!(metadata_cache_for(&dev, &Profile::folder()).is_err());
+        fs::remove_file(dev.join("metadata.calibre")).unwrap();
+
+        std::os::unix::fs::symlink(&outside, dev.join("driveinfo.calibre")).unwrap();
+        assert!(update_driveinfo(&dev, &Profile::folder(), Storage::Main, None).is_err());
     }
 }

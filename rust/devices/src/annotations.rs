@@ -54,10 +54,20 @@ fn kobo_color_name(code: Option<i64>) -> Option<String> {
 
 /// Read highlights, notes, and bookmarks from a mounted Kobo reader's `.kobo/KoboReader.sqlite`.
 fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
-    let db_path = device_root.join(".kobo").join("KoboReader.sqlite");
-    if !db_path.is_file() {
-        return Ok(Vec::new());
+    let root = device_root.canonicalize()?;
+    let db_path = root.join(".kobo").join("KoboReader.sqlite");
+    match fs::symlink_metadata(&db_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::other(
+                "Refusing to follow symlink for KoboReader.sqlite",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => return Ok(Vec::new()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     }
+    let db_path = crate::folder::verify_no_symlinks_within(&root, &db_path)?;
     let db = crate::folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(io::Error::other)?;
     let (has_color, has_type, has_date_created, has_date_modified) = db
@@ -204,11 +214,29 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
 
 /// Read highlights, notes, and bookmarks from a mounted Kindle's `documents/My Clippings.txt`.
 fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+    let root = device_root.canonicalize()?;
     let candidates = [
-        device_root.join("documents").join("My Clippings.txt"),
-        device_root.join("My Clippings.txt"),
+        root.join("documents").join("My Clippings.txt"),
+        root.join("My Clippings.txt"),
     ];
-    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+    let mut resolved = None;
+    for candidate in candidates {
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other(
+                    "Refusing to follow symlink for My Clippings.txt",
+                ));
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                resolved = Some(crate::folder::verify_no_symlinks_within(&root, &candidate)?);
+                break;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(path) = resolved else {
         return Ok(Vec::new());
     };
     let raw_bytes = fs::read(path)?;
@@ -275,8 +303,9 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
                     .and_then(|s| s.strip_suffix(".lua"))
                 && !raw_fmt.is_empty()
                 && raw_fmt.chars().all(|c| c.is_ascii_alphanumeric())
-                && let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(raw_bytes) = fs::read(&path)
             {
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let fmt = raw_fmt.to_ascii_uppercase();
                 let stem = dir
                     .file_stem()
@@ -1054,5 +1083,62 @@ mod tests {
                 .iter()
                 .any(|a| a.highlighted_text.contains("on Arrakis."))
         );
+    }
+
+    #[test]
+    fn imports_non_utf8_koreader_sidecar_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("dune.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Reader");
+        fs::create_dir_all(dev.join("Dune.sdr")).unwrap();
+        let mut lua = Vec::new();
+        lua.extend_from_slice(
+            b"return {\n    [\"doc_props\"] = {\n        [\"title\"] = \"Dune\",\n        [\"authors\"] = \"Frank Herbert\",\n    },\n    [\"annotations\"] = {\n        [1] = {\n            [\"datetime\"] = \"2026-04-03 10:00:00\",\n            [\"drawer\"] = \"lighten\",\n            [\"text\"] = \"Caf",
+        );
+        lua.push(0xE9);
+        lua.extend_from_slice(
+            b" on Caladan\",\n            [\"page\"] = 12,\n        },\n    },\n}\n",
+        );
+        fs::write(dev.join("Dune.sdr/metadata.epub.lua"), lua).unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(unmatched, 0);
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].highlighted_text.contains("on Caladan"));
+
+        #[cfg(unix)]
+        {
+            let outside_clip = dir.path().join("outside_clippings.txt");
+            fs::write(&outside_clip, b"Dune (Frank Herbert)\n==========\n").unwrap();
+            let clip_dev = dir.path().join("ClipLink");
+            fs::create_dir_all(clip_dev.join("documents")).unwrap();
+            std::os::unix::fs::symlink(&outside_clip, clip_dev.join("documents/My Clippings.txt"))
+                .unwrap();
+            assert!(import_from_mounted(&clip_dev, &lib).is_err());
+
+            let outside_db = dir.path().join("outside.sqlite");
+            fs::write(&outside_db, b"not-a-db").unwrap();
+            let kobo_dev = dir.path().join("KoboLink");
+            fs::create_dir_all(kobo_dev.join(".kobo")).unwrap();
+            std::os::unix::fs::symlink(&outside_db, kobo_dev.join(".kobo/KoboReader.sqlite"))
+                .unwrap();
+            assert!(import_from_mounted(&kobo_dev, &lib).is_err());
+        }
     }
 }

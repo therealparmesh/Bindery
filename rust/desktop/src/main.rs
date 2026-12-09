@@ -52,9 +52,10 @@ enum Update {
         Vec<bindery_devices::DeviceBook>,
         Option<device::Mounted>,
         String,
+        theme::StatusLevel,
     ),
     FolderEjected(String),
-    Catalogue(Library, String),
+    Catalogue(Library, String, theme::StatusLevel),
     CreatedEmptyBook(Library, i64),
     LibraryCheck(bindery_catalogue::check::Report),
     DeviceSendPrompt(Box<device::convert::Prompt>),
@@ -89,7 +90,7 @@ enum Update {
     BulkSrPreview(Vec<(i64, String, String)>),
     XteinkMatch(Option<i64>),
     FolderFilesFound(PathBuf, Vec<PathBuf>),
-    Notice(String),
+    Notice(String, theme::StatusLevel),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
     ExtractedMetadata(i64, String, Box<bindery_formats::BookMetadata>),
     CoverDraftReady(i64, PathBuf, String),
@@ -369,6 +370,16 @@ impl State {
         self.message_level = theme::StatusLevel::Info;
     }
 
+    pub(crate) fn set_status(&mut self, msg: impl Into<String>, level: theme::StatusLevel) {
+        let text = msg.into();
+        if text.is_empty() {
+            self.clear_message();
+        } else {
+            self.message = text;
+            self.message_level = level;
+        }
+    }
+
     pub(crate) fn record_recent_library(&mut self, path: &Path) {
         if let Some(pos) = self.recent_libraries.iter().position(|p| p == path) {
             let item = self.recent_libraries.remove(pos);
@@ -385,7 +396,10 @@ impl State {
         let was_saving_editor = std::mem::take(&mut self.saving_editor);
         let preserved_editor = if !switching_root
             && !was_saving_editor
-            && self.editor.as_ref().is_some_and(metadata::Editor::is_dirty)
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.is_dirty() && lib.books.iter().any(|b| b.id == e.book_id))
         {
             self.editor.take()
         } else {
@@ -424,7 +438,6 @@ impl State {
             self.drop_hover_library = false;
             self.active_virtual_library = None;
             self.pending_edit_book = None;
-            self.pending_refresh = false;
             self.query = TextEdit::new("");
             self.focused_inputs.clear();
         } else {
@@ -489,6 +502,7 @@ impl State {
                 self.tools.bulk.sr_dest = None;
             }
         }
+        self.pending_refresh = false;
         self.record_recent_library(&lib.root);
         self.all_categories = cats;
         self.scoped_categories = None;
@@ -723,13 +737,9 @@ impl State {
                 self.set_success(batch.summary());
                 self.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
             }
-            Ok(Update::Catalogue(lib, message)) => {
+            Ok(Update::Catalogue(lib, message, level)) => {
                 self.set_library(lib);
-                if message.is_empty() {
-                    self.clear_message();
-                } else {
-                    self.set_success(message);
-                }
+                self.set_status(message, level);
             }
             Ok(Update::CreatedEmptyBook(lib, id)) => {
                 self.pending_edit_book = Some(id);
@@ -786,7 +796,7 @@ impl State {
             }
             Ok(Update::AddingPrefsSaved(auto_convert)) => {
                 self.devices.auto_convert = auto_convert;
-                self.tools.prefs.dirty = false;
+                self.tools.prefs.adding_dirty = false;
                 if !self.tools.prefs.loaded {
                     self.reload_prefs();
                 }
@@ -794,7 +804,6 @@ impl State {
             }
             Ok(Update::OutputFormatSaved(fmt)) => {
                 self.tools.prefs.output_format = fmt.clone();
-                self.tools.prefs.dirty = false;
                 if !self.tools.prefs.loaded {
                     self.reload_prefs();
                 }
@@ -802,14 +811,14 @@ impl State {
             }
             Ok(Update::InputOrderSaved(normalized)) => {
                 self.tools.prefs.input_order = TextEdit::new(normalized);
-                self.tools.prefs.dirty = false;
+                self.tools.prefs.conversion_dirty = false;
                 if !self.tools.prefs.loaded {
                     self.reload_prefs();
                 }
                 self.set_success("Saved preferred input format order.");
             }
             Ok(Update::MetadataPrefsSaved) => {
-                self.tools.prefs.dirty = false;
+                self.tools.prefs.metadata_dirty = false;
                 if !self.tools.prefs.loaded {
                     self.reload_prefs();
                 }
@@ -819,7 +828,9 @@ impl State {
                 let n_files = report.files_migrated.len();
                 let n_libs = report.libraries_found.len();
                 self.tools.prefs.migrated_libraries = report.libraries_found;
-                self.tools.prefs.dirty = false;
+                self.tools.prefs.adding_dirty = false;
+                self.tools.prefs.conversion_dirty = false;
+                self.tools.prefs.metadata_dirty = false;
                 self.tools.prefs.loaded = false;
                 self.reload_prefs();
                 let msg = match (n_files, n_libs) {
@@ -917,18 +928,14 @@ impl State {
             Ok(Update::XteinkSaved(settings)) => self.apply_xteink_saved(settings),
             Ok(Update::Kobo(path, books)) => self.set_kobo_source(path, books),
             Ok(Update::Mtp(response)) => self.apply_mtp(response),
-            Ok(Update::Folder(dir, books, model, msg)) => {
+            Ok(Update::Folder(dir, books, model, msg, level)) => {
                 self.devices.mounted_selected = None;
                 self.devices.clear_mounted_editors();
                 self.devices.model = model;
                 self.devices.folder = Some(dir);
                 self.devices.books = books;
                 self.sync_on_device_filter();
-                if msg.is_empty() {
-                    self.clear_message();
-                } else {
-                    self.set_success(msg);
-                }
+                self.set_status(msg, level);
             }
             Ok(Update::FolderEjected(msg)) => {
                 self.devices.disconnect_folder();
@@ -964,8 +971,8 @@ impl State {
                 if !loaded.recent_libraries.is_empty() {
                     self.recent_libraries = loaded.recent_libraries.clone();
                 }
-                if !self.tools.prefs.dirty {
-                    self.tools.prefs.apply_loaded(*loaded);
+                self.tools.prefs.apply_loaded(*loaded);
+                if !self.tools.prefs.adding_dirty {
                     self.devices.auto_convert = self.tools.prefs.auto_convert;
                 }
             }
@@ -977,7 +984,7 @@ impl State {
             Ok(Update::Attachments(root, id, entries)) => {
                 self.attachment_result(&root, id, entries)
             }
-            Ok(Update::Notice(m)) => self.set_success(m),
+            Ok(Update::Notice(m, level)) => self.set_status(m, level),
             Err(m) => {
                 self.saving_editor = false;
                 self.set_error(m);
@@ -1041,6 +1048,8 @@ impl State {
 
     pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
         if self.library.is_some() && !self.busy && !files.is_empty() && self.can_leave_editor() {
+            self.editor = None;
+            self.focused_inputs.clear();
             self.import(files.to_vec());
         }
     }
@@ -1218,7 +1227,11 @@ impl State {
                     theme::plural(rep.added_formats, "format", "formats")
                 )
             };
-            Ok(Update::Catalogue(Library::open(&root)?, msg))
+            Ok(Update::Catalogue(
+                Library::open(&root)?,
+                msg,
+                theme::StatusLevel::Success,
+            ))
         });
     }
 
@@ -1379,21 +1392,27 @@ impl State {
             move || {
                 let rep = bindery_catalogue::bulk::embed_metadata(&root, &ids)
                     .map_err(|e| e.to_string())?;
-                let msg = if rep.errors.is_empty() {
-                    format!(
-                        "Embedded metadata into {} ({} skipped).",
-                        theme::plural(rep.updated_formats, "format", "formats"),
-                        rep.skipped_formats
+                let (msg, level) = if rep.errors.is_empty() {
+                    (
+                        format!(
+                            "Embedded metadata into {} ({} skipped).",
+                            theme::plural(rep.updated_formats, "format", "formats"),
+                            rep.skipped_formats
+                        ),
+                        theme::StatusLevel::Success,
                     )
                 } else {
-                    format!(
-                        "Embedded {} with {}: {}",
-                        theme::plural(rep.updated_formats, "format", "formats"),
-                        theme::plural(rep.errors.len(), "error", "errors"),
-                        rep.errors.join("; ")
+                    (
+                        format!(
+                            "Embedded {} with {}: {}",
+                            theme::plural(rep.updated_formats, "format", "formats"),
+                            theme::plural(rep.errors.len(), "error", "errors"),
+                            rep.errors.join("; ")
+                        ),
+                        theme::StatusLevel::Error,
                     )
                 };
-                Ok(Update::Catalogue(Library::open(&root)?, msg))
+                Ok(Update::Catalogue(Library::open(&root)?, msg, level))
             },
         );
     }
@@ -1441,9 +1460,13 @@ impl State {
                             )
                         };
                         if delete_after {
-                            Ok(Update::Catalogue(Library::open(&src)?, msg))
+                            Ok(Update::Catalogue(
+                                Library::open(&src)?,
+                                msg,
+                                theme::StatusLevel::Success,
+                            ))
                         } else {
-                            Ok(Update::Notice(msg))
+                            Ok(Update::Notice(msg, theme::StatusLevel::Success))
                         }
                     },
                 );
@@ -1793,12 +1816,14 @@ impl State {
             } else {
                 Library::open(&path)?
             };
-            let message = bindery_catalogue::preferences::remember(&lib.root)
-                .err()
-                .map_or_else(String::new, |e| {
-                    format!("Opened library. Could not remember it: {e}")
-                });
-            Ok(Update::Catalogue(lib, message))
+            let (message, level) = match bindery_catalogue::preferences::remember(&lib.root) {
+                Ok(()) => (String::new(), theme::StatusLevel::Info),
+                Err(e) => (
+                    format!("Opened library. Could not remember it: {e}"),
+                    theme::StatusLevel::Error,
+                ),
+            };
+            Ok(Update::Catalogue(lib, message, level))
         });
     }
 
@@ -1818,7 +1843,11 @@ impl State {
     fn refresh(&mut self) {
         if let Some(path) = self.root() {
             self.run("Refreshing library…", move || {
-                Ok(Update::Catalogue(Library::open(&path)?, String::new()))
+                Ok(Update::Catalogue(
+                    Library::open(&path)?,
+                    String::new(),
+                    theme::StatusLevel::Info,
+                ))
             });
         }
     }
@@ -1843,6 +1872,7 @@ impl State {
                 Ok(Update::Catalogue(
                     Library::open(&root)?,
                     "Book restored.".into(),
+                    theme::StatusLevel::Success,
                 ))
             })
         }
@@ -1884,6 +1914,7 @@ impl State {
                             Ok(Update::Catalogue(
                                 Library::open(&root)?,
                                 "Format added.".into(),
+                                theme::StatusLevel::Success,
                             ))
                         });
                     }
@@ -1904,11 +1935,10 @@ impl State {
                         options
                             .save_book(&root, &book, &out)
                             .map_err(|e| e.to_string())?;
-                        Ok(Update::Notice(format!(
-                            "Saved “{}” to {}.",
-                            book.title,
-                            out.display()
-                        )))
+                        Ok(Update::Notice(
+                            format!("Saved “{}” to {}.", book.title, out.display()),
+                            theme::StatusLevel::Success,
+                        ))
                     });
                 }
             },
@@ -1929,7 +1959,10 @@ impl State {
             if let Some(out) = s.picked(answer) {
                 s.run("Saving a copy…", move || {
                     actions::export_copy(&root, id, &src, &out)?;
-                    Ok(Update::Notice(format!("Saved {}.", out.display())))
+                    Ok(Update::Notice(
+                        format!("Saved {}.", out.display()),
+                        theme::StatusLevel::Success,
+                    ))
                 });
             }
         });
@@ -1948,6 +1981,7 @@ impl State {
             Ok(Update::Catalogue(
                 Library::open(&root)?,
                 "Moved book to library trash.".into(),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -1972,19 +2006,25 @@ impl State {
                     Err(e) => errors.push(format!("#{id}: {e}")),
                 }
             }
-            let msg = if errors.is_empty() {
-                format!(
-                    "Moved {} to library trash.",
-                    theme::plural(removed, "book", "books")
+            let (msg, level) = if errors.is_empty() {
+                (
+                    format!(
+                        "Moved {} to library trash.",
+                        theme::plural(removed, "book", "books")
+                    ),
+                    theme::StatusLevel::Success,
                 )
             } else {
-                format!(
-                    "Moved {} to library trash ({}).",
-                    theme::plural(removed, "book", "books"),
-                    theme::plural(errors.len(), "error", "errors")
+                (
+                    format!(
+                        "Moved {} to library trash ({}).",
+                        theme::plural(removed, "book", "books"),
+                        theme::plural(errors.len(), "error", "errors")
+                    ),
+                    theme::StatusLevel::Error,
                 )
             };
-            Ok(Update::Catalogue(Library::open(&root)?, msg))
+            Ok(Update::Catalogue(Library::open(&root)?, msg, level))
         });
     }
 
@@ -2013,11 +2053,14 @@ impl State {
                                 .map_err(|e| e.to_string())?;
                             saved += 1;
                         }
-                        Ok(Update::Notice(format!(
-                            "Saved {} to {}.",
-                            theme::plural(saved, "book", "books"),
-                            out.display()
-                        )))
+                        Ok(Update::Notice(
+                            format!(
+                                "Saved {} to {}.",
+                                theme::plural(saved, "book", "books"),
+                                out.display()
+                            ),
+                            theme::StatusLevel::Success,
+                        ))
                     });
                 }
             },
@@ -2069,22 +2112,28 @@ impl State {
                     Err(e) => errors.push(format!("#{id}: {e}")),
                 }
             }
-            let msg = if errors.is_empty() {
-                format!(
-                    "Converted {} to {}.",
-                    theme::plural(converted, "book", "books"),
-                    ext.to_uppercase()
+            let (msg, level) = if errors.is_empty() {
+                (
+                    format!(
+                        "Converted {} to {}.",
+                        theme::plural(converted, "book", "books"),
+                        ext.to_uppercase()
+                    ),
+                    theme::StatusLevel::Success,
                 )
             } else {
-                format!(
-                    "Converted {} to {} ({}: {}).",
-                    theme::plural(converted, "book", "books"),
-                    ext.to_uppercase(),
-                    theme::plural(errors.len(), "error", "errors"),
-                    errors.join("; ")
+                (
+                    format!(
+                        "Converted {} to {} ({}: {}).",
+                        theme::plural(converted, "book", "books"),
+                        ext.to_uppercase(),
+                        theme::plural(errors.len(), "error", "errors"),
+                        errors.join("; ")
+                    ),
+                    theme::StatusLevel::Error,
                 )
             };
-            Ok(Update::Catalogue(Library::open(&root)?, msg))
+            Ok(Update::Catalogue(Library::open(&root)?, msg, level))
         });
     }
 
@@ -2107,6 +2156,7 @@ impl State {
             Ok(Update::Catalogue(
                 Library::open(&root)?,
                 format!("{verb} {} for this book.", ext.to_uppercase()),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -2131,7 +2181,10 @@ impl State {
             if let Some(out) = s.picked(answer) {
                 s.run("Converting book…", move || {
                     actions::convert(&root, id, &src, &out)?;
-                    Ok(Update::Notice(format!("Saved {}.", out.display())))
+                    Ok(Update::Notice(
+                        format!("Saved {}.", out.display()),
+                        theme::StatusLevel::Success,
+                    ))
                 });
             }
         });
@@ -2333,6 +2386,8 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         Some("mod+r"),
         |s, _| {
             if s.library.is_some() && !s.busy && s.can_leave_editor() {
+                s.editor = None;
+                s.focused_inputs.clear();
                 s.refresh();
             }
         },
@@ -2395,6 +2450,8 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
                 && let Some(id) = s.selected
                 && s.can_leave_editor()
             {
+                s.editor = None;
+                s.focused_inputs.clear();
                 s.embed_metadata_for(vec![id]);
             }
         },
@@ -2517,7 +2574,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
             if s.library.is_some() && !s.busy && s.can_leave_editor() {
                 s.leave_transient_screens();
                 s.full_text = Some(Default::default());
-                s.message.clear();
+                s.clear_message();
             }
         },
     ),

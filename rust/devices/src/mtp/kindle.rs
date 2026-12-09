@@ -124,13 +124,20 @@ where
                         Err(err) => Some(Err(err)),
                     }
                 }));
-                let _ = storage
+                if let Err(restore) = storage
                     .upload(
                         parent,
                         NewObjectInfo::file(&old.filename, restore_len),
                         restore_chunks,
                     )
-                    .await;
+                    .await
+                {
+                    let (_, path) = backup.keep().map_err(io::Error::other)?;
+                    return Err(io::Error::other(format!(
+                        "Could not update {name} ({e}) or restore it ({restore}). Original saved at {}",
+                        path.display()
+                    )));
+                }
                 return Err(io::Error::other(e.to_string()));
             }
         }

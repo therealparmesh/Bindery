@@ -75,6 +75,16 @@ pub(crate) fn split_authors_escaped(s: &str) -> Vec<String> {
     out
 }
 
+fn search_query_terms(q: &Lookup) -> String {
+    let mut parts = Vec::new();
+    let title = q.title.trim();
+    if !title.is_empty() {
+        parts.push(title.to_owned());
+    }
+    parts.extend(split_authors_escaped(&q.authors));
+    parts.join(" ")
+}
+
 pub(crate) fn isbn(s: &str) -> Option<String> {
     let digits: Vec<u32> = s
         .chars()
@@ -279,7 +289,12 @@ impl Providers {
 
     fn google(&self, q: &Lookup) -> Result<Vec<BookMetadata>, FetchError> {
         let mut details = Vec::new();
-        if let Some(id) = q.identifiers.get("google") {
+        if let Some(id) = q
+            .identifiers
+            .get("google")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             details.push(google_detail(id));
         }
         if details.is_empty() {
@@ -299,9 +314,7 @@ impl Providers {
         }
         if details.is_empty() {
             let isbn = q.identifiers.get("isbn").and_then(|s| isbn(s));
-            let terms = isbn
-                .clone()
-                .unwrap_or_else(|| format!("{} {}", q.title, q.authors));
+            let terms = isbn.clone().unwrap_or_else(|| search_query_terms(q));
             if !terms.trim().is_empty() {
                 let mut search = Url::parse("https://www.google.com/search").unwrap();
                 search
@@ -353,7 +366,15 @@ impl Providers {
                 }
                 Err(error) => return Err(error),
             };
-            if let Some((m, _, thumb)) = google_entries(&bytes)?
+            let parsed = match google_entries(&bytes) {
+                Ok(entries) => entries,
+                Err(error) if !editions.is_empty() => {
+                    editions[0].notices.push(error.to_string());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some((m, _, thumb)) = parsed
                 .into_iter()
                 .find(|(m, _, _)| m.values.contains_key("title"))
             {
@@ -444,7 +465,14 @@ impl Providers {
         );
         for item in root.select(&sel("#detailBullets_feature_div li, #productDetailsTable li, #productDetails_detailBullets_sections1 tr")){
             let s=text(item).replace(['\u{200e}','\u{200f}'],""); let lower=s.to_lowercase();
-            if lower.starts_with("isbn") && let Some(id)=s.split(':').next_back().and_then(isbn){m.identifiers.insert("isbn".into(),id);}
+            if lower.starts_with("isbn")
+                && let Some(id) = s.split(':').next_back().and_then(isbn)
+                && m.identifiers
+                    .get("isbn")
+                    .is_none_or(|existing| id.len() > existing.len())
+            {
+                m.identifiers.insert("isbn".into(), id);
+            }
             if lower.starts_with("publisher") && let Some((_,v))=s.split_once(':'){m.insert("publisher",v.trim().to_owned());}
         }
         let source = if region == "com" {
@@ -500,7 +528,7 @@ impl Providers {
                 _ => {}
             }
         }
-        let title = format!("{} {}", q.title, q.authors).trim().to_owned();
+        let title = search_query_terms(q);
         let terms = id.or_else(|| q.identifiers.get("isbn").and_then(|s| isbn(s)));
         let mut queries = Vec::new();
         if let Some(s) = terms {
@@ -584,7 +612,7 @@ impl Providers {
                 })
                 .map(|(_, v)| v.clone())
         };
-        let id = match (id, identifiers.get("isbn")) {
+        let id = match (id, identifiers.get("isbn").and_then(|s| isbn(s))) {
             (Some(id), _) => Some(id),
             (None, Some(isbn)) => db
                 .query_row(
@@ -891,13 +919,14 @@ impl Providers {
             pairs
                 .append_pair("as_st", "y")
                 .append_pair("udm", "2")
-                .append_pair("as_q", format!("{} {}", q.title, q.authors).trim())
+                .append_pair("as_q", &search_query_terms(q))
                 .append_pair("safe", "images")
                 .append_pair("imgar", "t|xt");
             if size != "any" {
                 pairs.append_pair("imgsz", size);
             }
         }
+        self.pace_search("google").map_err(|e| e.to_string())?;
         let raw = self.get(url).map_err(|e| e.to_string())?;
         let doc = parse_page(&raw, "Google Images").map_err(|e| e.to_string())?;
         let html = String::from_utf8_lossy(&raw);

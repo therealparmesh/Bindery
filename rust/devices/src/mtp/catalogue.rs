@@ -216,58 +216,7 @@ impl Reader {
         name: &str,
         bytes: Vec<u8>,
     ) -> io::Result<()> {
-        if self.device.supports_rename() {
-            return kindle::put_bytes(storage, parent, name, bytes, true).await;
-        }
-        let existing = storage
-            .list_objects(parent)
-            .await
-            .map_err(io::Error::other)?
-            .into_iter()
-            .find(|e| e.filename.eq_ignore_ascii_case(name));
-        let Some(previous) = existing else {
-            return kindle::put_bytes(storage, parent, name, bytes, false).await;
-        };
-        if !previous.is_file() {
-            return Err(io::Error::other(
-                "Reader catalogue name is occupied by a folder",
-            ));
-        }
-        // Some MTP readers allow replacement only by deleting the previous object.
-        // Keep a verified local copy until either the new file or the original is in place.
-        let mut backup = tempfile::NamedTempFile::new()?;
-        transfer(
-            storage,
-            previous.handle,
-            previous.size,
-            backup.as_file_mut(),
-        )
-        .await?;
-        backup.as_file().sync_all()?;
-        storage
-            .delete(previous.handle)
-            .await
-            .map_err(io::Error::other)?;
-        if let Err(update) = kindle::put_bytes(storage, parent, name, bytes, false).await {
-            if let Err(restore) = kindle::put_file(
-                storage,
-                parent,
-                &previous.filename,
-                backup.path(),
-                false,
-                false,
-            )
-            .await
-            {
-                let (_, path) = backup.keep().map_err(io::Error::other)?;
-                return Err(io::Error::other(format!(
-                    "Could not update {name} ({update}) or restore it ({restore}). Original saved at {}",
-                    path.display()
-                )));
-            }
-            return Err(update);
-        }
-        Ok(())
+        kindle::put_bytes(storage, parent, name, bytes, self.device.supports_rename()).await
     }
     pub fn storage_name(&self, volume: u64) -> Option<String> {
         self.catalogue.names.lock().ok()?.get(&volume).cloned()

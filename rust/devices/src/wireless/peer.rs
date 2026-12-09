@@ -824,8 +824,7 @@ impl Peer {
                 len,
                 (position, total),
             ) {
-                Ok(mut meta) => {
-                    self.sync.apply_read_state(&mut meta);
+                Ok(meta) => {
                     inventory[index] = meta.clone();
                     refreshed.push(meta);
                 }

@@ -94,6 +94,15 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(String, crate::BookMetada
                 if let Some(id) = edition["sku"].as_str().and_then(crate::metadata::isbn) {
                     metadata.identifiers.insert("isbn".into(), id);
                 }
+                metadata.insert(
+                    "identifiers",
+                    metadata
+                        .identifiers
+                        .iter()
+                        .map(|(k, v)| format!("{k}:{v}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
                 let cover_url = image(base, edition["image"].as_str().unwrap_or_default());
                 return Ok((cover_url, metadata));
             }

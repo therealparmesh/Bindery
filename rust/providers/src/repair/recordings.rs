@@ -143,3 +143,13 @@ fn native_kindle_search_limits_detail_requests_and_pauses_after_challenge() {
     }
     assert_eq!(*count.lock().unwrap(), 1);
 }
+
+#[test]
+fn google_key_from_trims_whitespace_and_ignores_blank_keys() {
+    assert_eq!(google_key_from(&json!({})), "");
+    assert_eq!(google_key_from(&json!({"google_key": "   \t\n "})), "");
+    assert_eq!(
+        google_key_from(&json!({"google_key": "  my-api-key \n"})),
+        "my-api-key"
+    );
+}

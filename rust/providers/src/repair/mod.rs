@@ -75,16 +75,19 @@ pub struct Batch {
     kindle_pause: Option<String>,
     cache: VecDeque<(CacheKey, Vec<Edition>)>,
 }
+fn google_key_from(prefs: &serde_json::Value) -> String {
+    prefs["google_key"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 impl Default for Batch {
     fn default() -> Self {
         let google_key = crate::Providers::new()
             .ok()
-            .map(|p| {
-                p.prefs(std::path::Path::new(settings::FILE))["google_key"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string()
-            })
+            .map(|p| google_key_from(&p.prefs(std::path::Path::new(settings::FILE))))
             .unwrap_or_default();
         Self {
             #[cfg(test)]

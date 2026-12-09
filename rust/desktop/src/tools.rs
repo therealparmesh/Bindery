@@ -141,13 +141,21 @@ impl State {
         self.tools.confirm_empty_trash = false;
         self.focused_inputs.clear();
         self.clear_message();
-        if !self.tools.prefs.loaded && !self.tools.prefs.dirty {
+        if !self.tools.prefs.loaded {
             self.reload_prefs();
         }
         self.refresh_trash();
     }
-    pub(crate) fn mark_prefs_dirty(&mut self) {
-        self.tools.prefs.dirty = true;
+    pub(crate) fn mark_adding_prefs_dirty(&mut self) {
+        self.tools.prefs.adding_dirty = true;
+        self.prefs_loader.cancel();
+    }
+    pub(crate) fn mark_conversion_prefs_dirty(&mut self) {
+        self.tools.prefs.conversion_dirty = true;
+        self.prefs_loader.cancel();
+    }
+    pub(crate) fn mark_metadata_prefs_dirty(&mut self) {
+        self.tools.prefs.metadata_dirty = true;
         self.prefs_loader.cancel();
     }
     pub(crate) fn reload_prefs(&mut self) {
@@ -193,7 +201,16 @@ impl State {
                     report.problems.join(" · ")
                 ));
             }
-            Ok(Update::Catalogue(crate::Library::open(&path)?, message))
+            let level = if report.problems.is_empty() {
+                theme::StatusLevel::Success
+            } else {
+                theme::StatusLevel::Error
+            };
+            Ok(Update::Catalogue(
+                crate::Library::open(&path)?,
+                message,
+                level,
+            ))
         });
     }
     fn save_search(&mut self, delete: bool) {
@@ -213,6 +230,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("{msg} “{name}”."),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -237,6 +255,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("{msg} “{name}”."),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -270,6 +289,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("Added {name}. Open a book’s metadata to edit it."),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -281,6 +301,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("Removed custom column {key}."),
+                theme::StatusLevel::Success,
             ))
         });
     }
@@ -314,7 +335,11 @@ impl State {
                     theme::plural(count, "book", "books")
                 )
             };
-            Ok(Update::Catalogue(crate::Library::open(&root)?, msg))
+            Ok(Update::Catalogue(
+                crate::Library::open(&root)?,
+                msg,
+                theme::StatusLevel::Success,
+            ))
         });
     }
 }
@@ -500,7 +525,10 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         "Maintenance & integrity",
                         matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
                         ready,
-                        |s| s.tools.tab = Tab::Library,
+                        |s| {
+                            s.tools.tab = Tab::Library;
+                            s.refresh_trash();
+                        },
                     )),
             )
             .section(
@@ -512,7 +540,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::AddingPrefs,
                         ready,
                         |s| {
-                            if !s.tools.prefs.loaded && !s.tools.prefs.dirty {
+                            if !s.tools.prefs.loaded {
                                 s.reload_prefs();
                             }
                             s.tools.tab = Tab::AddingPrefs;
@@ -524,7 +552,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::ConversionPrefs,
                         ready,
                         |s| {
-                            if !s.tools.prefs.loaded && !s.tools.prefs.dirty {
+                            if !s.tools.prefs.loaded {
                                 s.reload_prefs();
                             }
                             s.tools.tab = Tab::ConversionPrefs;
@@ -536,7 +564,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         s.tools.tab == Tab::MetadataPrefs,
                         ready,
                         |s| {
-                            if !s.tools.prefs.loaded && !s.tools.prefs.dirty {
+                            if !s.tools.prefs.loaded {
                                 s.reload_prefs();
                             }
                             s.tools.tab = Tab::MetadataPrefs;
@@ -643,11 +671,14 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
                                         &root, &ids, &out, &title, &fields, &sort,
                                     )
                                     .map_err(|e| e.to_string())?;
-                                    Ok(Update::Notice(format!(
-                                        "Saved catalogue of {} to {}.",
-                                        theme::plural(ids.len(), "book", "books"),
-                                        out.display()
-                                    )))
+                                    Ok(Update::Notice(
+                                        format!(
+                                            "Saved catalogue of {} to {}.",
+                                            theme::plural(ids.len(), "book", "books"),
+                                            out.display()
+                                        ),
+                                        theme::StatusLevel::Success,
+                                    ))
                                 });
                             }
                         });
@@ -714,6 +745,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                             "metadata backups"
                                         )
                                     ),
+                                    theme::StatusLevel::Success,
                                 ))
                             });
                         }
@@ -940,10 +972,13 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                     s.run("Copying library settings…", move || {
                                         bindery_catalogue::recovery::clone_settings(&root, &target)
                                             .map_err(|e| e.to_string())?;
-                                        Ok(Update::Notice(format!(
-                                            "Created an empty library at {}.",
-                                            target.display()
-                                        )))
+                                        Ok(Update::Notice(
+                                            format!(
+                                                "Created an empty library at {}.",
+                                                target.display()
+                                            ),
+                                            theme::StatusLevel::Success,
+                                        ))
                                     });
                                 }
                             },
@@ -1009,6 +1044,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                             Ok(Update::Catalogue(
                                 crate::Library::open(&root)?,
                                 format!("Restored {fmt} for book #{id}."),
+                                theme::StatusLevel::Success,
                             ))
                         })
                     }
@@ -1048,6 +1084,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                             "Permanently removed {}.",
                                             theme::plural(n, "trashed item", "trashed items")
                                         ),
+                                        theme::StatusLevel::Success,
                                     ))
                                 });
                             }
@@ -1090,6 +1127,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                             "Restored {} from library trash.",
                                             theme::plural(restored, "item", "items")
                                         ),
+                                        theme::StatusLevel::Success,
                                     ))
                                 });
                             }

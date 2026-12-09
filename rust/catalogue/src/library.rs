@@ -127,14 +127,14 @@ impl Library {
 
     /// Match stock calibre's `get_next_series_num_for`: `floor(max_index) + 1.0`, or `1.0` if new.
     pub fn next_series_index(&self, series: &str) -> f64 {
-        let needle = series.trim();
+        let needle = series.trim().to_lowercase();
         if needle.is_empty() {
             return 1.0;
         }
         let mut max_idx: Option<f64> = None;
         for book in &self.books {
             if let Some(s) = &book.series
-                && s.eq_ignore_ascii_case(needle)
+                && s.to_lowercase() == needle
             {
                 let val = book
                     .extra

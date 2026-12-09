@@ -507,15 +507,19 @@ pub fn edit_library_metadata(
             let filtered: Vec<String> = edit::split_identifier_pairs(&ids)?
                 .into_iter()
                 .filter(|(key, val)| {
-                    !val.is_empty()
-                        && (key == "isbn"
-                            || (!for_device
-                                && matches!(key.as_str(), "mobi-asin" | "asin" | "amazon")))
+                    (!val.is_empty() && key == "isbn")
+                        || (!for_device && matches!(key.as_str(), "mobi-asin" | "asin" | "amazon"))
                 })
                 .map(|(key, val)| format!("{key}:{val}"))
                 .collect();
-            if filtered.is_empty() && for_device {
-                fields.remove("identifiers");
+            if filtered.is_empty() {
+                if for_device {
+                    fields.remove("identifiers");
+                } else if ids.trim().is_empty() {
+                    fields.insert("identifiers".into(), String::new());
+                } else {
+                    fields.insert("identifiers".into(), "isbn:".into());
+                }
             } else {
                 fields.insert("identifiers".into(), filtered.join(","));
             }

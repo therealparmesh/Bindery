@@ -341,6 +341,7 @@ impl State {
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 message.into(),
+                crate::theme::StatusLevel::Success,
             ))
         });
     }

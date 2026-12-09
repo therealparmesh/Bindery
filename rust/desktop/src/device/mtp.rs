@@ -240,10 +240,14 @@ impl State {
                     .map_err(|e| e.to_string())?;
                 let (_, warning) =
                     bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
-                Ok(Update::Catalogue(
-                    crate::Library::open(&root)?,
-                    warning.unwrap_or_else(|| format!("Added “{}”.", entry.name)),
-                ))
+                let (msg, level) = match warning {
+                    Some(w) => (w, crate::theme::StatusLevel::Info),
+                    None => (
+                        format!("Added “{}”.", entry.name),
+                        crate::theme::StatusLevel::Success,
+                    ),
+                };
+                Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
             });
             return;
         }
@@ -260,7 +264,10 @@ impl State {
                         reader
                             .download(volume, &entry, &to)
                             .map_err(|e| e.to_string())?;
-                        Ok(Update::Notice(format!("Saved {}.", to.display())))
+                        Ok(Update::Notice(
+                            format!("Saved {}.", to.display()),
+                            crate::theme::StatusLevel::Success,
+                        ))
                     })
                 }
             },

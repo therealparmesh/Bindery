@@ -431,16 +431,20 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                     .collect()
             };
             if !spec.remove_tags.is_empty() {
+                let remove_lower: Vec<String> = spec
+                    .remove_tags
+                    .iter()
+                    .map(|r| r.trim().to_lowercase())
+                    .collect();
                 tags.retain(|t| {
-                    !spec
-                        .remove_tags
-                        .iter()
-                        .any(|r| r.eq_ignore_ascii_case(t.trim()))
+                    let t_lower = t.trim().to_lowercase();
+                    !remove_lower.iter().any(|r| r == &t_lower)
                 });
             }
             for add in &spec.add_tags {
                 let trimmed = add.trim();
-                if !trimmed.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                let trimmed_lower = trimmed.to_lowercase();
+                if !trimmed.is_empty() && !tags.iter().any(|t| t.to_lowercase() == trimmed_lower) {
                     tags.push(trimmed.to_owned());
                 }
             }
@@ -719,7 +723,8 @@ pub fn merge_books(
             .filter_map(serde_json::Value::as_str)
         {
             let trimmed = t.trim();
-            if !trimmed.is_empty() && !tags.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            let trimmed_lower = trimmed.to_lowercase();
+            if !trimmed.is_empty() && !tags.iter().any(|e| e.to_lowercase() == trimmed_lower) {
                 tags.push(trimmed.to_owned());
             }
         }
@@ -794,8 +799,9 @@ pub fn merge_books(
                         .filter_map(serde_json::Value::as_str)
                     {
                         let trimmed = item.trim();
+                        let trimmed_lower = trimmed.to_lowercase();
                         if !trimmed.is_empty()
-                            && !list.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+                            && !list.iter().any(|e| e.to_lowercase() == trimmed_lower)
                         {
                             list.push(trimmed.to_owned());
                         }
@@ -914,16 +920,22 @@ pub fn merge_books(
 }
 
 fn copy_data_files(src_root: &Path, src_id: i64, dst_root: &Path, dst_id: i64) -> Result<()> {
-    use std::io::Seek;
+    let mut spool_dir: Option<tempfile::TempDir> = None;
     let spooled = {
         let src_data = crate::data_files::BookData::open(src_root, src_id)?;
         let list = src_data.list()?;
         let mut files = Vec::with_capacity(list.len());
-        for entry in list {
-            let mut spool = tempfile::tempfile()?;
-            src_data.get(&entry.name, &mut spool)?;
-            spool.rewind()?;
-            files.push((entry.name, spool));
+        if !list.is_empty() {
+            let dir = tempfile::tempdir()?;
+            for (idx, entry) in list.into_iter().enumerate() {
+                let path = dir.path().join(format!("{idx}.spool"));
+                {
+                    let mut out = std::fs::File::create(&path)?;
+                    src_data.get(&entry.name, &mut out)?;
+                }
+                files.push((entry.name, path));
+            }
+            spool_dir = Some(dir);
         }
         files
     };
@@ -931,9 +943,11 @@ fn copy_data_files(src_root: &Path, src_id: i64, dst_root: &Path, dst_id: i64) -
         return Ok(());
     }
     let dst_data = crate::data_files::BookData::open(dst_root, dst_id)?;
-    for (name, spool) in spooled {
-        let _ = dst_data.attach(&name, spool, false)?;
+    for (name, path) in spooled {
+        let file = std::fs::File::open(&path)?;
+        let _ = dst_data.attach(&name, file, false)?;
     }
+    drop(spool_dir);
     Ok(())
 }
 
@@ -1851,5 +1865,79 @@ mod tests {
         let swapped = metadata(&root, id_swap).unwrap();
         assert_eq!(swapped["title"], "Simon & Schuster");
         assert_eq!(swapped["authors"], serde_json::json!(["Jane Austen"]));
+    }
+
+    #[test]
+    fn unicode_case_folding_in_bulk_tags_merge_and_next_series_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, b"body").unwrap();
+
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Book 1".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([
+                    ("series".into(), "Épopée".into()),
+                    ("series_index".into(), "2".into()),
+                    ("tags".into(), "Été, Sci-Fi".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Book 2".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("tags".into(), "été, Fantasy".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let lib = crate::library::Library::open(&root).unwrap();
+        assert_eq!(lib.next_series_index("épopée"), 3.0);
+
+        // Bulk add/remove tags matches Unicode case-insensitively.
+        apply(
+            &root,
+            &[id1],
+            &BulkEdit {
+                add_tags: vec!["été".into()],
+                remove_tags: vec!["ÉTÉ".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&root, id1).unwrap()["tags"],
+            serde_json::json!(["Sci-Fi", "été"])
+        );
+
+        // Attach multiple data files to id2 and merge into id1 (tests tempdir spooling + tag dedup).
+        {
+            let data = crate::data_files::BookData::open(&root, id2).unwrap();
+            for i in 0..5 {
+                data.add(&format!("f{i}.txt"), std::io::Cursor::new(b"hello"), false)
+                    .unwrap();
+            }
+        }
+        merge_books(&root, id1, &[id2], false).unwrap();
+        assert_eq!(
+            metadata(&root, id1).unwrap()["tags"],
+            serde_json::json!(["Sci-Fi", "été", "Fantasy"])
+        );
+        let merged_data = crate::data_files::BookData::open(&root, id1)
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(merged_data.len(), 5);
     }
 }

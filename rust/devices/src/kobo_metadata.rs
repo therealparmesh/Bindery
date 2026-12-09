@@ -306,6 +306,7 @@ pub(crate) fn resolve_library_book(
 pub(crate) fn find_content_id(
     conn: &Connection,
     book: &DeviceBook,
+    storage: Option<folder::Storage>,
 ) -> rusqlite::Result<Option<String>> {
     let mut candidates = Vec::new();
     if let Some(kobo) = &book.kobo
@@ -316,10 +317,22 @@ pub(crate) fn find_content_id(
     let rel = book.path.replace('\\', "/");
     let rel = rel.trim_start_matches('/');
     if !rel.is_empty() {
-        candidates.push(format!("file:///mnt/onboard/{rel}"));
-        candidates.push(format!("file:///mnt/sd/{rel}"));
-        candidates.push(format!("/mnt/onboard/{rel}"));
-        candidates.push(format!("/mnt/sd/{rel}"));
+        match storage {
+            Some(folder::Storage::Main) => {
+                candidates.push(format!("file:///mnt/onboard/{rel}"));
+                candidates.push(format!("/mnt/onboard/{rel}"));
+            }
+            Some(folder::Storage::CardA | folder::Storage::CardB) => {
+                candidates.push(format!("file:///mnt/sd/{rel}"));
+                candidates.push(format!("/mnt/sd/{rel}"));
+            }
+            None => {
+                candidates.push(format!("file:///mnt/onboard/{rel}"));
+                candidates.push(format!("file:///mnt/sd/{rel}"));
+                candidates.push(format!("/mnt/onboard/{rel}"));
+                candidates.push(format!("/mnt/sd/{rel}"));
+            }
+        }
     }
     for candidate in candidates {
         let found: Option<String> = conn
@@ -606,6 +619,16 @@ pub fn sync_for_device(
     books: &[DeviceBook],
     device: &str,
 ) -> io::Result<SyncReport> {
+    sync_for_device_storage(root, library, books, device, None)
+}
+
+pub(crate) fn sync_for_device_storage(
+    root: &Path,
+    library: &Path,
+    books: &[DeviceBook],
+    device: &str,
+    storage: Option<folder::Storage>,
+) -> io::Result<SyncReport> {
     let root = root.canonicalize()?;
     let db_path = root.join(".kobo/KoboReader.sqlite");
     match std::fs::symlink_metadata(&db_path) {
@@ -664,7 +687,9 @@ pub fn sync_for_device(
             report.skipped += 1;
             continue;
         };
-        let Some(content_id) = find_content_id(&kobo_db, book).map_err(io::Error::other)? else {
+        let Some(content_id) =
+            find_content_id(&kobo_db, book, storage).map_err(io::Error::other)?
+        else {
             report.skipped += 1;
             continue;
         };
@@ -1022,5 +1047,42 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn find_content_id_respects_storage_scope() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE content (ContentID TEXT, BookID TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL);",
+        )
+        .unwrap();
+        let unindexed = DeviceBook {
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            path: "Dune.epub".into(),
+            uuid: None,
+            application_id: None,
+            kobo: None,
+            collections: vec![],
+        };
+        assert_eq!(
+            find_content_id(&conn, &unindexed, Some(folder::Storage::Main)).unwrap(),
+            Some("file:///mnt/onboard/Dune.epub".into())
+        );
+        assert_eq!(
+            find_content_id(&conn, &unindexed, Some(folder::Storage::CardA)).unwrap(),
+            None,
+            "SD-card lookup must not collide with /mnt/onboard/ row"
+        );
+        conn.execute(
+            "INSERT INTO content VALUES ('file:///mnt/sd/Dune.epub', NULL)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            find_content_id(&conn, &unindexed, Some(folder::Storage::CardA)).unwrap(),
+            Some("file:///mnt/sd/Dune.epub".into())
+        );
     }
 }
