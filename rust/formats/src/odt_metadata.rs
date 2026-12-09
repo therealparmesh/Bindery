@@ -1,10 +1,10 @@
 //! Read and edit OpenDocument Text (`meta.xml`) metadata, matching calibre 9.20's ODT writer.
+use crate::escape_xml_text as esc;
 use crate::metadata::{BookMetadata, save_edited};
-use ebook_rs::dom::xml_escape as esc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -46,59 +46,37 @@ fn iso639_1(lang: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(iso3) = crate::languages::canonical(trimmed) {
-        if let Some(l) = isolang::Language::from_639_3(iso3) {
+    if let Some(iso3) = crate::metadata::canonical_language_opt(trimmed) {
+        if let Some(short) = crate::languages::short_code(&iso3) {
+            return Some(short.to_owned());
+        }
+        if let Some(l) = isolang::Language::from_639_3(&iso3) {
             return Some(l.to_639_1().unwrap_or_else(|| l.to_639_3()).to_owned());
         }
-        return Some(iso3.to_owned());
+        return Some(iso3);
     }
     let code = trimmed.to_ascii_lowercase();
     let primary = code.split(['-', '_']).next().unwrap_or(&code);
-    if primary.is_empty() {
-        return None;
-    }
-    if primary.len() == 2 && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Some(primary.to_owned());
-    }
-    if let Some(l) = isolang::Language::from_639_3(primary) {
-        return Some(l.to_639_1().unwrap_or_else(|| l.to_639_3()).to_owned());
-    }
-    (primary.len() == 3 && primary.bytes().all(|b| b.is_ascii_alphabetic()))
+    ((primary.len() == 2 || primary.len() == 3) && primary.bytes().all(|b| b.is_ascii_alphabetic()))
         .then(|| primary.to_owned())
 }
 
 fn iso639_3(lang: &str) -> String {
-    if let Some(iso3) = crate::languages::canonical(lang) {
-        return iso3.to_owned();
+    if let Some(iso3) = crate::metadata::canonical_language_opt(lang) {
+        return iso3;
     }
     let code = lang.trim().to_ascii_lowercase();
-    let primary = code.split(['-', '_']).next().unwrap_or(&code);
-    if primary.len() == 2
-        && let Some(l) = isolang::Language::from_639_1(primary)
-    {
-        return l.to_639_3().to_owned();
-    }
-    if primary.len() == 3
-        && let Some(l) = isolang::Language::from_639_3(primary)
-    {
-        return l.to_639_3().to_owned();
-    }
-    primary.to_owned()
+    code.split(['-', '_']).next().unwrap_or(&code).to_owned()
 }
 
 pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let raw = match zip.by_name("meta.xml") {
-        Ok(entry) => {
-            let mut bytes = Vec::new();
-            std::io::Read::take(entry, 16 * 1024 * 1024)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            crate::decode_xml_text(&bytes, "meta.xml")?
-        }
-        Err(_) => return Ok(BookMetadata::default()),
-    };
+    if zip.index_for_name("meta.xml").is_none() {
+        return Ok(BookMetadata::default());
+    }
+    let bytes = crate::metadata::entry(&mut zip, "meta.xml", 16 * 1024 * 1024)?;
+    let raw = crate::decode_xml_text(&bytes, "meta.xml")?;
     let doc = roxmltree::Document::parse(&raw).map_err(|e| e.to_string())?;
     let find = |ns: &str, name: &str| -> Option<String> {
         doc.descendants()
@@ -283,20 +261,20 @@ fn serialize_node(
     }
 }
 
-fn prefix_for(node: roxmltree::Node<'_, '_>, ns: &str) -> Option<&'static str> {
+fn prefix_for(ns: &str) -> Option<&'static str> {
     match ns {
         OFFICENS => Some("office"),
         METANS => Some("meta"),
         DCNS => Some("dc"),
         MANIFESTNS => Some("manifest"),
-        _ => node.lookup_prefix(ns).map(|_| "").filter(|s| !s.is_empty()),
+        _ => None,
     }
 }
 
 fn qualified_name(node: roxmltree::Node<'_, '_>) -> String {
     let local = node.tag_name().name();
     if let Some(ns) = node.tag_name().namespace()
-        && let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns))
+        && let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(ns))
         && !p.is_empty()
     {
         return format!("{p}:{local}");
@@ -307,7 +285,7 @@ fn qualified_name(node: roxmltree::Node<'_, '_>) -> String {
 fn qualified_attr(node: roxmltree::Node<'_, '_>, attr: roxmltree::Attribute<'_, '_>) -> String {
     let local = attr.name();
     if let Some(ns) = attr.namespace()
-        && let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(node, ns))
+        && let Some(p) = node.lookup_prefix(ns).or_else(|| prefix_for(ns))
         && !p.is_empty()
     {
         return format!("{p}:{local}");
@@ -579,13 +557,10 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
     Ok(out.into_bytes())
 }
 
-fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
-    let Ok((text, encoding)) = crate::metadata::decode_xml(raw, "META-INF/manifest.xml") else {
-        return (None, None);
-    };
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
-        return (None, None);
-    };
+fn ensure_manifest_has_meta(raw: &[u8]) -> Result<(Option<Vec<u8>>, Option<String>), String> {
+    let (text, encoding) = crate::metadata::decode_xml(raw, "META-INF/manifest.xml")?;
+    let doc = roxmltree::Document::parse(&text)
+        .map_err(|e| format!("Invalid ODT META-INF/manifest.xml: {e}"))?;
     let root = doc.root_element();
     let version = root
         .attribute((MANIFESTNS, "version"))
@@ -599,7 +574,7 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
                 == Some("meta.xml")
     });
     if has_meta {
-        return (None, version);
+        return Ok((None, version));
     }
     let entry = match root.lookup_prefix(MANIFESTNS).filter(|p| !p.is_empty()) {
         Some(p)
@@ -642,7 +617,7 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
         updated.push_str(tag_name);
         updated.push('>');
         updated.push_str(&text[root.range().end..]);
-        return (Some(encoding.encode(&updated)), version);
+        return Ok((Some(encoding.encode(&updated)), version));
     }
     if let Some(rel_idx) = root_raw.rfind("</") {
         let idx = root.range().start + rel_idx;
@@ -650,31 +625,29 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
         updated.push_str(&text[..idx]);
         updated.push_str(&entry);
         updated.push_str(&text[idx..]);
-        return (Some(encoding.encode(&updated)), version);
+        return Ok((Some(encoding.encode(&updated)), version));
     }
-    (None, version)
+    Ok((None, version))
 }
 
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
     if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("ODT cannot write {k}"));
     }
+    if fields.is_empty() {
+        return Ok(());
+    }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let names: Vec<String> = zip
-        .file_names()
-        .map(|r| r.map(|n| n.into_owned()))
-        .collect::<zip::result::ZipResult<_>>()
-        .map_err(|e| e.to_string())?;
     let mut manifest_replacement = None;
-    let raw_meta = if names.iter().any(|n| n == "meta.xml") {
+    let raw_meta = if zip.index_for_name("meta.xml").is_some() {
         let bytes = crate::metadata::entry(&mut zip, "meta.xml", 16 * 1024 * 1024)?;
         crate::decode_xml_text(&bytes, "meta.xml")?
     } else {
         let mut version = None;
-        if names.iter().any(|n| n == "META-INF/manifest.xml") {
+        if zip.index_for_name("META-INF/manifest.xml").is_some() {
             let m = crate::metadata::entry(&mut zip, "META-INF/manifest.xml", 16 * 1024 * 1024)?;
-            let (updated, ver) = ensure_manifest_has_meta(&m);
+            let (updated, ver) = ensure_manifest_has_meta(&m)?;
             manifest_replacement = updated;
             version = ver;
         }
@@ -684,7 +657,9 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
 
     save_edited(path, |out_file| {
         let mut writer = ZipWriter::new(out_file);
-        for name in &names {
+        for i in 0..zip.len() {
+            let item = zip.by_index(i).map_err(|e| e.to_string())?;
+            let name = item.name().map_err(|e| e.to_string())?.into_owned();
             if name == "meta.xml" {
                 continue;
             }
@@ -699,7 +674,6 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
                 writer.write_all(new_manifest).map_err(|e| e.to_string())?;
                 continue;
             }
-            let item = zip.by_name(name).map_err(|e| e.to_string())?;
             writer.raw_copy_file(item).map_err(|e| e.to_string())?;
         }
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);

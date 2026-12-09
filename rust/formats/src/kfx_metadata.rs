@@ -14,7 +14,7 @@ use std::{
     sync::LazyLock,
 };
 
-pub const FIELDS: &[&str] = &[
+pub(crate) const FIELDS: &[&str] = &[
     "title",
     "authors",
     "comments",
@@ -1614,10 +1614,40 @@ enum CoverAction {
     Remove,
 }
 
+fn strip_keys_from_other_groups(groups: &mut [IonValue], keep_idx: usize, keys: &[&str]) {
+    if keys.is_empty() {
+        return;
+    }
+    for (idx, group) in groups.iter_mut().enumerate() {
+        if idx == keep_idx {
+            continue;
+        }
+        let Some(group_fields) = as_struct_mut(group) else {
+            continue;
+        };
+        let (list_field, key_sym) = if group_fields.iter().any(|(k, _)| *k == 258) {
+            (258u64, 492u64)
+        } else if group_fields.iter().any(|(k, _)| *k == 492) {
+            (492u64, 493u64)
+        } else {
+            continue;
+        };
+        if let Some((_, pairs_val)) = group_fields.iter_mut().find(|(k, _)| *k == list_field)
+            && let Some(pairs) = as_list_mut(pairs_val)
+        {
+            pairs.retain(|p| {
+                p.get_field(key_sym)
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|k| !keys.contains(&k))
+            });
+        }
+    }
+}
+
 fn apply_fields_to_490(
     book_meta_val: &mut IonValue,
     fields: &BTreeMap<String, String>,
-    asin_update: Option<&str>,
+    asin_update: Option<Option<&str>>,
     cover_action: &CoverAction,
 ) -> Result<(), String> {
     let root_fields = as_struct_mut(book_meta_val).ok_or("Invalid KFX 490 metadata struct")?;
@@ -1644,6 +1674,35 @@ fn apply_fields_to_490(
         ]));
         groups.len() - 1
     };
+
+    let mut strip_keys: Vec<&str> = Vec::new();
+    if fields.contains_key("title") {
+        strip_keys.push("title");
+    }
+    if fields.contains_key("authors") {
+        strip_keys.push("author");
+    }
+    if fields.contains_key("comments") {
+        strip_keys.push("description");
+    }
+    if fields.contains_key("publisher") {
+        strip_keys.push("publisher");
+    }
+    if fields.contains_key("pubdate") {
+        strip_keys.push("issue_date");
+    }
+    if fields.contains_key("languages") {
+        strip_keys.push("languages");
+        strip_keys.push("language");
+    }
+    if asin_update.is_some() {
+        strip_keys.push("ASIN");
+        strip_keys.push("content_id");
+    }
+    if matches!(cover_action, CoverAction::Set(_) | CoverAction::Remove) {
+        strip_keys.push("cover_image");
+    }
+    strip_keys_from_other_groups(groups, group_idx, &strip_keys);
 
     let group_fields =
         as_struct_mut(&mut groups[group_idx]).ok_or("Invalid KFX metadata group struct")?;
@@ -1726,21 +1785,10 @@ fn apply_fields_to_490(
             first_lang.map(IonValue::String),
         );
     }
-    if let Some(asin) = asin_update {
-        set_single_kv(
-            pairs,
-            key_sym,
-            val_sym,
-            "ASIN",
-            Some(IonValue::String(asin.to_owned())),
-        );
-        set_single_kv(
-            pairs,
-            key_sym,
-            val_sym,
-            "content_id",
-            Some(IonValue::String(asin.to_owned())),
-        );
+    if let Some(asin_opt) = asin_update {
+        let val = asin_opt.map(|asin| IonValue::String(asin.to_owned()));
+        set_single_kv(pairs, key_sym, val_sym, "ASIN", val.clone());
+        set_single_kv(pairs, key_sym, val_sym, "content_id", val);
     }
     match cover_action {
         CoverAction::Keep => {}
@@ -1861,7 +1909,7 @@ fn sync_legacy_258(
 }
 
 /// Losslessly edit bibliographic metadata and cover image inside a DRM-free KFX container.
-pub fn edit(
+pub(crate) fn edit(
     path: &Path,
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
@@ -1875,18 +1923,27 @@ pub fn edit(
         return Ok(());
     }
 
-    let asin_update = if let Some(ids) = fields.get("identifiers") {
-        let mut found: Option<String> = None;
-        for (kind, val) in crate::edit::split_identifier_pairs(ids)? {
-            let trimmed = val.trim();
-            if trimmed.is_empty() {
-                continue;
+    let asin_update: Option<Option<String>> = if let Some(ids) = fields.get("identifiers") {
+        if ids.trim().is_empty() {
+            Some(None)
+        } else {
+            let mut found: Option<String> = None;
+            let mut saw_asin_key = false;
+            for (kind, val) in crate::edit::split_identifier_pairs(ids)? {
+                if !matches!(kind.as_str(), "mobi-asin" | "asin" | "amazon") {
+                    continue;
+                }
+                saw_asin_key = true;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if kind == "mobi-asin" || found.is_none() {
+                    found = Some(trimmed.to_owned());
+                }
             }
-            if kind == "mobi-asin" || (kind == "asin" && found.is_none()) {
-                found = Some(trimmed.to_owned());
-            }
+            saw_asin_key.then_some(found)
         }
-        found
     } else {
         None
     };
@@ -1973,7 +2030,12 @@ pub fn edit(
         let mut vals = decode_stream(body)?;
         let payload_val =
             find_entity_payload_value_mut(&mut vals).ok_or("Empty KFX 490 metadata entity")?;
-        apply_fields_to_490(payload_val, fields, asin_update.as_deref(), &cover_action)?;
+        apply_fields_to_490(
+            payload_val,
+            fields,
+            asin_update.as_ref().map(|o| o.as_deref()),
+            &cover_action,
+        )?;
         let new_body = encode_stream(&vals);
         ent_490.raw = wrap_enty(hdr, &new_body);
     } else {
@@ -1984,7 +2046,12 @@ pub fn edit(
                 (258, IonValue::List(Vec::new())),
             ])]),
         )]);
-        apply_fields_to_490(&mut val, fields, asin_update.as_deref(), &cover_action)?;
+        apply_fields_to_490(
+            &mut val,
+            fields,
+            asin_update.as_ref().map(|o| o.as_deref()),
+            &cover_action,
+        )?;
         let body = encode_stream(&[val]);
         container.entities.push(EditableEntity {
             entity_id: SYM_NULL_EID,

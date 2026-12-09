@@ -144,7 +144,11 @@ impl State {
                 pane.new_note = TextEdit::new("");
             }
         }
-        self.message = notice.unwrap_or_default();
+        if let Some(msg) = notice {
+            self.set_success(msg);
+        } else {
+            self.clear_message();
+        }
     }
 
     fn add_annotation_entry(&mut self) {
@@ -152,7 +156,7 @@ impl State {
             return;
         };
         let Some(book_id) = pane.book_id.or(self.selected) else {
-            self.message = "Select a book in the library to add an annotation.".into();
+            self.set_error("Select a book in the library to add an annotation.");
             return;
         };
         let format = self
@@ -244,7 +248,7 @@ impl State {
             return;
         };
         let Some(book_id) = pane.book_id.or(self.selected) else {
-            self.message = "Select a book first to import annotations onto it.".into();
+            self.set_error("Select a book first to import annotations onto it.");
             return;
         };
         let default_fmt = self
@@ -840,6 +844,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             ready,
             |s, _| {
                 s.annotations = None;
+                s.focused_inputs.clear();
                 s.refresh();
             },
         ));
@@ -852,7 +857,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .child(annotations_controls_card(s, pane, active_book, p));
 
     if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, s.busy, p));
+        content = content.child(status_banner(&s.message, s.message_level, s.busy, p));
     }
 
     if let Some(book) = active_book {
@@ -941,6 +946,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     }
                 }
                 s.annotations = None;
+                s.focused_inputs.clear();
                 s.refresh();
                 return true;
             }

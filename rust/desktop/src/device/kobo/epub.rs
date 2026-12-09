@@ -86,11 +86,14 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
             p,
             !s.busy,
             move |s, _| {
-                let pid = bindery_devices::kobo_send::effective_product(product, main.as_deref());
-                match Editor::load(pid, &formats) {
-                    Ok(editor) => s.devices.kobo_epub = Some(editor),
-                    Err(err) => s.message = err,
-                }
+                let main = main.clone();
+                let formats = formats.clone();
+                s.run("Loading Kobo EPUB settings…", move || {
+                    let pid =
+                        bindery_devices::kobo_send::effective_product(product, main.as_deref());
+                    let editor = Editor::load(pid, &formats)?;
+                    Ok(Update::KoboEpubLoaded(Box::new(editor)))
+                });
             },
         );
     };
@@ -243,7 +246,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                                 Ok(Update::KoboEpubSaved)
                             });
                         }
-                        Err(msg) => s.message = msg,
+                        Err(msg) => s.set_error(msg),
                     }
                 },
             ))

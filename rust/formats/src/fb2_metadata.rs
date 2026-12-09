@@ -1,7 +1,7 @@
 //! Edit FictionBook's description and referenced artwork without serializing its prose.
+use crate::escape_xml_text as xml_escape;
 use crate::metadata::{BookMetadata, decode_xml, save_edited};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ebook_rs::dom::xml_escape;
 use roxmltree::{Document, Node};
 use std::{
     collections::BTreeMap,

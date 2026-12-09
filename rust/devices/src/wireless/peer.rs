@@ -598,12 +598,9 @@ impl Peer {
         let _ = cache.persist();
         Ok(books)
     }
-    pub(super) fn metadata(&self, book: &TransferBook) -> Value {
-        let mut metadata = book
-            .plugboarded("SMART_DEVICE_APP", &book.format)
-            .unwrap_or_else(|_| book.metadata.clone());
+    fn decorate_metadata(&self, book_file: &Path, metadata: &mut Value) {
         if let Ok(Some(cover)) = crate::covers::thumbnail_fit(
-            &book.file,
+            book_file,
             self.cover_width,
             self.cover_height,
             self.cover_quality,
@@ -614,7 +611,13 @@ impl Peer {
                 base64::engine::general_purpose::STANDARD.encode(&cover.jpeg)
             ]);
         }
-        self.sync.apply_read_state(&mut metadata);
+        self.sync.apply_read_state(metadata);
+    }
+    pub(super) fn metadata(&self, book: &TransferBook) -> Value {
+        let mut metadata = book
+            .plugboarded("SMART_DEVICE_APP", &book.format)
+            .unwrap_or_else(|_| book.metadata.clone());
+        self.decorate_metadata(&book.file, &mut metadata);
         metadata
     }
     /// Update every copy of the same library UUID. Reader paths, byte sizes and
@@ -751,7 +754,14 @@ impl Peer {
         let mut uploaded = Vec::with_capacity(total);
         let mut refused = None;
         for (pos, (book, path, prepared, size)) in batch.into_iter().enumerate() {
-            match self.send_payload(&book, path, &prepared.path, size, (pos, total)) {
+            match self.send_payload(
+                &book.file,
+                prepared.metadata,
+                path,
+                &prepared.path,
+                size,
+                (pos, total),
+            ) {
                 Ok(meta) => {
                     if let Some(lpath) = meta["lpath"].as_str() {
                         cache.books.insert(lpath.to_owned(), meta.clone());
@@ -806,7 +816,14 @@ impl Peer {
         let mut refreshed = Vec::with_capacity(total);
         let mut refused = None;
         for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
-            match self.send_payload(&book, path, &copy.path, len, (position, total)) {
+            match self.send_payload(
+                &book.file,
+                copy.metadata,
+                path,
+                &copy.path,
+                len,
+                (position, total),
+            ) {
                 Ok(mut meta) => {
                     self.sync.apply_read_state(&mut meta);
                     inventory[index] = meta.clone();
@@ -849,14 +866,15 @@ impl Peer {
     }
     fn send_payload(
         &mut self,
-        book: &TransferBook,
+        book_file: &Path,
+        mut metadata: Value,
         mut path: String,
         source: &Path,
         len: u64,
         position: (usize, usize),
     ) -> io::Result<Value> {
         let mut file = File::open(source)?;
-        let mut metadata = self.metadata(book);
+        self.decorate_metadata(book_file, &mut metadata);
         if self.sync.formats() {
             metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
         }

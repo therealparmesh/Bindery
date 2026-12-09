@@ -144,7 +144,7 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
             if !used_elsewhere {
                 if kind == "authors" {
                     db.execute(
-                        "UPDATE authors SET name=?1, sort=CASE WHEN sort IS NULL OR lower(sort)=lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id=?2",
+                        "UPDATE authors SET name=?1, sort=CASE WHEN sort IS NULL OR rune_lower(sort)=rune_lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id=?2",
                         params![&value, target],
                     )?;
                 } else {
@@ -776,16 +776,6 @@ fn add_with_policy_and_identifiers(
         if let Some(ids) = identifiers {
             replace_identifiers(db, id, ids)?;
         }
-        if !mi.fields.contains_key("title_sort")
-            && let Some(language) = mi.fields.get("languages").and_then(|s| {
-                csv(s)
-                    .filter_map(crate::languages::canonical)
-                    .find(|code| !matches!(*code, "und" | "zxx" | "mis" | "mul"))
-            })
-        {
-            let sort = crate::title_order::TitleOrder::for_language(Some(language)).sort(title);
-            db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
-        }
         let (title, author) = title_author(db, id)?;
         let dest = directory(id, &title, &author);
         let stem = basename(&title, &author);
@@ -1005,7 +995,7 @@ struct TrashBackup {
 }
 
 pub fn remove(root: &Path, id: i64) -> Result<()> {
-    journal::write_book(root, |db, next| {
+    journal::write_book_replacing(root, |db, next| {
         let old = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],
@@ -1031,16 +1021,6 @@ pub fn remove(root: &Path, id: i64) -> Result<()> {
         }
         db.execute("DELETE FROM books WHERE id=?", [id])?;
         let trash_rel = PathBuf::from(format!(".caltrash/b/{id}"));
-        if old != trash_rel {
-            let stale_trash = path_inside(root, &trash_rel)?;
-            if stale_trash.exists() {
-                if stale_trash.is_dir() {
-                    fs::remove_dir_all(&stale_trash)?;
-                } else {
-                    fs::remove_file(&stale_trash)?;
-                }
-            }
-        }
         Ok(((), Some(old), trash_rel))
     })
 }

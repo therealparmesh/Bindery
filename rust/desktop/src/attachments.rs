@@ -65,7 +65,7 @@ impl State {
             p.confirm = false;
             p.selected = None;
             p.name = TextEdit::new("");
-            self.message.clear();
+            self.clear_message();
         }
     }
 }

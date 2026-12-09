@@ -46,12 +46,13 @@ impl State {
     }
     pub fn text_results(&mut self, results: Results) {
         if let Some(p) = &mut self.full_text {
+            let count = results.hits.len();
             p.page = 0;
-            self.message = format!(
-                "Found {}.",
-                theme::plural(results.hits.len(), "matching format", "matching formats")
-            );
             p.result = Some(results);
+            self.set_info(format!(
+                "Found {}.",
+                theme::plural(count, "matching format", "matching formats")
+            ));
         }
     }
 }
@@ -68,7 +69,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             "Back to library",
             p,
             ready,
-            |s, _| s.full_text = None,
+            |s, _| {
+                s.full_text = None;
+                s.focused_inputs.clear();
+            },
         ));
 
     let mut content = col().w(920.).h_full().min_h(0.).gap(14.).child(
@@ -259,12 +263,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     }
 
     if !s.message.is_empty() {
-        content = content.child(
-            row()
-                .key("fulltext-status")
-                .w_full()
-                .child(status_banner(&s.message, s.busy, p)),
-        );
+        content = content.child(row().key("fulltext-status").w_full().child(status_banner(
+            &s.message,
+            s.message_level,
+            s.busy,
+            p,
+        )));
     }
 
     col()
@@ -278,6 +282,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             }
             if matches!(k.key, rune::Key::Escape) {
                 s.full_text = None;
+                s.focused_inputs.clear();
                 return true;
             }
             false

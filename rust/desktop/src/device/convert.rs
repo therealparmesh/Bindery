@@ -5,6 +5,7 @@ use bindery_devices::conversion::Offer;
 #[derive(Clone, Copy)]
 pub(super) enum SendTarget {
     Mounted,
+    Mtp,
     Wireless,
     Xteink,
 }
@@ -12,6 +13,8 @@ pub(super) enum SendTarget {
 type SendJob = Box<dyn FnOnce() -> Result<Update> + Send>;
 pub(crate) struct AfterConversion {
     generation: Option<u64>,
+    mounted_folder: Option<PathBuf>,
+    mtp: bool,
     xteink: bool,
     send: SendJob,
 }
@@ -82,6 +85,10 @@ impl State {
         };
         let auto_convert = self.devices.auto_convert;
         let generation = matches!(target, SendTarget::Wireless).then_some(self.devices.generation);
+        let mounted_folder = matches!(target, SendTarget::Mounted)
+            .then(|| self.devices.folder.clone())
+            .flatten();
+        let mtp = matches!(target, SendTarget::Mtp);
         let xteink = matches!(target, SendTarget::Xteink);
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
@@ -98,6 +105,8 @@ impl State {
                 }],
                 after: AfterConversion {
                     generation,
+                    mounted_folder,
+                    mtp,
                     xteink,
                     send: Box::new(send),
                 },
@@ -126,6 +135,10 @@ impl State {
             .collect();
         let auto_convert = self.devices.auto_convert;
         let generation = matches!(target, SendTarget::Wireless).then_some(self.devices.generation);
+        let mounted_folder = matches!(target, SendTarget::Mounted)
+            .then(|| self.devices.folder.clone())
+            .flatten();
+        let mtp = matches!(target, SendTarget::Mtp);
         let xteink = matches!(target, SendTarget::Xteink);
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
@@ -148,6 +161,8 @@ impl State {
                 offers,
                 after: AfterConversion {
                     generation,
+                    mounted_folder,
+                    mtp,
                     xteink,
                     send: Box::new(send),
                 },
@@ -166,7 +181,7 @@ impl State {
                 .is_some_and(|id| self.selected != Some(id))
             || !self.current_reader(&prompt.after)
         {
-            self.message = "The selected book or reader changed. Select Send again.".into();
+            self.set_error("The selected book or reader changed. Select Send again.");
             return;
         }
         self.devices.conversion = Some(prompt);
@@ -174,9 +189,9 @@ impl State {
             self.tools_visible = false;
             self.protected = Default::default();
             self.devices.visible = true;
-            self.message = "Format conversion is required before sending to this reader.".into();
+            self.set_info("Format conversion is required before sending to this reader.");
         } else {
-            self.message.clear();
+            self.clear_message();
         }
     }
     pub(super) fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
@@ -186,7 +201,7 @@ impl State {
                 .is_some_and(|id| self.selected != Some(id))
             || !self.current_reader(&prompt.after)
         {
-            self.message = "The selected book or reader changed. Select Send again.".into();
+            self.set_error("The selected book or reader changed. Select Send again.");
             return;
         }
         let label = if prompt.offers.len() == 1 {
@@ -200,8 +215,13 @@ impl State {
         let wireless_ok = job
             .generation
             .is_none_or(|g| self.devices.generation == g && self.devices.reader.is_some());
+        let mounted_ok = job
+            .mounted_folder
+            .as_ref()
+            .is_none_or(|dir| self.devices.folder.as_ref() == Some(dir));
+        let mtp_ok = !job.mtp || self.devices.mtp.is_connected();
         let xteink_ok = !job.xteink || self.devices.xteink.is_connected();
-        wireless_ok && xteink_ok
+        wireless_ok && mounted_ok && mtp_ok && xteink_ok
     }
     pub(crate) fn device_converted(
         &mut self,
@@ -210,7 +230,11 @@ impl State {
         warning: Option<String>,
     ) {
         if self.root().as_ref() != Some(&library.root) {
-            self.message = warning.unwrap_or_else(|| "Converted book saved to its library.".into());
+            if let Some(w) = warning {
+                self.set_error(w);
+            } else {
+                self.set_info("Converted book saved to its library.");
+            }
             return;
         }
         self.set_library(library);
@@ -218,9 +242,9 @@ impl State {
             let label = warning.as_deref().unwrap_or("Sending converted book…");
             self.run(label, job.send)
         } else {
-            self.message = warning.unwrap_or_else(|| {
-                "Converted book saved to the library. The wireless reader disconnected before it could be sent.".into()
-            });
+            self.set_error(warning.unwrap_or_else(|| {
+                "Converted book saved to the library. The reader disconnected before it could be sent.".into()
+            }));
         }
     }
 }
@@ -383,5 +407,22 @@ mod tests {
         s.send_folder();
         assert!(s.devices.conversion.is_none());
         assert!(matches!(result(&mut s), Update::Folder(..)));
+
+        // Disconnecting the mounted folder before device_converted completes must NOT send.
+        let mut disconnected = State::default();
+        disconnected.set_library(Library::open(&lib).unwrap());
+        disconnected.devices.folder = Some(volume.clone());
+        let job = AfterConversion {
+            generation: None,
+            mounted_folder: Some(volume),
+            mtp: false,
+            xteink: false,
+            send: Box::new(|| panic!("send closure must not run after folder disconnect")),
+        };
+        assert!(disconnected.current_reader(&job));
+        disconnected.devices.disconnect_folder();
+        assert!(!disconnected.current_reader(&job));
+        disconnected.device_converted(Library::open(&lib).unwrap(), job, None);
+        assert_eq!(disconnected.message_level, crate::theme::StatusLevel::Error);
     }
 }

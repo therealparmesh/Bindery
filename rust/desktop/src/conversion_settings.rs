@@ -156,7 +156,7 @@ pub fn view(s: &State, p: Palette) -> El {
                                     Ok(Update::ConversionSettingsSaved)
                                 });
                             }
-                            Err(msg) => s.message = msg,
+                            Err(msg) => s.set_error(msg),
                         }
                     },
                 ))

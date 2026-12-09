@@ -2,7 +2,7 @@
 mod edelweiss;
 mod http;
 mod kindle_covers;
-pub use kindle_covers::{KINDLE_COVERS, KindleCover, KindleCovers};
+pub use kindle_covers::{KINDLE_COVERS, KindleCover};
 mod identify;
 pub use identify::ApplyPreferences;
 mod identify_map;

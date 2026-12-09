@@ -79,6 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
           cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
             macos --target "${{ matrix.target }}" --output dist/Bindery.app
           plutil -lint dist/Bindery.app/Contents/Info.plist
@@ -111,6 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
           cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
             linux --target "${{ matrix.target }}" --output "dist/${{ matrix.artifact }}"
           docker build --platform "${{ matrix.docker_platform }}" -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
@@ -125,6 +127,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --locked --manifest-path rust/packager/Cargo.toml -- `
             windows --target "${{ matrix.target }}" --output "dist/${{ matrix.artifact }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -149,8 +153,9 @@ jobs:
       - name: Generate checksums and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd release-artifacts
           sha256sum * > SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" --generate-notes *
+          gh release create "${GITHUB_REF_NAME}" --repo "${GH_REPO}" --generate-notes *

@@ -251,7 +251,7 @@ impl Reader {
         } else {
             TransferBook::from_library(root, id, &formats)
         }?;
-        metadata::library_fields(root, id, &mut book, self.is_kindle())?;
+        metadata::library_fields(&mut book, self.is_kindle());
         Ok(book)
     }
     pub fn formats(&self) -> io::Result<Vec<String>> {
@@ -278,14 +278,7 @@ impl Reader {
             if !storage.info().is_writable {
                 return Err(io::Error::other("Reader storage is read-only"));
             }
-            let payload_len = book.file.metadata()?.len();
-            let free = storage.info().free_space;
-            if free > 0 && payload_len > free {
-                return Err(io::Error::other(
-                    "There is insufficient free space on reader storage",
-                ));
-            }
-            let (path, meta) = kindle::send(
+            let (path, meta, extras_err) = kindle::send(
                 &storage,
                 book,
                 &settings,
@@ -296,7 +289,11 @@ impl Reader {
             let mut sent_book = book.clone();
             sent_book.metadata = meta;
             self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
-                .await
+                .await?;
+            if let Some(err) = extras_err {
+                return Err(err);
+            }
+            Ok(())
         })
     }
     fn restore_covers(&self) -> io::Result<()> {
@@ -483,7 +480,7 @@ impl Reader {
                 .delete(found.handle)
                 .await
                 .map_err(io::Error::other)?;
-            if self.is_kindle() {
+            let cover_err = if self.is_kindle() {
                 let stem = entry
                     .name
                     .rsplit_once('.')
@@ -502,13 +499,19 @@ impl Reader {
                     .chain(std::iter::once(entry.name.as_str()))
                     .collect::<Vec<_>>()
                     .join("/");
-                kindle::remove_cover(&storage, &path).await.map_err(|e| {
+                kindle::remove_cover(&storage, &path).await.err().map(|e| {
                     io::Error::other(format!(
                         "Book removed. Kindle cover cleanup was incomplete: {e}"
                     ))
-                })?;
+                })
+            } else {
+                None
+            };
+            self.after_transfer(&storage, None, "removed").await?;
+            if let Some(err) = cover_err {
+                return Err(err);
             }
-            self.after_transfer(&storage, None, "removed").await
+            Ok(())
         })
     }
     pub fn download(&self, volume: u64, entry: &Entry, path: &Path) -> io::Result<()> {
@@ -903,6 +906,62 @@ mod tests {
                 .unwrap()
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    fn virtual_kindle_remove_updates_catalogue_even_when_cover_cleanup_fails() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("documents")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".bindery-cover-index")).unwrap();
+        std::fs::write(dir.path().join("documents/Book.mobi"), b"stub mobi").unwrap();
+        // Plant an invalid cover index so kindle::remove_cover returns Err
+        let index_name = format!("{:x}", Sha1::digest(b"documents/book.mobi"));
+        std::fs::write(
+            dir.path().join(".bindery-cover-index").join(index_name),
+            b"not-a-valid-thumbnail-key",
+        )
+        .unwrap();
+
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Kindle".into(),
+                capacity: 100_000_000,
+                backing_dir: dir.path().to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let dev = Reader {
+            device,
+            vendor: 0x1949,
+            product: 0x9981,
+            catalogue: Default::default(),
+            cover_warning: None,
+        };
+        let volume = dev.volumes().unwrap().remove(0).id;
+        assert_eq!(dev.catalogue(volume).unwrap().len(), 1);
+
+        let docs = dev
+            .list(volume, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "documents")
+            .unwrap();
+        let entry = dev.list(volume, Some(docs.id)).unwrap().remove(0);
+
+        let err = dev
+            .remove(volume, &[(docs.id, "documents".into())], &entry)
+            .unwrap_err();
+        assert!(err.to_string().contains("cover cleanup was incomplete"));
+        assert!(
+            dev.catalogue(volume).unwrap().is_empty(),
+            "catalogue must reflect removal even when cover cleanup fails"
         );
     }
 }

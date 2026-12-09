@@ -90,17 +90,20 @@ pub(crate) fn write_notices(
     rust_dir: &Path,
     destination: &Path,
     target: Option<&str>,
+    offline: bool,
 ) -> Result<(), String> {
     let target = match target {
         Some(t) => t.to_owned(),
         None => host_target()?,
     };
     let manifest = rust_dir.join("desktop/Cargo.toml");
-    let raw = Command::new("cargo")
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--locked"]);
+    if offline {
+        cmd.arg("--offline");
+    }
+    let raw = cmd
         .args([
-            "metadata",
-            "--locked",
-            "--offline",
             "--format-version",
             "1",
             "--filter-platform",

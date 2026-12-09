@@ -97,12 +97,18 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         (false, true) => "CAST(COALESCE(TRIM(b.DateCreated), '') AS TEXT)",
         (false, false) => "''",
     };
+    let has_book_id = crate::device_db::has(&db, "content", "BookID").unwrap_or(false);
+    let content_filter = if has_book_id {
+        "c.BookID IS NULL"
+    } else {
+        "c.ContentType IN (6, 16)"
+    };
     let sql = format!(
         "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
                 COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), {type_expr},
                 COALESCE(b.StartContainerPath, ''), {color_expr}, {date_expr}
          FROM Bookmark b
-         LEFT JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = 6
+         LEFT JOIN content c ON c.ContentID = b.VolumeID AND {content_filter}
          WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
@@ -205,7 +211,8 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
     let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
         return Ok(Vec::new());
     };
-    let raw = fs::read_to_string(path)?;
+    let raw_bytes = fs::read(path)?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
     let items: Vec<ExtractedAnnotation> = parse_kindle_clippings(&raw);
     Ok(items
         .into_iter()
@@ -991,5 +998,61 @@ mod tests {
         }
         assert!(bookmarks.iter().any(|b| b.annot_id == "Chapter 1 (p10)"));
         assert!(bookmarks.iter().any(|b| b.annot_id == "Chapter 1 (p20)"));
+    }
+
+    #[test]
+    fn imports_non_utf8_kindle_clippings_and_legacy_kobo_content_type_16() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("dune.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Reader");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        fs::create_dir_all(dev.join("documents")).unwrap();
+
+        let db = rusqlite::Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content (ContentID TEXT, BookID TEXT, ContentType INTEGER, Title TEXT, Attribution TEXT);
+             CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, Type TEXT, StartContainerPath TEXT, Hidden INTEGER);
+             INSERT INTO content VALUES ('file:///mnt/onboard/legacy_file.epub', NULL, 16, 'Dune', 'Frank Herbert');
+             INSERT INTO Bookmark VALUES ('bm-16', 'file:///mnt/onboard/legacy_file.epub', 'Legacy sideload highlight.', '', 'highlight', 'loc1', 0);",
+        )
+        .unwrap();
+        drop(db);
+
+        // Non-UTF-8 Latin-1 byte (0xE9 = 'é') inside My Clippings.txt must not abort import
+        let mut clippings = Vec::new();
+        clippings.extend_from_slice(b"Dune (Frank Herbert)\n- Your Highlight on Location 5 | Added on Monday, April 1, 2026\n\nCaf");
+        clippings.push(0xE9);
+        clippings.extend_from_slice(b" on Arrakis.\n==========\n");
+        fs::write(dev.join("documents/My Clippings.txt"), clippings).unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 2);
+        assert_eq!(unmatched, 0);
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(
+            stored
+                .iter()
+                .any(|a| a.highlighted_text == "Legacy sideload highlight.")
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|a| a.highlighted_text.contains("on Arrakis."))
+        );
     }
 }

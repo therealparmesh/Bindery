@@ -137,6 +137,9 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
             if !dir.join("next").exists() && dest.exists() {
                 fs::rename(&dest, dir.join("next"))?;
             }
+            if dir.join("replaced-dest").exists() {
+                fs::rename(dir.join("replaced-dest"), &dest)?;
+            }
             if let Some(old) = &change.old
                 && dir.join("previous").exists()
             {
@@ -165,7 +168,14 @@ pub(crate) fn write_book<T>(
     root: &Path,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
-    write_book_with_trash(root, None, work)
+    write_book_inner(root, None, false, work)
+}
+
+pub(crate) fn write_book_replacing<T>(
+    root: &Path,
+    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+) -> Result<T> {
+    write_book_inner(root, None, true, work)
 }
 
 pub(crate) fn format_trash_path(id: i64) -> PathBuf {
@@ -188,6 +198,15 @@ pub(crate) fn write_book_with_trash<T>(
     book_id: Option<i64>,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
+    write_book_inner(root, book_id, false, work)
+}
+
+fn write_book_inner<T>(
+    root: &Path,
+    book_id: Option<i64>,
+    replace_dest: bool,
+    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+) -> Result<T> {
     let root = root.canonicalize()?;
     let _lock = LibraryLock::take(&root)?;
     let mut db = connect(&root)?;
@@ -200,11 +219,11 @@ pub(crate) fn write_book_with_trash<T>(
         let (value, old, dest) = work(&tx, &dir.join("next"))?;
         let target = path_inside(&root, &dest)?;
         let current = old.as_ref().map(|p| path_inside(&root, p)).transpose()?;
-        if target.exists()
+        let target_is_distinct_existing = target.exists()
             && current
                 .as_ref()
-                .is_none_or(|p| !same_file::is_same_file(p, &target).unwrap_or(false))
-        {
+                .is_none_or(|p| !same_file::is_same_file(p, &target).unwrap_or(false));
+        if target_is_distinct_existing && !replace_dest {
             return Err(format!("Another book already uses {}", target.display()).into());
         }
         sync_tree(&dir.join("next"))?;
@@ -231,6 +250,9 @@ pub(crate) fn write_book_with_trash<T>(
             && p.exists()
         {
             fs::rename(p, dir.join("previous"))?;
+        }
+        if target_is_distinct_existing {
+            fs::rename(&target, dir.join("replaced-dest"))?;
         }
         fs::rename(dir.join("next"), &target)?;
         if let Some(id) = format_trash {
@@ -438,5 +460,44 @@ mod tests {
         handle.join().unwrap();
         assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!root.join(".bindery.lock").exists());
+    }
+
+    #[test]
+    fn restore_reinstates_replaced_dest_when_uncommitted() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        crate::create(root).unwrap();
+        let db = crate::connect(root).unwrap();
+        db.execute_batch("CREATE TABLE rune_file_commits(id TEXT PRIMARY KEY)")
+            .unwrap();
+        let old = PathBuf::from("Author/Book (1)");
+        let dest = PathBuf::from(".caltrash/b/1");
+        let dir = root.join(PENDING);
+        fs::create_dir_all(root.join("Author")).unwrap();
+        fs::create_dir_all(dir.join("previous")).unwrap();
+        fs::create_dir_all(dir.join("replaced-dest")).unwrap();
+        fs::create_dir_all(root.join(&dest)).unwrap();
+        fs::write(dir.join("previous").join("book.txt"), b"live").unwrap();
+        fs::write(dir.join("replaced-dest").join("book.txt"), b"prior-trash").unwrap();
+        fs::write(root.join(&dest).join("book.txt"), b"new-trash").unwrap();
+        let change = Change {
+            id: "uncommitted".into(),
+            old: Some(old.clone()),
+            dest: dest.clone(),
+            format_trash: None,
+        };
+        fs::write(
+            dir.join("change.json"),
+            serde_json::to_vec(&change).unwrap(),
+        )
+        .unwrap();
+        drop(db);
+
+        recover(root).unwrap();
+        assert_eq!(fs::read(root.join(&old).join("book.txt")).unwrap(), b"live");
+        assert_eq!(
+            fs::read(root.join(&dest).join("book.txt")).unwrap(),
+            b"prior-trash"
+        );
     }
 }

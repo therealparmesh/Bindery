@@ -20,7 +20,6 @@ pub struct Editor {
     target: [TextEdit; 2],
     existing: Vec<(String, String, usize)>,
     rules: Option<Rules>,
-    message: String,
 }
 struct Rules {
     format: String,
@@ -64,24 +63,23 @@ impl Editor {
             target: ["epub", "save_to_disk"].map(TextEdit::new),
             existing: loaded.existing,
             rules: None,
-            message: String::new(),
         }
     }
     pub(crate) fn root_matches(&self, root: &std::path::Path) -> bool {
         self.root == root
     }
     fn load_rules(s: &mut State) {
-        let Some(ed) = s.export_editor.as_mut() else {
+        let Some(ed) = s.export_editor.as_ref() else {
             return;
         };
         let format = ed.target[0].text.trim().to_lowercase();
         let device = ed.target[1].text.trim().to_owned();
         if format.is_empty() || device.is_empty() {
-            ed.message = "Enter both format and destination.".into();
+            s.set_error("Enter both format and destination.");
             return;
         }
         let root = ed.root.clone();
-        ed.message.clear();
+        s.clear_message();
         s.run("Loading metadata rules…", move || {
             let all = plugboard::for_library(&root).map_err(|e| e.to_string())?;
             let expected = all[&format][&device].clone();
@@ -117,21 +115,10 @@ impl Editor {
                 .map(|(tpl, dest)| (TextEdit::new(tpl), TextEdit::new(dest)))
                 .collect(),
         });
-        self.message.clear();
-    }
-    pub(crate) fn on_prefs_saved(&mut self) {
-        self.message = "Saved export settings.".into();
     }
     pub(crate) fn on_plugboards_saved(&mut self, existing: Vec<(String, String, usize)>) {
         self.rules = None;
         self.existing = existing;
-        self.message = "Saved the metadata rules for this library.".into();
-    }
-    pub(crate) fn set_message(&mut self, msg: String) {
-        self.message = msg;
-    }
-    pub(crate) fn clear_message(&mut self) {
-        self.message.clear();
     }
 }
 
@@ -155,7 +142,8 @@ fn existing_plugboards(root: &std::path::Path) -> Vec<(String, String, usize)> {
     rows
 }
 
-pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
+pub fn view(s: &State, e: &Editor, p: Palette) -> El {
+    let busy = s.busy;
     let kit = crate::theme::kit_ref(p);
     let bar = row()
         .w_full()
@@ -163,7 +151,8 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
         .gap(8.)
         .child(headline("Export settings", p).grow(1.))
         .child(button("close-export-prefs", "Close", p, !busy, |s, _| {
-            s.export_editor = None
+            s.export_editor = None;
+            s.focused_inputs.clear();
         }));
 
     let mut content = col().w(920.).gap(16.);
@@ -518,13 +507,13 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
         content = content.child(save_card).child(plugboard_card);
     }
 
-    if !e.message.is_empty() {
-        content = content.child(
-            row()
-                .key("export-status")
-                .w_full()
-                .child(status_banner(&e.message, busy, p)),
-        );
+    if !s.message.is_empty() {
+        content = content.child(row().key("export-status").w_full().child(status_banner(
+            &s.message,
+            s.message_level,
+            busy,
+            p,
+        )));
     }
 
     col()
@@ -544,6 +533,7 @@ pub fn view(e: &Editor, busy: bool, p: Palette) -> El {
                     return true;
                 }
                 s.export_editor = None;
+                s.focused_inputs.clear();
                 return true;
             }
             false

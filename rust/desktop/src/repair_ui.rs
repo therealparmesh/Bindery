@@ -88,7 +88,7 @@ impl State {
             configured,
             key: TextEdit::new("").secure(),
         });
-        self.message.clear();
+        self.clear_message();
     }
     fn save_repair_key(&mut self, clear: bool) {
         let Some(settings) = &self.tools.repair.settings else {
@@ -114,12 +114,11 @@ impl State {
     }
     pub(crate) fn on_repair_key_saved(&mut self, cleared: bool) {
         self.tools.repair.settings = None;
-        self.message = if cleared {
-            "Google Books API key cleared."
+        if cleared {
+            self.set_info("Google Books API key cleared.");
         } else {
-            "Google Books API key saved."
+            self.set_success("Google Books API key saved.");
         }
-        .into();
     }
     fn preview_repair(&mut self) {
         let (Some(path), Some(library)) = (self.root(), &self.library) else {
@@ -144,7 +143,7 @@ impl State {
             RepairScope::Selected => self.selected.into_iter().collect(),
         };
         if ids.is_empty() {
-            self.message = "Select a book or choose matching books.".into();
+            self.set_error("Select a book or choose matching books.");
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
@@ -168,23 +167,23 @@ impl State {
             .take()
             .is_none_or(|t| t.load(Ordering::Relaxed));
         if cancelled {
-            self.message = "Lookup canceled.".into();
+            self.set_info("Lookup canceled.");
             return;
         }
         if self.root() != Some(path) || !self.tools_visible {
-            self.message.clear();
+            self.clear_message();
             return;
         }
         match result {
             Ok(rows) => {
-                self.message = format!(
+                self.set_info(format!(
                     "Reviewed {}.",
                     crate::theme::plural(rows.len(), "book", "books")
-                );
+                ));
                 self.tools.repair.previews = rows;
                 self.repair_page(0);
             }
-            Err(e) => self.message = e,
+            Err(e) => self.set_error(e),
         }
     }
     fn repair_page(&mut self, page: usize) {
@@ -423,7 +422,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     if let Some(token) = &s.tools.repair.cancel {
                         token.store(true, Ordering::Relaxed);
                     }
-                    s.message = "Canceling lookup…".into();
+                    s.set_info("Canceling lookup…");
                 },
             ));
         }

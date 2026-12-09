@@ -78,7 +78,7 @@ pub(crate) fn split_authors_escaped(s: &str) -> Vec<String> {
 pub(crate) fn isbn(s: &str) -> Option<String> {
     let digits: Vec<u32> = s
         .chars()
-        .filter(|c| !matches!(c, ' ' | '-'))
+        .filter(|c| !c.is_whitespace() && *c != '-')
         .map(|c| {
             if matches!(c, 'x' | 'X') {
                 Some(10)
@@ -87,6 +87,9 @@ pub(crate) fn isbn(s: &str) -> Option<String> {
             }
         })
         .collect::<Option<_>>()?;
+    if digits.len() < 10 || digits.windows(2).all(|w| w[0] == w[1]) {
+        return None;
+    }
     let ok = match digits.len() {
         10 => {
             digits[..9].iter().all(|&d| d < 10)
@@ -99,7 +102,10 @@ pub(crate) fn isbn(s: &str) -> Option<String> {
                     == 0
         }
         13 => {
-            digits.iter().all(|&d| d < 10)
+            digits[0] == 9
+                && digits[1] == 7
+                && matches!(digits[2], 8 | 9)
+                && digits.iter().all(|&d| d < 10)
                 && digits
                     .iter()
                     .enumerate()
@@ -112,10 +118,27 @@ pub(crate) fn isbn(s: &str) -> Option<String> {
     };
     ok.then(|| {
         s.chars()
-            .filter(|c| !matches!(c, ' ' | '-'))
+            .filter(|c| !c.is_whitespace() && *c != '-')
             .flat_map(char::to_uppercase)
             .collect()
     })
+}
+
+pub fn normalize_isbn(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    let stripped = trimmed.trim_start_matches("URN:ISBN:");
+    let id = isbn(stripped)?;
+    if id.len() == 13 {
+        return Some(id);
+    }
+    let mut out = format!("978{}", &id[..9]);
+    let total: u32 = out
+        .bytes()
+        .enumerate()
+        .map(|(i, c)| u32::from(c - b'0') * if i % 2 == 0 { 1 } else { 3 })
+        .sum();
+    out.push(char::from_digit((10 - total % 10) % 10, 10)?);
+    Some(out)
 }
 fn named<'a>(n: Node<'a, 'a>, key: &str) -> Vec<String> {
     n.children()
@@ -198,9 +221,8 @@ fn google_search_url(q: &Lookup) -> Option<Url> {
             .map(|v| format!("intitle:{v}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let author = q
-            .authors
-            .split(" & ")
+        let author = split_authors_escaped(&q.authors)
+            .into_iter()
             .next()
             .unwrap_or_default()
             .split_whitespace()
@@ -625,10 +647,12 @@ impl Providers {
         Ok(None)
     }
 
-    pub fn lookup(&self, q: &Lookup) -> Result<BookMetadata, String> {
+    #[cfg(test)]
+    pub(crate) fn lookup(&self, q: &Lookup) -> Result<BookMetadata, String> {
         self.lookup_with_cover(q, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup_with_cover(
         &self,
         q: &Lookup,
@@ -915,7 +939,10 @@ impl Providers {
             }
         }
         let mut out = Vec::new();
-        for url in urls.into_iter().take(limit) {
+        for url in urls {
+            if out.len() >= limit {
+                break;
+            }
             match self.get(url) {
                 Ok(data) if !data.is_empty() => out.push(data),
                 Err(err @ FetchError::Refused(_)) => return Err(err.to_string()),
@@ -923,5 +950,46 @@ impl Providers {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isbn_rejects_degenerate_and_non_isbn13_and_normalizes_isbn10() {
+        assert_eq!(isbn("0000000000"), None);
+        assert_eq!(isbn("5555555555"), None);
+        assert_eq!(isbn("0000000000000"), None);
+        assert_eq!(isbn("1234567890128"), None);
+        assert_eq!(isbn("978-0-7432-7356-5").as_deref(), Some("9780743273565"));
+        assert_eq!(
+            normalize_isbn("urn:isbn:0-306-40615-2").as_deref(),
+            Some("9780306406157")
+        );
+        assert_eq!(
+            normalize_isbn("0-15-603030-6").as_deref(),
+            Some("9780156030304")
+        );
+    }
+
+    #[test]
+    fn google_search_url_unescapes_ampersands_in_first_author() {
+        let q = Lookup {
+            title: "Night Harbor".into(),
+            authors: "Barnes && Noble & Second Author".into(),
+            ..Default::default()
+        };
+        let url = google_search_url(&q).unwrap();
+        let query = url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        assert_eq!(
+            query,
+            "intitle:Night intitle:Harbor+inauthor:Barnes inauthor:& inauthor:Noble"
+        );
     }
 }

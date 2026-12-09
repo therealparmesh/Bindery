@@ -306,13 +306,13 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             |s, _| {
                 if let Some(mut b) = s.duplicate_review.take() {
                     b.skipped += b.pending.len();
-                    s.message = b.summary();
+                    s.set_info(b.summary());
                 }
             },
         )));
     }
     if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, s.busy, p));
+        content = content.child(status_banner(&s.message, s.message_level, s.busy, p));
     }
 
     col()

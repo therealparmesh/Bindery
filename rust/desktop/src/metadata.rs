@@ -1016,7 +1016,8 @@ impl State {
                 self.cover.clone(),
                 catalog,
             ));
-            self.message.clear();
+            self.focused_inputs.clear();
+            self.clear_message();
         }
     }
 
@@ -1039,7 +1040,7 @@ impl State {
         let changes = match editor.changes() {
             Ok(v) => v,
             Err(e) => {
-                self.message = e;
+                self.set_error(e);
                 return;
             }
         };
@@ -1057,6 +1058,7 @@ impl State {
         }
         let Some(root) = self.root() else { return };
         self.pending_edit_book = Some(target_id);
+        self.saving_editor = true;
         let label = if delta < 0 {
             "Saving metadata and opening previous book…"
         } else {
@@ -1092,15 +1094,17 @@ impl State {
         let changes = match editor.changes() {
             Ok(v) => v,
             Err(e) => {
-                self.message = e;
+                self.set_error(e);
                 return;
             }
         };
         if changes.is_empty() {
             self.editor = None;
+            self.focused_inputs.clear();
             return;
         }
         self.pending_edit_book = None;
+        self.saving_editor = true;
         self.run("Saving metadata and cover…", move || {
             actions::set_fields(&root, id, &changes)?;
             Ok(Update::Catalogue(
@@ -1113,7 +1117,7 @@ impl State {
     pub(crate) fn paste_cover_from_clipboard(tx: &mut rune::Tx) {
         tx.read_clipboard(|s: &mut State, content, _| {
             let Some(img) = content.image() else {
-                s.message = "Clipboard does not contain an image.".into();
+                s.set_error("Clipboard does not contain an image.");
                 return;
             };
             let Some((book_id, path)) = s.editor.as_mut().map(|e| {
@@ -1165,12 +1169,12 @@ impl State {
         {
             e.set_field_text("author_sort", sort);
         }
-        self.message.clear();
+        self.clear_message();
     }
 
     pub(crate) fn copy_cover_to_clipboard(&mut self) {
         let Some(path) = self.editor.as_ref().and_then(|e| e.cover_path.clone()) else {
-            self.message = "No cover image loaded to copy.".into();
+            self.set_error("No cover image loaded to copy.");
             return;
         };
         self.run("Preparing cover for clipboard…", move || {
@@ -1182,29 +1186,31 @@ impl State {
         });
     }
 
-    fn set_cover_draft(&mut self, path: Option<PathBuf>) {
-        if let Some(e) = &mut self.editor {
-            if let Some(ref p) = path {
-                match cover::dimensions(p) {
-                    Ok((w, h)) => {
-                        e.cover_dims = Some((w, h));
-                        e.crop_box = TextEdit::new(format!("0, 0, {w}, {h}"));
-                    }
-                    Err(err) => {
-                        self.message = err;
-                        return;
-                    }
+    fn set_cover_draft(&mut self, path: Option<PathBuf>) -> bool {
+        let Some(e) = &mut self.editor else {
+            return false;
+        };
+        if let Some(ref p) = path {
+            match cover::dimensions(p) {
+                Ok((w, h)) => {
+                    e.cover_dims = Some((w, h));
+                    e.crop_box = TextEdit::new(format!("0, 0, {w}, {h}"));
                 }
-            } else {
-                e.cover_dims = None;
+                Err(err) => {
+                    self.set_error(err);
+                    return false;
+                }
             }
-            e.preview = path.as_ref().and_then(|p| {
-                self.images
-                    .as_ref()
-                    .and_then(|cache| Some(cache.load_scaled(std::fs::read(p).ok()?, 300., 2.)))
-            });
-            e.cover_path = path;
+        } else {
+            e.cover_dims = None;
         }
+        e.preview = path.as_ref().and_then(|p| {
+            self.images
+                .as_ref()
+                .and_then(|cache| Some(cache.load_scaled(std::fs::read(p).ok()?, 300., 2.)))
+        });
+        e.cover_path = path;
+        true
     }
 
     pub(crate) fn extract_from_format(&mut self, cover_only: bool) {
@@ -1313,17 +1319,18 @@ impl State {
                 .join(", ");
             e.set_field_text("identifiers", joined);
         }
-        self.message = format!("Loaded embedded metadata from {fmt_name}. Review and save.");
+        self.set_success(format!(
+            "Loaded embedded metadata from {fmt_name}. Review and save."
+        ));
     }
 
     pub(crate) fn apply_cover_draft(&mut self, book_id: i64, path: PathBuf, message: String) {
         if self.editor.as_ref().is_none_or(|e| e.book_id != book_id) {
             return;
         }
-        self.message.clear();
-        self.set_cover_draft(Some(path));
-        if !message.is_empty() {
-            self.message = message;
+        self.clear_message();
+        if self.set_cover_draft(Some(path)) && !message.is_empty() {
+            self.set_success(message);
         }
     }
 
@@ -1355,7 +1362,7 @@ impl State {
                 let [x, y, w, h] = match parsed.as_deref() {
                     Ok([x, y, w, h]) => [*x, *y, *w, *h],
                     _ => {
-                        self.message = "Enter x, y, width, and height in pixels.".into();
+                        self.set_error("Enter x, y, width, and height in pixels.");
                         return;
                     }
                 };
@@ -1445,7 +1452,7 @@ impl State {
         let Some(e) = &mut self.editor else { return };
         if !result.choices.is_empty() {
             e.editions = Some((query, result.choices));
-            self.message = "Choose an edition to review its metadata and cover.".into();
+            self.set_info("Choose an edition to review its metadata and cover.");
             return;
         }
         e.editions = None;
@@ -1540,14 +1547,14 @@ impl State {
             e.lookup_prev_cover = None;
             e.lookup_downloaded_cover = None;
         }
-        self.message = if result.notices.is_empty() {
-            "Review the downloaded metadata and cover, then save.".into()
+        if result.notices.is_empty() {
+            self.set_info("Review the downloaded metadata and cover, then save.");
         } else {
-            format!(
+            self.set_info(format!(
                 "Review the downloaded metadata. {}",
                 result.notices.join(" ")
-            )
-        };
+            ));
+        }
     }
 }
 
@@ -2008,7 +2015,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
                 } else {
                     Some(dl_path.clone())
                 };
-                s.set_cover_draft(target);
+                let _ = s.set_cover_draft(target);
             },
         )));
     }
@@ -2418,7 +2425,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
             if !s.busy
                 && let Some(first) = files.first()
             {
-                s.set_cover_draft(Some(first.clone()));
+                let _ = s.set_cover_draft(Some(first.clone()));
             }
         })
         .child(section("Cover art", p));
@@ -2481,7 +2488,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                                 .filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
                             |s: &mut State, answer, _| {
                                 if let Some(path) = s.picked(answer) {
-                                    s.set_cover_draft(Some(path))
+                                    let _ = s.set_cover_draft(Some(path));
                                 }
                             },
                         )
@@ -2555,7 +2562,9 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                 label,
                 p,
                 ready,
-                move |s, _| s.set_cover_draft(Some(selected.clone())),
+                move |s, _| {
+                    let _ = s.set_cover_draft(Some(selected.clone()));
+                },
             ));
         }
         art = art.child(list);
@@ -2654,7 +2663,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                 .child(
                     row().w_full().pt(2.).child(
                         danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
-                            s.set_cover_draft(None)
+                            let _ = s.set_cover_draft(None);
                         })
                         .grow(1.),
                     ),
@@ -2810,7 +2819,7 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
             if let Some(ed) = s.editor.as_mut() {
                 ed.revert_draft(s.images.as_ref());
             }
-            s.message = "Reverted unsaved changes.".into();
+            s.set_info("Reverted unsaved changes.");
         }));
     }
     bar.child(button("cancel", "Cancel", p, ready, |s, _| {
@@ -2823,7 +2832,8 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
         }
         s.editor = None;
         s.pending_edit_book = None;
-        s.message.clear();
+        s.focused_inputs.clear();
+        s.clear_message();
     }))
     .child(filled_button("save", "Save changes", p, ready, |s, _| {
         s.save_metadata()
@@ -2865,7 +2875,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 }
                 s.editor = None;
                 s.pending_edit_book = None;
-                s.message.clear();
+                s.focused_inputs.clear();
+                s.clear_message();
                 true
             } else {
                 false
@@ -2893,7 +2904,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                             |s, _| {
                                 s.editor = None;
                                 s.pending_edit_book = None;
-                                s.message.clear();
+                                s.focused_inputs.clear();
+                                s.clear_message();
                             },
                         ))
                         .action(button(
@@ -2951,7 +2963,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .w_full()
                 .px(16.)
                 .pb(12.)
-                .child(status_banner(&s.message, s.busy, p)),
+                .child(status_banner(&s.message, s.message_level, s.busy, p)),
         );
     }
     root

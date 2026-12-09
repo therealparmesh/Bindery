@@ -2,7 +2,6 @@
 use regex::Regex;
 use roxmltree::Document;
 use scraper::{Html, Selector};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -14,53 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
 pub fn isbn(raw: &str) -> String {
-    let s = raw.trim().to_ascii_uppercase();
-    let s = s
-        .trim_start_matches("URN:ISBN:")
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect::<String>();
-    let b = s.as_bytes();
-    if !s.is_ascii() || b.len() < 10 || b.windows(2).all(|p| p[0] == p[1]) {
-        return String::new();
-    }
-    let check13 = |s: &[u8]| {
-        (10 - s
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| u32::from(v - b'0') * if i % 2 == 0 { 1 } else { 3 })
-            .sum::<u32>()
-            % 10)
-            % 10
-    };
-    if b.len() == 13
-        && (s.starts_with("978") || s.starts_with("979"))
-        && b.iter().all(u8::is_ascii_digit)
-        && check13(&b[..12]) == u32::from(b[12] - b'0')
-    {
-        return s;
-    }
-    if b.len() == 10
-        && b[..9].iter().all(u8::is_ascii_digit)
-        && (b[9] == b'X' || b[9].is_ascii_digit())
-    {
-        let last = if b[9] == b'X' {
-            10
-        } else {
-            u32::from(b[9] - b'0')
-        };
-        let sum = b[..9]
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (10 - i as u32) * u32::from(v - b'0'))
-            .sum::<u32>()
-            + last;
-        if sum.is_multiple_of(11) {
-            let a = format!("978{}", &s[..9]);
-            return format!("{a}{}", check13(a.as_bytes()));
-        }
-    }
-    String::new()
+    bindery_providers::repair::normalize_isbn(raw).unwrap_or_default()
 }
 pub fn asin(raw: &str) -> String {
     let s = raw.trim().to_ascii_uppercase();
@@ -87,15 +40,13 @@ pub fn norm(s: &str) -> String {
 pub fn known(s: &str) -> bool {
     !matches!(norm(s).as_str(), "" | "unknown")
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default)]
 pub struct Evidence {
     pub labelled: BTreeSet<String>,
     pub isbns: BTreeSet<String>,
     pub asins: BTreeSet<String>,
     pub title: String,
     pub authors: Vec<String>,
-    #[serde(skip)]
     pub cover: Vec<u8>,
 }
 impl Evidence {

@@ -74,11 +74,14 @@ enum Update {
     AddingPrefsSaved(bool),
     OutputFormatSaved(String),
     InputOrderSaved(String),
+    MetadataPrefsSaved,
     CalibreMigrated(bindery_catalogue::preferences::MigrationReport),
     DriverPrefsSaved,
     KoboCoverSaved,
+    KoboEpubLoaded(Box<device::kobo::epub::Editor>),
     KoboEpubSaved,
     KoboVisibilitySaved,
+    WirelessStarted(Box<bindery_devices::wireless::Wireless>, bool),
     WirelessStorageCheck(bool),
     WirelessAutostart(bool),
     AutoConvertChanged(bool),
@@ -192,6 +195,9 @@ struct State {
     scoped_categories: Option<(String, bindery_catalogue::library::Categories)>,
     on_device_book_ids: BTreeSet<i64>,
     pending_edit_book: Option<i64>,
+    saving_editor: bool,
+    pending_refresh: bool,
+    recent_libraries: Vec<PathBuf>,
     editor: Option<metadata::Editor>,
     page: usize,
     matches: Vec<usize>,
@@ -203,6 +209,7 @@ struct State {
     prefs_loader: Latest<Result<Update>>,
     busy: bool,
     message: String,
+    message_level: theme::StatusLevel,
 }
 
 impl Default for State {
@@ -287,6 +294,9 @@ impl Default for State {
             scoped_categories: None,
             on_device_book_ids: BTreeSet::new(),
             pending_edit_book: None,
+            saving_editor: false,
+            pending_refresh: false,
+            recent_libraries: Vec::new(),
             editor: None,
             page: 0,
             matches: Vec::new(),
@@ -298,6 +308,7 @@ impl Default for State {
             prefs_loader: Latest::default(),
             busy: false,
             message: String::new(),
+            message_level: theme::StatusLevel::Info,
         }
     }
 }
@@ -318,6 +329,7 @@ impl State {
     fn init() -> Self {
         let mut state = Self::default();
         state.tools.prefs.output_format = bindery_catalogue::preferences::output_format();
+        state.recent_libraries = bindery_catalogue::preferences::recent_libraries();
         let cli_library = parse_library_arg(std::env::args_os().skip(1));
         if let Some(path) = cli_library
             .or_else(|| std::env::var_os("BINDERY_LIBRARY"))
@@ -328,19 +340,58 @@ impl State {
                     let remembered = bindery_catalogue::preferences::remember(&lib.root);
                     state.set_library(lib);
                     if let Err(e) = remembered {
-                        state.message = format!("Opened library. Could not remember it: {e}");
+                        state.set_error(format!("Opened library. Could not remember it: {e}"));
                     }
                 }
-                Err(e) => state.message = e,
+                Err(e) => state.set_error(e),
             }
         }
         state
     }
 
+    pub(crate) fn set_info(&mut self, msg: impl Into<String>) {
+        self.message = msg.into();
+        self.message_level = theme::StatusLevel::Info;
+    }
+
+    pub(crate) fn set_success(&mut self, msg: impl Into<String>) {
+        self.message = msg.into();
+        self.message_level = theme::StatusLevel::Success;
+    }
+
+    pub(crate) fn set_error(&mut self, msg: impl Into<String>) {
+        self.message = msg.into();
+        self.message_level = theme::StatusLevel::Error;
+    }
+
+    pub(crate) fn clear_message(&mut self) {
+        self.message.clear();
+        self.message_level = theme::StatusLevel::Info;
+    }
+
+    pub(crate) fn record_recent_library(&mut self, path: &Path) {
+        if let Some(pos) = self.recent_libraries.iter().position(|p| p == path) {
+            let item = self.recent_libraries.remove(pos);
+            self.recent_libraries.insert(0, item);
+        } else {
+            self.recent_libraries.insert(0, path.to_path_buf());
+        }
+    }
+
     fn set_library(&mut self, lib: Library) {
         let all_indices: Vec<usize> = (0..lib.books.len()).collect();
         let cats = lib.categories(&all_indices);
-        if self.root().as_deref() != Some(&lib.root) {
+        let switching_root = self.root().as_deref() != Some(&lib.root);
+        let was_saving_editor = std::mem::take(&mut self.saving_editor);
+        let preserved_editor = if !switching_root
+            && !was_saving_editor
+            && self.editor.as_ref().is_some_and(metadata::Editor::is_dirty)
+        {
+            self.editor.take()
+        } else {
+            None
+        };
+        if switching_root {
             self.full_text = None;
             self.annotations = None;
             self.devices.disconnect();
@@ -373,6 +424,7 @@ impl State {
             self.drop_hover_library = false;
             self.active_virtual_library = None;
             self.pending_edit_book = None;
+            self.pending_refresh = false;
             self.query = TextEdit::new("");
             self.focused_inputs.clear();
         } else {
@@ -388,7 +440,7 @@ impl State {
             let valid_editable_custom: BTreeSet<&str> = lib
                 .custom_columns
                 .iter()
-                .filter(|c| c.kind != "composite")
+                .filter(|c| c.editable)
                 .map(|c| c.key.as_str())
                 .collect();
             self.tag_filters.retain(|(field, value), _| {
@@ -437,6 +489,7 @@ impl State {
                 self.tools.bulk.sr_dest = None;
             }
         }
+        self.record_recent_library(&lib.root);
         self.all_categories = cats;
         self.scoped_categories = None;
         self.library = Some(lib);
@@ -449,7 +502,9 @@ impl State {
         }
         self.editor = None;
         self.filter();
-        if let Some(target_id) = self.pending_edit_book.take()
+        if let Some(ed) = preserved_editor {
+            self.editor = Some(ed);
+        } else if let Some(target_id) = self.pending_edit_book.take()
             && self
                 .library
                 .as_ref()
@@ -633,6 +688,18 @@ impl State {
         changed
     }
 
+    pub(crate) fn flush_pending_refresh(&mut self) -> bool {
+        if self.pending_refresh
+            && !self.busy
+            && !self.editor.as_ref().is_some_and(metadata::Editor::is_dirty)
+        {
+            self.pending_refresh = false;
+            self.refresh();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn poll_background_loads(&mut self) -> bool {
         let mut changed = self.poll_cover_loaders();
         if let Some(res) = self.trash_loader.take() {
@@ -643,6 +710,9 @@ impl State {
             self.apply_update(res, None);
             changed = true;
         }
+        if self.flush_pending_refresh() {
+            changed = true;
+        }
         changed
     }
 
@@ -650,28 +720,32 @@ impl State {
         match res {
             Ok(Update::Duplicates(lib, batch)) => {
                 self.set_library(lib);
-                self.message = batch.summary();
+                self.set_success(batch.summary());
                 self.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
             }
             Ok(Update::Catalogue(lib, message)) => {
                 self.set_library(lib);
-                self.message = message;
+                if message.is_empty() {
+                    self.clear_message();
+                } else {
+                    self.set_success(message);
+                }
             }
             Ok(Update::CreatedEmptyBook(lib, id)) => {
                 self.pending_edit_book = Some(id);
                 self.set_library(lib);
-                self.message = "Created empty book — edit its metadata and save.".into();
+                self.set_success("Created empty book — edit its metadata and save.");
             }
             Ok(Update::LibraryCheck(report)) => {
                 let count: usize = report.values().map(Vec::len).sum();
-                self.message = if count == 0 {
-                    "No problems found in library files.".into()
+                if count == 0 {
+                    self.set_success("No problems found in library files.");
                 } else {
-                    format!(
+                    self.set_error(format!(
                         "Found {}.",
                         theme::plural(count, "library file issue", "library file issues")
-                    )
-                };
+                    ));
+                }
                 self.tools.check_report = Some(report);
             }
             Ok(Update::DeviceSendPrompt(prompt)) => self.present_conversion_prompt(*prompt),
@@ -681,17 +755,17 @@ impl State {
             Ok(Update::ConversionEditorLoaded(defaults)) => {
                 self.conversion_editor =
                     Some(conversion_settings::Editor::from_defaults(*defaults));
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::ConversionSettingsSaved) => {
                 self.conversion_editor = None;
-                self.message = "Saved conversion settings.".into();
+                self.set_success("Saved conversion settings.");
             }
             Ok(Update::ExportEditorLoaded(loaded)) => {
                 if self.root().as_deref() == Some(loaded.root()) {
                     self.export_editor = Some(export_settings::Editor::from_loaded(loaded));
                 }
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::PlugboardRulesLoaded(root, format, device, rows, expected)) => {
                 if let Some(ed) = self.export_editor.as_mut()
@@ -699,31 +773,47 @@ impl State {
                 {
                     ed.on_rules_loaded(format, device, rows, expected);
                 }
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::ExportPrefsSaved) => {
-                if let Some(ed) = self.export_editor.as_mut() {
-                    ed.on_prefs_saved();
-                }
-                self.message = "Saved export settings.".into();
+                self.set_success("Saved export settings.");
             }
             Ok(Update::PlugboardsSaved(existing)) => {
                 if let Some(ed) = self.export_editor.as_mut() {
                     ed.on_plugboards_saved(existing);
                 }
-                self.message = "Saved metadata rules.".into();
+                self.set_success("Saved the metadata rules for this library.");
             }
             Ok(Update::AddingPrefsSaved(auto_convert)) => {
                 self.devices.auto_convert = auto_convert;
-                self.message = "Saved adding books & device preferences.".into();
+                self.tools.prefs.dirty = false;
+                if !self.tools.prefs.loaded {
+                    self.reload_prefs();
+                }
+                self.set_success("Saved adding books & device preferences.");
             }
             Ok(Update::OutputFormatSaved(fmt)) => {
                 self.tools.prefs.output_format = fmt.clone();
-                self.message = format!("Preferred output format set to {fmt}.");
+                self.tools.prefs.dirty = false;
+                if !self.tools.prefs.loaded {
+                    self.reload_prefs();
+                }
+                self.set_success(format!("Preferred output format set to {fmt}."));
             }
             Ok(Update::InputOrderSaved(normalized)) => {
                 self.tools.prefs.input_order = TextEdit::new(normalized);
-                self.message = "Saved preferred input format order.".into();
+                self.tools.prefs.dirty = false;
+                if !self.tools.prefs.loaded {
+                    self.reload_prefs();
+                }
+                self.set_success("Saved preferred input format order.");
+            }
+            Ok(Update::MetadataPrefsSaved) => {
+                self.tools.prefs.dirty = false;
+                if !self.tools.prefs.loaded {
+                    self.reload_prefs();
+                }
+                self.set_success("Saved metadata download preferences.");
             }
             Ok(Update::CalibreMigrated(report)) => {
                 let n_files = report.files_migrated.len();
@@ -732,7 +822,7 @@ impl State {
                 self.tools.prefs.dirty = false;
                 self.tools.prefs.loaded = false;
                 self.reload_prefs();
-                self.message = match (n_files, n_libs) {
+                let msg = match (n_files, n_libs) {
                     (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
                     (0, l) => format!(
                         "Settings already share this folder; found {}.",
@@ -748,18 +838,27 @@ impl State {
                         theme::plural(l, "Calibre library", "Calibre libraries")
                     ),
                 };
+                if n_files == 0 && n_libs == 0 {
+                    self.set_info(msg);
+                } else {
+                    self.set_success(msg);
+                }
             }
             Ok(Update::DriverPrefsSaved) => {
                 self.devices.driver_editor = None;
-                self.message = "Saved device driver settings.".into();
+                self.set_success("Saved device driver settings.");
             }
             Ok(Update::KoboCoverSaved) => {
                 self.devices.kobo_cover = None;
-                self.message = "Kobo cover settings saved.".into();
+                self.set_success("Kobo cover settings saved.");
+            }
+            Ok(Update::KoboEpubLoaded(editor)) => {
+                self.devices.kobo_epub = Some(*editor);
+                self.clear_message();
             }
             Ok(Update::KoboEpubSaved) => {
                 self.devices.kobo_epub = None;
-                self.message = "Kobo EPUB settings saved.".into();
+                self.set_success("Kobo EPUB settings saved.");
             }
             Ok(Update::KoboVisibilitySaved) => {
                 self.devices.kobo_visibility = None;
@@ -767,25 +866,28 @@ impl State {
                     self.read_mounted(path, self.devices.model.clone());
                 }
             }
+            Ok(Update::WirelessStarted(service, autostart)) => {
+                self.on_wireless_started(*service, autostart);
+            }
             Ok(Update::WirelessStorageCheck(ignore)) => {
                 self.devices.ignore_reader_space = ignore;
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::WirelessAutostart(desired)) => self.apply_wireless_autostart(desired),
             Ok(Update::AutoConvertChanged(enabled)) => {
                 self.devices.auto_convert = enabled;
                 self.tools.prefs.auto_convert = enabled;
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::ReplaceDuplicateFormats(value)) => {
                 if let Some(batch) = self.duplicate_review.as_mut() {
                     batch.set_replace(value);
                 }
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::BulkSrPreview(rows)) => {
                 self.tools.bulk.sr_preview = rows;
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::XteinkMatch(Some(id))) => {
                 self.close_devices();
@@ -796,14 +898,17 @@ impl State {
                 self.on_device_only = false;
                 self.selected = Some(id);
                 self.filter();
-                self.message.clear();
+                self.clear_message();
             }
             Ok(Update::XteinkMatch(None)) => {
-                self.message = "This reader book has no match in the open library.".into();
+                self.set_error("This reader book has no match in the open library.");
             }
             Ok(Update::FolderFilesFound(dir, files)) => {
                 if files.is_empty() {
-                    self.message = format!("No supported ebook files found in {}.", dir.display());
+                    self.set_error(format!(
+                        "No supported ebook files found in {}.",
+                        dir.display()
+                    ));
                 } else {
                     self.import(files);
                 }
@@ -819,12 +924,16 @@ impl State {
                 self.devices.folder = Some(dir);
                 self.devices.books = books;
                 self.sync_on_device_filter();
-                self.message = msg;
+                if msg.is_empty() {
+                    self.clear_message();
+                } else {
+                    self.set_success(msg);
+                }
             }
             Ok(Update::FolderEjected(msg)) => {
                 self.devices.disconnect_folder();
                 self.sync_on_device_filter();
-                self.message = msg;
+                self.set_info(msg);
             }
             Ok(Update::FullText(results)) => self.text_results(results),
             Ok(Update::Annotations(items, notice, clear_draft)) => {
@@ -842,7 +951,7 @@ impl State {
             Ok(Update::CoverClipboardReady(clip_img)) => {
                 if let Some(tx) = tx {
                     tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
-                    self.message = "Copied cover image to clipboard.".into();
+                    self.set_success("Copied cover image to clipboard.");
                 }
             }
             Ok(Update::AuthorSortComputed(book_id, sort)) => self.apply_author_sort(book_id, sort),
@@ -852,6 +961,9 @@ impl State {
                 }
             }
             Ok(Update::PrefsLoaded(loaded)) => {
+                if !loaded.recent_libraries.is_empty() {
+                    self.recent_libraries = loaded.recent_libraries.clone();
+                }
                 if !self.tools.prefs.dirty {
                     self.tools.prefs.apply_loaded(*loaded);
                     self.devices.auto_convert = self.tools.prefs.auto_convert;
@@ -865,12 +977,10 @@ impl State {
             Ok(Update::Attachments(root, id, entries)) => {
                 self.attachment_result(&root, id, entries)
             }
-            Ok(Update::Notice(m)) => self.message = m,
+            Ok(Update::Notice(m)) => self.set_success(m),
             Err(m) => {
-                if let Some(ed) = self.export_editor.as_mut() {
-                    ed.set_message(m.clone());
-                }
-                self.message = m;
+                self.saving_editor = false;
+                self.set_error(m);
             }
         }
     }
@@ -945,6 +1055,7 @@ impl State {
         self.editor = None;
         self.cover_lightbox = false;
         self.popup_menu = None;
+        self.focused_inputs.clear();
     }
 
     pub(crate) fn virtual_library_indices(&self) -> Vec<usize> {
@@ -1118,8 +1229,8 @@ impl State {
         let dir = root.join(&book.directory);
         let title = book.title.clone();
         match actions::open_folder_with_system(&root, &dir, tx) {
-            Ok(()) => self.message = format!("Revealed folder for “{title}”."),
-            Err(e) => self.message = e,
+            Ok(()) => self.set_success(format!("Revealed folder for “{title}”.")),
+            Err(e) => self.set_error(e),
         }
     }
 
@@ -1176,7 +1287,7 @@ impl State {
         }
         let title = book.title.clone();
         tx.copy(lines.join("\n"));
-        self.message = format!("Copied metadata for “{title}” to clipboard.");
+        self.set_success(format!("Copied metadata for “{title}” to clipboard."));
     }
 
     pub(crate) fn drag_item_for_book(&self, id: i64) -> Option<rune::DragItem> {
@@ -1249,7 +1360,7 @@ impl State {
         }
         if !self.message.is_empty() && self.message != self.last_announced_message {
             self.last_announced_message = self.message.clone();
-            let region = if !self.busy && theme::is_error_message(&self.message) {
+            let region = if !self.busy && self.message_level == theme::StatusLevel::Error {
                 rune::LiveRegion::Assertive
             } else {
                 rune::LiveRegion::Polite
@@ -1388,7 +1499,7 @@ impl State {
             key if key.starts_with("conv-") => {
                 self.conversion_visible && self.conversion_editor.is_some() && self.details_visible
             }
-            _ => true,
+            _ => false,
         })
     }
 
@@ -1657,7 +1768,7 @@ impl State {
         if self.busy {
             return;
         }
-        self.message = label.into();
+        self.set_info(label);
         self.busy = true;
         self.job.request((), move |()| task());
     }
@@ -1669,7 +1780,7 @@ impl State {
         match result {
             Ok(answer) => answer,
             Err(e) => {
-                self.message = e.to_string();
+                self.set_error(e.to_string());
                 None
             }
         }
@@ -1719,7 +1830,7 @@ impl State {
         match book.file(&lib.root, book.formats.get(idx)?) {
             Ok(path) => Some(path),
             Err(e) => {
-                self.message = e.to_string();
+                self.set_error(e.to_string());
                 None
             }
         }
@@ -1916,26 +2027,36 @@ impl State {
     pub(crate) fn bulk_convert_and_add(&mut self, ext: &'static str) {
         let Some(lib) = &self.library else { return };
         let root = lib.root.clone();
-        let order = bindery_catalogue::preferences::input_format_order();
-        let jobs: Vec<(i64, PathBuf)> = lib
+        let candidates: Vec<Book> = lib
             .books
             .iter()
             .filter(|b| self.selected_books.contains(&b.id))
             .filter(|b| !b.formats.iter().any(|f| f.name.eq_ignore_ascii_case(ext)))
-            .filter_map(|b| {
-                let fmt = preferred_convertible_format(&b.formats, &order)?;
-                Some((b.id, b.file(&root, fmt).ok()?))
-            })
+            .cloned()
             .collect();
         self.bulk_convert_visible = false;
-        if jobs.is_empty() {
-            self.message = format!(
+        if candidates.is_empty() {
+            self.set_error(format!(
                 "None of the selected books have a convertible source format lacking {}.",
                 ext.to_uppercase()
-            );
+            ));
             return;
         }
         self.run("Converting selected books…", move || {
+            let order = bindery_catalogue::preferences::input_format_order();
+            let jobs: Vec<(i64, PathBuf)> = candidates
+                .iter()
+                .filter_map(|b| {
+                    let fmt = preferred_convertible_format(&b.formats, &order)?;
+                    Some((b.id, b.file(&root, fmt).ok()?))
+                })
+                .collect();
+            if jobs.is_empty() {
+                return Err(format!(
+                    "None of the selected books have a convertible source format lacking {}.",
+                    ext.to_uppercase()
+                ));
+            }
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let mut converted = 0usize;
             let mut errors = Vec::new();
@@ -2024,8 +2145,8 @@ impl State {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "book".into());
         match actions::open_with_system(&root, &src, tx) {
-            Ok(()) => self.message = format!("Opened {name} in default reader app."),
-            Err(e) => self.message = e,
+            Ok(()) => self.set_success(format!("Opened {name} in default reader app.")),
+            Err(e) => self.set_error(e),
         }
     }
 }

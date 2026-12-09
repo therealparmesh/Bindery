@@ -29,16 +29,17 @@ impl State {
         self.tools_visible = false;
         self.close_devices();
         self.protected.visible = true;
-        self.message.clear()
+        self.focused_inputs.clear();
+        self.clear_message();
     }
     pub fn set_kobo_source(&mut self, source: PathBuf, books: Vec<Book>) {
         self.protected.source = Some(source);
         self.protected.selected.clear();
         self.protected.page = 0;
-        self.message = format!(
+        self.set_info(format!(
             "Found {}.",
             crate::theme::plural(books.len(), "Kobo title", "Kobo titles")
-        );
+        ));
         self.protected.books = books
     }
     fn import_selected_kobo(&mut self) {

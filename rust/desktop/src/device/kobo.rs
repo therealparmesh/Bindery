@@ -1,4 +1,4 @@
-pub(super) mod epub;
+pub(crate) mod epub;
 use super::{Mounted, State, Update, dialog};
 use crate::{
     theme::Palette,
@@ -20,7 +20,7 @@ impl State {
             move |s: &mut State, answer, _| {
                 if let Some(main) = s.picked(answer) {
                     if !main.join(".kobo/KoboReader.sqlite").is_file() {
-                        s.message = "Select the main Kobo reader storage.".into();
+                        s.set_error("Select the main Kobo reader storage.");
                         return;
                     }
                     let mut model = model;
@@ -97,7 +97,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                         color,
                     });
                 }
-                Err(e) => s.message = e.to_string(),
+                Err(e) => s.set_error(e.to_string()),
             },
         );
     };
@@ -265,7 +265,7 @@ fn visibility(s: &State, p: Palette) -> El {
             !s.busy,
             |s, _| match Visibility::load() {
                 Ok(options) => s.devices.kobo_visibility = Some(options),
-                Err(error) => s.message = error.to_string(),
+                Err(error) => s.set_error(error.to_string()),
             },
         );
     };
@@ -514,6 +514,7 @@ mod tests {
                 }
                 assert_eq!(v["letterbox_fs_covers_color"], "#123abc");
                 click(&mut rt, "kobo-epub-settings");
+                drain(&mut rt);
                 click(&mut rt, "kobo-format-order");
                 rt.key(rune::KeyEvent {
                     key: rune::Key::Command('a'),

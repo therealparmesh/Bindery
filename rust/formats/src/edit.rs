@@ -1,10 +1,10 @@
 //! Edit selected OPF nodes in place within the package document. All other ZIP
 //! entries are carried over directly, including their compressed payloads.
+use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
     DC, OPF, OPF12, archive_package, is_series_collection, parse_bare_identifier, parse_xml_dtd,
     resolve, xml_source,
 };
-use ebook_rs::dom::xml_escape;
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -497,9 +497,7 @@ fn apply_file_as(
             m.attribute("property") == Some("file-as")
                 && m.attribute("refines").and_then(|r| r.strip_prefix('#')) == Some(id)
         }) {
-            if let Some(t) = item.first_child() {
-                edits.push((t.range(), xml_escape(value)));
-            }
+            replace_element_text(edits, src, item, value);
         }
     }
 }
@@ -810,7 +808,6 @@ fn modify_fields(
             "pubdate" => Some("date"),
             "tags" => Some("subject"),
             "languages" => Some("language"),
-            "authors" => Some("creator"),
             _ => None,
         };
         if let Some(dc) = dc {
@@ -829,14 +826,6 @@ fn modify_fields(
                     opf_attr(*n, "event").is_none_or(|e| e.eq_ignore_ascii_case("publication"))
                 });
             }
-            if dc == "creator" {
-                nodes.retain(|n| {
-                    opf_attr(*n, "role").is_none_or(|r| r.eq_ignore_ascii_case("aut"))
-                        && crate::metadata::refined(metadata, *n, "role")
-                            .is_none_or(|r| r.eq_ignore_ascii_case("aut"))
-                });
-            }
-            let author_names;
             let language_codes;
             let values: Vec<_> = match key.as_str() {
                 "tags" => value.split(',').collect(),
@@ -855,10 +844,6 @@ fn modify_fields(
                     } else {
                         language_codes.iter().map(String::as_str).collect()
                     }
-                }
-                "authors" => {
-                    author_names = split_authors(value);
-                    author_names.iter().map(String::as_str).collect()
                 }
                 _ => vec![value],
             };
@@ -1143,8 +1128,16 @@ fn modify_fields(
                         continue;
                     }
                     if let Some(new) = values.remove(&scheme) {
+                        let urn_prefix = format!("urn:{scheme}:");
                         let replacement = if urn.is_some() {
-                            format!("urn:{scheme}:{new}")
+                            if new
+                                .get(..urn_prefix.len())
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&urn_prefix))
+                            {
+                                new.clone()
+                            } else {
+                                format!("{urn_prefix}{new}")
+                            }
                         } else if bare.is_some() {
                             format!("{scheme}:{new}")
                         } else {
@@ -1763,6 +1756,7 @@ pub fn edit_epub(
         .as_file()
         .set_permissions(original.permissions())
         .map_err(|e| e.to_string())?;
+    stage.as_file().sync_all().map_err(|e| e.to_string())?;
     let now = fs::metadata(path).map_err(|e| e.to_string())?;
     if now.len() != original.len() || now.modified().ok() != original.modified().ok() {
         return Err("This EPUB changed during the edit. Reopen it and try again.".into());

@@ -302,7 +302,7 @@ fn edit_json_object(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::AtomicBool};
     use std::time::Duration;
 
     struct DummyWire;
@@ -324,6 +324,7 @@ mod tests {
             config: dir.path().join("config"),
             now: Arc::new(std::time::SystemTime::now),
             sleep: Arc::new(|_: Duration| {}),
+            db_ready: Arc::new(AtomicBool::new(false)),
         };
         let mut prefs = MetadataSourcePrefs::load(&providers);
         assert_eq!(prefs.amazon_domain, "com");
@@ -382,6 +383,7 @@ mod tests {
             config: dir.path().join("config"),
             now: Arc::new(std::time::SystemTime::now),
             sleep: Arc::new(|_: Duration| {}),
+            db_ready: Arc::new(AtomicBool::new(false)),
         };
 
         let mut prefs = MetadataSourcePrefs::load(&providers);

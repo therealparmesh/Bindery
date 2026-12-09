@@ -184,22 +184,21 @@ fn build_desktop(
     rust: &Path,
     target: Option<&str>,
     strip_symbols: bool,
+    offline: bool,
 ) -> Result<PathBuf, String> {
     let manifest = rust.join("desktop/Cargo.toml");
     let default_target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| rust.join("desktop/target"));
     let mut cmd = Command::new("cargo");
-    cmd.args([
-        "build",
-        "--locked",
-        "--offline",
-        "--release",
-        "--manifest-path",
-    ])
-    .arg(&manifest)
-    .args(["--bin", "bindery"])
-    .env("CARGO_TARGET_DIR", &default_target_dir);
+    cmd.args(["build", "--locked"]);
+    if offline {
+        cmd.arg("--offline");
+    }
+    cmd.args(["--release", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", "bindery"])
+        .env("CARGO_TARGET_DIR", &default_target_dir);
     if let Some(t) = target {
         cmd.args(["--target", t]);
     }
@@ -335,6 +334,7 @@ fn package_macos(
     bin_dir: Option<PathBuf>,
     output: Option<PathBuf>,
     sign_identity: Option<String>,
+    offline: bool,
 ) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("macOS app bundles must be built on macOS".into());
@@ -359,7 +359,7 @@ fn package_macos(
 
     let built = match bin_dir {
         Some(dir) => dir.join("bindery"),
-        None => build_desktop(rust, target.as_deref(), false)?,
+        None => build_desktop(rust, target.as_deref(), false, offline)?,
     };
     let desktop = mac.join("bindery");
     fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
@@ -386,6 +386,7 @@ fn package_macos(
         rust,
         &resources.join("Third-party notices.txt"),
         target.as_deref(),
+        offline,
     )?;
     fs::copy(root.join("LICENSE"), resources.join("LICENSE")).map_err(|e| e.to_string())?;
     fs::copy(
@@ -446,6 +447,7 @@ fn package_linux(
     target: Option<String>,
     bin_dir: Option<PathBuf>,
     output: Option<PathBuf>,
+    offline: bool,
 ) -> Result<(), String> {
     let arch = match target.as_deref() {
         Some(t) => linux_arch_for_target(t)?,
@@ -476,7 +478,7 @@ fn package_linux(
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let binary = match bin_dir {
         Some(dir) => dir.join("bindery"),
-        None => build_desktop(rust, target.as_deref(), false)?,
+        None => build_desktop(rust, target.as_deref(), false, offline)?,
     };
     check_elf(&binary, arch)?;
 
@@ -486,7 +488,7 @@ fn package_linux(
     let notices_path = scratch.path().join("Third-party notices.txt");
     fs::write(&readme_path, LINUX_README).map_err(|e| e.to_string())?;
     let target_triple = target.unwrap_or_else(|| format!("{arch}-unknown-linux-gnu"));
-    notices::write_notices(rust, &notices_path, Some(&target_triple))?;
+    notices::write_notices(rust, &notices_path, Some(&target_triple), offline)?;
 
     let temp_archive = scratch.path().join("package.tar.gz");
     let entries: Vec<(&Path, &str, u32)> = vec![
@@ -508,6 +510,7 @@ fn package_windows(
     target: String,
     bin_dir: Option<PathBuf>,
     output: Option<PathBuf>,
+    offline: bool,
 ) -> Result<(), String> {
     validate_windows_target(&target)?;
     let name = "Bindery-Standalone-Windows-x64";
@@ -526,11 +529,16 @@ fn package_windows(
 
     let exe = match bin_dir {
         Some(dir) => dir.join("bindery.exe"),
-        None => build_desktop(rust, Some(&target), true)?,
+        None => build_desktop(rust, Some(&target), true, offline)?,
     };
     check_pe32_plus(&exe)?;
     fs::copy(&exe, stage.join("bindery.exe")).map_err(|e| e.to_string())?;
-    notices::write_notices(rust, &stage.join("Third-party notices.txt"), Some(&target))?;
+    notices::write_notices(
+        rust,
+        &stage.join("Third-party notices.txt"),
+        Some(&target),
+        offline,
+    )?;
     fs::copy(root.join("LICENSE"), stage.join("LICENSE")).map_err(|e| e.to_string())?;
     fs::copy(
         rust.join("formats/assets/Inter-LICENSE.txt"),
@@ -595,16 +603,19 @@ enum CliCommand {
         bin_dir: Option<PathBuf>,
         output: Option<PathBuf>,
         sign_identity: Option<String>,
+        offline: bool,
     },
     Linux {
         target: Option<String>,
         bin_dir: Option<PathBuf>,
         output: Option<PathBuf>,
+        offline: bool,
     },
     Windows {
         target: String,
         bin_dir: Option<PathBuf>,
         output: Option<PathBuf>,
+        offline: bool,
     },
 }
 
@@ -615,7 +626,7 @@ where
     let mut args = args.into_iter();
     let Some(cmd) = args.next() else {
         return Err(
-            "usage: bindery-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH] [--sign-identity ID]"
+            "usage: bindery-packager <macos|linux|windows> [--target TRIPLE] [--bin-dir DIR] [--output PATH] [--sign-identity ID] [--offline]"
                 .into(),
         );
     };
@@ -623,6 +634,7 @@ where
     let mut bin_dir = None;
     let mut output = None;
     let mut sign_identity = None;
+    let mut offline = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--target" => target = Some(args.next().ok_or("missing value for --target")?),
@@ -647,6 +659,7 @@ where
                 }
                 sign_identity = Some(id);
             }
+            "--offline" => offline = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -658,6 +671,7 @@ where
                 bin_dir,
                 output,
                 sign_identity,
+                offline,
             })
         }
         "linux" => {
@@ -669,6 +683,7 @@ where
                 target,
                 bin_dir,
                 output,
+                offline,
             })
         }
         "windows" => {
@@ -681,6 +696,7 @@ where
                 target,
                 bin_dir,
                 output,
+                offline,
             })
         }
         other => Err(format!(
@@ -699,17 +715,28 @@ fn run() -> Result<(), String> {
             bin_dir,
             output,
             sign_identity,
-        } => package_macos(&rust, &root, target, bin_dir, output, sign_identity),
+            offline,
+        } => package_macos(
+            &rust,
+            &root,
+            target,
+            bin_dir,
+            output,
+            sign_identity,
+            offline,
+        ),
         CliCommand::Linux {
             target,
             bin_dir,
             output,
-        } => package_linux(&rust, &root, target, bin_dir, output),
+            offline,
+        } => package_linux(&rust, &root, target, bin_dir, output, offline),
         CliCommand::Windows {
             target,
             bin_dir,
             output,
-        } => package_windows(&rust, &root, target, bin_dir, output),
+            offline,
+        } => package_windows(&rust, &root, target, bin_dir, output, offline),
     }
 }
 
@@ -791,6 +818,7 @@ mod tests {
                 bin_dir: Some(PathBuf::from("prebuilt")),
                 output: Some(PathBuf::from("Bindery.app")),
                 sign_identity: None,
+                offline: false,
             }
         );
 
@@ -799,6 +827,7 @@ mod tests {
                 "macos",
                 "--sign-identity",
                 "Developer ID Application: Example",
+                "--offline",
             ]
             .into_iter()
             .map(str::to_owned),
@@ -811,6 +840,7 @@ mod tests {
                 bin_dir: None,
                 output: None,
                 sign_identity: Some("Developer ID Application: Example".into()),
+                offline: true,
             }
         );
         assert!(
@@ -842,6 +872,7 @@ mod tests {
                 target: "x86_64-pc-windows-msvc".into(),
                 bin_dir: Some(PathBuf::from("win-bin")),
                 output: Some(PathBuf::from("out.zip")),
+                offline: false,
             }
         );
 
@@ -861,9 +892,14 @@ mod tests {
         assert!(bad_win.unwrap_err().contains("unsupported Windows target"));
 
         let linux = parse_args(
-            ["linux", "--target", "aarch64-unknown-linux-gnu"]
-                .into_iter()
-                .map(str::to_owned),
+            [
+                "linux",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--offline",
+            ]
+            .into_iter()
+            .map(str::to_owned),
         )
         .unwrap();
         assert_eq!(
@@ -872,6 +908,7 @@ mod tests {
                 target: Some("aarch64-unknown-linux-gnu".into()),
                 bin_dir: None,
                 output: None,
+                offline: true,
             }
         );
 
@@ -894,6 +931,7 @@ mod tests {
             Some("x86_64-unknown-linux-gnu".into()),
             Some(dir.path().to_path_buf()),
             Some(existing.clone()),
+            false,
         )
         .unwrap_err();
         assert!(err.contains("output already exists"));
@@ -910,6 +948,7 @@ mod tests {
                 Some("x86_64-unknown-linux-gnu".into()),
                 Some(dir.path().to_path_buf()),
                 Some(PathBuf::from(invalid)),
+                false,
             )
             .unwrap_err();
             assert_eq!(err, "invalid output path");
@@ -920,6 +959,7 @@ mod tests {
                 "x86_64-pc-windows-gnu".into(),
                 Some(dir.path().to_path_buf()),
                 Some(PathBuf::from(invalid)),
+                false,
             )
             .unwrap_err();
             assert_eq!(err, "invalid output path");
@@ -932,6 +972,7 @@ mod tests {
                     Some(dir.path().to_path_buf()),
                     Some(PathBuf::from(invalid)),
                     None,
+                    false,
                 )
                 .unwrap_err();
                 assert_eq!(err, "invalid output path");
@@ -949,6 +990,7 @@ mod tests {
                 Some("x86_64-unknown-linux-gnu".into()),
                 Some(dir.path().to_path_buf()),
                 Some(dangling.clone()),
+                false,
             )
             .unwrap_err();
             assert!(err.contains("output already exists"));
@@ -959,6 +1001,7 @@ mod tests {
                 "x86_64-pc-windows-gnu".into(),
                 Some(dir.path().to_path_buf()),
                 Some(dangling.clone()),
+                false,
             )
             .unwrap_err();
             assert!(err.contains("output already exists"));
@@ -971,6 +1014,7 @@ mod tests {
                     Some(dir.path().to_path_buf()),
                     Some(dangling.clone()),
                     None,
+                    false,
                 )
                 .unwrap_err();
                 assert!(err.contains("output already exists"));

@@ -2773,20 +2773,17 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
         rt.frame(0.5);
     };
 
-    // 1. Status banner classification & dismiss button.
-    assert!(!crate::theme::is_error_message("Disconnected folder."));
-    assert!(crate::theme::is_error_message(
-        "Choose at least one book format."
-    ));
-    assert!(crate::theme::is_error_message(
-        "Clipboard does not contain an image."
-    ));
-    assert!(crate::theme::is_error_message(
-        "Found 2 library file issues."
-    ));
-    rt.state.message = "Saved preferences.".into();
+    // 1. Typed status banner severity & dismiss button.
+    rt.state.set_info("Disconnected folder.");
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    rt.state.set_error("Choose at least one book format.");
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+    rt.state
+        .set_success("Saved “The Error of Our Ways” to /tmp/error.epub.");
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
     click(&mut rt, "status-dismiss");
     assert!(rt.state.message.is_empty());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
 
     // 2. Prefs dirty/loaded guard prevents stale PrefsLoaded or tab switching from wiping edits.
     rt.state.open_tools();
@@ -2997,5 +2994,90 @@ fn offloaded_settings_plugboards_clipboard_and_author_sort_guard() {
     assert_eq!(
         rt.state.editor.as_ref().unwrap().value("author_sort"),
         before
+    );
+}
+
+#[test]
+fn wave4_desktop_regression_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_root = dir.path().join("Lib");
+    bindery_catalogue::create(&lib_root).unwrap();
+    let epub = dir.path().join("book.txt");
+    fs::write(&epub, b"hello world").unwrap();
+    let (book_id, _) = bindery_catalogue::import_file(&lib_root, &epub).unwrap();
+
+    // 1. Non-library focused_inputs keys must not block library shortcuts.
+    let mut s = State::default();
+    s.set_library(Library::open(&lib_root).unwrap());
+    s.set_input_focus("field-0", true);
+    s.set_input_focus("tools-search-name", true);
+    assert!(
+        !s.has_focused_library_input(),
+        "stale input keys from other screens must not block library shortcuts"
+    );
+    s.set_input_focus("search", true);
+    assert!(s.has_focused_library_input());
+    s.leave_transient_screens();
+    assert!(s.focused_inputs.is_empty());
+
+    // 2. Same-library reload preserves a dirty Metadata Editor instead of clobbering it.
+    s.select(Some(book_id));
+    s.edit();
+    assert!(s.editor.is_some());
+    // Make editor dirty by modifying a field via apply_author_sort.
+    s.apply_author_sort(book_id, "Dirty, Author".into());
+    assert!(s.editor.as_ref().unwrap().is_dirty());
+    s.set_library(Library::open(&lib_root).unwrap());
+    assert!(
+        s.editor.is_some(),
+        "same-library reload must preserve a dirty metadata editor"
+    );
+    assert_eq!(
+        s.editor.as_ref().unwrap().value("author_sort"),
+        "Dirty, Author"
+    );
+
+    // 3. apply_cover_draft does not overwrite an error message on invalid cover.
+    let bad_cover = dir.path().join("not-an-image.jpg");
+    fs::write(&bad_cover, b"not an image").unwrap();
+    s.apply_cover_draft(
+        book_id,
+        bad_cover,
+        "Pasted cover image from clipboard.".into(),
+    );
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+    assert_ne!(s.message, "Pasted cover image from clipboard.");
+
+    // 4. PrefsState.dirty clears on save so unloaded tabs can reload.
+    s.tools.prefs.loaded = false;
+    s.tools.prefs.dirty = true;
+    s.apply_update(Ok(crate::Update::MetadataPrefsSaved), None);
+    assert!(!s.tools.prefs.dirty);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+
+    // 5. strip_html_description decodes &amp; last (no double-unescaping).
+    assert_eq!(
+        ui::strip_html_description("<p>A &amp;lt; B &amp; C &lt;D&gt;</p>"),
+        "A &lt; B & C <D>"
+    );
+
+    // 6. Cmd+, (menu-preferences) works even with no library open.
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 760.),
+        rune::Env {
+            scale: 1.,
+            system_dark: false,
+        },
+    );
+    rt.update(|st, tx| {
+        assert!(crate::trigger_native_menu(st, "menu-preferences", tx));
+    });
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("prefs-adding-panel").is_some(),
+        "Preferences must render even when no library is open"
     );
 }

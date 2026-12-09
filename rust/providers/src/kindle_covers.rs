@@ -20,7 +20,7 @@ pub struct KindleCover {
     pub dimensions: (u32, u32),
 }
 #[derive(Debug, Default)]
-pub struct KindleCovers {
+pub(crate) struct KindleCovers {
     pub editions: Vec<KindleCover>,
     pub notices: Vec<String>,
 }
@@ -117,14 +117,15 @@ impl Providers {
         } else if q.title.trim().is_empty() {
             String::new()
         } else {
-            [
-                q.title.trim(),
-                q.authors.split(" & ").next().unwrap_or_default().trim(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+            let first_author = crate::metadata::split_authors_escaped(&q.authors)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            [q.title.trim(), first_author.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         let key = serde_json::to_string(&(goodreads, &term)).unwrap();
         let db = self.kindle_cache()?;

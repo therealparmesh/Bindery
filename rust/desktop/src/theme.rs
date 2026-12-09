@@ -724,96 +724,35 @@ pub fn multiline_field(
     area.build(kit_ref(p)).key(key)
 }
 
-/// Classify status text for semantic banner styling and screen-reader priority.
-pub fn is_error_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("failed")
-        || lower.contains("could not")
-        || lower.contains("invalid")
-        || lower.contains("error")
-        || lower.contains("reader disconnected")
-        || lower.contains("storage disconnected")
-        || lower.contains("disconnected before")
-        || lower.contains("unavailable")
-        || lower.contains("outside the managed library")
-        || lower.contains("must be")
-        || lower.contains("must lie")
-        || lower.contains("enter ")
-        || lower.contains("no results")
-        || lower.contains("not found")
-        || lower.contains("stopped at")
-        || lower.contains("choose at least")
-        || lower.contains("choose an existing")
-        || lower.contains("select a book")
-        || lower.contains("fill in at least")
-        || lower.contains("clipboard does not")
-        || lower.contains("no cover image")
-        || lower.contains("no embedded cover")
-        || lower.contains("no matching usb")
-        || lower.contains("no books targeted")
-        || lower.contains("no matching books")
-        || lower.contains("none of the selected")
-        || lower.contains("no supported ebook")
-        || lower.contains("open a library before")
-        || lower.contains("has no match")
-        || lower.contains("library file issue")
-        || lower.contains("no bindery settings directory")
+/// Semantic severity for the bottom status banner and screen-reader announcements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusLevel {
+    #[default]
+    Info,
+    Success,
+    Error,
 }
 
 /// Semantic status/feedback banner for the bottom of any screen, with a live
 /// [`rune_kit::Loader`] spinner when a background job is running.
-pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
+pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) -> El {
     let k = kit_ref(p);
-    let lower = message.to_ascii_lowercase();
-    let is_error = !busy && is_error_message(message);
-    let is_success = !busy
-        && !is_error
-        && (lower.starts_with("saved")
-            || lower.starts_with("added")
-            || lower.starts_with("sent")
-            || lower.starts_with("restored")
-            || lower.starts_with("repaired")
-            || lower.starts_with("updated")
-            || lower.starts_with("wrote")
-            || lower.starts_with("created")
-            || lower.starts_with("opened")
-            || lower.starts_with("copied")
-            || lower.starts_with("revealed")
-            || lower.starts_with("replaced")
-            || lower.starts_with("exported")
-            || lower.starts_with("imported")
-            || lower.starts_with("recovered")
-            || lower.starts_with("merged")
-            || lower.starts_with("converted")
-            || lower.starts_with("embedded")
-            || lower.starts_with("moved")
-            || lower.starts_with("renamed")
-            || lower.starts_with("pasted")
-            || lower.starts_with("preferred output format set")
-            || lower.starts_with("no duplicate books found")
-            || lower.starts_with("book restored")
-            || lower.starts_with("format replaced")
-            || lower.starts_with("format added")
-            || lower.starts_with("loaded embedded metadata")
-            || lower.starts_with("extracted cover")
-            || lower.contains("saved.")
-            || lower.contains("no problems found"));
     let (fill, fg, border) = if busy {
         (
             p.primary_container,
             p.on_primary_container,
             p.primary.alpha(0.35),
         )
-    } else if is_error {
-        (p.error_container, p.on_error_container, p.error.alpha(0.4))
-    } else if is_success {
-        (
-            p.success_container,
-            p.on_success_container,
-            p.on_success_container.alpha(0.2),
-        )
     } else {
-        (p.surface_container_high, p.on_surface, p.outline_variant)
+        match level {
+            StatusLevel::Error => (p.error_container, p.on_error_container, p.error.alpha(0.4)),
+            StatusLevel::Success => (
+                p.success_container,
+                p.on_success_container,
+                p.on_success_container.alpha(0.2),
+            ),
+            StatusLevel::Info => (p.surface_container_high, p.on_surface, p.outline_variant),
+        }
     };
     let mut content = row().w_full().center_y().gap(8.).shrink_by(0.);
     if busy {
@@ -840,10 +779,7 @@ pub fn status_banner(message: &str, busy: bool, p: Palette) -> El {
                 .center()
                 .hover(fg.alpha(0.14))
                 .on_press(|s: &mut State| {
-                    s.message.clear();
-                    if let Some(ed) = s.export_editor.as_mut() {
-                        ed.clear_message();
-                    }
+                    s.clear_message();
                 })
                 .child(rune::icon(k.glyph.close, 12.).color(fg)),
         );

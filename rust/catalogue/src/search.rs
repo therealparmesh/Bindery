@@ -635,6 +635,9 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                 })
                 .collect();
             if !allowed.is_empty() {
+                if literal.len() > 1 && literal.starts_with('~') {
+                    text(&literal)?;
+                }
                 return Ok(Search::Any(
                     allowed
                         .into_iter()
@@ -951,5 +954,47 @@ mod tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn undefined_dates_and_non_finite_numbers_and_limited_regex_errors() {
+        let mut book = crate::library::Book {
+            id: 1,
+            title: "Test".into(),
+            authors: vec!["Author".into()],
+            tags: vec![],
+            series: None,
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Author/Test (1)"),
+            extra: std::collections::BTreeMap::from([(
+                "pubdate".into(),
+                vec![crate::UNDEFINED_DATE.into()],
+            )]),
+        };
+        assert!(!Search::parse("pubdate:<2020").matches(&book));
+        assert!(!Search::parse("pubdate:!=2020").matches(&book));
+        assert!(!Search::parse("pubdate:>100").matches(&book));
+        book.extra
+            .insert("pubdate".into(), vec!["2019-05-01 12:00:00+00:00".into()]);
+        assert!(Search::parse("pubdate:<2020").matches(&book));
+
+        let mut fields = super::Fields::default();
+        let saved = crate::saved::Searches::new();
+        for q in [
+            "series_index:NaN",
+            "series_index:!=NaN",
+            "series_index:inf",
+            "series_index:-inf",
+        ] {
+            assert!(Search::checked(q, &fields, &saved).is_err(), "{q}");
+        }
+        fields.limits = vec!["title".into(), "rating".into()];
+        assert!(Search::checked("not ~[", &fields, &saved).is_err());
+        assert!(
+            Search::checked("Test", &fields, &saved)
+                .unwrap()
+                .matches(&book)
+        );
     }
 }

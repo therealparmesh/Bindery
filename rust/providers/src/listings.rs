@@ -1,8 +1,23 @@
 use crate::http::FetchError;
 use scraper::{ElementRef, Html, Selector};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, RwLock},
+};
 
 pub(crate) fn sel(css: &str) -> Selector {
-    Selector::parse(css).expect("valid built-in CSS selector")
+    static CACHE: LazyLock<RwLock<HashMap<String, Selector>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    if let Ok(map) = CACHE.read()
+        && let Some(found) = map.get(css)
+    {
+        return found.clone();
+    }
+    let parsed = Selector::parse(css).expect("valid built-in CSS selector");
+    if let Ok(mut map) = CACHE.write() {
+        map.entry(css.to_owned()).or_insert_with(|| parsed.clone());
+    }
+    parsed
 }
 
 pub(crate) fn text(e: ElementRef<'_>) -> String {

@@ -1,5 +1,5 @@
+use crate::escape_xml_text as xml_escape;
 use crate::metadata::BookMetadata;
-use ebook_rs::dom::xml_escape;
 use roxmltree::{Document, Node};
 use std::collections::BTreeMap;
 const DC: &str = crate::metadata::DC;

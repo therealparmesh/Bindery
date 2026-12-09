@@ -700,6 +700,22 @@ pub fn discover_calibre_libraries(calibre_config_dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+fn migration_lock(parent: &Path, dst: &Path) -> io::Result<fs::File> {
+    let filename = dst.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let lock_name = match filename {
+        "global.py.json" => ".bindery-global.lock".to_owned(),
+        "gui.json" => ".bindery-gui-prefs.lock".to_owned(),
+        "save_to_disk.py.json" => ".bindery-save-to-disk.lock".to_owned(),
+        _ if parent.file_name().and_then(|n| n.to_str()) == Some("conversion")
+            && let Some(stem) = filename.strip_suffix(".py") =>
+        {
+            format!(".bindery-{}.lock", stem.trim_end_matches("_output"))
+        }
+        _ => format!(".bindery-{filename}.lock"),
+    };
+    config_lock(parent, &lock_name)
+}
+
 fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
     let bytes = match fs::read(src) {
         Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
@@ -713,7 +729,7 @@ fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination config path"))?;
     fs::create_dir_all(parent)?;
-    let _lock = acquire_path_lock("migrate", dst)?;
+    let _lock = migration_lock(parent, dst)?;
     let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(dst) {
         Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
             serde_json::from_slice(&b).unwrap_or_default()
@@ -746,7 +762,7 @@ fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination conversion config path"))?;
     fs::create_dir_all(parent)?;
-    let _lock = acquire_path_lock("migrate", dst)?;
+    let _lock = migration_lock(parent, dst)?;
     let mut merged = match fs::read(dst) {
         Ok(b) => crate::conversion_preferences::decode_recommendations(&b).unwrap_or_default(),
         Err(_) => serde_json::Map::new(),
@@ -812,7 +828,7 @@ pub fn migrate_calibre_preferences(
         let parsed = read_tweaks_in(source_calibre_dir);
         if !parsed.is_empty() {
             let dst = dest_bindery_dir.join("tweaks.json");
-            let _lock = acquire_path_lock("migrate", &dst)?;
+            let _lock = migration_lock(dest_bindery_dir, &dst)?;
             let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(&dst) {
                 Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
                     serde_json::from_slice(&b).unwrap_or_default()

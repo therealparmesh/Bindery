@@ -245,21 +245,62 @@ impl Library {
 
     /// Return sorted unique existing values in this library for autocomplete pickers.
     pub fn completion_values(&self, field: &str) -> Vec<String> {
-        let all: Vec<usize> = (0..self.books.len()).collect();
-        let cats = self.categories(&all);
+        let mut unique = std::collections::BTreeSet::<String>::new();
         match field {
-            "authors" => cats.authors.into_iter().map(|(k, _)| k).collect(),
-            "series" => cats.series.into_iter().map(|(k, _)| k).collect(),
-            "tags" => cats.tags.into_iter().map(|(k, _)| k).collect(),
-            "publisher" => cats.publishers.into_iter().map(|(k, _)| k).collect(),
-            "languages" => cats.languages.into_iter().map(|(k, _)| k).collect(),
-            k if k.starts_with('#') => cats
-                .custom
-                .get(k)
-                .map(|v| v.iter().map(|(name, _)| name.clone()).collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+            "authors" => {
+                for book in &self.books {
+                    for a in &book.authors {
+                        if !a.is_empty() {
+                            unique.insert(a.clone());
+                        }
+                    }
+                }
+            }
+            "series" => {
+                for book in &self.books {
+                    if let Some(s) = &book.series
+                        && !s.is_empty()
+                    {
+                        unique.insert(s.clone());
+                    }
+                }
+            }
+            "tags" => {
+                for book in &self.books {
+                    for t in &book.tags {
+                        if !t.is_empty() {
+                            unique.insert(t.clone());
+                        }
+                    }
+                }
+            }
+            "publisher" | "languages" => {
+                for book in &self.books {
+                    if let Some(vals) = book.extra.get(field) {
+                        for v in vals {
+                            if !v.is_empty() {
+                                unique.insert(v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            k if k.starts_with('#') && self.custom_columns.iter().any(|c| c.key == k) => {
+                for book in &self.books {
+                    if let Some(vals) = book.extra.get(k) {
+                        for v in vals {
+                            if !v.is_empty() {
+                                unique.insert(v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Vec::new(),
         }
+        let mut items: Vec<_> = unique.into_iter().collect();
+        items.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)));
+        items
     }
     pub fn open(root: &Path) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;

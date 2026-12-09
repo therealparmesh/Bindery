@@ -133,12 +133,11 @@ impl State {
                     rename: None,
                 };
                 self.sync_on_device_filter();
-                self.message =
-                    if self.devices.mtp.devices.is_empty() && self.devices.mtp.usb.is_empty() {
-                        "No matching USB readers found.".into()
-                    } else {
-                        String::new()
-                    };
+                if self.devices.mtp.devices.is_empty() && self.devices.mtp.usb.is_empty() {
+                    self.set_error("No matching USB readers found.");
+                } else {
+                    self.clear_message();
+                }
                 if let Some((path, model)) = automatic {
                     self.read_mounted(path, Some(model));
                 }
@@ -147,7 +146,7 @@ impl State {
                 self.devices.mtp.rename = None;
                 self.devices.mtp.live = Some(browser);
                 self.sync_on_device_filter();
-                self.message.clear();
+                self.clear_message();
             }
         }
     }
@@ -169,7 +168,7 @@ impl State {
         let formats_device = browser.device.clone();
         self.device_send(
             move || formats_device.formats(),
-            super::convert::SendTarget::Mounted,
+            super::convert::SendTarget::Mtp,
             "Sending MTP book…",
             move || {
                 let book = browser
@@ -559,7 +558,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let formats_device = browser.device.clone();
                 s.device_send(
                     move || formats_device.formats(),
-                    super::convert::SendTarget::Mounted,
+                    super::convert::SendTarget::Mtp,
                     "Sending book to selected folder…",
                     move || {
                         let book = browser

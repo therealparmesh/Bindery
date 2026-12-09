@@ -3,8 +3,16 @@ use crate::listings::{asin, first, parse_page, sel, text};
 use regex::Regex;
 use scraper::Html;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::LazyLock,
+};
 use url::Url;
+
+static BN_STREAM_ARG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"streamController\.enqueue\(("(?:\\.|[^"\\])*")\)"#).unwrap());
+static AMAZON_SERIES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBook\s+(\d+(?:\.\d+)?)\s+of\s+\d+\s*:\s*(.+)").unwrap());
 
 fn string(v: &Value) -> String {
     v.as_str().unwrap_or("").into()
@@ -18,10 +26,9 @@ fn router<'a>(table: &'a [Value], obj: &'a Value, name: &str) -> Option<&'a Valu
     })
 }
 fn bn_product(doc: &Html, key: &str) -> Option<Edition> {
-    let arg = Regex::new(r#"streamController\.enqueue\(("(?:\\.|[^"\\])*")\)"#).unwrap();
     for script in doc.select(&sel("script")) {
         let s = script.inner_html();
-        let Some(cap) = arg.captures(&s) else {
+        let Some(cap) = BN_STREAM_ARG.captures(&s) else {
             continue;
         };
         let Ok(payload) = serde_json::from_str::<String>(&cap[1]) else {
@@ -125,8 +132,12 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
                     title: string(&item["name"]),
                     ..Default::default()
                 });
-                if let Some(url) = item["image"].as_str() {
-                    record.covers = vec![url.into()]
+                if let Some(url) = item["image"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    record.covers = vec![url.into()];
                 }
                 return Ok(vec![record]);
             }
@@ -195,13 +206,12 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
             }
         }
     }
-    let re = Regex::new(r"(?i)\bBook\s+(\d+(?:\.\d+)?)\s+of\s+\d+\s*:\s*(.+)").unwrap();
     let mut series = String::new();
     let mut number = None;
     for n in doc.select(&sel(
         "#seriesBulletWidget_feature_div, #rpi-attribute-book_details-series",
     )) {
-        if let Some(c) = re.captures(&text(n)) {
+        if let Some(c) = AMAZON_SERIES_RE.captures(&text(n)) {
             number = c[1].parse::<f64>().ok();
             series = c[2].trim().into()
         }
@@ -313,5 +323,27 @@ impl Batch {
             return Err(error);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barnes_ignores_empty_image_string() {
+        let html = br#"<html><head><script type="application/ld+json">{
+            "@graph": [{
+                "hasVariant": [{
+                    "sku": "9780743273565",
+                    "bookFormat": "https://schema.org/EBook",
+                    "name": "Night Harbor",
+                    "image": "   "
+                }]
+            }]
+        }</script></head><body></body></html>"#;
+        let editions = barnes(html, "9780743273565").unwrap();
+        assert_eq!(editions.len(), 1);
+        assert!(editions[0].covers.is_empty());
     }
 }

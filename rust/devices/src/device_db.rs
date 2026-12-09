@@ -42,6 +42,14 @@ pub(crate) fn groups(
     Ok(result)
 }
 
+pub(crate) fn table_exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)",
+        [table],
+        |r| r.get(0),
+    )
+}
+
 pub(crate) fn has(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=? COLLATE NOCASE)",

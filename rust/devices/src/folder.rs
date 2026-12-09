@@ -97,6 +97,95 @@ fn read_book_pages(db: &Connection, id: i64) -> io::Result<Value> {
     Ok(pages.map_or(Value::Null, |p| json!(p)))
 }
 
+fn read_library_book_metadata(db: &Connection, id: i64) -> io::Result<Option<(String, Value)>> {
+    let Some((directory, mut m)) = db
+        .query_row(
+            "SELECT path,title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",
+            [id],
+            |r| {
+                let get = |i| r.get::<_, Option<String>>(i);
+                let author_sort = get(3)?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Unknown".into());
+                Ok((
+                    r.get::<_, String>(0)?,
+                    json!({
+                        "title": get(1)?,
+                        "uuid": get(2)?,
+                        "author_sort": author_sort,
+                        "author_sort_map": {},
+                        "title_sort": get(4)?,
+                        "timestamp": format_sqlite_timestamp(get(5)?),
+                        "pubdate": format_sqlite_timestamp(get(6)?),
+                        "last_modified": format_sqlite_timestamp(get(7)?),
+                        "series_index": r.get::<_, Option<f64>>(8)?,
+                        "application_id": id,
+                        "pages": null,
+                        "device_collections": [],
+                    }),
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_error)?
+    else {
+        return Ok(None);
+    };
+    let query = |sql: &str| -> io::Result<Vec<String>> {
+        let mut stmt = db.prepare(sql).map_err(db_error)?;
+        stmt.query_map([id], |r| r.get(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)
+    };
+    let (authors, author_sort_map) = read_authors_and_sort_map(db, id)?;
+    m["authors"] = json!(authors);
+    m["author_sort_map"] = json!(author_sort_map);
+    m["pages"] = read_book_pages(db, id)?;
+    m["rating"] = db
+        .query_row(
+            "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
+            [id],
+            |row| row.get::<_, Option<f64>>(0),
+        )
+        .map_err(db_error)?
+        .map_or(Value::Null, |v| json!(v));
+    m["tags"] = json!(query(
+        "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
+    )?);
+    m["languages"] = json!(query(
+        "SELECT a.lang_code FROM languages a JOIN books_languages_link l ON a.id=l.lang_code WHERE l.book=? ORDER BY l.item_order"
+    )?);
+    m["series"] = json!(
+        query(
+            "SELECT s.name FROM series s JOIN books_series_link l ON s.id=l.series WHERE l.book=?"
+        )?
+        .first()
+    );
+    if m["series"].is_null() {
+        m["series_index"] = Value::Null;
+    }
+    m["publisher"] = json!(
+        query("SELECT p.name FROM publishers p JOIN books_publishers_link l ON p.id=l.publisher WHERE l.book=?")?
+            .first()
+    );
+    m["comments"] = json!(query("SELECT text FROM comments WHERE book=?")?.first());
+    let mut identifiers = db
+        .prepare("SELECT type,val FROM identifiers WHERE book=?")
+        .map_err(db_error)?;
+    m["identifiers"] = json!(
+        identifiers
+            .query_map([id], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?
+            )))
+            .map_err(db_error)?
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(db_error)?
+    );
+    Ok(Some((directory, m)))
+}
+
 fn db_error(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }
@@ -322,35 +411,23 @@ impl TransferBook {
         let mut db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(db_error)?;
         let db = db.transaction().map_err(db_error)?;
-        let (directory, mut m) = db.query_row("SELECT path,title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",[id],|r| {
-            let get = |i| r.get::<_, Option<String>>(i);
-            let author_sort = get(3)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Unknown".into());
-            Ok((r.get::<_,String>(0)?,json!({
-                "title": get(1)?,
-                "uuid": get(2)?,
-                "author_sort": author_sort,
-                "author_sort_map": {},
-                "title_sort": get(4)?,
-                "timestamp": format_sqlite_timestamp(get(5)?),
-                "pubdate": format_sqlite_timestamp(get(6)?),
-                "last_modified": format_sqlite_timestamp(get(7)?),
-                "series_index": r.get::<_,Option<f64>>(8)?,
-                "application_id": id,
-                "db_id": null,
-                "book_producer": null,
-                "publication_type": null,
-                "rights": null,
-                "pages": null,
-                "thumbnail": null,
-                "cover": null,
-                "device_collections": [],
-                "user_metadata": {},
-                "user_categories": {},
-                "link_maps": {},
-            })))
-        }).map_err(db_error)?;
+        let (directory, mut m) = read_library_book_metadata(&db, id)?
+            .ok_or_else(|| io::Error::other(rusqlite::Error::QueryReturnedNoRows))?;
+        if let Some(obj) = m.as_object_mut() {
+            for (k, v) in [
+                ("db_id", Value::Null),
+                ("book_producer", Value::Null),
+                ("publication_type", Value::Null),
+                ("rights", Value::Null),
+                ("thumbnail", Value::Null),
+                ("cover", Value::Null),
+                ("user_metadata", json!({})),
+                ("user_categories", json!({})),
+                ("link_maps", json!({})),
+            ] {
+                obj.insert(k.into(), v);
+            }
+        }
         let query = |sql: &str| -> io::Result<Vec<String>> {
             let mut stmt = db.prepare(sql).map_err(db_error)?;
             stmt.query_map([id], |r| r.get(0))
@@ -358,43 +435,6 @@ impl TransferBook {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)
         };
-        let (authors, author_sort_map) = read_authors_and_sort_map(&db, id)?;
-        m["authors"] = json!(authors);
-        m["author_sort_map"] = json!(author_sort_map);
-        m["pages"] = read_book_pages(&db, id)?;
-        m["rating"] = db
-            .query_row(
-                "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
-                [id],
-                |row| row.get::<_, Option<f64>>(0),
-            )
-            .map_err(db_error)?
-            .map_or(Value::Null, |v| json!(v));
-        m["tags"] = json!(query(
-            "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
-        )?);
-        m["languages"] = json!(query(
-            "SELECT a.lang_code FROM languages a JOIN books_languages_link l ON a.id=l.lang_code WHERE l.book=? ORDER BY l.item_order"
-        )?);
-        m["series"]=json!(query("SELECT s.name FROM series s JOIN books_series_link l ON s.id=l.series WHERE l.book=?")?.first());
-        if m["series"].is_null() {
-            m["series_index"] = Value::Null;
-        }
-        m["publisher"]=json!(query("SELECT p.name FROM publishers p JOIN books_publishers_link l ON p.id=l.publisher WHERE l.book=?")?.first());
-        m["comments"] = json!(query("SELECT text FROM comments WHERE book=?")?.first());
-        let mut identifiers = db
-            .prepare("SELECT type,val FROM identifiers WHERE book=?")
-            .map_err(db_error)?;
-        m["identifiers"] = json!(
-            identifiers
-                .query_map([id], |r| Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?
-                )))
-                .map_err(db_error)?
-                .collect::<Result<BTreeMap<_, _>, _>>()
-                .map_err(db_error)?
-        );
         crate::kindle::read_page_columns(&db, id, opts, &mut m)?;
         let formats = query("SELECT format FROM data WHERE book=?")?;
         let format = preferred_format(accepted, &formats)
@@ -1297,9 +1337,9 @@ pub fn open_mounted_for_library(
         };
         if let Some(kobo_root) = kobo_root {
             let meta_changed =
-                crate::kobo_metadata::sync_for_device(kobo_root, lib, &books, &profile.config)
-                    .map(|r| r.updated > 0)
-                    .unwrap_or(false);
+                crate::kobo_metadata::sync_for_device(kobo_root, lib, &books, &profile.config)?
+                    .updated
+                    > 0;
             let shelves_changed = crate::kobo_shelves::sync_all_for_device(
                 kobo_root,
                 profile.usb_product,
@@ -1307,8 +1347,8 @@ pub fn open_mounted_for_library(
                 &books,
                 &profile.config,
             )
-            .map(|n| n > 0)
-            .unwrap_or(false);
+            .map_err(io::Error::other)?
+                > 0;
             if meta_changed || shelves_changed {
                 return mounted_books(root, profile, storage);
             }
@@ -1322,88 +1362,9 @@ fn read_library_metadata_for_cache(
     library: &Path,
     id: i64,
 ) -> io::Result<Option<(Value, serde_json::Map<String, Value>)>> {
-    let Some(mut m) = db
-        .query_row(
-            "SELECT title,uuid,author_sort,sort,timestamp,pubdate,last_modified,series_index FROM books WHERE id=?",
-            [id],
-            |r| {
-                let get = |i| r.get::<_, Option<String>>(i);
-                let author_sort = get(2)?
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Unknown".into());
-                Ok(json!({
-                    "title": get(0)?,
-                    "uuid": get(1)?,
-                    "author_sort": author_sort,
-                    "author_sort_map": {},
-                    "title_sort": get(3)?,
-                    "timestamp": format_sqlite_timestamp(get(4)?),
-                    "pubdate": format_sqlite_timestamp(get(5)?),
-                    "last_modified": format_sqlite_timestamp(get(6)?),
-                    "series_index": r.get::<_, Option<f64>>(7)?,
-                    "application_id": id,
-                    "pages": null,
-                    "device_collections": [],
-                }))
-            },
-        )
-        .optional()
-        .map_err(db_error)?
-    else {
+    let Some((_, m)) = read_library_book_metadata(db, id)? else {
         return Ok(None);
     };
-    let query = |sql: &str| -> io::Result<Vec<String>> {
-        let mut stmt = db.prepare(sql).map_err(db_error)?;
-        stmt.query_map([id], |r| r.get(0))
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)
-    };
-    let (authors, author_sort_map) = read_authors_and_sort_map(db, id)?;
-    m["authors"] = json!(authors);
-    m["author_sort_map"] = json!(author_sort_map);
-    m["pages"] = read_book_pages(db, id)?;
-    m["rating"] = db
-        .query_row(
-            "SELECT max(r.rating) FROM ratings r JOIN books_ratings_link l ON l.rating=r.id WHERE l.book=?",
-            [id],
-            |row| row.get::<_, Option<f64>>(0),
-        )
-        .map_err(db_error)?
-        .map_or(Value::Null, |v| json!(v));
-    m["tags"] = json!(query(
-        "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
-    )?);
-    m["languages"] = json!(query(
-        "SELECT a.lang_code FROM languages a JOIN books_languages_link l ON a.id=l.lang_code WHERE l.book=? ORDER BY l.item_order"
-    )?);
-    m["series"] = json!(
-        query(
-            "SELECT s.name FROM series s JOIN books_series_link l ON s.id=l.series WHERE l.book=?"
-        )?
-        .first()
-    );
-    if m["series"].is_null() {
-        m["series_index"] = Value::Null;
-    }
-    m["publisher"] = json!(
-        query("SELECT p.name FROM publishers p JOIN books_publishers_link l ON p.id=l.publisher WHERE l.book=?")?
-            .first()
-    );
-    m["comments"] = json!(query("SELECT text FROM comments WHERE book=?")?.first());
-    let mut identifiers = db
-        .prepare("SELECT type,val FROM identifiers WHERE book=?")
-        .map_err(db_error)?;
-    m["identifiers"] = json!(
-        identifiers
-            .query_map([id], |r| Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?
-            )))
-            .map_err(db_error)?
-            .collect::<Result<BTreeMap<_, _>, _>>()
-            .map_err(db_error)?
-    );
     let custom =
         bindery_catalogue::custom::device_fields(library, Some(id)).map_err(io::Error::other)?;
     Ok(Some((m, custom)))
@@ -1861,9 +1822,6 @@ pub fn send_mounted(
         book.file = copy.file();
     }
     book.metadata = prepared.metadata;
-    if converted.is_some() {
-        book.metadata["size"] = json!(book.file.metadata()?.len());
-    }
     if !book.template_fields.is_empty() && !book.metadata["user_metadata"].is_object() {
         book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     }

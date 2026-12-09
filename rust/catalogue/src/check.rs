@@ -128,20 +128,29 @@ pub fn library(root: &Path) -> Result<Report> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let author = entry.file_name().to_string_lossy().into_owned();
-        if matches!(
-            author.as_str(),
-            "metadata.db"
-                | "metadata.db-shm"
-                | "metadata.db-wal"
-                | "metadata.db-journal"
-                | "metadata_db_prefs_backup.json"
-                | "metadata_pre_restore.db"
-                | "full-text-search.db"
-                | ".caltrash"
-                | ".calnotes"
-                | ".bindery.lock"
-                | ".bindery-pending"
-        ) {
+        let is_pre_restore = author == "metadata_pre_restore.db"
+            || author
+                .strip_prefix("metadata_pre_restore_")
+                .and_then(|s| s.strip_suffix(".db"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_pre_restore
+            || matches!(
+                author.as_str(),
+                "metadata.db"
+                    | "metadata.db-shm"
+                    | "metadata.db-wal"
+                    | "metadata.db-journal"
+                    | "metadata_db_prefs_backup.json"
+                    | "full-text-search.db"
+                    | "full-text-search.db-wal"
+                    | "full-text-search.db-shm"
+                    | "full-text-search.db-journal"
+                    | ".caltrash"
+                    | ".calnotes"
+                    | ".bindery.lock"
+                    | ".bindery-pending"
+            )
+        {
             continue;
         }
         let rel = PathBuf::from(&author);
@@ -222,4 +231,28 @@ pub fn library(root: &Path) -> Result<Report> {
         rows.sort();
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_numbered_pre_restore_backups_and_fts_wal_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        for name in [
+            "metadata_pre_restore.db",
+            "metadata_pre_restore_1.db",
+            "metadata_pre_restore_23.db",
+            "full-text-search.db-wal",
+            "full-text-search.db-shm",
+            "full-text-search.db-journal",
+        ] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+        let report = library(&root).unwrap();
+        assert!(report.is_empty(), "{report:?}");
+    }
 }

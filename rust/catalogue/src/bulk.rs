@@ -631,12 +631,13 @@ pub fn merge_books(
         .ok_or("Target book not found in library")?
         .clone();
     let target_meta = metadata(root, target_id)?;
-    let custom_cols: Vec<crate::custom::Column> = crate::connect_read(root)
-        .and_then(|db| crate::custom::columns(&db))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| c.editable)
-        .collect();
+    let custom_cols: Vec<crate::custom::Column> = {
+        let db = crate::connect_read(root)?;
+        crate::custom::columns(&db)?
+    }
+    .into_iter()
+    .filter(|c| c.editable)
+    .collect();
     let mut custom_scalars: BTreeMap<String, String> = BTreeMap::new();
     let mut custom_series_idx: BTreeMap<String, String> = BTreeMap::new();
     let mut custom_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -913,23 +914,25 @@ pub fn merge_books(
 }
 
 fn copy_data_files(src_root: &Path, src_id: i64, dst_root: &Path, dst_id: i64) -> Result<()> {
-    let entries = {
+    use std::io::Seek;
+    let spooled = {
         let src_data = crate::data_files::BookData::open(src_root, src_id)?;
         let list = src_data.list()?;
-        let mut blobs = Vec::with_capacity(list.len());
+        let mut files = Vec::with_capacity(list.len());
         for entry in list {
-            let mut bytes = Vec::new();
-            src_data.get(&entry.name, &mut bytes)?;
-            blobs.push((entry.name, bytes));
+            let mut spool = tempfile::tempfile()?;
+            src_data.get(&entry.name, &mut spool)?;
+            spool.rewind()?;
+            files.push((entry.name, spool));
         }
-        blobs
+        files
     };
-    if entries.is_empty() {
+    if spooled.is_empty() {
         return Ok(());
     }
     let dst_data = crate::data_files::BookData::open(dst_root, dst_id)?;
-    for (name, bytes) in entries {
-        let _ = dst_data.attach(&name, std::io::Cursor::new(bytes), false)?;
+    for (name, spool) in spooled {
+        let _ = dst_data.attach(&name, spool, false)?;
     }
     Ok(())
 }
@@ -1284,7 +1287,7 @@ pub fn rename_category(
             }
             if field == "authors" {
                 tx.execute(
-                    "UPDATE authors SET name = ?1, sort = CASE WHEN sort IS NULL OR lower(sort) = lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id = ?2",
+                    "UPDATE authors SET name = ?1, sort = CASE WHEN sort IS NULL OR rune_lower(sort) = rune_lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id = ?2",
                     rusqlite::params![db_new, primary_id],
                 )?;
             } else {
@@ -1334,25 +1337,30 @@ pub fn rename_category(
         return Ok(affected_ids.len());
     }
     let lib = crate::library::Library::open(root)?;
+    let old_lower = old.to_lowercase();
+    let rep_lower = replacement.map(str::to_lowercase);
     let mut updated = 0usize;
 
     for book in &lib.books {
         let mut fields = BTreeMap::<String, String>::new();
         match field {
             "authors" => {
-                if !book.authors.iter().any(|a| a.eq_ignore_ascii_case(old)) {
+                if !book.authors.iter().any(|a| a.to_lowercase() == old_lower) {
                     continue;
                 }
                 let mut next = Vec::new();
                 for a in &book.authors {
-                    if a.eq_ignore_ascii_case(old) {
-                        if let Some(rep) = replacement
-                            && !next.iter().any(|e: &String| e.eq_ignore_ascii_case(rep))
+                    if a.to_lowercase() == old_lower {
+                        if let (Some(rep), Some(rep_l)) = (replacement, rep_lower.as_deref())
+                            && !next.iter().any(|e: &String| e.to_lowercase() == rep_l)
                         {
                             next.push(rep.to_owned());
                         }
-                    } else if !next.iter().any(|e| e.eq_ignore_ascii_case(a)) {
-                        next.push(a.clone());
+                    } else {
+                        let a_lower = a.to_lowercase();
+                        if !next.iter().any(|e| e.to_lowercase() == a_lower) {
+                            next.push(a.clone());
+                        }
                     }
                 }
                 if next.is_empty() {
@@ -1366,19 +1374,22 @@ pub fn rename_category(
                 fields.insert("authors".into(), joined);
             }
             "tags" => {
-                if !book.tags.iter().any(|t| t.eq_ignore_ascii_case(old)) {
+                if !book.tags.iter().any(|t| t.to_lowercase() == old_lower) {
                     continue;
                 }
                 let mut next = Vec::new();
                 for t in &book.tags {
-                    if t.eq_ignore_ascii_case(old) {
-                        if let Some(rep) = replacement
-                            && !next.iter().any(|e: &String| e.eq_ignore_ascii_case(rep))
+                    if t.to_lowercase() == old_lower {
+                        if let (Some(rep), Some(rep_l)) = (replacement, rep_lower.as_deref())
+                            && !next.iter().any(|e: &String| e.to_lowercase() == rep_l)
                         {
                             next.push(rep.to_owned());
                         }
-                    } else if !next.iter().any(|e| e.eq_ignore_ascii_case(t)) {
-                        next.push(t.clone());
+                    } else {
+                        let t_lower = t.to_lowercase();
+                        if !next.iter().any(|e| e.to_lowercase() == t_lower) {
+                            next.push(t.clone());
+                        }
                     }
                 }
                 fields.insert("tags".into(), next.join(", "));
@@ -1387,7 +1398,7 @@ pub fn rename_category(
                 if !book
                     .series
                     .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(old))
+                    .is_some_and(|s| s.to_lowercase() == old_lower)
                 {
                     continue;
                 }
@@ -1398,7 +1409,7 @@ pub fn rename_category(
                     .extra
                     .get("publisher")
                     .and_then(|v| v.first())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(old));
+                    .is_some_and(|p| p.to_lowercase() == old_lower);
                 if !has_pub {
                     continue;
                 }

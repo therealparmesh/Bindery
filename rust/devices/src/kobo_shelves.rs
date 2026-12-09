@@ -1,6 +1,7 @@
 //! Scoped Kobo shelf edits. A content row must already correspond to the selected sideloaded file.
 use crate::{
     DeviceBook,
+    device_db::{has as contains_column, table_exists},
     folder::{self, Profile, Storage},
     kobo_metadata,
 };
@@ -278,22 +279,6 @@ fn configured(
         strict_columns,
     )?;
     Ok((selected, prefs["create_collections"] == true))
-}
-
-fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)",
-        [table],
-        |r| r.get(0),
-    )?)
-}
-
-fn contains_column(db: &Connection, table: &str, name: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=? COLLATE NOCASE)",
-        [table, name],
-        |r| r.get(0),
-    )?)
 }
 
 /// Remove or soft-delete empty Kobo bookshelves, preserving protected/system
@@ -717,10 +702,18 @@ pub fn sync_all_for_device(
     books: &[DeviceBook],
     device: &str,
 ) -> Result<usize> {
+    let root = root.canonicalize()?;
     let dbpath = root.join(".kobo/KoboReader.sqlite");
-    if !dbpath.is_file() {
-        return Ok(0);
+    match fs::symlink_metadata(&dbpath) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("Refusing to follow symlink for KoboReader.sqlite".into());
+        }
+        Ok(meta) if !meta.file_type().is_file() => return Ok(0),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
     }
+    let dbpath = folder::verify_no_symlinks_within(&root, &dbpath)?;
     let legacy = device == "KOBO";
     let config_name = if legacy {
         "device_drivers_KOBO.py.json"
@@ -771,7 +764,7 @@ pub fn sync_all_for_device(
     }
     let has_internal = contains_column(&tx, "Shelf", "InternalName")?;
     let has_type = contains_column(&tx, "Shelf", "Type")?;
-    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(root)) {
+    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(&root)) {
         (Sql::Integer(0), Sql::Integer(1))
     } else {
         (Sql::Text("false".into()), Sql::Text("true".into()))

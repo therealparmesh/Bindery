@@ -2854,3 +2854,397 @@ fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
     assert_eq!(um3_json["#shelf"]["is_multiple"]["cache_to_list"], "|");
     assert!(um3_json["#shelf"].get("is_multiple2").is_none());
 }
+
+#[test]
+fn xml_metadata_writers_strip_invalid_xml10_control_chars() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_txt = dir.path().join("src.txt");
+    fs::write(&src_txt, "Hello world.\n").unwrap();
+    let dirty_title = "Clean\0\x08\x0b\x0c\x1f\u{fffe}\u{ffff} Title";
+    let dirty_comments = "Line1\x0cLine2\x07\t\nEnd";
+
+    for ext in ["epub", "docx", "fb2", "odt", "pdf"] {
+        let book = dir.path().join(format!("ctrl.{ext}"));
+        convert(&src_txt, &book).unwrap();
+        let fields = BTreeMap::from([
+            ("title".into(), dirty_title.into()),
+            ("comments".into(), dirty_comments.into()),
+        ]);
+        edit_metadata(&book, &fields, None).unwrap_or_else(|e| {
+            panic!("{ext} failed to edit metadata with XML control chars: {e}")
+        });
+        let after = read_metadata(&book).unwrap();
+        assert_eq!(after.title, "Clean Title", "{ext} title mismatch");
+        assert!(
+            after
+                .comments
+                .as_deref()
+                .is_some_and(|c| c.contains("Line1Line2") && c.contains("End")),
+            "{ext} comments mismatch: {:?}",
+            after.comments
+        );
+    }
+}
+
+#[test]
+fn kfx_multi_group_metadata_and_asin_clearing() {
+    use bindery_formats::kfx_ion::{IonValue, encode_stream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let kfx_path = dir.path().join("multigroup.kfx");
+
+    // Build a KFX v2 container where kindle_ebook_metadata precedes kindle_title_metadata
+    // and holds stale ASIN, content_id, and cover_image entries.
+    let img_bytes = jpeg_bytes(4, 4);
+    let sym_table = encode_stream(&[IonValue::Annotated(
+        vec![3],
+        Box::new(IonValue::Struct(vec![
+            (8, IonValue::Int(853)),
+            (
+                6,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (4, IonValue::String("YJ_symbols".into())),
+                    (5, IonValue::Int(10)),
+                    (8, IonValue::Int(842)),
+                ])]),
+            ),
+            (
+                7,
+                IonValue::List(vec![
+                    IonValue::String("e_cov".into()),
+                    IonValue::String("rsrc_cov".into()),
+                ]),
+            ),
+        ])),
+    )]);
+    let ent_164_body = encode_stream(&[IonValue::Struct(vec![
+        (161, IonValue::Symbol(285)),
+        (162, IonValue::String("image/jpeg".into())),
+        (165, IonValue::String("rsrc_cov".into())),
+        (175, IonValue::Symbol(852)),
+    ])]);
+    let ent_490_body = encode_stream(&[IonValue::Struct(vec![(
+        491,
+        IonValue::List(vec![
+            IonValue::Struct(vec![
+                (495, IonValue::String("kindle_ebook_metadata".into())),
+                (
+                    258,
+                    IonValue::List(vec![
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("ASIN".into())),
+                            (307, IonValue::String("B00OLDASIN".into())),
+                        ]),
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("content_id".into())),
+                            (307, IonValue::String("B00OLDASIN".into())),
+                        ]),
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("cover_image".into())),
+                            (307, IonValue::String("e_cov".into())),
+                        ]),
+                    ]),
+                ),
+            ]),
+            IonValue::Struct(vec![
+                (495, IonValue::String("kindle_title_metadata".into())),
+                (
+                    258,
+                    IonValue::List(vec![IonValue::Struct(vec![
+                        (492, IonValue::String("title".into())),
+                        (307, IonValue::String("Initial".into())),
+                    ])]),
+                ),
+            ]),
+        ]),
+    )])]);
+
+    let preamble = b"ENTY\x01\x00\x15\x00\x00\x00\xe0\x01\x00\xea\xd6\x03\x9a\x20\x03\x9b\x20";
+    let mut e164 = preamble.to_vec();
+    e164.extend_from_slice(&ent_164_body);
+    let mut e417 = preamble.to_vec();
+    e417.extend_from_slice(&img_bytes);
+    let mut e490 = preamble.to_vec();
+    e490.extend_from_slice(&ent_490_body);
+
+    let entities: Vec<(u32, u32, &[u8])> =
+        vec![(852, 164, &e164), (853, 417, &e417), (348, 490, &e490)];
+    let idx_off = 18usize;
+    let idx_len = entities.len() * 24;
+    let sym_off = idx_off + idx_len;
+    let info_off = sym_off + sym_table.len();
+    let info_bytes = encode_stream(&[IonValue::Struct(vec![
+        (413, IonValue::Int(idx_off as i64)),
+        (414, IonValue::Int(idx_len as i64)),
+        (415, IonValue::Int(sym_off as i64)),
+        (416, IonValue::Int(sym_table.len() as i64)),
+    ])]);
+    let header_len = info_off + info_bytes.len();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"CONT");
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&(header_len as u32).to_le_bytes());
+    buf.extend_from_slice(&(info_off as u32).to_le_bytes());
+    buf.extend_from_slice(&(info_bytes.len() as u32).to_le_bytes());
+    let mut payload = Vec::new();
+    for (eid, tid, raw) in &entities {
+        let off = payload.len() as u64;
+        payload.extend_from_slice(raw);
+        buf.extend_from_slice(&eid.to_le_bytes());
+        buf.extend_from_slice(&tid.to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    }
+    buf.extend_from_slice(&sym_table);
+    buf.extend_from_slice(&info_bytes);
+    buf.extend_from_slice(&payload);
+    fs::write(&kfx_path, &buf).unwrap();
+
+    let before = read_metadata(&kfx_path).unwrap();
+    assert_eq!(
+        before.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B00OLDASIN")
+    );
+    assert!(before.cover.is_some());
+
+    // Update ASIN and remove cover: stale entries in kindle_ebook_metadata must not shadow edits.
+    edit_metadata(
+        &kfx_path,
+        &BTreeMap::from([
+            ("title".into(), "Updated".into()),
+            ("identifiers".into(), "mobi-asin:B00NEWASIN".into()),
+        ]),
+        Some(None),
+    )
+    .unwrap();
+    let mid = read_metadata(&kfx_path).unwrap();
+    assert_eq!(mid.title, "Updated");
+    assert_eq!(
+        mid.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B00NEWASIN")
+    );
+    assert!(mid.cover.is_none());
+
+    // Passing only isbn preserves existing ASIN (matching Kindle MOBI/AZW3 parity).
+    edit_metadata(
+        &kfx_path,
+        &BTreeMap::from([("identifiers".into(), "isbn:9780140449136".into())]),
+        None,
+    )
+    .unwrap();
+    let kept = read_metadata(&kfx_path).unwrap();
+    assert_eq!(
+        kept.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B00NEWASIN")
+    );
+
+    // Clearing identifiers clears ASIN/content_id.
+    edit_metadata(
+        &kfx_path,
+        &BTreeMap::from([("identifiers".into(), String::new())]),
+        None,
+    )
+    .unwrap();
+    let cleared = read_metadata(&kfx_path).unwrap();
+    assert!(!cleared.identifiers.contains_key("mobi-asin"));
+}
+
+#[test]
+fn kindle_explicit_asin_clear_vs_device_send_preserves_asin() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_txt = dir.path().join("src.txt");
+    fs::write(&src_txt, "Kindle ASIN test.\n").unwrap();
+    let mobi = dir.path().join("asin.mobi");
+    convert(&src_txt, &mobi).unwrap();
+
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([(
+            "identifiers".into(),
+            "mobi-asin:B00KEEPME,isbn:9780140449136".into(),
+        )]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&mobi)
+            .unwrap()
+            .identifiers
+            .get("mobi-asin")
+            .map(String::as_str),
+        Some("B00KEEPME")
+    );
+
+    // Device send with isbn only preserves existing ASIN.
+    edit_library_metadata(
+        &mobi,
+        BTreeMap::from([("identifiers".into(), "isbn:9780000000009".into())]),
+        None,
+        MetadataTarget::Device,
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&mobi)
+            .unwrap()
+            .identifiers
+            .get("mobi-asin")
+            .map(String::as_str),
+        Some("B00KEEPME")
+    );
+
+    // Explicit empty mobi-asin clears EXTH 113/504.
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([("identifiers".into(), "mobi-asin:".into())]),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !read_metadata(&mobi)
+            .unwrap()
+            .identifiers
+            .contains_key("mobi-asin")
+    );
+}
+
+#[test]
+fn epub2_apply_file_as_empty_and_multinode_and_urn_no_doubling() {
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("file_as_urn.epub");
+    let opf = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Refinement Test</dc:title>
+    <dc:creator id="a1">Ada Lovelace</dc:creator>
+    <meta refines="#a1" property="file-as"/>
+    <dc:identifier id="uid">urn:uuid:1111</dc:identifier>
+    <dc:identifier id="isbn1">urn:isbn:1111111111</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"##;
+    write_zip(
+        &epub,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf.as_bytes()),
+        ],
+    );
+    edit_epub(
+        &epub,
+        &BTreeMap::from([
+            ("author_sort".into(), "Lovelace, Ada".into()),
+            ("identifiers".into(), "isbn:urn:isbn:9780140449136".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let opf_after = read_zip_string(&epub, "content.opf");
+    assert!(
+        opf_after.contains(">Lovelace, Ada</meta>"),
+        "self-closing file-as refinement should be populated: {opf_after}"
+    );
+    assert!(
+        opf_after.contains(">urn:isbn:9780140449136</dc:identifier>"),
+        "URN prefix must not be doubled: {opf_after}"
+    );
+    assert!(!opf_after.contains("urn:isbn:urn:isbn:"));
+
+    // Now test multi-node refinement (text + comment + text).
+    let epub_multi = dir.path().join("file_as_multi.epub");
+    let opf_multi = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Multi Node</dc:title>
+    <dc:creator id="a1">Ada Lovelace</dc:creator>
+    <meta refines="#a1" property="file-as">Old<!-- c -->Sort</meta>
+    <dc:identifier id="uid">urn:uuid:2222</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"##;
+    write_zip(
+        &epub_multi,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf_multi.as_bytes()),
+        ],
+    );
+    edit_epub(
+        &epub_multi,
+        &BTreeMap::from([("author_sort".into(), "Lovelace, Ada".into())]),
+        None,
+    )
+    .unwrap();
+    let opf_multi_after = read_zip_string(&epub_multi, "content.opf");
+    assert!(
+        opf_multi_after.contains(">Lovelace, Ada</meta>"),
+        "multi-node file-as refinement should be fully replaced: {opf_multi_after}"
+    );
+    assert!(!opf_multi_after.contains("Sort"));
+}
+
+#[test]
+fn odt_oversized_meta_malformed_manifest_and_empty_edit_noop() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Oversized (>16 MiB) meta.xml must return a size-limit error on read.
+    let big_odt = dir.path().join("big.odt");
+    {
+        let f = fs::File::create(&big_odt).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("meta.xml", opts).unwrap();
+        let prefix = b"<?xml version=\"1.0\"?><office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\"><office:meta>";
+        w.write_all(prefix).unwrap();
+        let spaces = vec![b' '; 1024 * 1024];
+        for _ in 0..17 {
+            w.write_all(&spaces).unwrap();
+        }
+        w.write_all(b"</office:meta></office:document-meta>")
+            .unwrap();
+        w.finish().unwrap();
+    }
+    let err = read_metadata(&big_odt).unwrap_err();
+    assert!(err.contains("size limit"), "unexpected error: {err}");
+
+    // 2. Malformed META-INF/manifest.xml without meta.xml must error instead of silently succeeding.
+    let bad_manifest = dir.path().join("bad_manifest.odt");
+    write_zip(
+        &bad_manifest,
+        &[("META-INF/manifest.xml", b"<manifest:manifest><broken")],
+    );
+    let err = edit_metadata(
+        &bad_manifest,
+        &BTreeMap::from([("title".into(), "Test".into())]),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("manifest.xml"),
+        "expected manifest error, got: {err}"
+    );
+
+    // 3. Empty edit is a no-op (does not rewrite the archive), and non-empty edit preserves entries via by_index.
+    let clean_odt = dir.path().join("noop.odt");
+    write_zip(
+        &clean_odt,
+        &[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("extra.txt", b"preserved"),
+        ],
+    );
+    let orig_bytes = fs::read(&clean_odt).unwrap();
+    edit_metadata(&clean_odt, &BTreeMap::new(), None).unwrap();
+    assert_eq!(fs::read(&clean_odt).unwrap(), orig_bytes);
+
+    edit_metadata(
+        &clean_odt,
+        &BTreeMap::from([("title".into(), "Updated Title".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&clean_odt).unwrap().title, "Updated Title");
+    assert_eq!(read_zip_string(&clean_odt, "extra.txt"), "preserved");
+}

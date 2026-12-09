@@ -4,7 +4,10 @@ use std::{
     ffi::OsString,
     fmt, fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -101,6 +104,7 @@ pub struct Providers {
     pub(crate) config: PathBuf,
     pub(crate) now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     pub(crate) sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+    pub(crate) db_ready: Arc<AtomicBool>,
 }
 
 impl Providers {
@@ -128,6 +132,7 @@ impl Providers {
             config,
             now: Arc::new(SystemTime::now),
             sleep: Arc::new(std::thread::sleep),
+            db_ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -137,11 +142,14 @@ impl Providers {
             .map_err(|e| e.to_string())?;
         conn.busy_timeout(Duration::from_secs(10))
             .map_err(|e| e.to_string())?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS cooldown(origin TEXT PRIMARY KEY, status INTEGER, until REAL);
+        if !self.db_ready.load(Ordering::Acquire) {
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS cooldown(origin TEXT PRIMARY KEY, status INTEGER, until REAL);
             CREATE TABLE IF NOT EXISTS provider_pacing(engine TEXT PRIMARY KEY, last REAL);
             CREATE TABLE IF NOT EXISTS provider_covers(source TEXT, identifier TEXT, url TEXT, PRIMARY KEY(source, identifier));
             CREATE TABLE IF NOT EXISTS provider_isbns(source TEXT, isbn TEXT, identifier TEXT, PRIMARY KEY(source, isbn));")
-            .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?;
+            self.db_ready.store(true, Ordering::Release);
+        }
         Ok(conn)
     }
 
@@ -191,6 +199,7 @@ impl Providers {
         mut form: Option<&str>,
         scope: Option<fn(&Url) -> bool>,
     ) -> Result<(Url, Vec<u8>), FetchError> {
+        let mut db_conn: Option<Connection> = None;
         for _ in 0..=5 {
             if scope.is_some_and(|allowed| !allowed(&url)) {
                 return Err(FetchError::Refused(
@@ -215,7 +224,10 @@ impl Providers {
                 host,
                 url.port_or_known_default().unwrap_or(443)
             );
-            let db = self.db()?;
+            let db = match db_conn.as_ref() {
+                Some(conn) => conn,
+                None => db_conn.insert(self.db()?),
+            };
             let blocked = db
                 .query_row(
                     "SELECT status, until FROM cooldown WHERE origin=?1 AND until>?2",
@@ -425,6 +437,7 @@ mod tests {
             config: dir.path().join("config"),
             now: Arc::new(SystemTime::now),
             sleep: Arc::new(|_| {}),
+            db_ready: Arc::new(AtomicBool::new(false)),
         };
         let conn = providers.db().unwrap();
         let timeout_ms: i64 = conn

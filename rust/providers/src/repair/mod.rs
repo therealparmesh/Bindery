@@ -3,6 +3,7 @@ mod google;
 mod retailers;
 mod settings;
 use crate::http::public_web_url;
+pub use crate::metadata::normalize_isbn;
 use serde::{Deserialize, Serialize};
 pub use settings::{google_key_configured, set_google_key};
 use std::{
@@ -48,25 +49,7 @@ fn trusted(url: &Url) -> bool {
         })
 }
 fn normalize(s: &str) -> Option<String> {
-    let s = s.trim().to_uppercase();
-    let s = s
-        .trim_start_matches("URN:ISBN:")
-        .replace(char::is_whitespace, "");
-    let id = crate::metadata::isbn(&s)?;
-    if id.bytes().all(|c| c == id.as_bytes()[0]) {
-        return None;
-    }
-    if id.len() == 13 {
-        return (id.starts_with("978") || id.starts_with("979")).then_some(id);
-    }
-    let mut out = format!("978{}", &id[..9]);
-    let total: u32 = out
-        .bytes()
-        .enumerate()
-        .map(|(i, c)| u32::from(c - b'0') * if i % 2 == 0 { 1 } else { 3 })
-        .sum();
-    out.push(char::from_digit((10 - total % 10) % 10, 10)?);
-    Some(out)
+    normalize_isbn(s)
 }
 fn language(s: &str) -> String {
     let code = s

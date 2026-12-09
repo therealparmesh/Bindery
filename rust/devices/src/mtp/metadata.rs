@@ -3,7 +3,7 @@ use super::{Entry, catalogue::transfer};
 use crate::TransferBook;
 use mtp_rs::{ObjectHandle, Storage};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs::File, io, path::Path};
+use std::{fs::File, io, path::Path};
 pub(super) fn filename(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0'])
 }
@@ -99,45 +99,9 @@ pub(super) async fn embedded(
     )
 }
 
-pub(crate) fn library_fields(
-    root: &Path,
-    id: i64,
-    book: &mut TransferBook,
-    kindle: bool,
-) -> io::Result<()> {
+pub(crate) fn library_fields(book: &mut TransferBook, kindle: bool) {
     use base64::Engine;
-    use rusqlite::{OpenFlags, OptionalExtension};
-    let db =
-        crate::folder::open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(io::Error::other)?;
-    let mut authors=db.prepare("SELECT a.name,a.sort FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=?").map_err(io::Error::other)?;
-    let map = authors
-        .query_map([id], |r| {
-            Ok((
-                r.get::<_, String>(0)?.replace('|', ","),
-                r.get::<_, Option<String>>(1)?,
-            ))
-        })
-        .map_err(io::Error::other)?
-        .collect::<Result<BTreeMap<_, _>, _>>()
-        .map_err(io::Error::other)?;
-    book.metadata["author_sort_map"] = json!(map);
-    let has_pages:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='books_pages_link')",[],|r|r.get(0)).map_err(io::Error::other)?;
-    book.metadata["pages"] = json!(if has_pages {
-        db.query_row(
-            "SELECT pages FROM books_pages_link WHERE book=?",
-            [id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(io::Error::other)?
-        .unwrap_or(0)
-    } else {
-        0
-    });
-    book.metadata["user_metadata"] = Value::Object(
-        bindery_catalogue::custom::device_fields(root, Some(id)).map_err(io::Error::other)?,
-    );
+    book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     book.metadata["mime"] = Value::Null;
     if let Ok(Some(thumb)) =
         crate::covers::thumbnail(&book.file, None, if kindle { 500 } else { 320 }, 75)
@@ -148,22 +112,6 @@ pub(crate) fn library_fields(
             base64::engine::general_purpose::STANDARD.encode(thumb.jpeg)
         ]);
     }
-    for key in ["timestamp", "last_modified", "pubdate"] {
-        if let Some(s) = book.metadata[key].as_str() {
-            if s.starts_with("0101-01-01") {
-                book.metadata[key] = json!("None");
-            } else if let Ok(naive) =
-                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-            {
-                book.metadata[key] = json!(
-                    naive
-                        .and_utc()
-                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn record() -> Value {

@@ -1,6 +1,6 @@
 //! Selective edits to OPC properties and the package thumbnail. Document parts stay intact.
+use crate::escape_xml_text as xml_escape;
 use crate::metadata::{self, BookMetadata, DC, xml_source};
-use ebook_rs::dom::xml_escape;
 use roxmltree::Document;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -250,6 +250,9 @@ pub(crate) fn edit(
     if !info.is_file() {
         return Err("Choose a regular Word document".into());
     }
+    if fields.is_empty() && cover.is_none() {
+        return Ok(());
+    }
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let (original_rels, re) = xml_source(&mut z, RELS)?;
@@ -271,18 +274,7 @@ pub(crate) fn edit(
             "tags" => core.push((CP, "keywords", v)),
             "languages" => {
                 let v = value.split(',').next().unwrap_or("").trim();
-                let lang = if v.is_empty() {
-                    String::new()
-                } else {
-                    crate::languages::bcp47(v).unwrap_or_else(|| {
-                        let lower = v.to_ascii_lowercase();
-                        isolang::Language::from_639_3(&lower)
-                            .and_then(|l| l.to_639_1())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| v.to_owned())
-                    })
-                };
-                core.push((DC, "language", lang));
+                core.push((DC, "language", metadata::bcp47_or_short(v)));
             }
             "publisher" => app.push((EP, "Company", v)),
             k => return Err(format!("Word document properties do not support {k}")),

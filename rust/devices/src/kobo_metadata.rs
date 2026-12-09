@@ -66,7 +66,7 @@ impl Settings {
         Self::load_for_device("KOBOTOUCH")
     }
 
-    pub(crate) fn load_for_device(device: &str) -> io::Result<Self> {
+    pub(crate) fn load_raw_for_device(device: &str) -> io::Result<Value> {
         let mut raw = folder::config_file(&format!("device_drivers_{device}.py.json"))?;
         if raw.is_null() && device != "KOBOTOUCH" {
             raw = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
@@ -74,6 +74,11 @@ impl Settings {
         if raw.is_null() && device != "KOBO" {
             raw = folder::config_file("device_drivers_KOBO.py.json")?;
         }
+        Ok(raw)
+    }
+
+    pub(crate) fn load_for_device(device: &str) -> io::Result<Self> {
+        let raw = Self::load_raw_for_device(device)?;
         if raw.is_null() {
             return Ok(Self::default());
         }
@@ -601,11 +606,26 @@ pub fn sync_for_device(
     books: &[DeviceBook],
     device: &str,
 ) -> io::Result<SyncReport> {
+    let root = root.canonicalize()?;
     let db_path = root.join(".kobo/KoboReader.sqlite");
-    if !db_path.is_file() {
-        return Ok(SyncReport::default());
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::other(
+                "Refusing to follow symlink for KoboReader.sqlite",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => return Ok(SyncReport::default()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SyncReport::default()),
+        Err(e) => return Err(e),
     }
-    let settings = Settings::load_for_device(device)?;
+    let db_path = folder::verify_no_symlinks_within(&root, &db_path)?;
+    let raw_prefs = Settings::load_raw_for_device(device)?;
+    let settings = if raw_prefs.is_null() {
+        Settings::default()
+    } else {
+        serde_json::from_value(raw_prefs.clone()).map_err(io::Error::other)?
+    };
     if !settings.update_device_metadata {
         return Ok(SyncReport::default());
     }
@@ -614,6 +634,15 @@ pub fn sync_for_device(
     }
     let mut kobo_db = folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
+    let ver: i64 = kobo_db
+        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
+        .unwrap_or(0);
+    let legacy = device == "KOBO";
+    let max = if legacy { 170 } else { 222 };
+    let allow_newer = crate::kobo_shelves::allows_newer_firmware(&raw_prefs, legacy);
+    if ver < 53 || (!allow_newer && ver > max) {
+        return Ok(SyncReport::default());
+    }
     let lib_db = folder::open_sqlite(
         &library.join("metadata.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -914,4 +943,84 @@ pub fn sync_for_device(
 
     tx.commit().map_err(io::Error::other)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn sync_skips_unsupported_dbversion_and_rejects_symlink_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let epub = dir.path().join("book.epub");
+        fs::write(&epub, b"dummy").unwrap();
+        let id = bindery_catalogue::add(
+            &lib,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: [
+                    ("series".into(), "Dune Chronicles".into()),
+                    ("series_index".into(), "1".into()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Kobo");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let db_path = dev.join(".kobo/KoboReader.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (999);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT, Series TEXT, SeriesNumber TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL, 'Dune', 'Frank Herbert', NULL, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let book = DeviceBook {
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            path: "Dune.epub".into(),
+            uuid: None,
+            application_id: Some(id),
+            kobo: None,
+            collections: vec![],
+        };
+        let report = sync_for_device(&dev, &lib, std::slice::from_ref(&book), "KOBOTOUCH").unwrap();
+        assert_eq!(report.updated, 0);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let series: Option<String> = conn
+            .query_row(
+                "SELECT Series FROM content WHERE ContentID = 'file:///mnt/onboard/Dune.epub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(series, None, "unsupported dbversion must not be mutated");
+        drop(conn);
+
+        #[cfg(unix)]
+        {
+            let link_dev = dir.path().join("SymlinkKobo");
+            fs::create_dir_all(link_dev.join(".kobo")).unwrap();
+            std::os::unix::fs::symlink(&db_path, link_dev.join(".kobo/KoboReader.sqlite")).unwrap();
+            assert!(
+                sync_for_device(&link_dev, &lib, std::slice::from_ref(&book), "KOBOTOUCH").is_err()
+            );
+            assert!(
+                crate::kobo_shelves::sync_all_for_device(&link_dev, 0, &lib, &[book], "KOBOTOUCH")
+                    .is_err()
+            );
+        }
+    }
 }

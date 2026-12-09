@@ -433,6 +433,20 @@ pub(crate) fn language(code: &str) -> String {
     canonical_language_opt(trimmed).unwrap_or_else(|| trimmed.to_owned())
 }
 
+pub(crate) fn bcp47_or_short(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::languages::bcp47(trimmed).unwrap_or_else(|| {
+        let lower = trimmed.to_ascii_lowercase();
+        isolang::Language::from_639_3(&lower)
+            .and_then(|l| l.to_639_1())
+            .map(str::to_owned)
+            .unwrap_or_else(|| trimmed.to_owned())
+    })
+}
+
 pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
     let epub3 = node
         .document()
@@ -884,13 +898,13 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if ext == "opf" {
         return read_opf_metadata(path);
     }
-    if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz" | "oebzip")
+    if matches!(ext.as_str(), "epub" | "kepub") {
+        return epub(path);
+    }
+    if matches!(ext.as_str(), "htmlz" | "txtz" | "oebzip")
         && let Ok(data) = epub(path)
     {
         return Ok(data);
-    }
-    if matches!(ext.as_str(), "epub" | "kepub") {
-        return epub(path);
     }
     if matches!(
         ext.as_str(),
@@ -951,7 +965,7 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
             let mut langs = Vec::new();
             for code in &source.languages {
                 let norm = language(code);
-                if !langs.contains(&norm) {
+                if !norm.is_empty() && !langs.contains(&norm) {
                     langs.push(norm);
                 }
             }

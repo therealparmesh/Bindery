@@ -116,11 +116,44 @@ fn truth(b: bool) -> String {
 fn regex(pattern: &str) -> Result<fancy_regex::Regex> {
     Ok(fancy_regex::Regex::new(&format!("(?i){pattern}"))?)
 }
-fn compare(a: &str, b: &str) -> Ordering {
+type FileStamp = Option<(u64, std::time::SystemTime)>;
+type CollatorStamp = (Option<std::path::PathBuf>, FileStamp, FileStamp, FileStamp);
+
+struct CachedCollator {
+    stamp: CollatorStamp,
+    collator: Option<std::sync::Arc<icu_collator::CollatorBorrowed<'static>>>,
+}
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+pub(super) fn collator() -> Option<std::sync::Arc<icu_collator::CollatorBorrowed<'static>>> {
     use icu_collator::{
         Collator,
         options::{CollatorOptions, Strength},
     };
+    use std::sync::{Arc, Mutex};
+
+    static CACHE: Mutex<Option<CachedCollator>> = Mutex::new(None);
+    let dir = crate::preferences::config_dir();
+    let stamp: CollatorStamp = match &dir {
+        Some(d) => (
+            Some(d.clone()),
+            file_stamp(&d.join("global.py.json")),
+            file_stamp(&d.join("tweaks.json")),
+            file_stamp(&d.join("tweaks.py")),
+        ),
+        None => (None, None, None, None),
+    };
+    if let Ok(guard) = CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.stamp == stamp
+    {
+        return cached.collator.clone();
+    }
+
     // calibre's strcmp uses the case-insensitive sort collator.
     let mut opts = CollatorOptions::default();
     opts.strength = Some(Strength::Secondary);
@@ -140,9 +173,29 @@ fn compare(a: &str, b: &str) -> Ordering {
     if settings["numeric_collation"] == true {
         prefs.numeric_ordering = Some(icu_collator::preferences::CollationNumericOrdering::True);
     }
-    Collator::try_new(prefs, opts)
-        .map(|collator| collator.compare(a, b))
-        .unwrap_or_else(|_| a.to_lowercase().cmp(&b.to_lowercase()))
+    let built = Collator::try_new(prefs, opts).ok().map(Arc::new);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some(CachedCollator {
+            stamp,
+            collator: built.clone(),
+        });
+    }
+    built
+}
+
+fn compare_with(
+    collator: Option<&icu_collator::CollatorBorrowed<'static>>,
+    a: &str,
+    b: &str,
+) -> Ordering {
+    collator
+        .map(|c| c.compare(a, b))
+        .unwrap_or_else(|| a.to_lowercase().cmp(&b.to_lowercase()))
+}
+
+fn compare(a: &str, b: &str) -> Ordering {
+    let c = collator();
+    compare_with(c.as_deref(), a, b)
 }
 fn test_order(op: &str, order: Option<Ordering>) -> bool {
     match op {

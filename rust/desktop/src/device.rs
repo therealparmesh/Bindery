@@ -1,5 +1,5 @@
 pub(crate) mod convert;
-mod kobo;
+pub(crate) mod kobo;
 pub(crate) mod mtp;
 pub(crate) mod xteink;
 use crate::{
@@ -309,7 +309,8 @@ impl State {
     }
     pub fn show_devices(&mut self) {
         self.devices.visible = true;
-        self.message.clear();
+        self.focused_inputs.clear();
+        self.clear_message();
         self.load_device_settings();
     }
     fn load_device_settings(&mut self) {
@@ -363,7 +364,7 @@ impl State {
         }
         self.devices.startup_library = Some(root);
         if self.devices.wireless.is_none()
-            && let Err(e) = self.start_wireless()
+            && let Err(e) = self.start_wireless(true)
         {
             self.devices.status = e;
         }
@@ -376,10 +377,17 @@ impl State {
             Ok(Update::WirelessAutostart(desired))
         });
     }
+    pub(crate) fn on_wireless_started(&mut self, service: Wireless, autostart: bool) {
+        self.devices.status.clear();
+        self.devices.wireless = Some(service);
+        if !autostart {
+            self.clear_message();
+        }
+    }
     pub(crate) fn apply_wireless_autostart(&mut self, desired: bool) {
         self.devices.wireless_autostart = desired;
         self.devices.startup_library = None;
-        self.message.clear();
+        self.clear_message();
         if desired {
             self.library_device_connections();
         }
@@ -422,7 +430,16 @@ impl State {
                         self.devices.sync_marks = marks.into_iter().collect();
                     }
                     if changed {
-                        self.refresh();
+                        if self.busy
+                            || self
+                                .editor
+                                .as_ref()
+                                .is_some_and(crate::metadata::Editor::is_dirty)
+                        {
+                            self.pending_refresh = true;
+                        } else {
+                            self.refresh();
+                        }
                     }
                     let mut warnings = Vec::new();
                     if !future.is_empty() {
@@ -444,55 +461,53 @@ impl State {
         }
         changed
     }
-    fn start_wireless(&mut self) -> Result<(), String> {
-        let bind = self
-            .devices
-            .bind
-            .text
+    fn start_wireless(&mut self, autostart: bool) -> Result<(), String> {
+        let bind_text = self.devices.bind.text.clone();
+        let port_text = self.devices.port.text().to_owned();
+        let bind = bind_text
             .trim()
             .parse::<Ipv4Addr>()
             .map_err(|_| "Enter a local IPv4 address or 0.0.0.0.")?;
-        let port = self
-            .devices
-            .port
-            .text()
+        let port = port_text
             .trim()
             .parse::<u16>()
             .map_err(|_| "Enter a port between 0 and 65535.")?;
         let root = self
             .root()
             .ok_or("Open a library before connecting a wireless reader.")?;
-        let library = LibraryIdentity {
-            name: root
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
-            uuid: folder::library_uuid(&root).map_err(|e| e.to_string())?,
-            root: Some(root.clone()),
-            custom_fields: bindery_catalogue::custom::device_fields(&root, None)
-                .map_err(|e| e.to_string())?,
-        };
-        let service = Wireless::start(
-            Options {
-                bind,
-                port,
-                password: self.devices.password.text.clone(),
-                library,
-            },
-            self.devices
-                .waker
-                .clone()
-                .unwrap_or_else(|| Arc::new(|| {})),
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = bindery_devices::wireless::preferences::set_connection(
-            &self.devices.password.text,
-            self.devices.port.text(),
-            &self.devices.bind.text,
-        );
-        self.devices.status.clear();
-        self.devices.wireless = Some(service);
+        let password = self.devices.password.text.clone();
+        let waker = self
+            .devices
+            .waker
+            .clone()
+            .unwrap_or_else(|| Arc::new(|| {}));
+        self.run("Starting wireless connection…", move || {
+            let library = LibraryIdentity {
+                name: root
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into(),
+                uuid: folder::library_uuid(&root).map_err(|e| e.to_string())?,
+                root: Some(root.clone()),
+                custom_fields: bindery_catalogue::custom::device_fields(&root, None)
+                    .map_err(|e| e.to_string())?,
+            };
+            let service = Wireless::start(
+                Options {
+                    bind,
+                    port,
+                    password: password.clone(),
+                    library,
+                },
+                waker,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = bindery_devices::wireless::preferences::set_connection(
+                &password, &port_text, &bind_text,
+            );
+            Ok(Update::WirelessStarted(Box::new(service), autostart))
+        });
         Ok(())
     }
     pub fn open_device_folder(tx: &mut Tx) {
@@ -756,15 +771,15 @@ impl State {
             return;
         };
         let Ok(root) = folder.canonicalize() else {
-            self.message = "Reader storage disconnected.".into();
+            self.set_error("Reader storage disconnected.");
             return;
         };
         let Ok(source) = root.join(&book.path).canonicalize() else {
-            self.message = "Reader book is unavailable.".into();
+            self.set_error("Reader book is unavailable.");
             return;
         };
         if !source.starts_with(root) || !source.is_file() {
-            self.message = "Invalid reader book path.".into();
+            self.set_error("Invalid reader book path.");
             return;
         }
         let mut name = source
@@ -1293,8 +1308,8 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 p,
                 !s.busy && s.library.is_some(),
                 |s, _| {
-                    if let Err(e) = s.start_wireless() {
-                        s.message = e
+                    if let Err(e) = s.start_wireless(false) {
+                        s.set_error(e);
                     }
                 },
             )));
@@ -1322,7 +1337,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
                     .unwrap_or_else(folder::Profile::folder);
                 match DriverEditor::open(&profile) {
                     Ok(ed) => s.devices.driver_editor = Some(ed),
-                    Err(e) => s.message = e.to_string(),
+                    Err(e) => s.set_error(e.to_string()),
                 }
             },
         ));
@@ -1483,7 +1498,7 @@ fn folder_card(s: &State, p: Palette) -> El {
             |s, _| {
                 s.devices.disconnect_folder();
                 s.sync_on_device_filter();
-                s.message = "Disconnected folder.".into();
+                s.set_info("Disconnected folder.");
             },
         ));
     }

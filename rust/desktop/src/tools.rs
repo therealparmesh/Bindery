@@ -139,7 +139,8 @@ impl State {
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
         self.tools.confirm_empty_trash = false;
-        self.message.clear();
+        self.focused_inputs.clear();
+        self.clear_message();
         if !self.tools.prefs.loaded && !self.tools.prefs.dirty {
             self.reload_prefs();
         }
@@ -291,11 +292,11 @@ impl State {
             .then(|| self.tools.cat_new.text.trim().to_owned())
             .filter(|s| !s.is_empty());
         if old.is_empty() {
-            self.message = "Choose an existing category value first.".into();
+            self.set_error("Choose an existing category value first.");
             return;
         }
         if !delete && new_val.is_none() {
-            self.message = "Enter a new name, or choose Delete to remove it.".into();
+            self.set_error("Enter a new name, or choose Delete to remove it.");
             return;
         }
         self.run("Updating category across library…", move || {
@@ -434,6 +435,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                 el.disabled(true).opacity(0.42)
             }
         };
+    let has_lib = s.library.is_some();
     card(p).w(232.).min_h(0.).padding(4.).child(
         Sidebar::new()
             .label("Library tools")
@@ -446,7 +448,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         "bulk-edit",
                         "Bulk metadata edit",
                         s.tools.tab == Tab::Bulk,
-                        ready,
+                        ready && has_lib,
                         |s| {
                             s.tools.bulk.confirm = None;
                             s.tools.tab = Tab::Bulk;
@@ -456,14 +458,14 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         "manage-categories",
                         "Manage categories",
                         s.tools.tab == Tab::Categories,
-                        ready,
+                        ready && has_lib,
                         |s| s.tools.tab = Tab::Categories,
                     ))
                     .row(nav_row(
                         "virtual-libraries",
                         "Virtual libraries",
                         s.tools.tab == Tab::VirtualLibraries,
-                        ready,
+                        ready && has_lib,
                         |s| {
                             let q = s.query.text.clone();
                             s.tools.open_virtual_libraries_tab(&q);
@@ -473,7 +475,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         "saved-searches",
                         "Saved searches",
                         s.tools.tab == Tab::Searches,
-                        ready,
+                        ready && has_lib,
                         |s| {
                             s.tools.tab = Tab::Searches;
                             s.tools.search_query = TextEdit::new(&s.query.text);
@@ -483,7 +485,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                         "custom-columns",
                         "Custom columns",
                         s.tools.tab == Tab::Columns,
-                        ready,
+                        ready && has_lib,
                         |s| {
                             s.tools.confirm_delete_column = None;
                             s.tools.tab = Tab::Columns;
@@ -740,18 +742,18 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     |s, _| {
                         if let Some(lib) = &s.library {
                             let groups = bindery_catalogue::bulk::find_duplicates(lib);
-                            s.message = if groups.is_empty() {
-                                "No duplicate books found.".into()
+                            if groups.is_empty() {
+                                s.set_success("No duplicate books found.");
                             } else {
-                                format!(
+                                s.set_info(format!(
                                     "Found {}.",
                                     theme::plural(
                                         groups.len(),
                                         "duplicate group",
                                         "duplicate groups"
                                     )
-                                )
-                            };
+                                ));
+                            }
                             s.tools.duplicate_groups = Some(groups);
                         }
                     },
@@ -1706,11 +1708,21 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
 
-    if s.library.is_none() {
-        return empty_library_view(s, ready, p);
+    let sidebar = tools_sidebar(s, ready, p);
+    let is_global_pref = matches!(
+        s.tools.tab,
+        Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
+    );
+    if s.library.is_none() && !is_global_pref {
+        return row()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .gap(16.)
+            .child(sidebar)
+            .child(empty_library_view(s, ready, p));
     }
 
-    let sidebar = tools_sidebar(s, ready, p);
     let mut panel = col()
         .key(format!("tools-tab-{:?}", s.tools.tab))
         .w_full()

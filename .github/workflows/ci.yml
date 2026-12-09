@@ -148,6 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
           cargo run --locked --manifest-path rust/packager/Cargo.toml -- macos --output dist/Bindery.app
           plutil -lint dist/Bindery.app/Contents/Info.plist
           codesign --verify --deep --strict dist/Bindery.app
@@ -163,6 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
           cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
             linux --target x86_64-unknown-linux-gnu --output dist/bindery-linux-x86_64.tar.gz
           docker build --platform linux/amd64 -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
@@ -177,6 +179,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --locked --manifest-path rust/packager/Cargo.toml -- `
             windows --target x86_64-pc-windows-msvc --output dist/bindery-windows-x64.zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -61,6 +61,11 @@ pub fn import_kobo(
     } else {
         mi.authors.iter().map(|s| s.to_lowercase()).collect()
     };
+    let ext = temp
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("epub");
     for existing in lib.books {
         if existing.title.to_lowercase() == mi.title.to_lowercase()
             && existing
@@ -71,7 +76,7 @@ pub fn import_kobo(
             && !existing
                 .formats
                 .iter()
-                .any(|f| f.name.eq_ignore_ascii_case("epub"))
+                .any(|f| f.name.eq_ignore_ascii_case(ext))
         {
             crate::attach_format(root, existing.id, &temp, false)?;
             return Ok(Some(existing.id));

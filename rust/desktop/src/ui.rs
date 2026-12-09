@@ -78,7 +78,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             cx,
             p,
             false,
-            crate::export_settings::view(edit, s.busy, p),
+            crate::export_settings::view(s, edit, p),
             overlays,
         );
     }
@@ -134,20 +134,23 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         nav_idx,
         p,
         ready,
-        |s, idx, _| match idx {
-            0 => {
-                s.tools_visible = false;
-                s.close_devices();
-                s.protected = Default::default();
-            }
-            1 => {
-                s.tools_visible = false;
-                s.protected = Default::default();
-                s.show_devices();
-            }
-            _ => {
-                s.protected = Default::default();
-                s.open_tools();
+        |s, idx, _| {
+            s.focused_inputs.clear();
+            match idx {
+                0 => {
+                    s.tools_visible = false;
+                    s.close_devices();
+                    s.protected = Default::default();
+                }
+                1 => {
+                    s.tools_visible = false;
+                    s.protected = Default::default();
+                    s.show_devices();
+                }
+                _ => {
+                    s.protected = Default::default();
+                    s.open_tools();
+                }
             }
         },
     );
@@ -178,7 +181,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(badge(count_label, BadgeTone::Neutral, p))
                 .child(button("open", "Switch", p, ready, |s, tx| {
-                    let recent = bindery_catalogue::preferences::recent_libraries();
+                    let recent = s.recent_libraries.clone();
                     if recent.is_empty() {
                         State::open(tx, false);
                         return;
@@ -417,7 +420,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .px(16.)
                 .pb(12.)
-                .child(status_banner(&s.message, s.busy, p)),
+                .child(status_banner(&s.message, s.message_level, s.busy, p)),
         );
     }
     mount_overlays(s, cx, p, in_library && !s.protected.visible, root, overlays)
@@ -1110,13 +1113,13 @@ pub(crate) fn strip_html_description(raw: &str) -> String {
         }
     }
     let decoded = out
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
-        .replace("&nbsp;", " ");
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
     decoded
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))

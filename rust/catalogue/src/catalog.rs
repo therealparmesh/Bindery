@@ -552,7 +552,8 @@ pub fn generate(
 ) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or("Choose a destination folder")?
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
         .canonicalize()?;
     let root = root.canonicalize()?;
     if parent.starts_with(&root) {

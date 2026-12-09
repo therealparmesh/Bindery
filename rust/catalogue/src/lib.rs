@@ -22,7 +22,6 @@ use bindery_formats::languages;
 pub mod library;
 mod metadata;
 mod opf;
-pub use opf::standalone as standalone_opf;
 pub mod preferences;
 pub mod recovery;
 pub mod saved;

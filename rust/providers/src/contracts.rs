@@ -88,6 +88,7 @@ fn run(replies: Vec<Reply>) -> Run {
             let w = waits.clone();
             Arc::new(move |d| w.lock().unwrap().push(d))
         },
+        db_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     Run {
         api,
@@ -332,6 +333,32 @@ fn google_images_size_limit_and_candidates() {
     let params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
     assert_eq!(params["imgsz"], "svga");
     assert_eq!(params["as_q"], "Night Harbor A. Reader");
+}
+#[test]
+fn google_images_skips_failed_or_empty_first_url_for_best_cover() {
+    let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><div data-tbnid="k"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/missing",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/empty",800,1000]];["k",["https://example.com/thumb3",20,30],["https://example.com/valid",800,1000]]</script>"#;
+    let r = run(vec![
+        ok(page),
+        response(404, b"", None),
+        ok(b""),
+        ok(b"good-image"),
+    ]);
+    let q = query("Google Images", &[]);
+    assert_eq!(r.api.image_covers(&q, true).unwrap(), vec![b"good-image"]);
+}
+#[test]
+fn kindle_covers_unescapes_ampersands_in_first_author_query() {
+    let r = run(vec![ok(b"<html><body></body></html>")]);
+    let q = Lookup {
+        title: "Night Harbor".into(),
+        authors: "Barnes && Noble & Second Author".into(),
+        sources: vec![crate::KINDLE_COVERS.into()],
+        ..Default::default()
+    };
+    assert!(r.api.kindle_covers(&q).unwrap().editions.is_empty());
+    let calls = r.calls.lock().unwrap();
+    let params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(params["q"], "Night Harbor Barnes & Noble");
 }
 #[test]
 fn thumbnail_variants_and_abort_on_refusal() {

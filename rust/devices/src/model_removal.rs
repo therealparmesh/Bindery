@@ -1,5 +1,6 @@
 //! Prepare a selected book's firmware changes before staging files on the reader.
 //! An uncommitted SQLite connection rolls back if any filesystem operation fails.
+use crate::device_db::{has as column, table_exists as exists};
 use crate::folder::{Profile, Storage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
@@ -29,20 +30,6 @@ fn tx(root: &Path, path: &str) -> Result<Connection> {
     let db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("BEGIN IMMEDIATE")?;
     Ok(db)
-}
-fn column(db: &Connection, table: &str, field: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=? COLLATE NOCASE)",
-        [table, field],
-        |r| r.get(0),
-    )
-}
-fn exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)",
-        [table],
-        |r| r.get(0),
-    )
 }
 pub(crate) fn prepare(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Plan> {
     match profile.config.as_str() {

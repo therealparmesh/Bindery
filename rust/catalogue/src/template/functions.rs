@@ -1,4 +1,4 @@
-use super::{Context, Result, compare, number, regex, truth};
+use super::{Context, Result, collator, compare, compare_with, number, regex, truth};
 use std::cmp::Ordering;
 
 pub(super) fn has_empty_argument(name: &str) -> bool {
@@ -463,8 +463,9 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .collect();
+            let col = collator();
             vals.sort_by(|x, y| {
-                let ord = compare(x, y);
+                let ord = compare_with(col.as_deref(), x, y);
                 if desc { ord.reverse() } else { ord }
             });
             vals.join(joiner)

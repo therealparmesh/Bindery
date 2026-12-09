@@ -260,7 +260,7 @@ pub(super) async fn send(
     settings: &Value,
     kindle: bool,
     supports_rename: bool,
-) -> io::Result<(Vec<String>, Value)> {
+) -> io::Result<(Vec<String>, Value, Option<io::Error>)> {
     let path = default_path(storage, book, settings).await?;
     let storage_key = super::catalogue::storage_key(storage.info());
     let ignored = (1..path.len())
@@ -273,13 +273,20 @@ pub(super) async fn send(
     let (name, parents) = path
         .split_last()
         .ok_or_else(|| io::Error::other("Missing Kindle book name"))?;
-    let parent = directory(storage, parents, true).await?;
     let prepared = book.prepared_for("MTP_DEVICE")?;
+    let payload_len = prepared.path.metadata()?.len();
+    let free = storage.info().free_space;
+    if free > 0 && payload_len > free {
+        return Err(io::Error::other(
+            "There is insufficient free space on reader storage",
+        ));
+    }
+    let parent = directory(storage, parents, true).await?;
     put_file(storage, parent, name, &prepared.path, true, supports_rename).await?;
     if !kindle {
-        return Ok((path, prepared.metadata));
+        return Ok((path, prepared.metadata, None));
     }
-    extras(
+    let extras_err = extras(
         storage,
         book,
         &path,
@@ -289,12 +296,13 @@ pub(super) async fn send(
         supports_rename,
     )
     .await
-    .map_err(|e| {
+    .err()
+    .map(|e| {
         io::Error::other(format!(
             "Book sent. Kindle cover or page-number update was incomplete: {e}"
         ))
-    })?;
-    Ok((path, prepared.metadata))
+    });
+    Ok((path, prepared.metadata, extras_err))
 }
 
 async fn extras(

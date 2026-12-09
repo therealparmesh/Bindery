@@ -285,6 +285,3 @@ pub fn preview(
 ) -> Result<Vec<Preview>, String> {
     preview_with(root, ids, mode, stop, &mut Batch::default())
 }
-
-/// Choose verified art from a batch of exact retailer editions.
-pub use covers::choose as choose_cover;

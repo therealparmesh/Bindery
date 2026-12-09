@@ -77,10 +77,11 @@ impl Number {
         ) {
             s.parse::<i64>().ok().map(|n| n as f64)
         } else {
-            s.parse::<f64>().ok()
+            s.parse::<f64>().ok().filter(|n| n.is_finite())
         }
-        .ok_or_else(|| format!("Non-numeric value in query: {s}"))?
-            * mult;
+        .map(|n| n * mult)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("Non-numeric value in query: {s}"))?;
         let wanted = if kind == NumberKind::HalfRating {
             (wanted * 2.).round_ties_even()
         } else {
@@ -268,7 +269,9 @@ impl Date {
             .test(Some(actual.cmp(&(self.year, self.month, self.day))))
     }
     pub(super) fn test(&self, s: &str) -> bool {
-        stored_date(s).is_some_and(|date| self.matches_date(date))
+        stored_date(s)
+            .filter(|d| d.year() > 101)
+            .is_some_and(|date| self.matches_date(date))
     }
     pub(super) fn test_template(&self, s: &str) -> bool {
         template_date(s).is_some_and(|date| self.matches_date(date))

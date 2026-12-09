@@ -219,7 +219,7 @@ impl State {
             let _ = m.commands.send(Command::Probe);
         }
         x.status = "Searching for the X4…".into();
-        self.message.clear();
+        self.clear_message();
         if endpoint_changed {
             self.sync_on_device_filter();
         }
@@ -253,7 +253,7 @@ impl State {
             .as_ref()
             .is_none_or(|s| s.session.reader.identity != r.identity)
         {
-            self.message = "Reader disconnected during transfer.".into();
+            self.set_error("Reader disconnected during transfer.");
             return;
         }
         x.selection = None;
@@ -261,16 +261,21 @@ impl State {
         match r.snapshot {
             Ok(s) => {
                 x.state = Some(Box::new(s));
-                self.message = r.message;
+                if r.message.is_empty() {
+                    self.clear_message();
+                } else {
+                    self.set_info(r.message);
+                }
                 self.sync_on_device_filter();
             }
             Err(e) => {
                 x.status = e.to_string();
-                self.message = if r.message.is_empty() {
+                let msg = if r.message.is_empty() {
                     e.to_string()
                 } else {
                     format!("{}. Refresh failed: {e}", r.message)
                 };
+                self.set_error(msg);
             }
         }
     }

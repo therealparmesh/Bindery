@@ -128,7 +128,7 @@ impl BulkState {
         cols: &[bindery_catalogue::library::CustomColumnSummary],
     ) {
         for c in cols {
-            if c.kind != "composite" {
+            if c.editable {
                 self.custom_values
                     .entry(c.key.clone())
                     .or_insert_with(|| TextEdit::new(""));
@@ -345,14 +345,15 @@ impl State {
             self.tools.bulk.sync_custom_columns(&lib.custom_columns);
         }
         self.tools.open_bulk_tab();
-        self.message.clear();
+        self.focused_inputs.clear();
+        self.clear_message();
     }
 
     pub(crate) fn preview_bulk_sr(&mut self) {
         let Some(root) = self.root() else { return };
         let (ids, _) = self.bulk_target_ids();
         if ids.is_empty() {
-            self.message = "No matching books to preview.".into();
+            self.set_error("No matching books to preview.");
             return;
         }
         let sr = SearchReplace {
@@ -374,16 +375,16 @@ impl State {
     pub(crate) fn preview_bulk_edit(&mut self) {
         let (ids, _) = self.bulk_target_ids();
         if ids.is_empty() {
-            self.message = "No books targeted for bulk edit.".into();
+            self.set_error("No books targeted for bulk edit.");
             return;
         }
         let (spec, summary) = self.tools.bulk.build_spec();
         if summary.is_empty() {
-            self.message = "Fill in at least one change before applying.".into();
+            self.set_error("Fill in at least one change before applying.");
             return;
         }
         self.tools.bulk.confirm = Some((ids, spec, summary.join(" · ")));
-        self.message.clear();
+        self.clear_message();
     }
 
     pub(crate) fn apply_bulk_edit(&mut self) {
@@ -1208,7 +1209,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
     .collect();
     if let Some(lib) = &s.library {
         for c in &lib.custom_columns {
-            if c.kind != "composite" {
+            if c.editable {
                 sr_fields.push((c.key.clone(), c.name.clone()));
             }
         }
@@ -1409,10 +1410,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let (target_ids, scope_label) = s.bulk_target_ids();
 
     let custom_count = s.library.as_ref().map_or(0, |l| {
-        l.custom_columns
-            .iter()
-            .filter(|c| c.kind != "composite")
-            .count()
+        l.custom_columns.iter().filter(|c| c.editable).count()
     });
     let custom_tab_label = format!("Custom metadata ({custom_count})");
     let tab_idx = match bulk.tab {

@@ -10,7 +10,7 @@ use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, extract_pdf_annotations, parse_kindle_clippings,
     parse_koreader_lua, to_markdown, to_w3c_json,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -595,7 +595,7 @@ pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
     crate::journal::recover(root)?;
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let key = upsert_in_tx(&tx, item)?;
     let saved = tx.query_row(
         "SELECT a.id, a.book, COALESCE(b.title, ''), a.format, a.user_type, a.user,
@@ -627,7 +627,7 @@ pub fn add_many(root: &Path, items: &[NewAnnotation]) -> Result<usize> {
     crate::journal::recover(root)?;
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for item in items {
         upsert_in_tx(&tx, item)?;
     }
@@ -640,7 +640,7 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
     crate::journal::recover(root)?;
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (book_id, raw_str): (i64, String) = tx
         .query_row(
             "SELECT book, annot_data FROM annotations WHERE id = ?1",
@@ -681,7 +681,7 @@ pub fn delete(root: &Path, id: i64) -> Result<()> {
     crate::journal::recover(root)?;
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let row: Option<(i64, String, String, String)> = tx
         .query_row(
             "SELECT book, annot_id, annot_type, annot_data FROM annotations WHERE id = ?1",
@@ -775,7 +775,7 @@ pub(crate) fn copy_annotations(
     crate::journal::recover(dst_root)?;
     let _lock = crate::journal::LibraryLock::take(dst_root)?;
     let mut dst_db = crate::connect(dst_root)?;
-    let tx = dst_db.transaction()?;
+    let tx = dst_db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut copied = 0usize;
     for (format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text) in
         items
@@ -946,7 +946,7 @@ pub fn import_calibre_json(
     crate::journal::recover(root)?;
     let _lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut imported = 0usize;
     for entry in list {
         if is_removed(entry) {

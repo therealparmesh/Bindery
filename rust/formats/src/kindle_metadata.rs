@@ -202,6 +202,7 @@ impl Database {
         out.flush().map_err(|e| e.to_string())?;
         out.set_permissions(meta.permissions())
             .map_err(|e| e.to_string())?;
+        out.sync_all().map_err(|e| e.to_string())?;
         temp.persist(path).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -397,15 +398,7 @@ impl Header {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .take(1)
-                        .map(|s| {
-                            crate::languages::bcp47(s).unwrap_or_else(|| {
-                                let lower = s.to_ascii_lowercase();
-                                isolang::Language::from_639_3(&lower)
-                                    .and_then(|l| l.to_639_1())
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| s.to_owned())
-                            })
-                        })
+                        .map(crate::metadata::bcp47_or_short)
                         .collect(),
                 ),
                 "identifiers" => {
@@ -604,8 +597,11 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             );
         }
     }
-    let index = read32(&header.raw, 108)? as usize + header.index(201).unwrap_or_default();
-    let cover = picture(&mut db, index)?;
+    let cover = (read32(&header.raw, 108)? as usize)
+        .checked_add(header.index(201).unwrap_or_default())
+        .map(|index| picture(&mut db, index))
+        .transpose()?
+        .flatten();
     Ok(BookMetadata {
         title,
         authors: header.strings(100),
@@ -640,7 +636,10 @@ pub(crate) fn edit(
     // Stock's send-time writer replaces existing jackets, and leaves a book
     // without a designated cover alone. Explicit edits may add a jacket.
     if device_send && cover.is_some() {
-        let slot = headers[0].1.index(201).map(|offset| image_base + offset);
+        let slot = headers[0]
+            .1
+            .index(201)
+            .and_then(|offset| image_base.checked_add(offset));
         if let Some(slot) = slot {
             if picture(&mut db, slot)?.is_none() {
                 cover = None;

@@ -229,6 +229,17 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMPTY.into(),
         Err(e) => return Err(e.into()),
     };
+    let source = match Document::parse(&source) {
+        Ok(doc)
+            if doc
+                .root_element()
+                .children()
+                .any(|n| n.tag_name().name() == "metadata") =>
+        {
+            source
+        }
+        _ => EMPTY.into(),
+    };
     let doc = Document::parse(&source)?;
     let root = doc.root_element();
     let metadata = root
@@ -323,26 +334,37 @@ pub(crate) fn save(db: &Connection, id: i64, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn standalone(m: &bindery_formats::BookMetadata, art: Option<&str>) -> String {
-    let uuid = m
-        .identifiers
-        .get("uuid")
-        .cloned()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let mut ids = m.identifiers.clone();
-    ids.remove("uuid");
-    let data = serde_json::json!({"uuid":uuid,"title":m.title,"authors":m.authors,"author_sort":m.author_sort,"tags":m.tags,
-        "title_sort":m.title_sort,"languages":m.languages,"pubdate":m.pubdate,"comments":m.comments,"publisher":m.publisher,
-        "rating":m.rating.unwrap_or_default()/2.,"series":m.series,"series_index":m.series_index.unwrap_or(1.),"identifiers":ids});
-    let guide = art
-        .map(|name| {
-            format!(
-                "<reference type=\"cover\" title=\"Cover\" href=\"{}\"/>",
-                escaped(name)
-            )
-        })
-        .unwrap_or_default();
-    EMPTY
-        .replace("</metadata>", &format!("{}</metadata>", fields(&data)))
-        .replace("</guide>", &format!("{guide}</guide>"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_sidecar_is_regenerated_on_edit_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let id = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Original".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        let opf_path = root
+            .join(meta["path"].as_str().unwrap())
+            .join("metadata.opf");
+        fs::write(&opf_path, "<package><metadata><broken").unwrap();
+
+        let fields = std::collections::BTreeMap::from([("publisher".into(), "Press".into())]);
+        crate::edit(&root, id, &fields, None).unwrap();
+        let repaired = fs::read_to_string(&opf_path).unwrap();
+        assert!(Document::parse(&repaired).is_ok());
+        assert!(repaired.contains("Press"));
+    }
 }

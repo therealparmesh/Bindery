@@ -72,6 +72,7 @@ pub(crate) struct LoadedPrefs {
     calibre_dir: Option<PathBuf>,
     bindery_dir: Option<PathBuf>,
     migrated_libraries: Option<Vec<PathBuf>>,
+    pub(crate) recent_libraries: Vec<PathBuf>,
     metadata: Option<MetadataSourcePrefs>,
 }
 
@@ -83,6 +84,7 @@ impl LoadedPrefs {
         let input_order = cat_prefs::input_format_order().join(", ");
         let calibre_dir = cat_prefs::detected_calibre_config_dir();
         let bindery_dir = cat_prefs::bindery_config_dir();
+        let recent_libraries = cat_prefs::recent_libraries();
         let migrated_libraries = if !has_migrated {
             calibre_dir
                 .as_ref()
@@ -101,6 +103,7 @@ impl LoadedPrefs {
             calibre_dir,
             bindery_dir,
             migrated_libraries,
+            recent_libraries,
             metadata,
         }
     }
@@ -249,7 +252,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 .clone()
                 .or_else(cat_prefs::bindery_config_dir)
             else {
-                s.message = "No Bindery settings directory available.".into();
+                s.set_error("No Bindery settings directory available.");
                 return;
             };
             tx.open_folder(
@@ -548,8 +551,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                     let max_tags: u32 = match s.tools.prefs.max_tags.text().trim().parse() {
                         Ok(n) => n,
                         Err(_) => {
-                            s.message =
-                                "Maximum tags must be a non-negative whole number.".into();
+                            s.set_error("Maximum tags must be a non-negative whole number.");
                             return;
                         }
                     };
@@ -559,7 +561,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                     s.run("Saving metadata download preferences…", move || {
                         let providers = bindery_providers::Providers::new()?;
                         metadata.save(&providers)?;
-                        Ok(Update::Notice("Saved metadata download preferences.".into()))
+                        Ok(Update::MetadataPrefsSaved)
                     });
                 },
             )),
