@@ -10,6 +10,7 @@ base64 = "0.22"
 flate2 = "1"
 lopdf = { version = "0.48", default-features = false }
 lzma-rust2 = "0.26"
+percent-encoding = "2"
 md-5 = "0.11"
 rsa = "0.9"
 roxmltree = "0.21"

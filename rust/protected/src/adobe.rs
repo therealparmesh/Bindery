@@ -1,4 +1,5 @@
 use super::*;
+use percent_encoding::percent_decode_str;
 use roxmltree::{Document, Node};
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
 use sha2::{Digest, Sha256};
@@ -65,38 +66,79 @@ pub(super) fn bookkey(rights: &str, user: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
             .map_err(|_| "The supplied Adobe key did not unlock this book")?,
     ))
 }
+fn encryption_method<'a>(block: Node<'a, '_>) -> Option<&'a str> {
+    block
+        .children()
+        .find(|n| n.has_tag_name((ENC, "EncryptionMethod")))
+        .and_then(|n| n.attribute("Algorithm"))
+}
+
+fn is_font_obfuscation(method: Option<&str>) -> bool {
+    matches!(
+        method,
+        Some("http://www.idpf.org/2008/embedding" | "http://ns.adobe.com/pdf/enc#RC")
+    )
+}
+
+pub(super) fn check_clear_manifest(zip: &mut Archive) -> Result<()> {
+    if zip.index_for_name("META-INF/encryption.xml").is_none() {
+        return Ok(());
+    }
+    let (source, _) = xml(zip, "META-INF/encryption.xml")?;
+    let manifest = Document::parse(&source)?;
+    for block in manifest
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "EncryptedData")
+    {
+        if !is_font_obfuscation(encryption_method(block)) {
+            return Err("This download declares encrypted resources and the Kobo database has no page keys for this title.".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn unlock(mut zip: Archive, user: &[u8]) -> Result<TempPath> {
-    let rights = xml(&mut zip, "META-INF/rights.xml")
+    let (rights, _) = xml(&mut zip, "META-INF/rights.xml")
         .map_err(|_| "This book has no supported Adobe or Barnes & Noble EPUB rights record")?;
     let key = bookkey(&rights, user)?;
     if key.len() != 16 {
         return Err("Invalid book key".into());
     }
-    let mut encryption = xml(&mut zip, "META-INF/encryption.xml")?;
+    let (mut encryption, encoding) = xml(&mut zip, "META-INF/encryption.xml")?;
     let mut entries = HashMap::new();
     let mut remove = Vec::new();
     let mut remaining = false;
     {
         let doc = Document::parse(&encryption)?;
         for block in doc.root_element().children().filter(|n| n.is_element()) {
-            let method = block
-                .children()
-                .find(|n| n.has_tag_name((ENC, "EncryptionMethod")))
-                .and_then(|n| n.attribute("Algorithm"));
-            let inflate = match method {
+            if block.tag_name().name() != "EncryptedData" {
+                remaining = true;
+                continue;
+            }
+            let inflate = match encryption_method(block) {
                 Some("http://www.w3.org/2001/04/xmlenc#aes128-cbc") => true,
                 Some("http://ns.adobe.com/adept/xmlenc#aes128-cbc-uncompressed") => false,
-                _ => {
+                method if is_font_obfuscation(method) => {
                     remaining = true;
                     continue;
                 }
+                Some(algorithm) => {
+                    return Err(format!("Unsupported EPUB resource encryption: {algorithm}").into());
+                }
+                None => return Err("Missing EPUB resource encryption method".into()),
             };
             let path = block
                 .descendants()
                 .find(|n| n.has_tag_name((ENC, "CipherReference")))
                 .and_then(|n| n.attribute("URI"))
                 .ok_or("Missing encrypted resource name")?;
-            entries.insert(path.to_owned(), inflate);
+            // CipherReference is a URI. Some older manifests use the literal ZIP
+            // member name, including percent signs, so retain that fallback.
+            let name = match percent_decode_str(path).decode_utf8() {
+                Ok(decoded) if zip.index_for_name(&decoded).is_some() => decoded.into_owned(),
+                _ => path.to_owned(),
+            };
+            entries.insert(name, inflate);
             remove.push(block.range());
         }
     }
@@ -113,7 +155,7 @@ pub(super) fn unlock(mut zip: Archive, user: &[u8]) -> Result<TempPath> {
     ]);
     rewrite(zip, &changes, |name, mut data| {
         if name == "META-INF/encryption.xml" {
-            return Ok(remaining.then(|| encryption.as_bytes().to_vec()));
+            return Ok(remaining.then(|| encoding.encode(&encryption)));
         }
         if name == "META-INF/rights.xml" {
             return Ok(None);

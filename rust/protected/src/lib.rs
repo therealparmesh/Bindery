@@ -28,11 +28,36 @@ fn bounded(r: impl Read, limit: u64) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn xml(zip: &mut Archive, name: &str) -> Result<String> {
-    Ok(String::from_utf8(bounded(
-        zip.by_name(name)?,
-        16 * 1024 * 1024,
-    )?)?)
+enum XmlEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl XmlEncoding {
+    fn encode(&self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf16Le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            Self::Utf16Be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        }
+    }
+}
+
+fn xml(zip: &mut Archive, name: &str) -> Result<(String, XmlEncoding)> {
+    let bytes = bounded(zip.by_name(name)?, 16 * 1024 * 1024)?;
+    let (encoding, decode): (_, fn([u8; 2]) -> u16) = match bytes.as_slice() {
+        [0xff, 0xfe, ..] | [b'<', 0, ..] => (XmlEncoding::Utf16Le, u16::from_le_bytes),
+        [0xfe, 0xff, ..] | [0, b'<', ..] => (XmlEncoding::Utf16Be, u16::from_be_bytes),
+        _ => return Ok((String::from_utf8(bytes)?, XmlEncoding::Utf8)),
+    };
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(format!("Truncated UTF-16 in {name}").into());
+    }
+    let text = char::decode_utf16(pairs.iter().copied().map(decode))
+        .collect::<std::result::Result<String, _>>()?;
+    Ok((text, encoding))
 }
 fn decode64(s: &[u8]) -> Result<Vec<u8>> {
     Ok(STANDARD.decode(

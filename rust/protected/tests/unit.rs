@@ -414,3 +414,205 @@ fn kobo_library_without_a_download_directory_can_be_scanned() {
     fs::write(directory.join("cloud"), b"download").unwrap();
     assert!(lib.books().unwrap()[0].downloaded);
 }
+
+// Keep the fixture's credentials and chapter payload while varying the EPUB packaging.
+fn write_epub_variant(path: &Path, chapter_name: &str, chapter_uri: &str, extra_algorithm: &str) {
+    let bytes = include_bytes!("fixtures/passhash.epub");
+    let mut original = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut output = ZipWriter::new(fs::File::create(path).unwrap());
+    for i in 0..original.len() {
+        let mut member = original.by_index(i).unwrap();
+        let name = member.name().unwrap().into_owned();
+        let mut data = Vec::new();
+        member.read_to_end(&mut data).unwrap();
+        let dest = if name == "chapter.xhtml" {
+            chapter_name
+        } else {
+            &name
+        };
+        if name == "META-INF/encryption.xml" {
+            let extra = format!(
+                r#"<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#"><EncryptionMethod Algorithm="{extra_algorithm}"/><CipherData><CipherReference URI="font.otf"/></CipherData></EncryptedData></encryption>"#
+            );
+            data = String::from_utf8(data)
+                .unwrap()
+                .replace("chapter.xhtml", chapter_uri)
+                .replace("</encryption>", &extra)
+                .into_bytes();
+        } else if name == "book.opf" {
+            data = String::from_utf8(data)
+                .unwrap()
+                .replace("chapter.xhtml", chapter_uri)
+                .replace(
+                    "</manifest>",
+                    r#"<item id="font" href="font.otf" media-type="font/otf"/></manifest>"#,
+                )
+                .into_bytes();
+        }
+        output
+            .start_file(
+                dest,
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        output.write_all(&data).unwrap();
+    }
+    output
+        .start_file("font.otf", SimpleFileOptions::default())
+        .unwrap();
+    output.write_all(b"stored font payload").unwrap();
+    output.finish().unwrap();
+}
+
+#[test]
+fn epub_import_resolves_encoded_member_names_and_retains_font_obfuscation() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("book.epub");
+    let key = dir.path().join("passhash.txt");
+    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
+    let member = "Text/Été 100%.xhtml";
+    let uri = "Text/%C3%89t%C3%A9%20100%25.xhtml";
+    for font in [
+        "http://www.idpf.org/2008/embedding",
+        "http://ns.adobe.com/pdf/enc#RC",
+    ] {
+        write_epub_variant(&source, member, uri, font);
+        let out = open_book(&source, &key).unwrap();
+        let mut zip = zip::ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+        let mut chapter = String::new();
+        zip.by_name(member)
+            .unwrap()
+            .read_to_string(&mut chapter)
+            .unwrap();
+        assert_eq!(chapter, "<html><body>Fixture chapter</body></html>");
+        let mut manifest = String::new();
+        zip.by_name("META-INF/encryption.xml")
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        assert!(manifest.contains(font));
+        assert!(!manifest.contains(uri));
+        let mut payload = Vec::new();
+        zip.by_name("font.otf")
+            .unwrap()
+            .read_to_end(&mut payload)
+            .unwrap();
+        assert_eq!(payload, b"stored font payload");
+    }
+}
+
+#[test]
+fn epub_import_rejects_partially_supported_encryption() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("book.epub");
+    let key = dir.path().join("passhash.txt");
+    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
+    write_epub_variant(
+        &source,
+        "chapter.xhtml",
+        "chapter.xhtml",
+        "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+    );
+    let before = fs::read(&source).unwrap();
+    let err = open_book(&source, &key).unwrap_err().to_string();
+    assert!(err.contains("aes256-cbc"), "{err}");
+    assert_eq!(fs::read(&source).unwrap(), before);
+}
+
+#[test]
+fn kobo_without_page_keys_does_not_return_a_still_encrypted_epub_as_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("Kobo.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE content(ContentID, Title, Attribution, Series);
+        INSERT INTO content VALUES ('download', 'Locked', '', NULL);",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("kepub")).unwrap();
+    fs::write(
+        dir.path().join("kepub/download"),
+        include_bytes!("fixtures/passhash.epub"),
+    )
+    .unwrap();
+    let library = kobo::Library::open(dir.path()).unwrap();
+    let err = library.prepare("download", None).unwrap_err().to_string();
+    assert!(err.contains("no page keys"), "{err}");
+
+    // A font-only manifest is normal in a readable EPUB.
+    let source = dir.path().join("font-book.epub");
+    let key = dir.path().join("passhash.txt");
+    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
+    write_epub_variant(
+        &source,
+        "chapter.xhtml",
+        "chapter.xhtml",
+        "http://www.idpf.org/2008/embedding",
+    );
+    let readable = open_book(&source, &key).unwrap();
+    fs::copy(&readable, dir.path().join("kepub/download")).unwrap();
+    let imported = library.prepare("download", None).unwrap();
+    assert_eq!(fs::read(imported).unwrap(), fs::read(readable).unwrap());
+}
+
+#[test]
+fn epub_import_preserves_utf16_font_manifest_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = dir.path().join("template.epub");
+    let source = dir.path().join("book.epub");
+    let key = dir.path().join("passhash.txt");
+    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
+    let font = "http://www.idpf.org/2008/embedding";
+    write_epub_variant(&template, "chapter.xhtml", "chapter.xhtml", font);
+    for little_endian in [true, false] {
+        let mut original = zip::ZipArchive::new(fs::File::open(&template).unwrap()).unwrap();
+        let mut out = ZipWriter::new(fs::File::create(&source).unwrap());
+        for i in 0..original.len() {
+            let mut member = original.by_index(i).unwrap();
+            let name = member.name().unwrap().into_owned();
+            if name == "META-INF/encryption.xml" || name == "META-INF/rights.xml" {
+                let mut text = String::from("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-16\"?>");
+                member.read_to_string(&mut text).unwrap();
+                let bytes: Vec<_> = text
+                    .encode_utf16()
+                    .flat_map(|u| {
+                        if little_endian {
+                            u.to_le_bytes()
+                        } else {
+                            u.to_be_bytes()
+                        }
+                    })
+                    .collect();
+                out.start_file(name, SimpleFileOptions::default()).unwrap();
+                out.write_all(&bytes).unwrap();
+            } else {
+                out.raw_copy_file(member).unwrap();
+            }
+        }
+        out.finish().unwrap();
+        let unlocked = open_book(&source, &key).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(&unlocked).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        archive
+            .by_name("META-INF/encryption.xml")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| {
+                if little_endian {
+                    u16::from_le_bytes(p)
+                } else {
+                    u16::from_be_bytes(p)
+                }
+            })
+            .collect();
+        let manifest = String::from_utf16(&units).unwrap();
+        assert!(manifest.starts_with("\u{feff}<?xml"));
+        assert!(manifest.contains("encoding=\"UTF-16\""));
+        assert!(manifest.contains(font));
+        assert!(!manifest.contains("chapter.xhtml"));
+    }
+}

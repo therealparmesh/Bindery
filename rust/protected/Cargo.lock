@@ -74,6 +74,7 @@ dependencies = [
  "lopdf",
  "lzma-rust2",
  "md-5",
+ "percent-encoding",
  "roxmltree",
  "rsa",
  "rusqlite",
@@ -707,6 +708,12 @@ checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
 dependencies = [
  "base64ct",
 ]
+
+[[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
