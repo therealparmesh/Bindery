@@ -615,7 +615,12 @@ pub(super) fn format_change(
     }
 }
 fn valid_extension(ext: &str) -> bool {
-    !ext.is_empty() && ext.len() <= 32 && ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    ext.len() <= 32 && is_format_name(ext)
+}
+
+pub(super) fn is_format_name(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("kfx-zip")
+        || (!ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 pub fn add(root: &Path, src: &Path, mi: &Import) -> Result<i64> {
     add_checked(root, Some(src), mi, true)?.ok_or_else(|| "Duplicate book".into())

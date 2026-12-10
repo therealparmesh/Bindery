@@ -553,7 +553,7 @@ impl Destination {
         Ok(Self { directory, stem })
     }
     pub fn format(&self, ext: &str, mut copy: impl FnMut(&Path) -> Result<()>) -> Result<()> {
-        if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !crate::metadata::is_format_name(ext) {
             return Err("Invalid export extension".into());
         }
         let ext = ext.to_lowercase();

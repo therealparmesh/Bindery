@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     fs,
-    io::{Seek, copy},
+    io::{ErrorKind, Seek, copy},
     path::{Component, PathBuf},
 };
 #[derive(Clone, Debug, Serialize)]
@@ -18,7 +18,7 @@ pub struct Book {
     pub downloaded: bool,
 }
 pub struct Library {
-    directory: PathBuf,
+    root: PathBuf,
     db: Connection,
     has_keys: bool,
 }
@@ -44,11 +44,7 @@ impl Library {
             }
             path
         };
-        let parent = path.parent().ok_or("Invalid Kobo library")?;
-        let directory = parent.join("kepub").canonicalize()?;
-        if !directory.starts_with(parent) {
-            return Err("Kobo book folder is outside the library".into());
-        }
+        let root = path.parent().ok_or("Invalid Kobo library")?.to_owned();
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -63,13 +59,23 @@ impl Library {
             )
             .optional()?
             .is_some();
-        Ok(Self {
-            directory,
-            db,
-            has_keys,
-        })
+        let library = Self { root, db, has_keys };
+        library.download_directory()?;
+        Ok(library)
     }
-    fn file(&self, id: &str) -> Result<PathBuf> {
+    fn download_directory(&self) -> Result<Option<PathBuf>> {
+        let path = self.root.join("kepub");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let directory = path.canonicalize()?;
+        if !directory.starts_with(&self.root) || !directory.is_dir() {
+            return Err("Invalid Kobo book folder or folder outside the library".into());
+        }
+        Ok(Some(directory))
+    }
+    fn file(directory: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
         if !matches!(
             Path::new(id).components().collect::<Vec<_>>().as_slice(),
             [Component::Normal(_)]
@@ -77,11 +83,14 @@ impl Library {
         {
             return Err("Invalid Kobo volume identifier".into());
         }
-        let path = self.directory.join(id);
+        let Some(directory) = directory else {
+            return Ok(None);
+        };
+        let path = directory.join(id);
         if fs::symlink_metadata(&path).is_ok_and(|s| s.is_symlink()) {
             return Err("A Kobo book points outside the library".into());
         }
-        Ok(path)
+        Ok(Some(path))
     }
     pub fn books(&self) -> Result<Vec<Book>> {
         let mut ids = HashSet::new();
@@ -94,12 +103,15 @@ impl Library {
             }
         }
         let protected = ids.clone();
-        for e in fs::read_dir(&self.directory)? {
-            let e = e?;
-            if e.file_type()?.is_file()
-                && let Some(id) = e.file_name().to_str()
-            {
-                ids.insert(id.into());
+        let directory = self.download_directory()?;
+        if let Some(directory) = &directory {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && let Some(id) = entry.file_name().to_str()
+                {
+                    ids.insert(id.into());
+                }
             }
         }
         let mut s = self
@@ -107,7 +119,9 @@ impl Library {
             .prepare("SELECT Title,Attribution,Series FROM content WHERE ContentID=?1 LIMIT 1")?;
         let mut books = Vec::new();
         for id in ids {
-            let Ok(file) = self.file(&id) else { continue };
+            let Ok(file) = Self::file(directory.as_deref(), &id) else {
+                continue;
+            };
             if let Some((title, author, series)) = s
                 .query_row([&id], |r| {
                     Ok((
@@ -120,7 +134,7 @@ impl Library {
             {
                 books.push(Book {
                     protected: protected.contains(&id),
-                    downloaded: file.is_file(),
+                    downloaded: file.is_some_and(|p| p.is_file()),
                     id,
                     title,
                     author,
@@ -132,7 +146,9 @@ impl Library {
         Ok(books)
     }
     pub fn prepare(&self, id: &str, key_file: Option<&Path>) -> Result<TempPath> {
-        let file = self.file(id)?;
+        let directory = self.download_directory()?;
+        let file =
+            Self::file(directory.as_deref(), id)?.ok_or("This Kobo title is not downloaded")?;
         let mut keys = HashMap::new();
         if self.has_keys {
             let mut stmt = self

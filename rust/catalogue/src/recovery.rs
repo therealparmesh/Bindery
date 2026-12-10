@@ -204,12 +204,11 @@ fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recover
 }
 fn is_format(path: &Path) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    (!ext.is_empty()
+    (metadata::is_format_name(&ext)
         && !matches!(
             ext.as_str(),
             "jpg" | "jpeg" | "gif" | "png" | "bmp" | "opf" | "swp" | "swo"
-        )
-        && ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+        ))
     .then_some(ext)
 }
 pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: i64) -> Result<()> {

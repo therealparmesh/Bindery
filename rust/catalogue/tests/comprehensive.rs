@@ -4254,3 +4254,110 @@ fn purchased_epub_import_is_atomic_on_key_failure_and_skips_repeat_imports() {
     assert_eq!(fs::read(file).unwrap(), fs::read(expected).unwrap());
     assert_eq!(fs::read(source).unwrap(), original);
 }
+
+#[test]
+fn purchased_kfx_zip_survives_import_export_trash_and_recovery() {
+    let (dir, root) = new_library();
+    let source = dir.path().join("Purchased title.KFX-ZIP");
+    fs::write(
+        &source,
+        include_bytes!("../../protected/tests/fixtures/voucher-v1.kfx-zip"),
+    )
+    .unwrap();
+    let key = dir.path().join("device.txt");
+    fs::write(&key, "FixtureDevice123").unwrap();
+    let id = bindery_catalogue::protected::import_file(&root, &source, &key)
+        .unwrap()
+        .unwrap();
+    let expected = bindery_catalogue::protected::open_book(&source, &key).unwrap();
+    let expected = fs::read(expected).unwrap();
+    let lib = Library::open(&root).unwrap();
+    let book = &lib.books[0];
+    assert_eq!(book.formats[0].name, "KFX-ZIP");
+    let options = export::Options {
+        template: "{title}".into(),
+        ..Default::default()
+    };
+    let out = dir.path().join("export");
+    options.save_book(&root, book, &out).unwrap();
+    assert_eq!(
+        fs::read(out.join("Purchased title.kfx-zip")).unwrap(),
+        expected
+    );
+    remove_format(&root, id, "KFX-ZIP").unwrap();
+    assert!(
+        removed_formats(&root)
+            .unwrap()
+            .iter()
+            .any(|(book, ext)| *book == id && ext.eq_ignore_ascii_case("kfx-zip"))
+    );
+    restore_format(&root, id, "KFX-ZIP").unwrap();
+    recovery::restore(&root).unwrap();
+    let recovered = Library::open(&root).unwrap();
+    let book = &recovered.books[0];
+    assert_eq!(book.formats[0].name, "KFX-ZIP");
+    assert_eq!(
+        fs::read(book.file(&root, &book.formats[0]).unwrap()).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn kobo_import_uses_stable_metadata_when_the_epub_has_no_title() {
+    use bindery_catalogue::protected::{Duplicates, import_kobo, kobo};
+
+    let (dir, root) = new_library();
+    let source = dir.path().join("Kobo");
+    let downloads = source.join("kepub");
+    fs::create_dir_all(&downloads).unwrap();
+    let db = rusqlite::Connection::open(source.join("Kobo.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE content(ContentID, Title, Attribution, Series);
+        INSERT INTO content VALUES ('volume-1', NULL, ' Ada ', '');
+        INSERT INTO content VALUES ('volume-2', '  Second Book  ', 'Ada', '');",
+    )
+    .unwrap();
+    let epub = dir.path().join("original.epub");
+    build_stored_epub(&epub);
+    bindery_formats::edit_metadata(&epub, &fields(&[("title", ""), ("authors", "")]), None)
+        .unwrap();
+    for id in ["volume-1", "volume-2"] {
+        fs::copy(&epub, downloads.join(id)).unwrap();
+    }
+
+    let source = kobo::Library::open(&source).unwrap();
+    let books = source.books().unwrap();
+    let first = &books[0];
+    let id = import_kobo(&root, &source, first, None, Duplicates::Skip)
+        .unwrap()
+        .unwrap();
+    let mi = metadata(&root, id).unwrap();
+    assert_eq!(mi["title"], "volume-1");
+    assert_eq!(mi["authors"], json!(["Ada"]));
+    assert_eq!(
+        import_kobo(&root, &source, first, None, Duplicates::Skip).unwrap(),
+        None
+    );
+
+    let existing = add_txt(
+        &root,
+        dir.path(),
+        "second.txt",
+        "text",
+        import("Second Book", &["Ada"], &[]),
+    );
+    assert_eq!(
+        import_kobo(
+            &root,
+            &source,
+            &books[1],
+            None,
+            Duplicates::AddMissingFormat
+        )
+        .unwrap(),
+        Some(existing)
+    );
+    let library = Library::open(&root).unwrap();
+    let book = library.books.iter().find(|b| b.id == existing).unwrap();
+    assert!(book.formats.iter().any(|f| f.name == "EPUB"));
+}

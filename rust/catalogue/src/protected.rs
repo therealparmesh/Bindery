@@ -30,21 +30,22 @@ pub fn import_kobo(
     duplicates: Duplicates,
 ) -> Result<Option<i64>> {
     let temp = source.prepare(&book.id, key)?;
-    let (mut mi, warning) = crate::read_import(&temp);
-    if !book.title.is_empty()
-        && (warning.is_some()
-            || mi.title.trim().is_empty()
-            || mi.title == temp.file_stem().unwrap_or_default().to_string_lossy())
-    {
-        mi.title = book.title.clone()
+    let mut mi = bindery_formats::read_metadata(&temp)
+        .map(crate::Import::from)
+        .unwrap_or_default();
+    if mi.title.trim().is_empty() {
+        let title = book.title.trim();
+        mi.title = if title.is_empty() { &book.id } else { title }.to_owned();
     }
-    if mi.authors.is_empty() && !book.author.is_empty() {
-        mi.authors.push(book.author.clone())
+    let author = book.author.trim();
+    if !author.is_empty() && (mi.authors.is_empty() || mi.authors == ["Unknown"]) {
+        mi.authors = vec![author.to_owned()];
     }
-    if !book.series.is_empty() {
+    let series = book.series.trim();
+    if !series.is_empty() {
         mi.fields
             .entry("series".into())
-            .or_insert_with(|| book.series.clone());
+            .or_insert_with(|| series.to_owned());
     }
     let added = crate::add_checked(
         root,

@@ -391,3 +391,26 @@ fn kobo_scan_stays_inside_the_selected_folder() {
     fs::copy(db, root.path().join("Kobo.sqlite")).unwrap();
     assert!(kobo::Library::open(root.path()).is_err());
 }
+
+#[test]
+fn kobo_library_without_a_download_directory_can_be_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("Kobo.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE content(ContentID, Title, Attribution, Series);
+                      CREATE TABLE content_keys(volumeid, elementid, elementkey);
+                      INSERT INTO content VALUES ('cloud', 'Cloud book', '', NULL);
+                      INSERT INTO content_keys VALUES ('cloud', 'chapter.xhtml', 'AAAA');",
+    )
+    .unwrap();
+    let lib = kobo::Library::open(dir.path()).unwrap();
+    let books = lib.books().unwrap();
+    assert_eq!(books.len(), 1);
+    assert!(!books[0].downloaded);
+    assert!(lib.prepare("cloud", None).is_err());
+    let directory = dir.path().join("kepub");
+    assert!(!directory.exists());
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("cloud"), b"download").unwrap();
+    assert!(lib.books().unwrap()[0].downloaded);
+}
