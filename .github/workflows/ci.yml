@@ -43,7 +43,7 @@ jobs:
           fi
           allow_hits=$(grep -rn '#\[allow(' \
             rust/formats/src rust/catalogue/src rust/providers/src \
-            rust/repair/src rust/devices/src rust/packager/src rust/desktop/src \
+            rust/repair/src rust/devices/src rust/packager/src rust/protected/src rust/desktop/src \
             | grep -v '/vendor/' || true)
           if [ -n "$allow_hits" ]; then
             echo "Unexpected #[allow(...)] attributes outside vendor:"
@@ -54,7 +54,7 @@ jobs:
       - name: Check formatting and strict Clippy
         run: |
           set -euo pipefail
-          for crate in formats catalogue providers repair devices packager desktop; do
+          for crate in formats catalogue providers repair devices packager protected desktop; do
             echo "=== Lint $crate ==="
             (cd "rust/$crate" \
               && cargo fmt --check \

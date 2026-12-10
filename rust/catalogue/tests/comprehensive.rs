@@ -4221,3 +4221,36 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
         assert!(loop_hits.is_empty());
     }
 }
+
+#[test]
+fn purchased_epub_import_is_atomic_on_key_failure_and_skips_repeat_imports() {
+    use bindery_catalogue::protected::import_file;
+    let (dir, root) = new_library();
+    let original = include_bytes!("../../protected/tests/fixtures/passhash.epub");
+    let source = dir.path().join("purchased.epub");
+    fs::write(&source, original).unwrap();
+    let key = dir.path().join("fixture-key.txt");
+    fs::write(&key, "MDEyMzQ1Njc4OWFiY2RlZg==").unwrap();
+    assert!(import_file(&root, &source, &key).is_err());
+    assert!(Library::open(&root).unwrap().books.is_empty());
+    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
+    let id = import_file(&root, &source, &key).unwrap().unwrap();
+    assert_eq!(import_file(&root, &source, &key).unwrap(), None);
+    let lib = Library::open(&root).unwrap();
+    assert_eq!(lib.books.len(), 1);
+    let book = &lib.books[0];
+    assert_eq!(book.id, id);
+    assert_eq!(book.title, "Bindery EPUB fixture");
+    assert_eq!(book.authors, ["Fixture Author"]);
+    assert_eq!(book.formats.len(), 1);
+    let file = bindery_catalogue::library::format_file(
+        &root,
+        &book.directory,
+        &book.title,
+        &book.formats[0],
+    )
+    .unwrap();
+    let expected = bindery_catalogue::protected::open_book(&source, &key).unwrap();
+    assert_eq!(fs::read(file).unwrap(), fs::read(expected).unwrap());
+    assert_eq!(fs::read(source).unwrap(), original);
+}

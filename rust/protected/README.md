@@ -36,6 +36,8 @@ Any per-book errors are reported individually in the import summary without stop
 - **Out of scope:** Legacy Amazon Topaz (excluded globally), four-digit `kfxtables` KFX versions, and automatic key harvesting from third-party vendor apps. Use normal **Add books** to store any unsupported file as-is.
 - **Reference:** Based on [noDRM/DeDRM_tools (`7379b45`)](https://github.com/noDRM/DeDRM_tools/tree/7379b453199ed1ba91bf3a4ce4875d5ed3c309a9).
 
+The test suite uses synthetic books and test-only credentials. It checks recovered content and wrong-key handling for Kobo, RSA and PassHash EPUB, password and EBX PDF, PID-bound MOBI, KFX voucher v1, and eReader v259. The catalogue suite also checks repeat imports and the library state after a rejected key.
+
 ```sh
 cargo test --locked --manifest-path rust/protected/Cargo.toml
 ```

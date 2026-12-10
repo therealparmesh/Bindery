@@ -1,7 +1,7 @@
 //! Unlock standard password-protected PDFs and Adobe ADEPT / NOOK `/EBX_HANDLER` PDFs.
 use super::*;
 use flate2::read::DeflateDecoder;
-use lopdf::{Document, Object, ObjectId};
+use lopdf::{Document, Object, ObjectId, xref::XrefEntry};
 use md5::{Digest as _, Md5};
 use std::io::Read;
 
@@ -81,25 +81,49 @@ fn decrypt_object(obj: &mut Object, key: &[u8], encrypt_metadata: bool) {
     }
 }
 
-fn mask_pdf_name(buf: &mut [u8], needle: &[u8], replacement: &[u8]) {
-    debug_assert_eq!(needle.len(), replacement.len());
-    let mut i = 0;
-    while i + needle.len() <= buf.len() {
-        if &buf[i..i + needle.len()] == needle {
-            let next = buf.get(i + needle.len()).copied();
-            let boundary = next.is_none_or(|b| !b.is_ascii_alphanumeric());
-            if boundary {
-                buf[i..i + needle.len()].copy_from_slice(replacement);
-                i += needle.len();
-                continue;
+// lopdf only authenticates Standard encryption. Reuse its parsed cross-reference
+// table to load the original objects without invoking a second password handler.
+fn load_ebx_objects(mut raw: Vec<u8>, probe: &Document) -> Result<Document> {
+    raw.push(b'\n');
+    let offset = raw.len();
+    writeln!(raw, "xref")?;
+    for (&id, entry) in &probe.reference_table.entries {
+        writeln!(raw, "{id} 1")?;
+        entry.write_xref_entry(&mut raw)?;
+    }
+    let (root, generation) = probe.trailer.get(b"Root")?.as_reference()?;
+    writeln!(
+        raw,
+        "trailer\n<< /Size {} /Root {root} {generation} R >>\nstartxref\n{offset}\n%%EOF",
+        probe.reference_table.size
+    )?;
+
+    // Defer expansion until after decryption. Only change the parsed type of
+    // the object stream, leaving stream bytes and ordinary PDF names intact.
+    let mut options = lopdf::LoadOptions::with_filter(|id, obj| {
+        if let Object::Stream(stream) = obj {
+            if stream.dict.has_type(b"XRef") {
+                return None;
+            }
+            if stream.dict.has_type(b"ObjStm") {
+                stream.dict.set(
+                    "Type",
+                    Object::Array(vec![Object::Name(b"ObjStm".to_vec())]),
+                );
             }
         }
-        i += 1;
-    }
+        Some((id, obj.clone()))
+    });
+    options.strict = true;
+    let mut doc = Document::load_mem_with_options(&raw, options)?;
+    doc.reference_table.cross_reference_type = probe.reference_table.cross_reference_type;
+    doc.trailer = probe.trailer.clone();
+    doc.trailer.remove(b"Encrypt");
+    Ok(doc)
 }
 
 fn unlock_ebx(
-    raw: &[u8],
+    raw: Vec<u8>,
     probe: &Document,
     encrypt_id: Option<ObjectId>,
     user_key: &[u8],
@@ -129,7 +153,7 @@ fn unlock_ebx(
         return Err("ADEPT license exceeds size limit".into());
     }
     let rights_xml = String::from_utf8(rights_bytes)?;
-    let mut raw_bookkey = crate::adobe::bookkey(&rights_xml, user_key)?;
+    let raw_bookkey = crate::adobe::bookkey(&rights_xml, user_key)?;
 
     let bit_length = encrypt_dict
         .get(b"Length")
@@ -142,7 +166,7 @@ fn unlock_ebx(
         .and_then(Object::as_bool)
         .unwrap_or(true);
 
-    let (version, key_slice): (u8, &[u8]) = if byte_length > 0 {
+    let (version, bookkey): (u8, &[u8]) = if byte_length > 0 {
         if raw_bookkey.len() == byte_length {
             (if ebx_v == 3 { 3 } else { 2 }, &raw_bookkey)
         } else if raw_bookkey.len() == byte_length + 1 {
@@ -153,25 +177,18 @@ fn unlock_ebx(
     } else {
         (if ebx_v == 3 { 3 } else { 2 }, &raw_bookkey)
     };
-    let bookkey = Zeroizing::new(key_slice.to_vec());
-    raw_bookkey.clear();
+    if bookkey.is_empty() {
+        return Err("Empty PDF content key".into());
+    }
 
-    // Load all objects without lopdf withholding them behind its Standard-only encrypt handler.
-    // Same-length name masking preserves every xref byte offset in the file.
-    let mut masked = raw.to_vec();
-    mask_pdf_name(&mut masked, b"/Encrypt", b"/Xncrypt");
-    mask_pdf_name(&mut masked, b"/ObjStm", b"/XbjStm");
-    let mut doc = Document::load_mem(&masked)?;
+    let mut doc = load_ebx_objects(raw, probe)?;
 
-    let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
-    for id in ids {
-        if Some(id) == encrypt_id {
-            continue;
-        }
-        let key = object_key(&bookkey, version, id);
-        if let Some(obj) = doc.objects.get_mut(&id) {
-            decrypt_object(obj, &key, encrypt_metadata);
-        }
+    if let Some(id) = encrypt_id {
+        doc.objects.remove(&id);
+    }
+    for (&id, obj) in &mut doc.objects {
+        let key = object_key(bookkey, version, id);
+        decrypt_object(obj, &key, encrypt_metadata);
     }
 
     let objstm_ids: Vec<ObjectId> = doc
@@ -179,30 +196,33 @@ fn unlock_ebx(
         .iter()
         .filter_map(|(&id, obj)| {
             let stream = obj.as_stream().ok()?;
-            stream
-                .dict
-                .get(b"Type")
-                .ok()
-                .and_then(|v| v.as_name().ok())
-                .filter(|&name| name == b"XbjStm")
-                .map(|_| id)
+            let marker = stream.dict.get(b"Type").ok()?.as_array().ok()?;
+            matches!(marker.as_slice(), [Object::Name(name)] if name == b"ObjStm").then_some(id)
         })
         .collect();
     for id in objstm_ids {
         if let Some(Object::Stream(mut stream)) = doc.objects.remove(&id) {
             stream.dict.set("Type", Object::Name(b"ObjStm".to_vec()));
-            if let Ok(obj_stream) = lopdf::ObjectStream::new(&stream) {
-                for (inner_id, inner_obj) in obj_stream.objects {
-                    doc.objects.entry(inner_id).or_insert(inner_obj);
+            let obj_stream =
+                lopdf::ObjectStream::new_with_limit(&stream, Some(MEMBER_LIMIT as usize))?;
+            let count = usize::try_from(stream.dict.get(b"N")?.as_i64()?)?;
+            if obj_stream.objects.len() != count {
+                return Err("Incomplete PDF object stream".into());
+            }
+            for (inner_id, inner_obj) in obj_stream.objects {
+                if matches!(probe.reference_table.get(inner_id.0),
+                    Some(XrefEntry::Compressed { container, .. }) if *container == id.0)
+                {
+                    doc.objects.insert(inner_id, inner_obj);
                 }
             }
         }
     }
 
-    doc.trailer.remove(b"Encrypt");
-    doc.trailer.remove(b"Xncrypt");
-    if let Some(id) = encrypt_id {
-        doc.objects.remove(&id);
+    for (&num, entry) in &probe.reference_table.entries {
+        if matches!(entry, XrefEntry::Compressed { .. }) && !doc.objects.contains_key(&(num, 0)) {
+            return Err("Missing compressed PDF object".into());
+        }
     }
     let mut tmp = temporary(".pdf")?;
     doc.save_to(tmp.as_file_mut())?;
@@ -231,7 +251,7 @@ pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
             .and_then(|f| f.as_name().ok())
             .is_some_and(|name| name == b"EBX_HANDLER");
         if is_ebx {
-            return unlock_ebx(&raw, &doc, encrypt_ref, key);
+            return unlock_ebx(raw, &doc, encrypt_ref, key);
         }
     }
     let pw = std::str::from_utf8(key)?.trim_end_matches(['\r', '\n']);
@@ -269,18 +289,5 @@ mod tests {
         assert_ne!(k2, k3);
         // Short 5-byte key produces 10-byte object key (len + 5 <= 16).
         assert_eq!(object_key(&[1, 2, 3, 4, 5], 2, (1, 0)).len(), 10);
-    }
-
-    #[test]
-    fn mask_pdf_name_preserves_length_and_skips_longer_names() {
-        let mut buf = b"<< /Encrypt 5 0 R /EncryptMetadata false /ObjStm /ObjStmExtra >>".to_vec();
-        let orig_len = buf.len();
-        mask_pdf_name(&mut buf, b"/Encrypt", b"/Xncrypt");
-        mask_pdf_name(&mut buf, b"/ObjStm", b"/XbjStm");
-        assert_eq!(buf.len(), orig_len);
-        assert_eq!(
-            &buf,
-            b"<< /Xncrypt 5 0 R /EncryptMetadata false /XbjStm /ObjStmExtra >>"
-        );
     }
 }

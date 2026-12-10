@@ -44,7 +44,7 @@ fn make_library(count: usize) -> (tempfile::TempDir, PathBuf) {
         )
         .unwrap();
     }
-    (dir, lib)
+    (dir, lib.canonicalize().unwrap())
 }
 
 #[test]

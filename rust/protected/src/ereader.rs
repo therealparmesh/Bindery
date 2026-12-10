@@ -181,14 +181,13 @@ fn parse_user_key(raw: &[u8]) -> Result<[u8; 8]> {
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         .collect();
     let clean_cc = cc.replace(' ', "");
-    let tail = if clean_cc.len() > 8 {
-        &clean_cc[clean_cc.len() - 8..]
-    } else {
-        &clean_cc
-    };
+    if name.is_empty() || clean_cc.len() < 8 || !clean_cc.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Supply the reader name and the last eight card digits".into());
+    }
+    let tail = &clean_cc.as_bytes()[clean_cc.len() - 8..];
     let mut out = [0u8; 8];
     out[..4].copy_from_slice(&crc32(clean_name.as_bytes()).to_be_bytes());
-    out[4..].copy_from_slice(&crc32(tail.as_bytes()).to_be_bytes());
+    out[4..].copy_from_slice(&crc32(tail).to_be_bytes());
     Ok(out)
 }
 
@@ -483,6 +482,8 @@ mod tests {
         let k_lines = parse_user_key(b"Test Reader\n9999 1234 5678\n").unwrap();
         assert_eq!(k_colon, k_lines);
         assert!(parse_user_key(b"only-one-line").is_err());
+        assert!(parse_user_key("Reader:１２３４５６７８".as_bytes()).is_err());
+        assert!(parse_user_key(b"Reader:123").is_err());
     }
 
     #[test]

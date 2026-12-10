@@ -4,7 +4,6 @@ use aes::Aes256;
 use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
 use lzma_rust2::LzmaReader;
 use sha2::{Digest as _, Sha256};
-use std::collections::HashMap;
 use std::io::Cursor;
 
 const BVM: &[u8; 4] = b"\xe0\x01\x00\xea";
@@ -439,12 +438,17 @@ impl<'a> IonReader<'a> {
         Ok(b)
     }
 
+    fn end(&self, n: usize) -> Result<usize> {
+        self.pos
+            .checked_add(n)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| "Unexpected EOF in Ion payload".into())
+    }
+
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        let slice = self
-            .data
-            .get(self.pos..self.pos + n)
-            .ok_or("Unexpected EOF in Ion payload")?;
-        self.pos += n;
+        let end = self.end(n)?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
         Ok(slice)
     }
 
@@ -452,7 +456,7 @@ impl<'a> IonReader<'a> {
         let mut val = 0usize;
         for _ in 0..8 {
             let b = self.read_u8()?;
-            val = (val << 7) | usize::from(b & 0x7F);
+            val = val.checked_mul(128).ok_or("Ion VarUInt overflow")? | usize::from(b & 0x7F);
             if b & 0x80 != 0 {
                 return Ok(val);
             }
@@ -464,7 +468,7 @@ impl<'a> IonReader<'a> {
         let bytes = self.read_bytes(len)?;
         let mut val = 0u64;
         for &b in bytes {
-            val = (val << 8) | u64::from(b);
+            val = val.checked_mul(256).ok_or("Ion integer overflow")? | u64::from(b);
         }
         Ok(val)
     }
@@ -487,9 +491,9 @@ impl<'a> IonReader<'a> {
                 self.symbols = SYSTEM_SYMBOLS.iter().map(|s| (*s).to_owned()).collect();
                 continue;
             }
-            let item = self.read_item()?;
+            let item = self.read_item(0)?;
             if item.type_name() == "$ion_symbol_table" {
-                self.apply_symbol_table(&item.value);
+                self.apply_symbol_table(&item.value)?;
                 continue;
             }
             items.push(item);
@@ -497,9 +501,10 @@ impl<'a> IonReader<'a> {
         Ok(items)
     }
 
-    fn apply_symbol_table(&mut self, val: &IonValue) {
+    fn apply_symbol_table(&mut self, val: &IonValue) -> Result<()> {
+        const MAX_SYMBOLS: usize = 65536;
         let IonValue::Struct(fields) = val else {
-            return;
+            return Ok(());
         };
         let mut imports_found = false;
         let mut new_syms: Vec<String> = Vec::new();
@@ -511,48 +516,58 @@ impl<'a> IonReader<'a> {
                 self.symbols = SYSTEM_SYMBOLS.iter().map(|s| (*s).to_owned()).collect();
                 for entry in list {
                     if let IonValue::Struct(imp) = &entry.value {
-                        let mut table_name = String::new();
+                        let mut table_name = "";
                         let mut max_id = 0usize;
                         for (k, v) in imp {
                             if k == "name"
                                 && let IonValue::String(s) = &v.value
                             {
-                                table_name = s.clone();
+                                table_name = s;
                             } else if k == "max_id"
                                 && let IonValue::Int(n) = &v.value
                             {
-                                max_id = *n as usize;
+                                max_id = usize::try_from(*n)?;
                             }
                         }
+                        if max_id > MAX_SYMBOLS - self.symbols.len() {
+                            return Err("Ion symbol table exceeds size limit".into());
+                        }
+                        let end = self.symbols.len() + max_id;
                         if table_name == "ProtectedData" {
-                            let count = max_id.min(PROT_SYMBOLS.len());
-                            for s in &PROT_SYMBOLS[..count] {
-                                self.symbols.push((*s).to_owned());
-                            }
-                        } else {
-                            for i in 1..=max_id {
-                                self.symbols.push(format!("{table_name}#{i}"));
-                            }
+                            self.symbols
+                                .extend(PROT_SYMBOLS.iter().take(max_id).map(|s| (*s).to_owned()));
                         }
+                        self.symbols.resize_with(end, String::new);
                     }
                 }
             } else if name == "symbols"
                 && let IonValue::List(list) = &item.value
             {
                 for entry in list {
-                    if let IonValue::String(s) = &entry.value {
-                        new_syms.push(s.clone());
+                    if new_syms.len() >= MAX_SYMBOLS {
+                        return Err("Ion symbol table exceeds size limit".into());
                     }
+                    new_syms.push(match &entry.value {
+                        IonValue::String(s) => s.clone(),
+                        _ => String::new(),
+                    });
                 }
             }
         }
         if !imports_found {
             self.symbols = SYSTEM_SYMBOLS.iter().map(|s| (*s).to_owned()).collect();
         }
+        if new_syms.len() > MAX_SYMBOLS - self.symbols.len() {
+            return Err("Ion symbol table exceeds size limit".into());
+        }
         self.symbols.extend(new_syms);
+        Ok(())
     }
 
-    fn read_item(&mut self) -> Result<IonItem> {
+    fn read_item(&mut self, depth: usize) -> Result<IonItem> {
+        if depth >= 64 {
+            return Err("Ion nesting exceeds limit".into());
+        }
         let head = self.read_u8()?;
         let tid = head >> 4;
         let low = head & 0x0F;
@@ -560,16 +575,24 @@ impl<'a> IonReader<'a> {
             let total_len = self
                 .read_len(low)?
                 .ok_or("Invalid null annotation wrapper")?;
-            let end = self.pos + total_len;
+            let end = self.end(total_len)?;
             let annot_len = self.read_var_uint()?;
-            let annot_end = self.pos + annot_len;
+            let annot_end = self.end(annot_len)?;
+            if annot_end >= end {
+                return Err("Invalid Ion annotation length".into());
+            }
             let mut annotations = Vec::new();
             while self.pos < annot_end {
                 let sid = self.read_var_uint()?;
                 annotations.push(self.sym(sid));
             }
-            let inner = self.read_item()?;
-            self.pos = end;
+            if self.pos != annot_end {
+                return Err("Invalid Ion annotation length".into());
+            }
+            let inner = self.read_item(depth + 1)?;
+            if self.pos != end {
+                return Err("Invalid Ion wrapper length".into());
+            }
             return Ok(IonItem {
                 annotations,
                 value: inner.value,
@@ -578,7 +601,7 @@ impl<'a> IonReader<'a> {
         let value = match tid {
             0 => {
                 if let Some(n) = self.read_len(low)? {
-                    self.pos += n;
+                    self.read_bytes(n)?;
                 }
                 IonValue::Null
             }
@@ -615,10 +638,13 @@ impl<'a> IonReader<'a> {
             0xB | 0xC => match self.read_len(low)? {
                 None => IonValue::Null,
                 Some(n) => {
-                    let end = self.pos + n;
+                    let end = self.end(n)?;
                     let mut items = Vec::new();
                     while self.pos < end {
-                        items.push(self.read_item()?);
+                        items.push(self.read_item(depth + 1)?);
+                    }
+                    if self.pos != end {
+                        return Err("Invalid Ion list length".into());
                     }
                     IonValue::List(items)
                 }
@@ -632,13 +658,16 @@ impl<'a> IonReader<'a> {
                 match len {
                     None => IonValue::Null,
                     Some(n) => {
-                        let end = self.pos + n;
+                        let end = self.end(n)?;
                         let mut fields = Vec::new();
                         while self.pos < end {
                             let sid = self.read_var_uint()?;
                             let name = self.sym(sid);
-                            let val = self.read_item()?;
+                            let val = self.read_item(depth + 1)?;
                             fields.push((name, val));
+                        }
+                        if self.pos != end {
+                            return Err("Invalid Ion struct length".into());
                         }
                         IonValue::Struct(fields)
                     }
@@ -653,15 +682,25 @@ impl<'a> IonReader<'a> {
     }
 }
 
-fn decrypt_voucher(voucher_bytes: &[u8], pids: &[String]) -> Result<Zeroizing<Vec<u8>>> {
-    let items = IonReader::new(voucher_bytes).parse_all()?;
-    let envelope = items
-        .iter()
-        .find(|it| {
-            it.type_name()
-                .starts_with("com.amazon.drm.VoucherEnvelope@")
-        })
-        .ok_or("Missing KFX VoucherEnvelope")?;
+fn archive_key(zip: &mut Archive, names: &[String], pids: &[&str]) -> Result<Zeroizing<Vec<u8>>> {
+    for name in names {
+        let data = bounded(zip.by_name(name)?, MEMBER_LIMIT)?;
+        if !data.starts_with(BVM) {
+            continue;
+        }
+        if let Ok(items) = IonReader::new(&data).parse_all()
+            && let Some(envelope) = items.iter().find(|item| {
+                item.type_name()
+                    .starts_with("com.amazon.drm.VoucherEnvelope@")
+            })
+        {
+            return decrypt_voucher(envelope, pids);
+        }
+    }
+    Err("KFX archive contains encrypted DRMION without a readable DRM voucher".into())
+}
+
+fn decrypt_voucher(envelope: &IonItem, pids: &[&str]) -> Result<Zeroizing<Vec<u8>>> {
     let ver_str = envelope
         .type_name()
         .strip_prefix("com.amazon.drm.VoucherEnvelope@")
@@ -734,10 +773,7 @@ fn decrypt_voucher(voucher_bytes: &[u8], pids: &[String]) -> Result<Zeroizing<Ve
         .try_into()?;
     let ct = cipher_text.ok_or("Missing KFX cipher_text")?;
 
-    let mut candidates: Vec<String> = vec![String::new()];
-    candidates.extend(pids.iter().cloned());
-
-    for pid in candidates {
+    for pid in std::iter::once("").chain(pids.iter().copied()) {
         let Some((dsn_len, _)) = [
             (0, 0),
             (16, 0),
@@ -751,6 +787,9 @@ fn decrypt_voucher(voucher_bytes: &[u8], pids: &[String]) -> Result<Zeroizing<Ve
         .find(|(d, s)| pid.len() == d + s) else {
             continue;
         };
+        if !pid.is_ascii() {
+            continue;
+        }
         let dsn = &pid[..dsn_len];
         let secret = &pid[dsn_len..];
 
@@ -846,7 +885,7 @@ fn decrypt_drmion(data: &[u8], secret_key: &[u8]) -> Result<Vec<u8>> {
                 continue;
             }
             let IonValue::Struct(fields) = part.value else {
-                continue;
+                return Err("Invalid KFX page".into());
             };
             let mut decompress = false;
             let mut payload = None;
@@ -863,9 +902,7 @@ fn decrypt_drmion(data: &[u8], secret_key: &[u8]) -> Result<Vec<u8>> {
                     _ => {}
                 }
             }
-            let Some(mut msg) = payload else {
-                continue;
-            };
+            let mut msg = payload.ok_or("Missing KFX page content")?;
             if is_enc {
                 let iv_arr: [u8; 16] = iv
                     .as_deref()
@@ -883,27 +920,25 @@ fn decrypt_drmion(data: &[u8], secret_key: &[u8]) -> Result<Vec<u8>> {
                     return Err("Unsupported KFX LZMA filter flag".into());
                 }
                 let reader = LzmaReader::new_mem_limit(Cursor::new(&msg[1..]), 128 * 1024, None)?;
-                let mut inflated = Vec::new();
-                reader.take(MEMBER_LIMIT + 1).read_to_end(&mut inflated)?;
-                if inflated.len() as u64 > MEMBER_LIMIT {
-                    return Err("Inflated KFX page exceeds size limit".into());
-                }
-                out.extend_from_slice(&inflated);
-            } else {
-                out.extend_from_slice(&msg);
+                msg = bounded(reader, MEMBER_LIMIT - out.len() as u64)?;
+            } else if msg.len() as u64 > MEMBER_LIMIT - out.len() as u64 {
+                return Err("Decoded KFX member exceeds size limit".into());
             }
+            out.extend_from_slice(&msg);
         }
+    }
+    if out.is_empty() {
+        return Err("No readable pages in KFX member".into());
     }
     Ok(out)
 }
 
 pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
     let text = std::str::from_utf8(key)?;
-    let pids: Vec<String> = text
+    let pids: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
         .collect();
 
     let mut zip = ZipArchive::new(File::open(input)?)?;
@@ -913,49 +948,29 @@ pub(super) fn unlock(input: &Path, key: &[u8]) -> Result<TempPath> {
         .collect::<zip::result::ZipResult<_>>()?;
 
     let mut voucher_key: Option<Zeroizing<Vec<u8>>> = None;
-    let mut decrypted: HashMap<String, Vec<u8>> = HashMap::new();
-
+    let mut temp = temporary(".kfx-zip")?;
+    let mut out = ZipWriter::new(temp.as_file_mut());
+    out.set_raw_comment(zip.comment().into())?;
     for name in &names {
-        let data = bounded(zip.by_name(name)?, MEMBER_LIMIT)?;
+        let item = zip.by_name(name)?;
+        let mut opts = SimpleFileOptions::default().compression_method(item.compression());
+        if let Some(time) = item.last_modified() {
+            opts = opts.last_modified_time(time);
+        }
+        let data = bounded(item, MEMBER_LIMIT)?;
         if !data.starts_with(DRMION_HEAD) {
+            out.raw_copy_file(zip.by_name(name)?)?;
             continue;
         }
         let key = match voucher_key.as_deref() {
             Some(key) => key,
-            None => {
-                let mut found = None;
-                for vname in &names {
-                    let vdata = bounded(zip.by_name(vname)?, MEMBER_LIMIT)?;
-                    if vdata.starts_with(BVM) && vdata.windows(13).any(|w| w == b"ProtectedData") {
-                        found = Some(vdata);
-                        break;
-                    }
-                }
-                let vdata =
-                    found.ok_or("KFX archive contains encrypted DRMION without a DRM voucher")?;
-                voucher_key
-                    .insert(decrypt_voucher(&vdata, &pids)?)
-                    .as_slice()
-            }
+            None => voucher_key
+                .insert(archive_key(&mut zip, &names, &pids)?)
+                .as_slice(),
         };
         let plain = decrypt_drmion(&data, key)?;
-        decrypted.insert(name.clone(), plain);
-    }
-
-    let mut temp = temporary(".kfx-zip")?;
-    let mut out = ZipWriter::new(temp.as_file_mut());
-    for name in &names {
-        let item = zip.by_name(name)?;
-        if let Some(plain) = decrypted.get(name) {
-            let mut opts = SimpleFileOptions::default().compression_method(item.compression());
-            if let Some(time) = item.last_modified() {
-                opts = opts.last_modified_time(time);
-            }
-            out.start_file(name, opts)?;
-            out.write_all(plain)?;
-        } else {
-            out.raw_copy_file(item)?;
-        }
+        out.start_file(name, opts)?;
+        out.write_all(&plain)?;
     }
     out.finish()?;
     temp.as_file().sync_all()?;

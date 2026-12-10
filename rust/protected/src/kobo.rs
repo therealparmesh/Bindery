@@ -5,6 +5,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     fs,
+    io::{Seek, copy},
     path::{Component, PathBuf},
 };
 #[derive(Clone, Debug, Serialize)]
@@ -32,17 +33,22 @@ impl Library {
         let path = if selected.is_file() {
             selected
         } else {
-            candidates
+            let path = candidates
                 .iter()
                 .map(|n| selected.join(n))
                 .find(|p| p.is_file())
                 .ok_or("Select a Kobo Desktop library folder or a mounted Kobo reader")?
+                .canonicalize()?;
+            if !path.starts_with(&selected) {
+                return Err("Kobo database is outside the selected folder".into());
+            }
+            path
         };
-        let directory = path
-            .parent()
-            .ok_or("Invalid Kobo library")?
-            .join("kepub")
-            .canonicalize()?;
+        let parent = path.parent().ok_or("Invalid Kobo library")?;
+        let directory = parent.join("kepub").canonicalize()?;
+        if !directory.starts_with(parent) {
+            return Err("Kobo book folder is outside the library".into());
+        }
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -143,8 +149,11 @@ impl Library {
         let mut zip = ZipArchive::new(File::open(&file)?)?;
         if keys.is_empty() {
             xml(&mut zip, "META-INF/container.xml")?;
-            let temp = temporary(".epub")?;
-            fs::copy(file, temp.path())?;
+            let mut source = zip.into_inner();
+            source.rewind()?;
+            let mut temp = temporary(".epub")?;
+            copy(&mut source, temp.as_file_mut())?;
+            temp.as_file().sync_all()?;
             return Ok(temp.into_temp_path());
         }
         let key =
