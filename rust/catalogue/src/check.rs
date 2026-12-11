@@ -23,7 +23,7 @@ pub const REPORTS: &[(&str, &str)] = &[
     ("malformed_paths", "Malformed book paths"),
     ("failed_folders", "Folders raising exception"),
 ];
-const BOOK_EXTENSIONS: &str = "rar zip rtf lit txt txtz text htm xhtm html htmlz xhtml pdf pdb updb pdr prc mobi azw doc epub fb2 fbz djv djvu cbr cb7 cbz cbc oebzip rb imp odt chm pml pmlz mbp tan snb xps oxps azw4 book zbf pobi docx docm md textile markdown ibook ibooks iba azw3 ps kepub kfx kpf";
+const BOOK_EXTENSIONS: &str = "rar zip rtf lit txt txtz text htm xhtm html htmlz xhtml pdf pdb updb pdr prc mobi azw doc epub fb2 fbz djv djvu cbr cb7 cbz cbc oebzip rb imp odt chm pml pmlz mbp tan snb xps oxps azw4 book zbf pobi docx docm md textile markdown ibook ibooks iba azw3 ps kepub kfx kfx-zip kpf";
 pub type Report = BTreeMap<&'static str, Vec<(String, String)>>;
 
 fn issue(report: &mut Report, kind: &'static str, label: &str, path: &Path) {

@@ -4300,6 +4300,16 @@ fn purchased_kfx_zip_survives_import_export_trash_and_recovery() {
         fs::read(book.file(&root, &book.formats[0]).unwrap()).unwrap(),
         expected
     );
+
+    let extra = book.directory.join("unregistered.KFX-ZIP");
+    fs::write(root.join(&extra), &expected).unwrap();
+    let report = check::library(&root).unwrap();
+    assert!(
+        report
+            .get("extra_formats")
+            .is_some_and(|entries| entries.iter().any(|(_, file)| Path::new(file) == extra)),
+        "{report:?}"
+    );
 }
 
 #[test]
