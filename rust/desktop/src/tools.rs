@@ -158,6 +158,48 @@ impl State {
         self.tools.prefs.metadata_dirty = true;
         self.prefs_loader.cancel();
     }
+    pub(crate) fn preferences_saved(&mut self, message: impl Into<String>) {
+        if !self.tools.prefs.loaded {
+            self.reload_prefs();
+        }
+        self.set_success(message);
+    }
+
+    pub(crate) fn calibre_migrated(
+        &mut self,
+        report: bindery_catalogue::preferences::MigrationReport,
+    ) {
+        let n_files = report.files_migrated.len();
+        let n_libs = report.libraries_found.len();
+        self.tools.prefs.migrated_libraries = report.libraries_found;
+        self.tools.prefs.adding_dirty = false;
+        self.tools.prefs.conversion_dirty = false;
+        self.tools.prefs.metadata_dirty = false;
+        self.tools.prefs.loaded = false;
+        self.reload_prefs();
+        let msg = match (n_files, n_libs) {
+            (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
+            (0, l) => format!(
+                "Settings already share this folder; found {}.",
+                theme::plural(l, "Calibre library", "Calibre libraries")
+            ),
+            (f, 0) => format!(
+                "Imported {}.",
+                theme::plural(f, "Calibre settings file", "Calibre settings files")
+            ),
+            (f, l) => format!(
+                "Imported {} and found {}.",
+                theme::plural(f, "Calibre settings file", "Calibre settings files"),
+                theme::plural(l, "Calibre library", "Calibre libraries")
+            ),
+        };
+        if n_files == 0 && n_libs == 0 {
+            self.set_info(msg);
+        } else {
+            self.set_success(msg);
+        }
+    }
+
     pub(crate) fn reload_prefs(&mut self) {
         let has_migrated = !self.tools.prefs.migrated_libraries.is_empty();
         self.prefs_loader.request(has_migrated, |has_migrated| {
@@ -695,7 +737,14 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
 }
 
 fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
-    let mut cards = Vec::new();
+    vec![
+        maintenance_card(s, ready, p),
+        libraries_card(s, ready, p),
+        trash_card(s, ready, p),
+    ]
+}
+
+fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
     let mut maint = card(p)
         .padding(18.)
         .gap(12.)
@@ -793,109 +842,118 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         );
 
     if let Some(groups) = &s.tools.duplicate_groups {
-        let mut dup_box = elevated_card(p)
-            .key("duplicate-groups-box")
-            .w_full()
-            .padding(14.)
-            .gap(8.);
-        if groups.is_empty() {
-            dup_box = dup_box.child(row().child(badge(
-                "No duplicate books found in this library.",
-                BadgeTone::Success,
-                p,
-            )));
-        } else {
-            dup_box = dup_box.child(section(
-                &format!("Duplicate book groups ({})", groups.len()),
-                p,
-            ));
-            for (i, group) in groups.iter().take(20).enumerate() {
-                let ids = group.book_ids.clone();
-                dup_box = dup_box.child(
-                    row()
-                        .key(format!("dup-group-{i}"))
-                        .w_full()
-                        .center_y()
-                        .gap(8.)
-                        .child(
-                            muted(
-                                format!(
-                                    "{} ({}: {})",
-                                    group.reason,
-                                    theme::plural(ids.len(), "book", "books"),
-                                    ids.iter()
-                                        .map(|id| format!("#{id}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                ),
-                                p,
-                            )
-                            .grow(1.),
-                        )
-                        .child(tonal_button(
-                            &format!("dup-select-{i}"),
-                            "Select to merge",
-                            p,
-                            ready,
-                            move |s, _| {
-                                s.selected_books = ids.iter().copied().collect();
-                                s.select(ids.first().copied());
-                                s.tools_visible = false;
-                                s.confirming_merge = true;
-                                s.confirming_bulk_removal = false;
-                                s.bulk_convert_visible = false;
-                            },
-                        )),
-                );
-            }
-        }
-        dup_box = dup_box.child(row().child(button(
-            "dismiss-duplicates",
-            "Dismiss",
-            p,
-            ready,
-            |s, _| s.tools.duplicate_groups = None,
-        )));
-        maint = maint.child(dup_box);
+        maint = maint.child(duplicate_groups(groups, ready, p));
     }
-
     if let Some(report) = &s.tools.check_report {
-        let total: usize = report.values().map(Vec::len).sum();
-        let mut report_box = elevated_card(p).w_full().padding(14.).gap(6.);
-        if total == 0 {
-            report_box = report_box.child(row().child(badge(
-                "No problems found in library files.",
-                BadgeTone::Success,
-                p,
-            )));
-        } else {
-            report_box = report_box.child(section("Library check report", p));
-            for &(key, label) in bindery_catalogue::check::REPORTS {
-                if let Some(items) = report.get(key)
-                    && !items.is_empty()
-                {
-                    report_box = report_box.child(muted(format!("{label} ({})", items.len()), p));
-                    for (name, path) in items.iter().take(12) {
-                        report_box = report_box.child(muted(format!("  {name}: {path}"), p));
-                    }
-                    if items.len() > 12 {
-                        report_box = report_box
-                            .child(muted(format!("  … and {} more", items.len() - 12), p));
-                    }
+        maint = maint.child(check_report(report, ready, p));
+    }
+    maint
+}
+
+fn duplicate_groups(
+    groups: &[bindery_catalogue::bulk::DuplicateGroup],
+    ready: bool,
+    p: Palette,
+) -> El {
+    let mut dup_box = elevated_card(p)
+        .key("duplicate-groups-box")
+        .w_full()
+        .padding(14.)
+        .gap(8.);
+    if groups.is_empty() {
+        dup_box = dup_box.child(row().child(badge(
+            "No duplicate books found in this library.",
+            BadgeTone::Success,
+            p,
+        )));
+    } else {
+        dup_box = dup_box.child(section(
+            &format!("Duplicate book groups ({})", groups.len()),
+            p,
+        ));
+        for (i, group) in groups.iter().take(20).enumerate() {
+            let ids = group.book_ids.clone();
+            dup_box = dup_box.child(
+                row()
+                    .key(format!("dup-group-{i}"))
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        muted(
+                            format!(
+                                "{} ({}: {})",
+                                group.reason,
+                                theme::plural(ids.len(), "book", "books"),
+                                ids.iter()
+                                    .map(|id| format!("#{id}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            p,
+                        )
+                        .grow(1.),
+                    )
+                    .child(tonal_button(
+                        &format!("dup-select-{i}"),
+                        "Select to merge",
+                        p,
+                        ready,
+                        move |s, _| {
+                            s.selected_books = ids.iter().copied().collect();
+                            s.select(ids.first().copied());
+                            s.tools_visible = false;
+                            s.confirming_merge = true;
+                            s.confirming_bulk_removal = false;
+                            s.bulk_convert_visible = false;
+                        },
+                    )),
+            );
+        }
+    }
+    dup_box.child(
+        row().child(button("dismiss-duplicates", "Dismiss", p, ready, |s, _| {
+            s.tools.duplicate_groups = None
+        })),
+    )
+}
+
+fn check_report(report: &bindery_catalogue::check::Report, ready: bool, p: Palette) -> El {
+    let total: usize = report.values().map(Vec::len).sum();
+    let mut report_box = elevated_card(p).w_full().padding(14.).gap(6.);
+    if total == 0 {
+        report_box = report_box.child(row().child(badge(
+            "No problems found in library files.",
+            BadgeTone::Success,
+            p,
+        )));
+    } else {
+        report_box = report_box.child(section("Library check report", p));
+        for &(key, label) in bindery_catalogue::check::REPORTS {
+            if let Some(items) = report.get(key)
+                && !items.is_empty()
+            {
+                report_box = report_box.child(muted(format!("{label} ({})", items.len()), p));
+                for (name, path) in items.iter().take(12) {
+                    report_box = report_box.child(muted(format!("  {name}: {path}"), p));
+                }
+                if items.len() > 12 {
+                    report_box =
+                        report_box.child(muted(format!("  … and {} more", items.len() - 12), p));
                 }
             }
         }
-        report_box = report_box.child(row().child(button(
-            "dismiss-library-check",
-            "Dismiss report",
-            p,
-            ready,
-            |s, _| s.tools.check_report = None,
-        )));
-        maint = maint.child(report_box);
     }
-    cards.push(maint);
+    report_box.child(row().child(button(
+        "dismiss-library-check",
+        "Dismiss report",
+        p,
+        ready,
+        |s, _| s.tools.check_report = None,
+    )))
+}
 
+fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
     let mut libraries_card = card(p)
         .padding(18.)
         .gap(12.)
@@ -1003,11 +1061,73 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 )),
         );
     }
-    cards.push(libraries_card);
+    libraries_card
+}
 
+impl State {
+    fn empty_library_trash(&mut self) {
+        self.tools.confirm_empty_trash = false;
+        if let Some(root) = self.root() {
+            self.run("Emptying library trash…", move || {
+                let n = bindery_catalogue::bulk::empty_trash(&root).map_err(|e| e.to_string())?;
+                Ok(Update::Catalogue(
+                    crate::Library::open(&root)?,
+                    format!(
+                        "Permanently removed {}.",
+                        theme::plural(n, "trashed item", "trashed items")
+                    ),
+                    theme::StatusLevel::Success,
+                ))
+            });
+        }
+    }
+
+    fn restore_all_trash(&mut self) {
+        let Some(root) = self.root() else { return };
+        let books = self.tools.removed.clone();
+        let fmts = self.tools.removed_formats.clone();
+        self.run("Restoring all trashed items…", move || {
+            let mut restored = 0usize;
+            let mut errors = Vec::new();
+            for id in books {
+                match bindery_catalogue::restore_book(&root, id) {
+                    Ok(()) => restored += 1,
+                    Err(e) => errors.push(format!("book #{id}: {e}")),
+                }
+            }
+            for (id, fmt) in fmts {
+                match bindery_catalogue::restore_format(&root, id, &fmt) {
+                    Ok(()) => restored += 1,
+                    Err(e) => errors.push(format!("book #{id} {fmt}: {e}")),
+                }
+            }
+            let (msg, level) = if errors.is_empty() {
+                (
+                    format!(
+                        "Restored {} from library trash.",
+                        theme::plural(restored, "item", "items")
+                    ),
+                    theme::StatusLevel::Success,
+                )
+            } else {
+                (
+                    format!(
+                        "Restored {} from library trash ({}: {}).",
+                        theme::plural(restored, "item", "items"),
+                        theme::plural(errors.len(), "error", "errors"),
+                        errors.join("; ")
+                    ),
+                    theme::StatusLevel::Error,
+                )
+            };
+            Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
+        });
+    }
+}
+
+fn trash_card(s: &State, ready: bool, p: Palette) -> El {
     if s.tools.removed_formats.is_empty() && s.tools.removed.is_empty() {
-        cards.push(
-            card(p)
+        return card(p)
                 .key("library-trash-empty")
                 .padding(18.)
                 .gap(6.)
@@ -1015,150 +1135,94 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 .child(muted(
                     "Removed books and formats appear here so you can restore or permanently purge them later.",
                     p,
-                )),
+                ));
+    }
+    let mut trash = card(p)
+        .padding(18.)
+        .gap(10.)
+        .child(heading("Library trash", 17., p))
+        .child(muted(
+            "Recently removed books and formats can be restored cleanly or permanently purged.",
+            p,
+        ));
+    let mut items = row().w_full().gap(6.).flex_wrap();
+    for (id, fmt) in &s.tools.removed_formats {
+        let id = *id;
+        let fmt = fmt.clone();
+        items = items.child(tonal_button(
+            &format!("restore-format-{id}-{fmt}"),
+            &format!("Restore {fmt} (book #{id})"),
+            p,
+            ready,
+            move |s, _| {
+                if let Some(root) = s.root() {
+                    let fmt = fmt.clone();
+                    s.run("Restoring format…", move || {
+                        bindery_catalogue::restore_format(&root, id, &fmt)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Update::Catalogue(
+                            crate::Library::open(&root)?,
+                            format!("Restored {fmt} for book #{id}."),
+                            theme::StatusLevel::Success,
+                        ))
+                    })
+                }
+            },
+        ));
+    }
+    for &id in &s.tools.removed {
+        items = items.child(tonal_button(
+            &format!("restore-{id}"),
+            &format!("Restore book #{id}"),
+            p,
+            ready,
+            move |s, _| s.restore_removed(id),
+        ));
+    }
+    trash = trash.child(items);
+    if s.tools.confirm_empty_trash {
+        trash = trash.child(
+            row()
+                .key("trash-confirm-empty")
+                .gap(8.)
+                .child(danger_button(
+                    "trash-empty-yes",
+                    "Permanently empty trash",
+                    p,
+                    ready,
+                    true,
+                    |s, _| {
+                        s.empty_library_trash();
+                    },
+                ))
+                .child(button("trash-empty-no", "Cancel", p, ready, |s, _| {
+                    s.tools.confirm_empty_trash = false
+                })),
         );
     } else {
-        let mut trash = card(p)
-            .padding(18.)
-            .gap(10.)
-            .child(heading("Library trash", 17., p))
-            .child(muted(
-                "Recently removed books and formats can be restored cleanly or permanently purged.",
-                p,
-            ));
-        let mut items = row().w_full().gap(6.).flex_wrap();
-        for (id, fmt) in &s.tools.removed_formats {
-            let id = *id;
-            let fmt = fmt.clone();
-            items = items.child(tonal_button(
-                &format!("restore-format-{id}-{fmt}"),
-                &format!("Restore {fmt} (book #{id})"),
-                p,
-                ready,
-                move |s, _| {
-                    if let Some(root) = s.root() {
-                        let fmt = fmt.clone();
-                        s.run("Restoring format…", move || {
-                            bindery_catalogue::restore_format(&root, id, &fmt)
-                                .map_err(|e| e.to_string())?;
-                            Ok(Update::Catalogue(
-                                crate::Library::open(&root)?,
-                                format!("Restored {fmt} for book #{id}."),
-                                theme::StatusLevel::Success,
-                            ))
-                        })
-                    }
-                },
-            ));
-        }
-        for &id in &s.tools.removed {
-            items = items.child(tonal_button(
-                &format!("restore-{id}"),
-                &format!("Restore book #{id}"),
-                p,
-                ready,
-                move |s, _| s.restore_removed(id),
-            ));
-        }
-        trash = trash.child(items);
-        if s.tools.confirm_empty_trash {
-            trash = trash.child(
-                row()
-                    .key("trash-confirm-empty")
-                    .gap(8.)
-                    .child(danger_button(
-                        "trash-empty-yes",
-                        "Permanently empty trash",
-                        p,
-                        ready,
-                        true,
-                        |s, _| {
-                            s.tools.confirm_empty_trash = false;
-                            if let Some(root) = s.root() {
-                                s.run("Emptying library trash…", move || {
-                                    let n = bindery_catalogue::bulk::empty_trash(&root)
-                                        .map_err(|e| e.to_string())?;
-                                    Ok(Update::Catalogue(
-                                        crate::Library::open(&root)?,
-                                        format!(
-                                            "Permanently removed {}.",
-                                            theme::plural(n, "trashed item", "trashed items")
-                                        ),
-                                        theme::StatusLevel::Success,
-                                    ))
-                                });
-                            }
-                        },
-                    ))
-                    .child(button("trash-empty-no", "Cancel", p, ready, |s, _| {
-                        s.tools.confirm_empty_trash = false
-                    })),
-            );
-        } else {
-            trash = trash.child(
-                row()
-                    .gap(8.)
-                    .child(button(
-                        "trash-restore-all",
-                        "Restore all",
-                        p,
-                        ready,
-                        |s, _| {
-                            if let Some(root) = s.root() {
-                                let books = s.tools.removed.clone();
-                                let fmts = s.tools.removed_formats.clone();
-                                s.run("Restoring all trashed items…", move || {
-                                    let mut restored = 0usize;
-                                    let mut errors = Vec::new();
-                                    for id in books {
-                                        match bindery_catalogue::restore_book(&root, id) {
-                                            Ok(()) => restored += 1,
-                                            Err(e) => errors.push(format!("book #{id}: {e}")),
-                                        }
-                                    }
-                                    for (id, fmt) in fmts {
-                                        match bindery_catalogue::restore_format(&root, id, &fmt) {
-                                            Ok(()) => restored += 1,
-                                            Err(e) => errors.push(format!("book #{id} {fmt}: {e}")),
-                                        }
-                                    }
-                                    let (msg, level) = if errors.is_empty() {
-                                        (
-                                            format!(
-                                                "Restored {} from library trash.",
-                                                theme::plural(restored, "item", "items")
-                                            ),
-                                            theme::StatusLevel::Success,
-                                        )
-                                    } else {
-                                        (
-                                            format!(
-                                                "Restored {} from library trash ({}: {}).",
-                                                theme::plural(restored, "item", "items"),
-                                                theme::plural(errors.len(), "error", "errors"),
-                                                errors.join("; ")
-                                            ),
-                                            theme::StatusLevel::Error,
-                                        )
-                                    };
-                                    Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
-                                });
-                            }
-                        },
-                    ))
-                    .child(danger_button(
-                        "trash-empty-start",
-                        "Empty trash…",
-                        p,
-                        ready,
-                        false,
-                        |s, _| s.tools.confirm_empty_trash = true,
-                    )),
-            );
-        }
-        cards.push(trash);
+        trash = trash.child(
+            row()
+                .gap(8.)
+                .child(button(
+                    "trash-restore-all",
+                    "Restore all",
+                    p,
+                    ready,
+                    |s, _| {
+                        s.restore_all_trash();
+                    },
+                ))
+                .child(danger_button(
+                    "trash-empty-start",
+                    "Empty trash…",
+                    p,
+                    ready,
+                    false,
+                    |s, _| s.tools.confirm_empty_trash = true,
+                )),
+        );
     }
-    cards
+    trash
 }
 
 fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {

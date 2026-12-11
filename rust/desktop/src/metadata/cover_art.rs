@@ -1,0 +1,428 @@
+//! Cover drafts and controls for the metadata editor.
+use super::{Editor, ensure_parent_dir};
+use crate::{
+    State, Update,
+    actions::{self, Result},
+    cover, dialog,
+    theme::{self, Palette},
+    ui::{
+        BadgeTone, badge, button, card, danger_button, muted, section, segmented_control,
+        text_field, tonal_button,
+    },
+};
+use rune::{El, Tx, col, el, row};
+use rune_kit::{Divider, Field};
+use std::path::Path;
+
+pub(super) enum CoverEdit {
+    Generate,
+    RotateLeft,
+    RotateRight,
+    Crop,
+    Trim,
+}
+
+fn crop_bounds(text: &str) -> Option<[u32; 4]> {
+    let mut fields = text.split(',');
+    let mut bounds = [0; 4];
+    for value in &mut bounds {
+        *value = fields.next()?.trim().parse().ok()?;
+    }
+    fields.next().is_none().then_some(bounds)
+}
+
+impl State {
+    fn run_cover_edit(
+        &mut self,
+        label: &str,
+        edit: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+    ) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let book_id = editor.book_id;
+        let output = editor.output();
+        self.run(label, move || {
+            ensure_parent_dir(&output)?;
+            edit(&output)?;
+            Ok(Update::CoverDraftReady(book_id, output, String::new()))
+        });
+    }
+
+    pub(super) fn change_cover(&mut self, edit: CoverEdit) {
+        let Some(editor) = &self.editor else { return };
+        match edit {
+            CoverEdit::Generate => {
+                let title = editor.value("title").to_owned();
+                let authors = editor.value("authors").to_owned();
+                self.run_cover_edit("Generating cover…", move |out| {
+                    cover::generate(&title, &authors, out)
+                });
+            }
+            CoverEdit::Crop => {
+                let Some(source) = editor.cover_path.clone() else {
+                    return;
+                };
+                let Some([x, y, w, h]) = crop_bounds(&editor.crop_box.text) else {
+                    self.set_error("Enter x, y, width, and height in pixels.");
+                    return;
+                };
+                self.run_cover_edit("Cropping cover…", move |out| {
+                    cover::crop(&source, out, x, y, w, h)
+                });
+            }
+            CoverEdit::RotateLeft | CoverEdit::RotateRight => {
+                let Some(source) = editor.cover_path.clone() else {
+                    return;
+                };
+                let clockwise = matches!(edit, CoverEdit::RotateRight);
+                self.run_cover_edit("Rotating cover…", move |out| {
+                    cover::rotate(&source, out, clockwise)
+                });
+            }
+            CoverEdit::Trim => {
+                let Some(source) = editor.cover_path.clone() else {
+                    return;
+                };
+                self.run_cover_edit("Trimming cover borders…", move |out| {
+                    cover::trim(&source, out)
+                });
+            }
+        }
+    }
+}
+
+fn save_cover(_: &mut State, tx: &mut Tx) {
+    let opts = rune::FileDialogOptions {
+        file_name: Some("cover.jpg".to_owned()),
+        ..dialog("Save cover image")
+    };
+    tx.save_file(opts, |s: &mut State, answer, _| {
+        if let Some(dest) = s.picked(answer)
+            && let Some(src) = s.editor.as_ref().and_then(|e| e.cover_path.clone())
+        {
+            let root = s.root();
+            s.run("Saving cover…", move || {
+                actions::save_file_copy(root.as_deref(), &src, &dest)?;
+                Ok(Update::Notice(
+                    format!("Saved cover to {}.", dest.display()),
+                    theme::StatusLevel::Success,
+                ))
+            });
+        }
+    });
+}
+
+fn choose_cover(_: &mut State, tx: &mut Tx) {
+    tx.open_file(
+        dialog("Choose a book cover").filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
+        |s: &mut State, answer, _| {
+            if let Some(path) = s.picked(answer) {
+                let _ = s.set_cover_draft(Some(path));
+            }
+        },
+    )
+}
+
+fn pair(left: El, right: El) -> El {
+    row()
+        .w_full()
+        .gap(6.)
+        .child(left.grow(1.))
+        .child(right.grow(1.))
+}
+
+pub(super) fn card_view(editor: &Editor, p: Palette, ready: bool) -> El {
+    let mut art = card(p)
+        .key("cover-drop-target")
+        .w_full()
+        .shrink_by(0.)
+        .padding(18.)
+        .gap(12.)
+        .accepts_extensions(&["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"])
+        .on_drop_hover(|s: &mut State, over, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.drop_hover_cover = over;
+            }
+        })
+        .on_drop_files(|s: &mut State, files, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.drop_hover_cover = false;
+            }
+            if !s.busy
+                && let Some(first) = files.first()
+            {
+                let _ = s.set_cover_draft(Some(first.clone()));
+            }
+        })
+        .child(section("Cover art", p));
+    if editor.drop_hover_cover {
+        art = art.border(2., p.primary).child(badge(
+            "Drop image to set as cover",
+            BadgeTone::Primary,
+            p,
+        ));
+    }
+    art = art
+        .child(preview(editor, p))
+        .child(pair(
+            tonal_button("replace-cover", "Choose image…", p, ready, choose_cover),
+            button("generate-cover", "Generate", p, ready, |s, _| {
+                s.change_cover(CoverEdit::Generate)
+            }),
+        ))
+        .child(pair(
+            button("paste-cover", "Paste cover", p, ready, |_, tx| {
+                State::paste_cover_from_clipboard(tx)
+            }),
+            button(
+                "copy-cover",
+                "Copy cover",
+                p,
+                ready && editor.preview.is_some(),
+                |s, _| s.copy_cover_to_clipboard(),
+            ),
+        ));
+    art = editions(art, editor, p, ready);
+    if editor.cover_path.is_some() {
+        art = art.child(cover_tools(editor, p, ready));
+    }
+    if !editor.book_formats.is_empty() {
+        art = art.child(format_source(editor, p, ready));
+    }
+    art.child(downloads(p, ready))
+}
+
+fn preview(editor: &Editor, p: Palette) -> El {
+    if let Some(img) = &editor.preview {
+        let mut preview_box = col()
+            .key("cover-preview-box")
+            .w_full()
+            .py(14.)
+            .gap(8.)
+            .radius(12.)
+            .fill(p.surface_container_high)
+            .border(1., p.outline_variant)
+            .center()
+            .child(
+                col()
+                    .w(128.)
+                    .h(192.)
+                    .radius(6.)
+                    .shadow(2., 10., p.shadow)
+                    .child(
+                        el().w(128.)
+                            .h(192.)
+                            .radius(6.)
+                            .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
+                    ),
+            );
+        if let Some((w, h)) = editor.cover_dims {
+            preview_box = preview_box.child(muted(format!("{w} × {h} px"), p));
+        }
+        preview_box
+    } else {
+        col()
+            .key("cover-empty-box")
+            .w_full()
+            .h(140.)
+            .radius(12.)
+            .fill(p.surface_container_high)
+            .border(1., p.outline_variant)
+            .center()
+            .child(muted("No cover image", p))
+    }
+}
+
+fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
+    let kit = theme::kit_ref(p);
+    if let Some((_, editions)) = &editor.editions {
+        let mut list = col()
+            .key("metadata-editions")
+            .w_full()
+            .gap(8.)
+            .child(Divider::horizontal().build(kit).opacity(0.5))
+            .child(section("Matching editions", p));
+        for (index, edition) in editions.iter().enumerate() {
+            let description = ["title", "authors", "publisher", "pubdate"]
+                .into_iter()
+                .filter_map(|k| edition.values.get(k))
+                .chain(edition.identifiers.get("isbn"))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            list = list.child(button(
+                &format!("metadata-edition-{index}"),
+                &description,
+                p,
+                ready,
+                move |s, _| s.select_edition(index),
+            ));
+        }
+        art = art.child(list);
+    }
+    if editor.kindle_editions.len() > 1 {
+        let mut list = col()
+            .key("metadata-kindle-editions")
+            .w_full()
+            .gap(8.)
+            .child(Divider::horizontal().build(kit).opacity(0.5))
+            .child(section("Kindle editions", p));
+        for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
+            let selected = path.clone();
+            list = list.child(button(
+                &format!("kindle-edition-{i}"),
+                label,
+                p,
+                ready,
+                move |s, _| {
+                    let _ = s.set_cover_draft(Some(selected.clone()));
+                },
+            ));
+        }
+        art = art.child(list);
+    }
+    art
+}
+
+fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
+    col()
+        .key("metadata-cover-tools")
+        .w_full()
+        .gap(8.)
+        .child(pair(
+            button("rotate-left", "Rotate left", p, ready, |s, _| {
+                s.change_cover(CoverEdit::RotateLeft)
+            }),
+            button("rotate", "Rotate right", p, ready, |s, _| {
+                s.change_cover(CoverEdit::RotateRight)
+            }),
+        ))
+        .child(pair(
+            button("trim-cover", "Trim borders", p, ready, |s, _| {
+                s.change_cover(CoverEdit::Trim)
+            }),
+            button("save-cover-file", "Save cover…", p, ready, save_cover),
+        ))
+        .child(
+            Field::new()
+                .label("Crop (x, y, width, height in px)")
+                .control(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .child(
+                            text_field(
+                                &editor.crop_box,
+                                "crop-box",
+                                "Crop rectangle",
+                                "0, 0, width, height",
+                                p,
+                                ready,
+                                |s: &mut State| {
+                                    if let Some(ed) = s.editor.as_mut() {
+                                        &mut ed.crop_box
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
+                            )
+                            .grow(1.)
+                            .min_w(0.),
+                        )
+                        .child(button("crop", "Crop", p, ready, |s, _| {
+                            s.change_cover(CoverEdit::Crop)
+                        })),
+                )
+                .build(theme::kit_ref(p)),
+        )
+        .child(
+            row().w_full().pt(2.).child(
+                danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
+                    let _ = s.set_cover_draft(None);
+                })
+                .grow(1.),
+            ),
+        )
+}
+
+fn format_source(editor: &Editor, p: Palette, ready: bool) -> El {
+    let fmt_labels: Vec<&str> = editor
+        .book_formats
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let fmt_picker = segmented_control(
+        "meta-formats",
+        "Source format",
+        &fmt_labels,
+        editor
+            .selected_format
+            .min(fmt_labels.len().saturating_sub(1)),
+        p,
+        ready,
+        |s, idx, _| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.selected_format = idx;
+            }
+        },
+    );
+    col()
+        .key("metadata-from-format")
+        .w_full()
+        .gap(8.)
+        .child(Divider::horizontal().build(theme::kit_ref(p)).opacity(0.5))
+        .child(section("From book format", p))
+        .child(fmt_picker)
+        .child(pair(
+            button("extract-meta-format", "Read metadata", p, ready, |s, _| {
+                s.extract_from_format(false)
+            }),
+            button("extract-cover-format", "Extract cover", p, ready, |s, _| {
+                s.extract_from_format(true)
+            }),
+        ))
+}
+
+fn downloads(p: Palette, ready: bool) -> El {
+    let kit = theme::kit_ref(p);
+    col()
+        .key("metadata-download-section")
+        .w_full()
+        .gap(12.)
+        .child(Divider::horizontal().build(kit).opacity(0.5))
+        .child(section("Download metadata", p))
+        .child(muted(
+            "Look up bibliographic fields and covers from configured sources before saving.",
+            p,
+        ))
+        .child(
+            row().w_full().child(
+                tonal_button("lookup-all", "Configured sources", p, ready, |s, _| {
+                    s.download_metadata(None)
+                })
+                .grow(1.),
+            ),
+        )
+        .child(pair(
+            button("lookup-amazon", "Amazon", p, ready, |s, _| {
+                s.download_metadata(Some("Amazon.com"))
+            }),
+            button("lookup-google", "Google Books", p, ready, |s, _| {
+                s.download_metadata(Some("Google"))
+            }),
+        ))
+        .child(
+            row().w_full().child(
+                button(
+                    "lookup-kindle-hires",
+                    "Download Kindle covers",
+                    p,
+                    ready,
+                    |s, _| s.download_metadata(Some(bindery_providers::KINDLE_COVERS)),
+                )
+                .grow(1.),
+            ),
+        )
+}

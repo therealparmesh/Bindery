@@ -7,12 +7,14 @@ mod actions;
 mod annotations;
 mod attachments;
 mod bulk_edit;
+mod catalogue;
 mod conversion_settings;
 mod cover;
 mod device;
 mod duplicates;
 mod export_settings;
 mod full_text;
+mod menu;
 mod metadata;
 mod prefs_ui;
 mod protected;
@@ -24,6 +26,10 @@ mod ui;
 
 use actions::Result;
 use bindery_catalogue::library::{Book, Library};
+use catalogue::Sort;
+use menu::native_menu_items;
+#[cfg(test)]
+use menu::trigger_native_menu;
 use rune::{AppSpec, FileDialogOptions, Latest, TextEdit, Tx};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -170,7 +176,7 @@ struct State {
     scratch_combo: rune_kit::ComboboxState,
     query: TextEdit,
     focused_inputs: BTreeSet<String>,
-    order: usize,
+    order: Sort,
     sort_desc: bool,
     sort_select_open: bool,
     book_table: rune_kit::TableState,
@@ -259,7 +265,7 @@ impl Default for State {
             scratch_combo: rune_kit::ComboboxState::default(),
             query: TextEdit::new(""),
             focused_inputs: BTreeSet::new(),
-            order: 0,
+            order: Sort::Title,
             sort_desc: false,
             sort_select_open: false,
             book_table: {
@@ -574,13 +580,7 @@ impl State {
         }
         let mut page_ids = BTreeSet::new();
         let mut requests: Vec<(i64, PathBuf)> = Vec::new();
-        for i in self
-            .matches
-            .iter()
-            .copied()
-            .skip(self.page * PAGE_SIZE)
-            .take(PAGE_SIZE)
-        {
+        for &i in self.page_items() {
             let b = &lib.books[i];
             page_ids.insert(b.id);
             if let Some(path) = book_cover_candidate(&lib.root, b) {
@@ -667,15 +667,7 @@ impl State {
                 let visible: BTreeSet<i64> = self
                     .library
                     .as_ref()
-                    .map(|lib| {
-                        self.matches
-                            .iter()
-                            .copied()
-                            .skip(self.page * PAGE_SIZE)
-                            .take(PAGE_SIZE)
-                            .map(|i| lib.books[i].id)
-                            .collect()
-                    })
+                    .map(|lib| self.page_items().iter().map(|&i| lib.books[i].id).collect())
                     .unwrap_or_default();
                 let mut next = BTreeMap::new();
                 if let Some(cache) = &self.images {
@@ -731,22 +723,31 @@ impl State {
     }
 
     fn apply_update(&mut self, res: Result<Update>, tx: Option<&mut Tx>) {
-        match res {
-            Ok(Update::Duplicates(lib, batch)) => {
+        let update = match res {
+            Ok(update) => update,
+            Err(m) => {
+                self.saving_editor = false;
+                self.pending_edit_book = None;
+                self.set_error(m);
+                return;
+            }
+        };
+        match update {
+            Update::Duplicates(lib, batch) => {
                 self.set_library(lib);
                 self.set_status(batch.summary(), batch.status_level());
                 self.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
             }
-            Ok(Update::Catalogue(lib, message, level)) => {
+            Update::Catalogue(lib, message, level) => {
                 self.set_library(lib);
                 self.set_status(message, level);
             }
-            Ok(Update::CreatedEmptyBook(lib, id)) => {
+            Update::CreatedEmptyBook(lib, id) => {
                 self.pending_edit_book = Some(id);
                 self.set_library(lib);
                 self.set_success("Created empty book — edit its metadata and save.");
             }
-            Ok(Update::LibraryCheck(report)) => {
+            Update::LibraryCheck(report) => {
                 let count: usize = report.values().map(Vec::len).sum();
                 if count == 0 {
                     self.set_success("No problems found in library files.");
@@ -758,26 +759,26 @@ impl State {
                 }
                 self.tools.check_report = Some(report);
             }
-            Ok(Update::DeviceSendPrompt(prompt)) => self.present_conversion_prompt(*prompt),
-            Ok(Update::DeviceConverted(library, job, warning)) => {
+            Update::DeviceSendPrompt(prompt) => self.present_conversion_prompt(*prompt),
+            Update::DeviceConverted(library, job, warning) => {
                 self.device_converted(library, job, warning)
             }
-            Ok(Update::ConversionEditorLoaded(defaults)) => {
+            Update::ConversionEditorLoaded(defaults) => {
                 self.conversion_editor =
                     Some(conversion_settings::Editor::from_defaults(*defaults));
                 self.clear_message();
             }
-            Ok(Update::ConversionSettingsSaved) => {
+            Update::ConversionSettingsSaved => {
                 self.conversion_editor = None;
                 self.set_success("Saved conversion settings.");
             }
-            Ok(Update::ExportEditorLoaded(loaded)) => {
+            Update::ExportEditorLoaded(loaded) => {
                 if self.root().as_deref() == Some(loaded.root()) {
                     self.export_editor = Some(export_settings::Editor::from_loaded(loaded));
                 }
                 self.clear_message();
             }
-            Ok(Update::PlugboardRulesLoaded(root, format, device, rows, expected)) => {
+            Update::PlugboardRulesLoaded(root, format, device, rows, expected) => {
                 if let Some(ed) = self.export_editor.as_mut()
                     && ed.root_matches(&root)
                 {
@@ -785,123 +786,81 @@ impl State {
                 }
                 self.clear_message();
             }
-            Ok(Update::ExportPrefsSaved) => {
+            Update::ExportPrefsSaved => {
                 self.set_success("Saved export settings.");
             }
-            Ok(Update::PlugboardsSaved(existing)) => {
+            Update::PlugboardsSaved(existing) => {
                 if let Some(ed) = self.export_editor.as_mut() {
                     ed.on_plugboards_saved(existing);
                 }
                 self.set_success("Saved the metadata rules for this library.");
             }
-            Ok(Update::AddingPrefsSaved(auto_convert)) => {
+            Update::AddingPrefsSaved(auto_convert) => {
                 self.devices.auto_convert = auto_convert;
                 self.tools.prefs.adding_dirty = false;
-                if !self.tools.prefs.loaded {
-                    self.reload_prefs();
-                }
-                self.set_success("Saved adding books & device preferences.");
+                self.preferences_saved("Saved adding books & device preferences.");
             }
-            Ok(Update::OutputFormatSaved(fmt)) => {
+            Update::OutputFormatSaved(fmt) => {
                 self.tools.prefs.output_format = fmt.clone();
-                if !self.tools.prefs.loaded {
-                    self.reload_prefs();
-                }
-                self.set_success(format!("Preferred output format set to {fmt}."));
+                self.preferences_saved(format!("Preferred output format set to {fmt}."));
             }
-            Ok(Update::InputOrderSaved(normalized)) => {
+            Update::InputOrderSaved(normalized) => {
                 self.tools.prefs.input_order = TextEdit::new(normalized);
                 self.tools.prefs.conversion_dirty = false;
-                if !self.tools.prefs.loaded {
-                    self.reload_prefs();
-                }
-                self.set_success("Saved preferred input format order.");
+                self.preferences_saved("Saved preferred input format order.");
             }
-            Ok(Update::MetadataPrefsSaved) => {
+            Update::MetadataPrefsSaved => {
                 self.tools.prefs.metadata_dirty = false;
-                if !self.tools.prefs.loaded {
-                    self.reload_prefs();
-                }
-                self.set_success("Saved metadata download preferences.");
+                self.preferences_saved("Saved metadata download preferences.");
             }
-            Ok(Update::CalibreMigrated(report)) => {
-                let n_files = report.files_migrated.len();
-                let n_libs = report.libraries_found.len();
-                self.tools.prefs.migrated_libraries = report.libraries_found;
-                self.tools.prefs.adding_dirty = false;
-                self.tools.prefs.conversion_dirty = false;
-                self.tools.prefs.metadata_dirty = false;
-                self.tools.prefs.loaded = false;
-                self.reload_prefs();
-                let msg = match (n_files, n_libs) {
-                    (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
-                    (0, l) => format!(
-                        "Settings already share this folder; found {}.",
-                        theme::plural(l, "Calibre library", "Calibre libraries")
-                    ),
-                    (f, 0) => format!(
-                        "Imported {}.",
-                        theme::plural(f, "Calibre settings file", "Calibre settings files")
-                    ),
-                    (f, l) => format!(
-                        "Imported {} and found {}.",
-                        theme::plural(f, "Calibre settings file", "Calibre settings files"),
-                        theme::plural(l, "Calibre library", "Calibre libraries")
-                    ),
-                };
-                if n_files == 0 && n_libs == 0 {
-                    self.set_info(msg);
-                } else {
-                    self.set_success(msg);
-                }
-            }
-            Ok(Update::DriverPrefsSaved) => {
+            Update::CalibreMigrated(report) => self.calibre_migrated(report),
+            Update::DriverPrefsSaved => {
                 self.devices.driver_editor = None;
                 self.set_success("Saved device driver settings.");
             }
-            Ok(Update::KoboCoverSaved) => {
+            Update::KoboCoverSaved => {
                 self.devices.kobo_cover = None;
                 self.set_success("Kobo cover settings saved.");
             }
-            Ok(Update::KoboEpubLoaded(editor)) => {
+            Update::KoboEpubLoaded(editor) => {
                 self.devices.kobo_epub = Some(*editor);
                 self.clear_message();
             }
-            Ok(Update::KoboEpubSaved) => {
+            Update::KoboEpubSaved => {
                 self.devices.kobo_epub = None;
                 self.set_success("Kobo EPUB settings saved.");
             }
-            Ok(Update::KoboVisibilitySaved) => {
+            Update::KoboVisibilitySaved => {
                 self.devices.kobo_visibility = None;
                 if let Some(path) = self.devices.folder.clone() {
                     self.read_mounted(path, self.devices.model.clone());
                 }
             }
-            Ok(Update::WirelessStarted(service, autostart)) => {
+            Update::WirelessStarted(service, autostart) => {
                 self.on_wireless_started(*service, autostart);
             }
-            Ok(Update::WirelessStorageCheck(ignore)) => {
+            Update::WirelessStorageCheck(ignore) => {
                 self.devices.ignore_reader_space = ignore;
                 self.clear_message();
             }
-            Ok(Update::WirelessAutostart(desired)) => self.apply_wireless_autostart(desired),
-            Ok(Update::AutoConvertChanged(enabled)) => {
+            Update::WirelessAutostart(desired) => self.apply_wireless_autostart(desired),
+            Update::AutoConvertChanged(enabled) => {
                 self.prefs_loader.cancel();
                 self.devices.auto_convert = enabled;
                 self.tools.prefs.auto_convert = enabled;
                 self.clear_message();
             }
-            Ok(Update::ReplaceDuplicateFormats(value)) => {
+            Update::ReplaceDuplicateFormats(value) => {
                 if let Some(batch) = self.duplicate_review.as_mut() {
                     batch.set_replace(value);
                 }
                 self.clear_message();
             }
-            Ok(Update::BulkSrPreview(rows)) => {
+            Update::BulkSrPreview(rows) => {
                 self.tools.bulk.sr_preview = rows;
                 self.clear_message();
             }
-            Ok(Update::XteinkMatch(Some(id))) => {
+            Update::XteinkMatch(Some(id)) => {
                 self.close_devices();
                 self.tools_visible = false;
                 self.query = TextEdit::new("");
@@ -912,10 +871,10 @@ impl State {
                 self.filter();
                 self.clear_message();
             }
-            Ok(Update::XteinkMatch(None)) => {
+            Update::XteinkMatch(None) => {
                 self.set_error("This reader book has no match in the open library.");
             }
-            Ok(Update::FolderFilesFound(dir, files)) => {
+            Update::FolderFilesFound(dir, files) => {
                 if files.is_empty() {
                     self.set_error(format!(
                         "No supported ebook files found in {}.",
@@ -925,11 +884,11 @@ impl State {
                     self.import(files);
                 }
             }
-            Ok(Update::Xteink(response)) => self.apply_xteink(response),
-            Ok(Update::XteinkSaved(settings)) => self.apply_xteink_saved(settings),
-            Ok(Update::Kobo(path, books)) => self.set_kobo_source(path, books),
-            Ok(Update::Mtp(response)) => self.apply_mtp(response),
-            Ok(Update::Folder(dir, books, model, msg, level)) => {
+            Update::Xteink(response) => self.apply_xteink(response),
+            Update::XteinkSaved(settings) => self.apply_xteink_saved(settings),
+            Update::Kobo(path, books) => self.set_kobo_source(path, books),
+            Update::Mtp(response) => self.apply_mtp(response),
+            Update::Folder(dir, books, model, msg, level) => {
                 self.devices.mounted_selected = None;
                 self.devices.clear_mounted_editors();
                 self.devices.model = model;
@@ -938,37 +897,35 @@ impl State {
                 self.sync_on_device_filter();
                 self.set_status(msg, level);
             }
-            Ok(Update::FolderEjected(msg)) => {
+            Update::FolderEjected(msg) => {
                 self.devices.disconnect_folder();
                 self.sync_on_device_filter();
                 self.set_info(msg);
             }
-            Ok(Update::FullText(results)) => self.text_results(results),
-            Ok(Update::Annotations(items, notice, clear_draft)) => {
+            Update::FullText(results) => self.text_results(results),
+            Update::Annotations(items, notice, clear_draft) => {
                 self.annotations_loaded(items, notice, clear_draft)
             }
-            Ok(Update::Lookup(book_id, query, result)) => {
-                self.received_lookup(book_id, query, result)
-            }
-            Ok(Update::ExtractedMetadata(book_id, fmt_name, meta)) => {
+            Update::Lookup(book_id, query, result) => self.received_lookup(book_id, query, result),
+            Update::ExtractedMetadata(book_id, fmt_name, meta) => {
                 self.apply_extracted_metadata(book_id, fmt_name, *meta)
             }
-            Ok(Update::CoverDraftReady(book_id, path, msg)) => {
+            Update::CoverDraftReady(book_id, path, msg) => {
                 self.apply_cover_draft(book_id, path, msg)
             }
-            Ok(Update::CoverClipboardReady(clip_img)) => {
+            Update::CoverClipboardReady(clip_img) => {
                 if let Some(tx) = tx {
                     tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
                     self.set_success("Copied cover image to clipboard.");
                 }
             }
-            Ok(Update::AuthorSortComputed(book_id, sort)) => self.apply_author_sort(book_id, sort),
-            Ok(Update::TrashLoaded(root, formats, ids)) => {
+            Update::AuthorSortComputed(book_id, sort) => self.apply_author_sort(book_id, sort),
+            Update::TrashLoaded(root, formats, ids) => {
                 if self.root().as_deref() == Some(root.as_path()) {
                     self.tools.set_trash(formats, ids);
                 }
             }
-            Ok(Update::PrefsLoaded(loaded)) => {
+            Update::PrefsLoaded(loaded) => {
                 if !loaded.recent_libraries.is_empty() {
                     self.recent_libraries = loaded.recent_libraries.clone();
                 }
@@ -977,20 +934,11 @@ impl State {
                     self.devices.auto_convert = self.tools.prefs.auto_convert;
                 }
             }
-            Ok(Update::Repair(path, result)) => self.received_repair(path, result),
-            Ok(Update::RepairSettingsLoaded(configured)) => {
-                self.on_repair_settings_loaded(configured)
-            }
-            Ok(Update::RepairKeySaved(cleared)) => self.on_repair_key_saved(cleared),
-            Ok(Update::Attachments(root, id, entries)) => {
-                self.attachment_result(&root, id, entries)
-            }
-            Ok(Update::Notice(m, level)) => self.set_status(m, level),
-            Err(m) => {
-                self.saving_editor = false;
-                self.pending_edit_book = None;
-                self.set_error(m);
-            }
+            Update::Repair(path, result) => self.received_repair(path, result),
+            Update::RepairSettingsLoaded(configured) => self.on_repair_settings_loaded(configured),
+            Update::RepairKeySaved(cleared) => self.on_repair_key_saved(cleared),
+            Update::Attachments(root, id, entries) => self.attachment_result(&root, id, entries),
+            Update::Notice(m, level) => self.set_status(m, level),
         }
     }
 
@@ -1069,41 +1017,6 @@ impl State {
         self.focused_inputs.clear();
     }
 
-    pub(crate) fn virtual_library_indices(&self) -> Vec<usize> {
-        let Some(lib) = &self.library else {
-            return Vec::new();
-        };
-        if let Some(vl_name) = &self.active_virtual_library
-            && let Some(expr) = lib.virtual_libraries.get(vl_name)
-        {
-            let vl_query = lib.search(expr);
-            return lib
-                .books
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| vl_query.matches(b))
-                .map(|(i, _)| i)
-                .collect();
-        }
-        (0..lib.books.len()).collect()
-    }
-
-    pub(crate) fn toggle_tag_filter(&mut self, field: &str, value: &str) {
-        let key = (field.to_owned(), value.to_owned());
-        match self.tag_filters.get(&key).copied() {
-            None => {
-                self.tag_filters.insert(key, true);
-            }
-            Some(true) => {
-                self.tag_filters.insert(key, false);
-            }
-            Some(false) => {
-                self.tag_filters.remove(&key);
-            }
-        }
-        self.filter();
-    }
-
     pub(crate) fn toggle_book_checked(&mut self, id: i64) {
         if !self.selected_books.remove(&id) {
             self.selected_books.insert(id);
@@ -1152,13 +1065,6 @@ impl State {
         self.confirming_bulk_removal = false;
         self.confirming_merge = false;
         self.bulk_convert_visible = false;
-    }
-
-    pub(crate) fn filter_by_field(&mut self, field: &str, value: &str) {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        self.query = TextEdit::new(format!("{field}:\"={escaped}\""));
-        self.page = 0;
-        self.filter();
     }
 
     pub(crate) fn add_empty_book(&mut self) {
@@ -1476,36 +1382,6 @@ impl State {
         });
     }
 
-    pub(crate) fn sort_col_id(order: usize) -> &'static str {
-        match order {
-            0 => "title",
-            1 => "author",
-            2 => "series",
-            3 => "date",
-            4 => "rating",
-            5 => "format",
-            _ => "title",
-        }
-    }
-
-    pub(crate) fn sync_book_table_sort(&mut self) {
-        self.book_table.set_sort(
-            Self::sort_col_id(self.order),
-            if self.sort_desc {
-                rune_kit::SortDir::Descending
-            } else {
-                rune_kit::SortDir::Ascending
-            },
-        );
-    }
-
-    pub(crate) fn set_sort(&mut self, column: usize, desc: bool) {
-        self.order = column;
-        self.sort_desc = desc;
-        self.sync_book_table_sort();
-        self.filter();
-    }
-
     pub(crate) fn set_input_focus(&mut self, key: &str, focused: bool) {
         if focused {
             self.focused_inputs.insert(key.to_owned());
@@ -1603,183 +1479,6 @@ impl State {
         }
     }
 
-    fn filter(&mut self) {
-        let Some(lib) = &self.library else { return };
-        let base = self.virtual_library_indices();
-        if let Some(vl) = &self.active_virtual_library {
-            if self.scoped_categories.as_ref().is_none_or(|(k, _)| k != vl) {
-                self.scoped_categories = Some((vl.clone(), lib.categories(&base)));
-            }
-        } else {
-            self.scoped_categories = None;
-        }
-        let user_query = lib.search(&self.query.text);
-        let mut include_queries = Vec::new();
-        let mut exclude_queries = Vec::new();
-        for ((field, value), &include) in &self.tag_filters {
-            let custom_kind = if field.starts_with('#') {
-                lib.custom_columns
-                    .iter()
-                    .find(|c| c.key == *field)
-                    .map(|c| c.kind.as_str())
-            } else {
-                None
-            };
-            let expr = if field == "rating" {
-                format!("rating:={value}")
-            } else if custom_kind == Some("bool") {
-                match value.as_str() {
-                    "1" | "true" | "True" => format!("{field}:yes"),
-                    "0" | "false" | "False" => format!("{field}:no"),
-                    _ => format!("{field}:blank"),
-                }
-            } else if custom_kind == Some("rating") {
-                match value.parse::<f64>() {
-                    Ok(n) if n.is_finite() => {
-                        let stars = n / 2.0;
-                        if stars.fract() == 0.0 {
-                            format!("{field}:={}", stars as i64)
-                        } else {
-                            format!("{field}:={stars}")
-                        }
-                    }
-                    _ => format!("{field}:={value}"),
-                }
-            } else if custom_kind == Some("datetime") {
-                let date = bindery_catalogue::display_date(value);
-                if date.is_empty() {
-                    format!("{field}:false")
-                } else {
-                    format!("{field}:={date}")
-                }
-            } else {
-                let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("{field}:\"={escaped}\"")
-            };
-            if include {
-                include_queries.push(lib.search(&expr));
-            } else {
-                exclude_queries.push(lib.search(&format!("not ({expr})")));
-            }
-        }
-        let match_any = self.tag_browser_match_any;
-        let on_device_filter = self.on_device_only && self.devices.is_connected();
-
-        self.matches = base
-            .into_iter()
-            .filter(|&i| {
-                let b = &lib.books[i];
-                let inc_ok = if include_queries.is_empty() {
-                    true
-                } else if match_any {
-                    include_queries.iter().any(|q| q.matches(b))
-                } else {
-                    include_queries.iter().all(|q| q.matches(b))
-                };
-                user_query.matches(b)
-                    && inc_ok
-                    && exclude_queries.iter().all(|q| q.matches(b))
-                    && (!on_device_filter || self.on_device_book_ids.contains(&b.id))
-            })
-            .collect();
-        match self.order {
-            0 => self.matches.sort_by_cached_key(|&i| {
-                lib.books[i]
-                    .extra
-                    .get("title_sort")
-                    .and_then(|v| v.first())
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_else(|| lib.books[i].title.to_lowercase())
-            }),
-            1 => self.matches.sort_by_cached_key(|&i| {
-                lib.books[i]
-                    .extra
-                    .get("author_sort")
-                    .and_then(|v| v.first())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_else(|| lib.books[i].authors.join(" & ").to_lowercase())
-            }),
-            2 => self.matches.sort_by(|&a, &b| {
-                let (ba, bb) = (&lib.books[a], &lib.books[b]);
-                let series_key = |book: &Book, name: &str| {
-                    book.extra
-                        .get("series_sort")
-                        .and_then(|v| v.first())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_lowercase())
-                        .unwrap_or_else(|| name.to_lowercase())
-                };
-                match (&ba.series, &bb.series) {
-                    (Some(sa), Some(sb)) => series_key(ba, sa)
-                        .cmp(&series_key(bb, sb))
-                        .then_with(|| {
-                            let idx = |book: &Book| {
-                                book.extra
-                                    .get("series_index")
-                                    .and_then(|v| v.first())
-                                    .and_then(|s| s.parse::<f64>().ok())
-                                    .unwrap_or(f64::INFINITY)
-                            };
-                            idx(ba).total_cmp(&idx(bb))
-                        })
-                        .then_with(|| ba.title.to_lowercase().cmp(&bb.title.to_lowercase())),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => ba.title.to_lowercase().cmp(&bb.title.to_lowercase()),
-                }
-            }),
-            3 => self.matches.sort_by_cached_key(|&i| {
-                lib.books[i]
-                    .extra
-                    .get("date")
-                    .and_then(|v| v.first())
-                    .cloned()
-            }),
-            4 => self.matches.sort_by(|&a, &b| {
-                let rate = |book: &Book| {
-                    book.extra
-                        .get("rating")
-                        .and_then(|v| v.first())
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0)
-                };
-                rate(&lib.books[a])
-                    .total_cmp(&rate(&lib.books[b]))
-                    .then_with(|| {
-                        lib.books[a]
-                            .title
-                            .to_lowercase()
-                            .cmp(&lib.books[b].title.to_lowercase())
-                    })
-            }),
-            5 => self.matches.sort_by_cached_key(|&i| {
-                lib.books[i]
-                    .formats
-                    .iter()
-                    .map(|f| f.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-                    .to_lowercase()
-            }),
-            _ => (),
-        }
-        if self.sort_desc {
-            self.matches.reverse();
-        }
-        let pos = self
-            .matches
-            .iter()
-            .position(|&i| Some(lib.books[i].id) == self.selected);
-        self.page = pos.unwrap_or_default() / PAGE_SIZE;
-        let selected = self
-            .matches
-            .get(pos.unwrap_or_default())
-            .map(|&i| lib.books[i].id);
-        self.select(selected);
-        self.refresh_grid_covers();
-    }
-
     fn change_page(&mut self, next: usize) {
         let Some(lib) = &self.library else { return };
         if let Some(&index) = self.matches.get(next * PAGE_SIZE) {
@@ -1827,6 +1526,17 @@ impl State {
             };
             Ok(Update::Catalogue(lib, message, level))
         });
+    }
+
+    fn choose_books(tx: &mut Tx) {
+        tx.open_files(
+            dialog("Add books to the library"),
+            |s: &mut State, result, _| {
+                if let Some(files) = s.picked(result) {
+                    s.import(files);
+                }
+            },
+        );
     }
 
     fn open(tx: &mut Tx, create: bool) {
@@ -2246,11 +1956,7 @@ fn main() {
             s.open_external_files(files);
         })
         .on_close_request(|s: &mut State, _| {
-            if let Some(ed) = s.editor.as_mut()
-                && ed.is_dirty()
-                && !ed.confirm_discard
-            {
-                ed.confirm_discard = true;
+            if !s.can_leave_editor() {
                 return rune::CloseResponse::Defer;
             }
             rune::CloseResponse::Close
@@ -2259,424 +1965,6 @@ fn main() {
         app = app.menu_item(item);
     }
     app.run();
-}
-
-fn shortcut(spec: &str) -> Option<rune::Shortcut> {
-    spec.parse::<rune::Shortcut>().ok()
-}
-
-enum NativeMenuEntry {
-    Separator(&'static str),
-    Action {
-        menu: &'static str,
-        id: &'static str,
-        title: &'static str,
-        accel: Option<&'static str>,
-        action: fn(&mut State, &mut Tx),
-    },
-}
-
-const fn menu_entry(
-    menu: &'static str,
-    id: &'static str,
-    title: &'static str,
-    accel: Option<&'static str>,
-    action: fn(&mut State, &mut Tx),
-) -> NativeMenuEntry {
-    NativeMenuEntry::Action {
-        menu,
-        id,
-        title,
-        accel,
-        action,
-    }
-}
-
-const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
-    // File menu
-    menu_entry(
-        "File",
-        "menu-open-library",
-        "Open Library…",
-        Some("mod+o"),
-        |s, tx| {
-            if !s.busy && s.can_leave_editor() {
-                s.editor = None;
-                s.focused_inputs.clear();
-                State::open(tx, false);
-            }
-        },
-    ),
-    menu_entry(
-        "File",
-        "menu-create-library",
-        "Create Library…",
-        Some("mod+shift+n"),
-        |s, tx| {
-            if !s.busy && s.can_leave_editor() {
-                s.editor = None;
-                s.focused_inputs.clear();
-                State::open(tx, true);
-            }
-        },
-    ),
-    NativeMenuEntry::Separator("File"),
-    menu_entry(
-        "File",
-        "menu-add-books",
-        "Add Books…",
-        Some("mod+i"),
-        |s, tx| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                tx.open_files(
-                    dialog("Add books to the library"),
-                    |s: &mut State, result, _| {
-                        if let Some(files) = s.picked(result) {
-                            s.import(files);
-                        }
-                    },
-                );
-            }
-        },
-    ),
-    menu_entry(
-        "File",
-        "menu-add-folder",
-        "Add Folder Recursively…",
-        None,
-        |s, tx| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                tx.open_folder(
-                    dialog("Choose a folder of books to import recursively"),
-                    |s: &mut State, result, _| {
-                        if let Some(dir) = s.picked(result) {
-                            s.import_folder_recursive(&dir);
-                        }
-                    },
-                );
-            }
-        },
-    ),
-    menu_entry("File", "menu-add-empty", "Add Empty Book", None, |s, _| {
-        if s.library.is_some() && !s.busy && s.can_leave_editor() {
-            s.leave_transient_screens();
-            s.tools_visible = false;
-            s.close_devices();
-            s.add_empty_book();
-        }
-    }),
-    menu_entry(
-        "File",
-        "menu-import-purchased",
-        "Import Purchased Books…",
-        None,
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.open_protected();
-            }
-        },
-    ),
-    NativeMenuEntry::Separator("File"),
-    menu_entry(
-        "File",
-        "menu-refresh",
-        "Refresh Library",
-        Some("mod+r"),
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.editor = None;
-                s.focused_inputs.clear();
-                s.refresh();
-            }
-        },
-    ),
-    // Book menu
-    menu_entry("Book", "menu-view-book", "View Book", None, |s, tx| {
-        if !s.busy && s.selected.is_some() {
-            s.view_book(tx);
-        }
-    }),
-    menu_entry(
-        "Book",
-        "menu-edit-metadata",
-        "Edit Metadata…",
-        None,
-        |s, _| {
-            if !s.busy && s.selected.is_some() && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.edit();
-            }
-        },
-    ),
-    menu_entry(
-        "Book",
-        "menu-bulk-edit",
-        "Bulk Edit Selected…",
-        None,
-        |s, _| {
-            if !s.busy && !s.selected_books.is_empty() && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.open_bulk_editor();
-            }
-        },
-    ),
-    NativeMenuEntry::Separator("Book"),
-    menu_entry(
-        "Book",
-        "menu-convert-add",
-        "Convert & Add Formats…",
-        None,
-        |s, _| {
-            if !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()) && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.details_visible = true;
-                s.conversion_visible = true;
-            }
-        },
-    ),
-    menu_entry(
-        "Book",
-        "menu-embed-metadata",
-        "Embed Metadata",
-        None,
-        |s, _| {
-            if !s.busy
-                && let Some(id) = s.selected
-                && s.can_leave_editor()
-            {
-                s.editor = None;
-                s.focused_inputs.clear();
-                s.embed_metadata_for(vec![id]);
-            }
-        },
-    ),
-    menu_entry(
-        "Book",
-        "menu-save-disk",
-        "Save to Disk…",
-        None,
-        |s, tx| {
-            if !s.busy && s.selected.is_some() {
-                s.save_to_disk(tx);
-            }
-        },
-    ),
-    menu_entry(
-        "Book",
-        "menu-reveal-folder",
-        "Reveal Book Folder",
-        None,
-        |s, tx| {
-            if !s.busy && s.selected.is_some() {
-                s.open_book_folder(tx);
-            }
-        },
-    ),
-    menu_entry(
-        "Book",
-        "menu-copy-metadata",
-        "Copy Book Metadata",
-        None,
-        |s, tx| {
-            if !s.busy && s.selected.is_some() {
-                s.copy_book_metadata(tx);
-            }
-        },
-    ),
-    menu_entry(
-        "Book",
-        "menu-annotations",
-        "Annotations…",
-        None,
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                let book_id = s.selected;
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.open_annotations(book_id);
-            }
-        },
-    ),
-    NativeMenuEntry::Separator("Book"),
-    menu_entry(
-        "Book",
-        "menu-remove-book",
-        "Remove from Library…",
-        None,
-        |s, _| {
-            if !s.busy && s.selected.is_some() && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.details_visible = true;
-                s.confirming_removal = true;
-            }
-        },
-    ),
-    // View menu
-    menu_entry(
-        "View",
-        "menu-toggle-tag-browser",
-        "Toggle Tag Browser",
-        Some("mod+shift+t"),
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.tag_browser_open = !s.tag_browser_open;
-            }
-        },
-    ),
-    menu_entry(
-        "View",
-        "menu-toggle-cover-grid",
-        "Toggle Cover Grid",
-        Some("mod+shift+g"),
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.cover_grid = !s.cover_grid;
-                s.refresh_grid_covers();
-            }
-        },
-    ),
-    menu_entry(
-        "View",
-        "menu-toggle-details",
-        "Toggle Book Details",
-        Some("mod+shift+d"),
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.tools_visible = false;
-                s.close_devices();
-                s.details_visible = !s.details_visible;
-            }
-        },
-    ),
-    NativeMenuEntry::Separator("View"),
-    menu_entry(
-        "View",
-        "menu-find-book-text",
-        "Find in Book Text…",
-        Some("mod+shift+f"),
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.full_text = Some(Default::default());
-                s.clear_message();
-            }
-        },
-    ),
-    menu_entry(
-        "View",
-        "menu-cycle-theme",
-        "Cycle Theme (Auto / Light / Dark)",
-        None,
-        |s, tx| {
-            if !s.busy {
-                s.cycle_theme(tx);
-            }
-        },
-    ),
-    // Tools menu
-    menu_entry(
-        "Tools",
-        "menu-library-tools",
-        "Library Tools",
-        None,
-        |s, _| {
-            if !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.open_tools();
-            }
-        },
-    ),
-    menu_entry("Tools", "menu-devices", "Devices", None, |s, _| {
-        if !s.busy && s.can_leave_editor() {
-            s.leave_transient_screens();
-            s.tools_visible = false;
-            s.show_devices();
-        }
-    }),
-    NativeMenuEntry::Separator("Tools"),
-    menu_entry(
-        "Tools",
-        "menu-preferences",
-        "Preferences…",
-        Some("mod+comma"),
-        |s, _| {
-            if !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.open_tools();
-                s.tools.select_preferences_tab();
-            }
-        },
-    ),
-    // Help menu
-    menu_entry(
-        "Help",
-        "menu-shortcuts",
-        "Keyboard Shortcuts",
-        Some("mod+slash"),
-        |s, _| {
-            s.shortcuts_open = !s.shortcuts_open;
-        },
-    ),
-];
-
-pub(crate) fn native_menu_items() -> Vec<rune::MenuItem<State>> {
-    NATIVE_MENU_ENTRIES
-        .iter()
-        .map(|entry| match *entry {
-            NativeMenuEntry::Separator(menu) => rune::MenuItem::separator().menu(menu),
-            NativeMenuEntry::Action {
-                menu,
-                id,
-                title,
-                accel,
-                action,
-            } => {
-                let mut item = rune::MenuItem::new(title, action).id(id).menu(menu);
-                if let Some(sc) = accel.and_then(shortcut) {
-                    item = item.key_equivalent(sc).keys_first();
-                }
-                item
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-pub(crate) fn trigger_native_menu(state: &mut State, id: &str, tx: &mut Tx) -> bool {
-    for entry in NATIVE_MENU_ENTRIES {
-        if let NativeMenuEntry::Action {
-            id: entry_id,
-            action,
-            ..
-        } = *entry
-            && entry_id == id
-        {
-            action(state, tx);
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn preferred_convertible_format<'a>(

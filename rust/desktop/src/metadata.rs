@@ -2,17 +2,16 @@
 use crate::{
     Book, Library, State, Update,
     actions::{self, Result},
-    cover, dialog,
+    cover,
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, danger_button, field_label, filled_button, headline,
-        multiline_field, muted, section, segmented_control, status_banner, text_field,
-        tonal_button, top_bar,
+        multiline_field, muted, section, segmented_control, status_banner, text_field, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
 use rune_kit::{
-    Card, Collapsible, DateField, DateFieldState, Divider, Field, NumberField, NumberFieldState,
+    Card, Collapsible, DateField, DateFieldState, Divider, NumberField, NumberFieldState,
     ScrollBar, Select, SelectAppearance,
 };
 use std::{
@@ -22,6 +21,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod cover_art;
 
 const FIELDS: [(&str, &str); 13] = [
     ("title", "Title"),
@@ -1336,59 +1337,12 @@ impl State {
         }
     }
 
-    fn change_cover(&mut self, operation: &str) {
-        let Some(e) = &mut self.editor else { return };
-        let book_id = e.book_id;
-        let to = e.output();
-        if operation == "generate" {
-            let title = e.value("title").to_owned();
-            let authors = e.value("authors").to_owned();
-            self.run("Generating cover…", move || {
-                ensure_parent_dir(&to)?;
-                cover::generate(&title, &authors, &to)?;
-                Ok(Update::CoverDraftReady(book_id, to, String::new()))
-            });
-            return;
-        }
-        let Some(from) = e.cover_path.clone() else {
-            return;
-        };
-        match operation {
-            "crop" => {
-                let parsed = e
-                    .crop_box
-                    .text
-                    .split(',')
-                    .map(|v| v.trim().parse::<u32>())
-                    .collect::<std::result::Result<Vec<_>, _>>();
-                let [x, y, w, h] = match parsed.as_deref() {
-                    Ok([x, y, w, h]) => [*x, *y, *w, *h],
-                    _ => {
-                        self.set_error("Enter x, y, width, and height in pixels.");
-                        return;
-                    }
-                };
-                self.run("Cropping cover…", move || {
-                    ensure_parent_dir(&to)?;
-                    cover::crop(&from, &to, x, y, w, h)?;
-                    Ok(Update::CoverDraftReady(book_id, to, String::new()))
-                });
-            }
-            "rotate-left" => self.run("Rotating cover…", move || {
-                ensure_parent_dir(&to)?;
-                cover::rotate(&from, &to, false)?;
-                Ok(Update::CoverDraftReady(book_id, to, String::new()))
-            }),
-            "trim" => self.run("Trimming cover borders…", move || {
-                ensure_parent_dir(&to)?;
-                cover::trim(&from, &to)?;
-                Ok(Update::CoverDraftReady(book_id, to, String::new()))
-            }),
-            _ => self.run("Rotating cover…", move || {
-                ensure_parent_dir(&to)?;
-                cover::rotate(&from, &to, true)?;
-                Ok(Update::CoverDraftReady(book_id, to, String::new()))
-            }),
+    fn cancel_metadata(&mut self) {
+        if self.can_leave_editor() {
+            self.editor = None;
+            self.pending_edit_book = None;
+            self.focused_inputs.clear();
+            self.clear_message();
         }
     }
 
@@ -2118,6 +2072,20 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
     fields
 }
 
+impl State {
+    fn custom_field_mut(&mut self, index: usize) -> Option<&mut CustomField> {
+        self.editor.as_mut()?.custom.get_mut(index)
+    }
+
+    fn custom_text_mut(&mut self, index: usize) -> &mut TextEdit {
+        self.editor
+            .as_mut()
+            .and_then(|ed| ed.custom.get_mut(index))
+            .map(|row| &mut row.draft)
+            .unwrap_or(&mut self.scratch_edit)
+    }
+}
+
 fn custom_field_row(
     editor: &Editor,
     i: usize,
@@ -2126,10 +2094,9 @@ fn custom_field_row(
     ready: bool,
     overlays: &mut Vec<El>,
 ) -> El {
-    let kit = theme::kit_ref(p);
     let key = &cf.key;
     let name = &cf.name;
-    let field_key = format!("custom-{key}");
+    let field_key = || format!("custom-{key}");
     let mut header = row()
         .w_full()
         .center_y()
@@ -2146,9 +2113,7 @@ fn custom_field_row(
                     p,
                     ready,
                     move |s, _| {
-                        if let Some(ed) = s.editor.as_mut()
-                            && let Some(row) = ed.custom.get_mut(i)
-                        {
+                        if let Some(row) = s.custom_field_mut(i) {
                             row.draft = TextEdit::new(bindery_catalogue::local_today());
                             row.sync_typed_state();
                         }
@@ -2160,9 +2125,7 @@ fn custom_field_row(
                     p,
                     ready,
                     move |s, _| {
-                        if let Some(ed) = s.editor.as_mut()
-                            && let Some(row) = ed.custom.get_mut(i)
-                        {
+                        if let Some(row) = s.custom_field_mut(i) {
                             if let Some(df) = row.date.as_mut() {
                                 df.close_picker();
                             }
@@ -2171,34 +2134,7 @@ fn custom_field_row(
                         }
                     },
                 ));
-            let empty_date = DateFieldState::empty();
-            let date_state = cf.date.as_ref().unwrap_or(&empty_date);
-            let mut date_el = DateField::new(date_state)
-                .key(field_key)
-                .label(name.clone())
-                .width(None)
-                .disabled(!ready)
-                .on_edit(move |s: &mut State| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                        && let Some(df) = row.date.as_mut()
-                    {
-                        df
-                    } else {
-                        &mut s.scratch_date
-                    }
-                })
-                .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
-                        row.draft = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
-                    }
-                });
-            if let Some(today) = theme::local_today_date() {
-                date_el = date_el.today(today);
-            }
-            date_el.build(kit, overlays)
+            custom_date(cf, i, p, ready, overlays)
         }
         "bool" => {
             let sel = match cf.draft.text.trim().to_ascii_lowercase().as_str() {
@@ -2207,16 +2143,14 @@ fn custom_field_row(
                 _ => 0,
             };
             row().child(segmented_control(
-                field_key,
+                field_key(),
                 name.clone(),
                 &["Unset", "Yes", "No"],
                 sel,
                 p,
                 ready,
                 move |s, idx, _| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
+                    if let Some(row) = s.custom_field_mut(i) {
                         let val = match idx {
                             1 => "true",
                             2 => "false",
@@ -2227,57 +2161,7 @@ fn custom_field_row(
                 },
             ))
         }
-        "enumeration" => {
-            let none_label = if cf.enum_values.iter().any(|v| v == "None") {
-                "(None)"
-            } else {
-                "None"
-            };
-            let mut options = Vec::with_capacity(cf.enum_values.len() + 2);
-            options.push(none_label.to_owned());
-            options.extend(cf.enum_values.iter().cloned());
-            if !cf.draft.text.is_empty() && !cf.enum_values.iter().any(|v| v == &cf.draft.text) {
-                options.push(cf.draft.text.clone());
-            }
-            let current = if cf.draft.text.is_empty() {
-                none_label
-            } else {
-                cf.draft.text.as_str()
-            };
-            let options_for_choose = options.clone();
-            Select::new(field_key, &options)
-                .appearance(SelectAppearance::Field)
-                .fill()
-                .label(name.clone())
-                .current(Some(current))
-                .open(cf.select_open)
-                .disabled(!ready)
-                .on_toggle(move |s: &mut State| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
-                        row.select_open = !row.select_open;
-                    }
-                })
-                .on_close(move |s: &mut State| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
-                        row.select_open = false;
-                    }
-                })
-                .on_choose(move |s: &mut State, picked: &str, _| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
-                        let idx = options_for_choose.iter().position(|o| o == picked);
-                        let val = if idx == Some(0) { "" } else { picked };
-                        row.draft = TextEdit::new(val);
-                        row.select_open = false;
-                    }
-                })
-                .build(kit, overlays)
-        }
+        "enumeration" => custom_choice(cf, i, p, ready, overlays),
         "rating" => {
             let sel = cf
                 .draft
@@ -2288,16 +2172,14 @@ fn custom_field_row(
                 .map(|n| ((n / 2.0).round() as usize).clamp(0, 5))
                 .unwrap_or(0);
             row().child(segmented_control(
-                field_key,
+                field_key(),
                 name.clone(),
                 &["None", "★", "★★", "★★★", "★★★★", "★★★★★"],
                 sel,
                 p,
                 ready,
                 move |s, idx, _| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
+                    if let Some(row) = s.custom_field_mut(i) {
                         let val = if idx == 0 {
                             String::new()
                         } else {
@@ -2308,77 +2190,24 @@ fn custom_field_row(
                 },
             ))
         }
-        "comments" => multiline_field(&cf.draft, field_key, name.clone(), p, ready, move |s| {
-            if let Some(ed) = s.editor.as_mut()
-                && let Some(row) = ed.custom.get_mut(i)
-            {
-                &mut row.draft
-            } else {
-                &mut s.scratch_edit
-            }
+        "comments" => multiline_field(&cf.draft, field_key(), name.clone(), p, ready, move |s| {
+            s.custom_text_mut(i)
         }),
-        "int" | "float" => {
-            let is_int = cf.kind == "int";
-            let is_series_index = key.ends_with("_index");
-            let empty_num = NumberFieldState::empty();
-            let num_state = cf.number.as_ref().unwrap_or(&empty_num);
-            let mut nf = NumberField::new(num_state)
-                .label(name.clone())
-                .step(1.0)
-                .stepper(true)
-                .width(None)
-                .caret_color(p.primary)
-                .disabled(!ready)
-                .on_edit(move |s: &mut State| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                        && let Some(num) = row.number.as_mut()
-                    {
-                        num
-                    } else {
-                        &mut s.scratch_number
-                    }
-                })
-                .on_change(move |s: &mut State, val: Option<f64>| {
-                    if let Some(ed) = s.editor.as_mut()
-                        && let Some(row) = ed.custom.get_mut(i)
-                    {
-                        let txt = val
-                            .map(|v| {
-                                if is_int {
-                                    (v.round() as i64).to_string()
-                                } else {
-                                    v.to_string()
-                                }
-                            })
-                            .unwrap_or_default();
-                        row.draft = TextEdit::new(txt);
-                        if let Some(num) = row.number.as_ref() {
-                            row.number_synced = num.text().to_owned();
-                        }
-                    }
-                });
-            if is_int {
-                nf = nf.integer();
-            } else if is_series_index {
-                nf = nf.min(0.0).decimals(2).allow_empty(false);
-            }
-            nf.build(kit).key(field_key)
-        }
+        "int" | "float" => custom_number(cf, i, p, ready),
         _ => {
             supports_suggestions = true;
             if let Some(picker) = value_picker_combobox(editor, key, name, p, ready, overlays) {
                 header = header.child(picker);
             }
-            text_field(&cf.draft, field_key, name.clone(), "", p, ready, move |s| {
-                if let Some(ed) = s.editor.as_mut()
-                    && let Some(row) = ed.custom.get_mut(i)
-                {
-                    &mut row.draft
-                } else {
-                    &mut s.scratch_edit
-                }
-            })
+            text_field(
+                &cf.draft,
+                field_key(),
+                name.clone(),
+                "",
+                p,
+                ready,
+                move |s| s.custom_text_mut(i),
+            )
         }
     };
 
@@ -2406,369 +2235,130 @@ fn custom_field_row(
     custom_box
 }
 
-fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
+fn custom_date(cf: &CustomField, i: usize, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
-    let mut art = card(p)
-        .key("cover-drop-target")
-        .w_full()
-        .shrink_by(0.)
-        .padding(18.)
-        .gap(12.)
-        .accepts_extensions(&["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"])
-        .on_drop_hover(|s: &mut State, over, _| {
-            if let Some(ed) = s.editor.as_mut() {
-                ed.drop_hover_cover = over;
-            }
+    let field_key = format!("custom-{}", cf.key);
+    let empty_date = DateFieldState::empty();
+    let date_state = cf.date.as_ref().unwrap_or(&empty_date);
+    let mut date_el = DateField::new(date_state)
+        .key(field_key)
+        .label(cf.name.clone())
+        .width(None)
+        .disabled(!ready)
+        .on_edit(move |s: &mut State| {
+            s.editor
+                .as_mut()
+                .and_then(|ed| ed.custom.get_mut(i))
+                .and_then(|row| row.date.as_mut())
+                .unwrap_or(&mut s.scratch_date)
         })
-        .on_drop_files(|s: &mut State, files, _| {
-            if let Some(ed) = s.editor.as_mut() {
-                ed.drop_hover_cover = false;
+        .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
+            if let Some(row) = s.custom_field_mut(i) {
+                row.draft = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
             }
-            if !s.busy
-                && let Some(first) = files.first()
-            {
-                let _ = s.set_cover_draft(Some(first.clone()));
-            }
-        })
-        .child(section("Cover art", p));
-    if editor.drop_hover_cover {
-        art = art.border(2., p.primary).child(badge(
-            "Drop image to set as cover",
-            BadgeTone::Primary,
-            p,
-        ));
+        });
+    if let Some(today) = theme::local_today_date() {
+        date_el = date_el.today(today);
     }
-    if let Some(img) = &editor.preview {
-        let mut preview_box = col()
-            .key("cover-preview-box")
-            .w_full()
-            .py(14.)
-            .gap(8.)
-            .radius(12.)
-            .fill(p.surface_container_high)
-            .border(1., p.outline_variant)
-            .center()
-            .child(
-                col()
-                    .w(128.)
-                    .h(192.)
-                    .radius(6.)
-                    .shadow(2., 10., p.shadow)
-                    .child(
-                        el().w(128.)
-                            .h(192.)
-                            .radius(6.)
-                            .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
-                    ),
-            );
-        if let Some((w, h)) = editor.cover_dims {
-            preview_box = preview_box.child(muted(format!("{w} × {h} px"), p));
-        }
-        art = art.child(preview_box);
+    date_el.build(kit, overlays)
+}
+
+fn custom_choice(
+    cf: &CustomField,
+    i: usize,
+    p: Palette,
+    ready: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let kit = theme::kit_ref(p);
+    let field_key = format!("custom-{}", cf.key);
+    let none_label = if cf.enum_values.iter().any(|v| v == "None") {
+        "(None)"
     } else {
-        art = art.child(
-            col()
-                .key("cover-empty-box")
-                .w_full()
-                .h(140.)
-                .radius(12.)
-                .fill(p.surface_container_high)
-                .border(1., p.outline_variant)
-                .center()
-                .child(muted("No cover image", p)),
-        );
+        "None"
+    };
+    let mut options = Vec::with_capacity(cf.enum_values.len() + 2);
+    options.push(none_label);
+    options.extend(cf.enum_values.iter().map(String::as_str));
+    if !cf.draft.text.is_empty() && !cf.enum_values.iter().any(|v| v == &cf.draft.text) {
+        options.push(cf.draft.text.as_str());
     }
-    art = art
-        .child(
-            row()
-                .w_full()
-                .gap(6.)
-                .child(
-                    tonal_button("replace-cover", "Choose image…", p, ready, |_, tx| {
-                        tx.open_file(
-                            dialog("Choose a book cover")
-                                .filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
-                            |s: &mut State, answer, _| {
-                                if let Some(path) = s.picked(answer) {
-                                    let _ = s.set_cover_draft(Some(path));
-                                }
-                            },
-                        )
+    let current = if cf.draft.text.is_empty() {
+        none_label
+    } else {
+        cf.draft.text.as_str()
+    };
+    Select::new(field_key, &options)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .label(cf.name.clone())
+        .current(Some(current))
+        .open(cf.select_open)
+        .disabled(!ready)
+        .on_toggle(move |s: &mut State| {
+            if let Some(row) = s.custom_field_mut(i) {
+                row.select_open = !row.select_open;
+            }
+        })
+        .on_close(move |s: &mut State| {
+            if let Some(row) = s.custom_field_mut(i) {
+                row.select_open = false;
+            }
+        })
+        .on_choose(move |s: &mut State, picked: &str, _| {
+            if let Some(row) = s.custom_field_mut(i) {
+                let val = if picked == none_label { "" } else { picked };
+                row.draft = TextEdit::new(val);
+                row.select_open = false;
+            }
+        })
+        .build(kit, overlays)
+}
+
+fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
+    let kit = theme::kit_ref(p);
+    let field_key = format!("custom-{}", cf.key);
+    let is_int = cf.kind == "int";
+    let is_series_index = cf.key.ends_with("_index");
+    let empty_num = NumberFieldState::empty();
+    let num_state = cf.number.as_ref().unwrap_or(&empty_num);
+    let mut nf = NumberField::new(num_state)
+        .label(cf.name.clone())
+        .step(1.0)
+        .stepper(true)
+        .width(None)
+        .caret_color(p.primary)
+        .disabled(!ready)
+        .on_edit(move |s: &mut State| {
+            s.editor
+                .as_mut()
+                .and_then(|ed| ed.custom.get_mut(i))
+                .and_then(|row| row.number.as_mut())
+                .unwrap_or(&mut s.scratch_number)
+        })
+        .on_change(move |s: &mut State, val: Option<f64>| {
+            if let Some(row) = s.custom_field_mut(i) {
+                let txt = val
+                    .map(|v| {
+                        if is_int {
+                            (v.round() as i64).to_string()
+                        } else {
+                            v.to_string()
+                        }
                     })
-                    .grow(1.),
-                )
-                .child(
-                    button("generate-cover", "Generate", p, ready, |s, _| {
-                        s.change_cover("generate")
-                    })
-                    .grow(1.),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.)
-                .child(
-                    button("paste-cover", "Paste cover", p, ready, |_, tx| {
-                        State::paste_cover_from_clipboard(tx)
-                    })
-                    .grow(1.),
-                )
-                .child(
-                    button(
-                        "copy-cover",
-                        "Copy cover",
-                        p,
-                        ready && editor.preview.is_some(),
-                        |s, _| s.copy_cover_to_clipboard(),
-                    )
-                    .grow(1.),
-                ),
-        );
-    if let Some((_, editions)) = &editor.editions {
-        let mut list = col()
-            .key("metadata-editions")
-            .w_full()
-            .gap(8.)
-            .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(section("Matching editions", p));
-        for (index, edition) in editions.iter().enumerate() {
-            let description = ["title", "authors", "publisher", "pubdate"]
-                .into_iter()
-                .filter_map(|k| edition.values.get(k))
-                .chain(edition.identifiers.get("isbn"))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" · ");
-            list = list.child(button(
-                &format!("metadata-edition-{index}"),
-                &description,
-                p,
-                ready,
-                move |s, _| s.select_edition(index),
-            ));
-        }
-        art = art.child(list);
-    }
-    if editor.kindle_editions.len() > 1 {
-        let mut list = col()
-            .key("metadata-kindle-editions")
-            .w_full()
-            .gap(8.)
-            .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(section("Kindle editions", p));
-        for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
-            let selected = path.clone();
-            list = list.child(button(
-                &format!("kindle-edition-{i}"),
-                label,
-                p,
-                ready,
-                move |s, _| {
-                    let _ = s.set_cover_draft(Some(selected.clone()));
-                },
-            ));
-        }
-        art = art.child(list);
-    }
-    if editor.cover_path.is_some() {
-        art = art.child(
-            col()
-                .key("metadata-cover-tools")
-                .w_full()
-                .gap(8.)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .child(
-                            button("rotate-left", "Rotate left", p, ready, |s, _| {
-                                s.change_cover("rotate-left")
-                            })
-                            .grow(1.),
-                        )
-                        .child(
-                            button("rotate", "Rotate right", p, ready, |s, _| {
-                                s.change_cover("rotate")
-                            })
-                            .grow(1.),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .child(
-                            button("trim-cover", "Trim borders", p, ready, |s, _| {
-                                s.change_cover("trim")
-                            })
-                            .grow(1.),
-                        )
-                        .child(
-                            button("save-cover-file", "Save cover…", p, ready, |_, tx| {
-                                let opts = rune::FileDialogOptions {
-                                    file_name: Some("cover.jpg".to_owned()),
-                                    ..dialog("Save cover image")
-                                };
-                                tx.save_file(opts, |s: &mut State, answer, _| {
-                                    if let Some(dest) = s.picked(answer)
-                                        && let Some(src) =
-                                            s.editor.as_ref().and_then(|e| e.cover_path.clone())
-                                    {
-                                        let root = s.root();
-                                        s.run("Saving cover…", move || {
-                                            actions::save_file_copy(root.as_deref(), &src, &dest)?;
-                                            Ok(Update::Notice(
-                                                format!("Saved cover to {}.", dest.display()),
-                                                theme::StatusLevel::Success,
-                                            ))
-                                        });
-                                    }
-                                });
-                            })
-                            .grow(1.),
-                        ),
-                )
-                .child(
-                    Field::new()
-                        .label("Crop (x, y, width, height in px)")
-                        .control(
-                            row()
-                                .w_full()
-                                .gap(6.)
-                                .center_y()
-                                .child(
-                                    text_field(
-                                        &editor.crop_box,
-                                        "crop-box",
-                                        "Crop rectangle",
-                                        "0, 0, width, height",
-                                        p,
-                                        ready,
-                                        |s: &mut State| {
-                                            if let Some(ed) = s.editor.as_mut() {
-                                                &mut ed.crop_box
-                                            } else {
-                                                &mut s.scratch_edit
-                                            }
-                                        },
-                                    )
-                                    .grow(1.)
-                                    .min_w(0.),
-                                )
-                                .child(button("crop", "Crop", p, ready, |s, _| {
-                                    s.change_cover("crop")
-                                })),
-                        )
-                        .build(kit),
-                )
-                .child(
-                    row().w_full().pt(2.).child(
-                        danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
-                            let _ = s.set_cover_draft(None);
-                        })
-                        .grow(1.),
-                    ),
-                ),
-        );
-    }
-    if !editor.book_formats.is_empty() {
-        let fmt_labels: Vec<&str> = editor
-            .book_formats
-            .iter()
-            .map(|(n, _)| n.as_str())
-            .collect();
-        let fmt_picker = segmented_control(
-            "meta-formats",
-            "Source format",
-            &fmt_labels,
-            editor
-                .selected_format
-                .min(fmt_labels.len().saturating_sub(1)),
-            p,
-            ready,
-            |s, idx, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.selected_format = idx;
+                    .unwrap_or_default();
+                row.draft = TextEdit::new(txt);
+                if let Some(num) = row.number.as_ref() {
+                    row.number_synced = num.text().to_owned();
                 }
-            },
-        );
-        art = art.child(
-            col()
-                .key("metadata-from-format")
-                .w_full()
-                .gap(8.)
-                .child(Divider::horizontal().build(kit).opacity(0.5))
-                .child(section("From book format", p))
-                .child(fmt_picker)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .child(
-                            button("extract-meta-format", "Read metadata", p, ready, |s, _| {
-                                s.extract_from_format(false)
-                            })
-                            .grow(1.),
-                        )
-                        .child(
-                            button("extract-cover-format", "Extract cover", p, ready, |s, _| {
-                                s.extract_from_format(true)
-                            })
-                            .grow(1.),
-                        ),
-                ),
-        );
+            }
+        });
+    if is_int {
+        nf = nf.integer();
+    } else if is_series_index {
+        nf = nf.min(0.0).decimals(2).allow_empty(false);
     }
-    art.child(
-        col()
-            .key("metadata-download-section")
-            .w_full()
-            .gap(12.)
-            .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(section("Download metadata", p))
-            .child(muted(
-                "Look up bibliographic fields and covers from configured sources before saving.",
-                p,
-            ))
-            .child(
-                row().w_full().child(
-                    tonal_button("lookup-all", "Configured sources", p, ready, |s, _| {
-                        s.download_metadata(None)
-                    })
-                    .grow(1.),
-                ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.)
-                    .child(
-                        button("lookup-amazon", "Amazon", p, ready, |s, _| {
-                            s.download_metadata(Some("Amazon.com"))
-                        })
-                        .grow(1.),
-                    )
-                    .child(
-                        button("lookup-google", "Google Books", p, ready, |s, _| {
-                            s.download_metadata(Some("Google"))
-                        })
-                        .grow(1.),
-                    ),
-            )
-            .child(
-                row().w_full().child(
-                    button(
-                        "lookup-kindle-hires",
-                        "Download Kindle covers",
-                        p,
-                        ready,
-                        |s, _| s.download_metadata(Some(bindery_providers::KINDLE_COVERS)),
-                    )
-                    .grow(1.),
-                ),
-            ),
-    )
+    nf.build(kit).key(field_key)
 }
 
 fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
@@ -2825,17 +2415,7 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
         }));
     }
     bar.child(button("cancel", "Cancel", p, ready, |s, _| {
-        if let Some(ed) = s.editor.as_mut()
-            && ed.is_dirty()
-            && !ed.confirm_discard
-        {
-            ed.confirm_discard = true;
-            return;
-        }
-        s.editor = None;
-        s.pending_edit_book = None;
-        s.focused_inputs.clear();
-        s.clear_message();
+        s.cancel_metadata()
     }))
     .child(filled_button("save", "Save changes", p, ready, |s, _| {
         s.save_metadata()
@@ -2846,7 +2426,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let fields = metadata_fields_card(editor, p, ready, overlays);
-    let art = cover_art_card(editor, p, ready);
+    let art = cover_art::card_view(editor, p, ready);
     let bar = metadata_top_bar(s, editor, p, ready);
 
     let mut root = col()
@@ -2870,17 +2450,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 if s.editor.as_ref().is_some_and(Editor::has_open_popover) {
                     return false;
                 }
-                if let Some(ed) = s.editor.as_mut()
-                    && ed.is_dirty()
-                    && !ed.confirm_discard
-                {
-                    ed.confirm_discard = true;
-                    return true;
-                }
-                s.editor = None;
-                s.pending_edit_book = None;
-                s.focused_inputs.clear();
-                s.clear_message();
+                s.cancel_metadata();
                 true
             } else {
                 false
@@ -2905,12 +2475,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                             p,
                             ready,
                             true,
-                            |s, _| {
-                                s.editor = None;
-                                s.pending_edit_book = None;
-                                s.focused_inputs.clear();
-                                s.clear_message();
-                            },
+                            |s, _| s.cancel_metadata(),
                         ))
                         .action(button(
                             "metadata-discard-no",

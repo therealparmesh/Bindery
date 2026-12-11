@@ -1,5 +1,5 @@
 use crate::{
-    Library, PAGE_SIZE, State, actions, duplicates, export_settings, parse_library_arg, ui,
+    Library, PAGE_SIZE, Sort, State, actions, duplicates, export_settings, parse_library_arg, ui,
 };
 use rune::TextEdit;
 use std::{ffi::OsString, fs, path::PathBuf};
@@ -198,14 +198,14 @@ fn state_set_library_and_search_filter_select_and_sort_books() {
     state.filter();
     assert_eq!(state.matches.len(), 2);
 
-    // Clear query and test all sort orders (title, author, series, date).
+    // Clear query and test all sort orders.
     state.query = TextEdit::new("");
-    for order in 0..=3 {
+    for order in Sort::ALL {
         state.order = order;
         state.filter();
         assert_eq!(state.matches.len(), 4);
     }
-    state.order = 1; // author ascending
+    state.order = Sort::Author; // author ascending
     state.filter();
     let lib = state.library.as_ref().unwrap();
     let authors: Vec<_> = state
@@ -580,7 +580,7 @@ fn series_sort_orders_numerically_and_places_standalone_books_last() {
 
     let mut state = State::default();
     state.set_library(Library::open(&lib).unwrap());
-    state.order = 2;
+    state.order = Sort::Series;
     state.filter();
     let loaded = state.library.as_ref().unwrap();
     let titles: Vec<_> = state
@@ -1689,7 +1689,7 @@ fn tag_browser_custom_bool_rating_datetime_filters_and_author_sort() {
     state.set_library(Library::open(&lib).unwrap());
 
     // Author sort uses author_sort ("Alpha, Zara" before "Zulu, Aaron")
-    state.order = 1;
+    state.order = Sort::Author;
     state.sort_desc = false;
     state.filter();
     assert_eq!(
@@ -2315,6 +2315,23 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     rt.key(rune::Key::Text(" Edited".into()).into());
     rt.frame(0.5);
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    // Busy commands must not consume the first discard prompt.
+    rt.state.busy = true;
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-toggle-details", tx)));
+    assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
+    rt.state.busy = false;
+    for command in [
+        "menu-add-books",
+        "menu-toggle-details",
+        "menu-edit-metadata",
+        "menu-devices",
+    ] {
+        rt.update(|s, tx| assert!(crate::trigger_native_menu(s, command, tx)));
+        let editor = rt.state.editor.as_mut().unwrap();
+        assert!(editor.confirm_discard && editor.is_dirty(), "{command}");
+        editor.confirm_discard = false;
+    }
 
     // Triggering menu-embed-metadata while editor is dirty prompts discard instead of embedding.
     rt.update(|s, tx| {
@@ -3341,4 +3358,28 @@ fn pass3_audit_regressions() {
         rt.state.message
     );
     assert!(rt.state.message.contains("1 error"));
+}
+
+#[test]
+fn tag_matching_keeps_exclusions_when_switching_between_any_and_all() {
+    let (_dir, root) = make_library(6);
+    let mut s = State::default();
+    s.set_library(Library::open(&root).unwrap());
+    s.toggle_tag_filter("tags", "Even");
+    s.toggle_tag_filter("series", "Series 0");
+    s.toggle_tag_filter("authors", "Author 02");
+    s.toggle_tag_filter("authors", "Author 02");
+    let ids = |s: &State| {
+        let books = &s.library.as_ref().unwrap().books;
+        s.matches.iter().map(|&i| books[i].id).collect::<Vec<_>>()
+    };
+    s.tag_browser_match_any = false;
+    s.filter();
+    assert_eq!(ids(&s), [1]);
+    s.tag_browser_match_any = true;
+    s.filter();
+    assert_eq!(ids(&s), [5, 4, 1]);
+    s.sort_desc = true;
+    s.filter();
+    assert_eq!(ids(&s), [1, 4, 5]);
 }

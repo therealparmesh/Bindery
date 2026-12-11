@@ -1,4 +1,5 @@
 //! Drive the Rune editor against a temporary native catalogue, including a custom column.
+use super::cover_art::CoverEdit;
 use super::*;
 use crate::{Library, ui};
 use rune::{Env, Runtime};
@@ -128,7 +129,13 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     };
 
     // Cancel via the rendered control after rotating the original cover and editing a field.
-    state.change_cover("rotate");
+    let previous = state.editor.as_ref().unwrap().cover_path.clone();
+    state.editor.as_mut().unwrap().crop_box = TextEdit::new("10, 20, 30");
+    state.change_cover(CoverEdit::Crop);
+    assert!(!state.busy);
+    assert!(state.message.contains("width"));
+    assert_eq!(state.editor.as_ref().unwrap().cover_path, previous);
+    state.change_cover(CoverEdit::RotateRight);
     wait_job(&mut state);
     edit_field(&mut state, "title", "Canceled title");
     let draft = state.editor.as_ref().unwrap().cover_path.clone().unwrap();
@@ -241,7 +248,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     check_preview(e.preview.as_ref().unwrap());
     assert_eq!(e.crop_box.text, "0, 0, 80, 110");
     e.crop_box = TextEdit::new("10, 20, 35, 50");
-    state.change_cover("crop");
+    state.change_cover(CoverEdit::Crop);
     wait_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     assert!(
@@ -285,7 +292,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     // update even while a previous frame keeps a handle to the old texture alive.
     let old_preview = state.cover.clone().unwrap();
     check_preview(&old_preview);
-    state.change_cover("rotate");
+    state.change_cover(CoverEdit::RotateRight);
     wait_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     actions::set_fields(&root, 1, &changes).unwrap();
