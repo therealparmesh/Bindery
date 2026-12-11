@@ -125,23 +125,32 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         None
     };
 
-    let _staged_dir;
-    let (convert_source, staged_ok) = if !can_embed(dest) && can_embed(source) {
-        let tmp = tempfile::tempdir()?;
-        let name = source.file_name().ok_or("Missing source filename")?;
-        let staged = tmp.path().join(name);
-        if fs::copy(source, &staged).is_ok() && edit_metadata(&m, &staged, cover.as_deref()).is_ok()
+    // Check the original paths before a temporary copy obscures the input.
+    if dest.is_dir() {
+        let destination = dest.canonicalize()?;
+        if root.canonicalize()?.starts_with(&destination)
+            || source.canonicalize()?.starts_with(&destination)
         {
-            _staged_dir = Some(tmp);
-            (staged, true)
+            return Err(
+                "Choose a destination that does not contain the library or input book.".into(),
+            );
+        }
+    }
+    let embed_output = can_embed(dest);
+    let staged = if !embed_output && can_embed(source) {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp
+            .path()
+            .join(source.file_name().ok_or("Missing source filename")?);
+        if fs::copy(source, &path).is_ok() && edit_metadata(&m, &path, cover.as_deref()).is_ok() {
+            Some((tmp, path))
         } else {
-            _staged_dir = None;
-            (source.to_path_buf(), false)
+            None
         }
     } else {
-        _staged_dir = None;
-        (source.to_path_buf(), false)
+        None
     };
+    let convert_source = staged.as_ref().map_or(source, |(_, path)| path.as_path());
 
     let source_writes_authors = source
         .extension()
@@ -151,7 +160,7 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         opts.title = Some(title.to_owned());
     }
-    if (!staged_ok || !source_writes_authors)
+    if (staged.is_none() || !source_writes_authors)
         && let Some(authors) = m["authors"].as_array()
     {
         let joined: Vec<&str> = authors
@@ -168,9 +177,21 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         opts.cover_image = Some((bytes.clone(), "jpg".into()));
     }
 
-    bindery_formats::convert_with_options(&convert_source, dest, &opts)?;
-    if can_embed(dest) {
-        edit_metadata(&m, dest, cover.as_deref())?;
+    if embed_output {
+        // Keep a previous export intact if embedding metadata fails after encoding.
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let tmp = tempfile::tempdir_in(parent)?;
+        let output = tmp
+            .path()
+            .join(dest.file_name().ok_or("Missing output filename")?);
+        bindery_formats::convert_with_options(convert_source, &output, &opts)?;
+        edit_metadata(&m, &output, cover.as_deref())?;
+        fs::rename(output, dest)?;
+    } else {
+        bindery_formats::convert_with_options(convert_source, dest, &opts)?;
     }
     Ok(())
 }

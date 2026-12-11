@@ -15,6 +15,7 @@ pub use roxmltree as xml;
 mod docx_metadata;
 mod edit;
 mod fb2_metadata;
+mod kindle_authors;
 mod kindle_metadata;
 mod metadata;
 mod odt_metadata;
@@ -139,6 +140,16 @@ fn validate_conversion_formats(
     if !INPUT_FORMATS.contains(&input.as_str()) {
         return Err(format!("Unsupported input format: {input}"));
     }
+    if output == "oeb" && destination.is_dir() {
+        let dir = destination.canonicalize().map_err(|e| e.to_string())?;
+        if source
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .starts_with(&dir)
+        {
+            return Err("Choose an OEB folder outside the source book.".into());
+        }
+    }
     Ok((input, output))
 }
 
@@ -168,7 +179,19 @@ fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> 
     let backup_dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let backup_path = backup_dir.path().join("previous");
     let had_existing = match fs::symlink_metadata(destination) {
-        Ok(_) => {
+        Ok(meta) => {
+            // Replacing a directory recursively removes its previous contents.
+            // Only replace empty folders or a previous OEB export.
+            if !meta.is_dir()
+                || destination.join("metadata.db").exists()
+                || (!destination.join("content.opf").is_file()
+                    && fs::read_dir(destination)
+                        .map_err(|e| e.to_string())?
+                        .next()
+                        .is_some())
+            {
+                return Err("Choose an empty folder or an existing OEB export.".into());
+            }
             fs::rename(destination, &backup_path)
                 .map_err(|e| format!("Could not stage existing OEB destination: {e}"))?;
             true
@@ -177,8 +200,12 @@ fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> 
         Err(e) => return Err(e.to_string()),
     };
     if let Err(err) = fs::rename(staged, destination) {
-        if had_existing {
-            let _ = fs::rename(&backup_path, destination);
+        if had_existing && let Err(restore) = fs::rename(&backup_path, destination) {
+            let _ = backup_dir.keep();
+            return Err(format!(
+                "Could not save OEB directory ({err}) or restore it ({restore}). Previous files are at {}",
+                backup_path.display()
+            ));
         }
         return Err(format!("Could not save OEB directory: {err}"));
     }

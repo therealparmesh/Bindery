@@ -3410,3 +3410,45 @@ fn pdf_xmp_clears_whitespace_only_calibre_fields() {
     assert!(!xmp_str.contains("calibre:title_sort"), "xmp: {xmp_str}");
     assert!(!xmp_str.contains("calibre:author_sort"), "xmp: {xmp_str}");
 }
+
+#[test]
+fn oeb_export_keeps_source_and_unrelated_directories_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("library.oeb");
+    fs::create_dir(&dst).unwrap();
+    let sentinel = dst.join("metadata.db");
+    fs::write(&sentinel, b"keep this").unwrap();
+    let source = dir.path().join("outside.txt");
+    fs::write(&source, "First paragraph.\n").unwrap();
+    let result = convert(&source, &dst);
+    assert!(sentinel.is_file(), "conversion deleted the library");
+    assert!(result.is_err());
+
+    let existing = dir.path().join("book.oeb");
+    convert(&source, &existing).unwrap();
+    let inside = existing.join("source.txt");
+    fs::copy(&source, &inside).unwrap();
+    let result = bindery_formats::convert_with_options(&inside, &existing, &Default::default());
+    assert!(inside.is_file(), "conversion deleted its own input");
+    assert!(result.is_err());
+}
+
+#[test]
+fn kindle_import_preserves_inverted_names_as_sort_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.txt");
+    fs::write(&src, "An author test.").unwrap();
+    for ext in ["mobi", "azw3", "kfx"] {
+        let dst = dir.path().join(format!("book.{ext}"));
+        convert(&src, &dst).unwrap();
+        edit_metadata(
+            &dst,
+            &BTreeMap::from([("authors".into(), "Doe, Jane & Noël".into())]),
+            None,
+        )
+        .unwrap();
+        let m = read_metadata(&dst).unwrap();
+        assert_eq!(m.author_sort.as_deref(), Some("Doe, Jane"), "{ext}");
+        assert_eq!(m.authors[1], "Noël");
+    }
+}

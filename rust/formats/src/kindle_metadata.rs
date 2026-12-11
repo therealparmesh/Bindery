@@ -607,9 +607,22 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         .map(|index| picture(&mut db, index))
         .transpose()?
         .flatten();
+    let copy = crate::kindle_authors::copy_authors();
+    let mut authors = Vec::new();
+    let mut sorts = Vec::new();
+    for raw in header.strings(100) {
+        let author = raw.trim();
+        if let Some(display) = crate::kindle_authors::inverted_name(author, copy) {
+            sorts.push(author.to_owned());
+            authors.push(display);
+        } else {
+            authors.push(author.to_owned());
+        }
+    }
     Ok(BookMetadata {
         title,
-        authors: header.strings(100),
+        authors,
+        author_sort: (!sorts.is_empty()).then(|| sorts.join(" & ")),
         tags,
         languages,
         identifiers,

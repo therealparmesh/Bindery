@@ -7,10 +7,9 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc}
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fs::{self, File},
     io::{Cursor, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::LazyLock,
 };
 
@@ -30,7 +29,6 @@ const ENTY_PREAMBLE: [u8; 21] =
     *b"ENTY\x01\x00\x15\x00\x00\x00\xe0\x01\x00\xea\xd6\x03\x9a\x20\x03\x9b\x20";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 const IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
-static AUTHOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^,]+?)\s*,\s+([^,]+)$").unwrap());
 static WIRELESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([^-]+)-asin_[a-zA-Z\d]{10,}-type_\w{4}-v_\d+").unwrap());
 static KFXGEN_SHA1: LazyLock<Regex> = LazyLock::new(|| {
@@ -52,63 +50,6 @@ impl Record {
     }
 }
 
-fn config() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("BINDERY_CONFIG_DIRECTORY")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY").filter(|v| !v.is_empty()))
-    {
-        return Some(PathBuf::from(path));
-    }
-    let base = if cfg!(windows) {
-        env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|p| PathBuf::from(p).join("Library/Preferences"))
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|p| PathBuf::from(p).join(".config"))
-            })
-    }?;
-    let bindery = base.join("bindery");
-    if bindery.is_dir() {
-        return Some(bindery);
-    }
-    let calibre = base.join("calibre");
-    if calibre.is_dir() {
-        return Some(calibre);
-    }
-    Some(bindery)
-}
-fn copy_authors() -> bool {
-    let Some(dir) = config() else {
-        return false;
-    };
-    if let Ok(data) = fs::read(dir.join("tweaks.json"))
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data)
-    {
-        return v["author_sort_copy_method"] == "copy";
-    }
-    if let Ok(text) = fs::read_to_string(dir.join("tweaks.py")) {
-        for line in text.lines() {
-            let trimmed = line.split('#').next().unwrap_or_default().trim();
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim() == "author_sort_copy_method"
-            {
-                let val = v.trim().trim_matches(|c| c == '\'' || c == '"');
-                return val == "copy";
-            }
-        }
-    }
-    false
-}
 fn clean(s: &str) -> String {
     s.chars()
         .filter(|&c| {
@@ -506,7 +447,7 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
         Ok(r) => {
             let mut m = BookMetadata {
                 title: r.first("title").unwrap_or_default().into(),
-                author_sort: None,
+                author_sort: r.first("author").map(str::to_owned),
                 publisher: r
                     .first("publisher")
                     .filter(|p| *p != "Unknown")
@@ -515,13 +456,10 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
                 pubdate: r.first("issue_date").and_then(date),
                 ..Default::default()
             };
-            let copy = copy_authors();
+            let copy = crate::kindle_authors::copy_authors();
             for author in r.values.get("author").into_iter().flatten() {
-                let name = if !copy && let Some(c) = AUTHOR.captures(author.trim()) {
-                    format!("{} {}", &c[2], &c[1])
-                } else {
-                    author.clone()
-                };
+                let name = crate::kindle_authors::inverted_name(author, copy)
+                    .unwrap_or_else(|| author.clone());
                 if !m.authors.contains(&name) {
                     m.authors.push(name);
                 }

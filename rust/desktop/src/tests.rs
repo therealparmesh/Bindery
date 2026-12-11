@@ -387,13 +387,13 @@ fn system_open_command_and_library_boundary_validation() {
 
 #[test]
 fn convert_and_export_reject_library_destination_even_through_symlink() {
-    let (dir, lib) = make_library(1);
+    let (_dir, lib) = make_library(1);
     let loaded = Library::open(&lib).unwrap();
     let book = &loaded.books[0];
     let src = book.file(&lib, &book.formats[0]).unwrap();
     #[cfg(unix)]
     let root_ref = {
-        let link = dir.path().join("lib-link");
+        let link = _dir.path().join("lib-link");
         std::os::unix::fs::symlink(&lib, &link).unwrap();
         link
     };
