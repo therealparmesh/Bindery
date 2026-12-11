@@ -91,6 +91,7 @@ impl Context<'_> {
             "ifempty"
                 | "field"
                 | "list_count"
+                | "list_remove_duplicates"
                 | "count"
                 | "select"
                 | "format_number"
@@ -921,6 +922,104 @@ impl Context<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Expected strings checked against calibre 9.20's formatter functions.
+    fn render(template: &str) -> Result<String> {
+        let metadata = json!({"tags":"a,A,b", "size":"4"});
+        let field = |key: &str| Ok(metadata[key].as_str().unwrap_or_default().to_owned());
+        Context {
+            metadata: &metadata,
+            field: &field,
+            stored: None,
+        }
+        .render(template)
+    }
+
+    #[test]
+    fn calibre_list_order_and_spelling() {
+        for (expr, expected) in [
+            ("list_union('a,A,b','C,B',',')", "C, b, A"),
+            ("merge_lists('A|b|c','C|d','|')", "c|d|A|b"),
+            ("list_union('Z:: É ::é','z::b::B','::')", "Z::B::é"),
+            ("list_remove_duplicates('a,A,b',',')", "A, b"),
+            ("list_remove_duplicates(' É | B |é|b | ','|')", "é|b"),
+            ("list_difference('a,A,a,B,C,c','b',',')", "a, A, C, c"),
+            ("list_intersection('a,A,a,b','A',',')", "a, A"),
+        ] {
+            assert_eq!(
+                render(&format!("program: {expr}")).unwrap(),
+                expected,
+                "{expr}"
+            );
+        }
+        assert_eq!(render("{tags:list_remove_duplicates(,)}").unwrap(), "A, b");
+        assert_eq!(render(r"{tags:list_union(b,\,)}").unwrap(), "b, A");
+        assert!(render("program: list_remove_duplicates('a','')").is_err());
+    }
+
+    #[test]
+    fn calibre_subitems_sort_and_split_only_hierarchy_dots() {
+        for (expr, expected) in [
+            ("subitems('a.b, A.d, b.e',0,1)", "a, A, b"),
+            ("subitems('z.c, d, a.x, a.b, c.e',0,1)", "a, c, d, z"),
+            (
+                "subitems('A..B.C, Hi. There, A .B.C, .First, End.',0,1)",
+                ".First, A .B, A..B, End., Hi. There",
+            ),
+            ("subitems('A.B.C, D.E',-1,0)", "C, E"),
+            ("subitems('','bad','bad')", ""),
+        ] {
+            assert_eq!(
+                render(&format!("program: {expr}")).unwrap(),
+                expected,
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn calibre_arithmetic_function_results_preserve_float_text() {
+        for (expr, expected) in [
+            ("add(3,5,4)", "12.0"),
+            ("multiply(3,2,4)", "24.0"),
+            ("subtract(10,3)", "7.0"),
+            ("divide(10,2)", "5.0"),
+            ("add('None','')", "0.0"),
+            ("multiply('None',1)", "0.0"),
+            ("add(1)", "1.0"),
+            ("multiply(3)", "3.0"),
+            ("add()", "0"),
+            ("multiply()", "1"),
+            ("add('1e-05',0)", "1e-05"),
+            ("add('1e-04',0)", "0.0001"),
+            ("multiply('1e16',2)", "2e+16"),
+            ("add('1000000000000000.25',0)", "1000000000000000.2"),
+            ("add('nan',0)", "nan"),
+            ("divide('-0',2)", "-0.0"),
+            ("add('0.1','0.2')", "0.30000000000000004"),
+            ("add(2,4) + 1", "7"),
+        ] {
+            assert_eq!(
+                render(&format!("program: {expr}")).unwrap(),
+                expected,
+                "{expr}"
+            );
+        }
+        assert_eq!(render("{size:add(2)}").unwrap(), "6.0");
+        assert_eq!(render("{size:multiply()}").unwrap(), "0.0");
+        assert!(render("program: divide(10,0)").is_err());
+        assert!(render("program: add('bad',2)").is_err());
+    }
+
+    #[test]
+    fn min_and_max_require_a_definition() {
+        for name in ["min", "max"] {
+            let error = render(&format!("program: {name}(1,2)")).unwrap_err();
+            assert!(error.to_string().contains(name));
+            let expr = format!("program: def {name}(x,y): x fed; {name}('local','other')");
+            assert_eq!(render(&expr).unwrap(), "local");
+        }
+    }
 
     #[test]
     fn control_flow_preserves_scope_and_reports_program_errors() {

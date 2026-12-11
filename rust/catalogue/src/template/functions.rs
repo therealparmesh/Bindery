@@ -5,12 +5,29 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub(super) fn has_empty_argument(name: &str) -> bool {
     matches!(
         name,
-        "first_non_empty" | "strcat" | "and" | "or" | "add" | "multiply" | "min" | "max"
+        "first_non_empty" | "strcat" | "and" | "or" | "add" | "multiply"
     )
 }
 fn fmt_num(v: f64) -> String {
     if v == 0.0 { 0.0 } else { v }.to_string()
 }
+
+// Arithmetic functions return Python float text. JSON's shortest decimal
+// conversion keeps .0 and rounds halfway values to even. Python switches to
+// scientific notation below 1e-4 and pads the exponent to at least two digits.
+fn float_text(value: f64) -> String {
+    let Some(number) = serde_json::Number::from_f64(value) else {
+        return value.to_string().to_ascii_lowercase();
+    };
+    if value != 0.0 && value.abs() < 1e-4 {
+        let scientific = format!("{value:e}");
+        if let Some((mantissa, exponent)) = scientific.split_once("e-") {
+            return format!("{mantissa}e-{exponent:0>2}");
+        }
+    }
+    number.to_string()
+}
+
 fn list_joiner(sep: &str) -> &str {
     if sep == "," { ", " } else { sep }
 }
@@ -19,8 +36,8 @@ fn list_filter_by_set(a: &str, b: &str, sep: &str, keep_matches: bool) -> Result
     let mut seen = HashSet::new();
     Ok(list_items(a, sep)?
         .filter(|v| {
-            let low = v.to_lowercase();
-            (b_set.contains(&low) == keep_matches) && seen.insert(low)
+            // Membership ignores case, but only exact repeats are removed.
+            (b_set.contains(&v.to_lowercase()) == keep_matches) && seen.insert(*v)
         })
         .collect::<Vec<_>>()
         .join(list_joiner(sep)))
@@ -294,11 +311,11 @@ fn list_set(value: &str, sep: &str) -> Result<HashSet<String>> {
     Ok(list_items(value, sep)?.map(str::to_lowercase).collect())
 }
 
-fn list_union(a: &str, b: &str, sep: &str) -> Result<String> {
+fn unique_items<'a>(items: impl Iterator<Item = &'a str>, sep: &str) -> String {
     let mut positions = HashMap::new();
     let mut out = Vec::new();
     // Keep the first position and the last spelling of each item.
-    for item in list_items(a, sep)?.chain(list_items(b, sep)?) {
+    for item in items {
         let pos = *positions.entry(item.to_lowercase()).or_insert(out.len());
         if pos == out.len() {
             out.push(item);
@@ -306,7 +323,7 @@ fn list_union(a: &str, b: &str, sep: &str) -> Result<String> {
             out[pos] = item;
         }
     }
-    Ok(out.join(list_joiner(sep)))
+    out.join(list_joiner(sep))
 }
 
 fn map_matching_items(
@@ -325,16 +342,39 @@ fn map_matching_items(
     Ok(out.join(list_joiner(sep)))
 }
 
-fn subitems(val: &str, start: isize, end: isize) -> Result<String> {
+fn hierarchy_parts(item: &str) -> Vec<&str> {
+    // Only a single period between non-whitespace characters starts a new level.
+    let adjacent = |c: char| c != '.' && !c.is_whitespace();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (dot, _) in item.match_indices('.') {
+        if item[..dot].ends_with(adjacent) && item[dot + 1..].starts_with(adjacent) {
+            parts.push(&item[start..dot]);
+            start = dot + 1;
+        }
+    }
+    parts.push(&item[start..]);
+    parts
+}
+
+fn subitems(val: &str, start: &str, end: &str) -> Result<String> {
+    if val.is_empty() {
+        return Ok(String::new());
+    }
+    let start = start.trim().parse()?;
+    let end = end.trim().parse()?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for item in list_items(val, ",")? {
-        let parts: Vec<_> = item.split('.').collect();
+        let parts = hierarchy_parts(item);
         let joined = parts[slice_range(start, end, parts.len())].join(".");
-        if !joined.is_empty() && seen.insert(joined.to_lowercase()) {
+        if !joined.is_empty() && seen.insert(joined.clone()) {
             out.push(joined);
         }
     }
+    // Keep the input order for distinct spellings with equal collation keys.
+    let col = collator();
+    out.sort_by(|a, b| compare_with(col.as_deref(), a, b));
     Ok(out.join(", "))
 }
 
@@ -559,17 +599,6 @@ fn modulo(a: &str, b: &str) -> Result<String> {
     }))
 }
 
-fn extremum(first: &str, rest: &[&str], order: Ordering) -> Result<String> {
-    let mut best = number(first)?;
-    for x in rest {
-        let value = number(x)?;
-        if value.partial_cmp(&best) == Some(order) {
-            best = value;
-        }
-    }
-    Ok(fmt_num(best))
-}
-
 pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let value = match (name, args.as_slice()) {
@@ -665,7 +694,11 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             .collect::<Vec<_>>()
             .join(sep),
         ("human_readable", [s]) => human_readable(s),
-        ("list_union", [a, b, sep]) => list_union(a, b, sep)?,
+        ("list_union" | "merge_lists", [a, b, sep]) => {
+            // calibre seeds positions from the second list and prefers spelling from the first.
+            unique_items(list_items(b, sep)?.chain(list_items(a, sep)?), sep)
+        }
+        ("list_remove_duplicates", [list, sep]) => unique_items(list_items(list, sep)?, sep),
         ("list_intersection", [a, b, sep]) => list_filter_by_set(a, b, sep, true)?,
         ("list_difference", [a, b, sep]) => list_filter_by_set(a, b, sep, false)?,
         ("list_sort", [s, dir, sep]) => {
@@ -822,13 +855,6 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             }
             .to_string()
         }
-        ("list_remove_duplicates", [list, sep]) => {
-            let mut seen = HashSet::new();
-            list_items(list, sep)?
-                .filter(|item| seen.insert(item.to_lowercase()))
-                .collect::<Vec<_>>()
-                .join(list_joiner(sep))
-        }
         ("list_split", [list, sep, _]) => {
             if list.trim().is_empty() {
                 "0".to_owned()
@@ -836,22 +862,23 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
                 items(list, sep)?.len().to_string()
             }
         }
-        ("subitems", [val, start, end]) => {
-            subitems(val, start.trim().parse()?, end.trim().parse()?)?
-        }
+        ("subitems", [val, start, end]) => subitems(val, start, end)?,
         ("re_group", [val, pattern, rest @ ..]) => apply_re_group(ctx, val, pattern, rest)?,
         // Math
-        ("add", xs) if xs.len() >= 2 => fmt_num(xs.iter().map(|x| number(x)).sum::<Result<f64>>()?),
-        ("subtract", [a, b]) => fmt_num(number(a)? - number(b)?),
-        ("multiply", xs) if xs.len() >= 2 => {
-            fmt_num(xs.iter().map(|x| number(x)).product::<Result<f64>>()?)
-        }
+        ("add", []) => "0".into(),
+        ("multiply", []) => "1".into(),
+        ("add", xs) => float_text(
+            xs.iter()
+                .try_fold(0.0, |sum, x| number(x).map(|v| sum + v))?,
+        ),
+        ("subtract", [a, b]) => float_text(number(a)? - number(b)?),
+        ("multiply", xs) => float_text(xs.iter().map(|x| number(x)).product::<Result<f64>>()?),
         ("divide", [a, b]) => {
             let divisor = number(b)?;
             if divisor == 0.0 {
                 return Err("Division by zero in template".into());
             }
-            fmt_num(number(a)? / divisor)
+            float_text(number(a)? / divisor)
         }
         ("floor", [x]) => fmt_num(number(x)?.floor()),
         ("ceiling", [x]) => fmt_num(number(x)?.ceil()),
@@ -863,8 +890,6 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             fmt_num((n * factor).round() / factor)
         }
         ("mod", [a, b]) => modulo(a, b)?,
-        ("min", [first, rest @ ..]) => extremum(first, rest, Ordering::Less)?,
-        ("max", [first, rest @ ..]) => extremum(first, rest, Ordering::Greater)?,
         _ => return Err(format!("Unsupported template function or argument count: {name}").into()),
     };
     Ok(value)
