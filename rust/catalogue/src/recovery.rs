@@ -25,6 +25,7 @@ struct Book {
     identifiers: BTreeMap<String, String>,
     custom: BTreeMap<String, Value>,
     annotations: Vec<Value>,
+    links: crate::links::LinkMaps,
 }
 fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let path = journal::path_inside(root, &dir.join("metadata.opf"))?;
@@ -50,6 +51,8 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let mut added = None;
     let mut custom = BTreeMap::new();
     let mut annotations = Vec::new();
+    let mut links = None;
+    let mut author_links = None;
     for node in mi.children().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "identifier" => {
@@ -79,6 +82,11 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
             "meta" => {
                 let name = node.attribute("name").unwrap_or_default();
                 let v = node.attribute("content").unwrap_or_default();
+                if name == "calibre:link_maps" {
+                    links = serde_json::from_str(v).ok();
+                } else if name == "calibre:author_link_map" {
+                    author_links = serde_json::from_str(v).ok();
+                }
                 if name == "calibre:timestamp" {
                     added = Some(v.to_owned());
                 }
@@ -114,6 +122,11 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
         identifiers,
         custom,
         annotations,
+        links: links.unwrap_or_else(|| {
+            author_links
+                .map(|values| BTreeMap::from([("authors".into(), values)]))
+                .unwrap_or_default()
+        }),
     })
 }
 fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
@@ -226,7 +239,9 @@ pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
     metadata::apply(db, id, &book.fields)?;
-    for col in custom::columns(db)? {
+    let columns = custom::columns(db)?;
+    crate::links::fill_missing(db, &columns, &book.links)?;
+    for col in columns {
         if col.normalized
             && let Some(v) = book.custom.get(&col.key)
         {
@@ -307,6 +322,9 @@ fn restore_book(
         if let Some(v) = book.custom.get(&col.key) {
             col.restore(db, book.id, &v["#value#"], &v["#extra#"])?;
         }
+    }
+    if from_trash {
+        crate::links::fill_missing(db, columns, &book.links)?;
     }
     let mut formats = Vec::new();
     for file in fs::read_dir(dir)? {
@@ -482,12 +500,16 @@ pub fn restore(root: &Path) -> Result<Recovery> {
         db.execute("UPDATE library_id SET uuid=?", [uuid])?;
     }
     let columns = custom::columns(&db)?;
+    let mut recovered_links = Vec::new();
     for book in &books {
         let tx = db.transaction()?;
         match restore_book(&root, &tx, book, &columns, false) {
             Ok(()) => {
                 tx.commit()?;
                 report.books += 1;
+                if !book.links.is_empty() {
+                    recovered_links.push(book);
+                }
             }
             Err(e) => report.problems.push(format!("{}: {e}", book.dir.display())),
         }
@@ -495,6 +517,19 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     if report.books == 0 {
         return Err(format!("No book could be recovered. {}", report.problems.join("\n")).into());
     }
+    // calibre resolves conflicting category links by the book's added date.
+    recovered_links.sort_by_cached_key(|book| {
+        std::cmp::Reverse(
+            book.added
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+        )
+    });
+    let tx = db.transaction()?;
+    for book in recovered_links {
+        crate::links::fill_missing(&tx, &columns, &book.links)?;
+    }
+    tx.commit()?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" {
         return Err(integrity.into());

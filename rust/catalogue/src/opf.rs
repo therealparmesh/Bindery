@@ -142,6 +142,7 @@ fn managed(n: Node<'_, '_>) -> bool {
                     | "calibre:timestamp"
                     | "calibre:title_sort"
                     | "calibre:author_link_map"
+                    | "calibre:link_maps"
             )
         )
 }
@@ -254,25 +255,21 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
         .find(|n| n.tag_name().name() == "metadata")
         .ok_or("Missing OPF metadata")?;
     let mut contents = fields(&info);
-    let mut author_links = serde_json::Map::new();
-    {
-        let mut stmt = db.prepare(
-            "SELECT replace(a.name,'|',','), coalesce(a.link,'') FROM authors a JOIN books_authors_link l ON l.author=a.id WHERE l.book=? ORDER BY l.id",
-        )?;
-        for row in stmt.query_map([id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (name, link) = row?;
-            author_links.insert(name, Value::String(link));
+    let columns = crate::custom::columns(db)?;
+    let maps = crate::links::read(db, id, &columns)?;
+    if !maps.is_empty() {
+        contents += &format!(
+            r#"<meta xmlns="{OPF}" name="calibre:link_maps" content="{}"/>"#,
+            escaped(&serde_json::to_string(&maps)?)
+        );
+        if let Some(authors) = maps.get("authors") {
+            contents += &format!(
+                r#"<meta xmlns="{OPF}" name="calibre:author_link_map" content="{}"/>"#,
+                escaped(&serde_json::to_string(authors)?)
+            );
         }
     }
-    if !author_links.is_empty() {
-        contents += &format!(
-            "\n<meta xmlns=\"{OPF}\" name=\"calibre:author_link_map\" content=\"{}\"/>",
-            escaped(&serde_json::to_string(&Value::Object(author_links))?)
-        );
-    }
-    for c in crate::custom::columns(db)? {
+    for c in columns {
         let (value, index) = if c.kind == "composite" {
             (
                 if c.display["composite_store_template_value_in_opf"] == false {

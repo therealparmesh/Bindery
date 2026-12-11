@@ -698,45 +698,15 @@ pub(crate) fn replace_identifiers(
     Ok(())
 }
 
-pub(crate) fn add_checked_with_identifiers(
-    root: &Path,
-    src: Option<&Path>,
-    mi: &Import,
-    allow_duplicates: bool,
-    identifiers: Option<&BTreeMap<String, String>>,
-) -> Result<Option<i64>> {
-    add_with_policy_and_identifiers(
-        root,
-        src,
-        mi,
-        if allow_duplicates {
-            DuplicatePolicy::Allow
-        } else {
-            DuplicatePolicy::TitleAndAuthors
-        },
-        identifiers,
-    )
-}
-
 fn add_with_policy(
     root: &Path,
     src: Option<&Path>,
     mi: &Import,
     policy: DuplicatePolicy,
 ) -> Result<Option<i64>> {
-    add_with_policy_and_identifiers(root, src, mi, policy, None)
-}
-
-fn add_with_policy_and_identifiers(
-    root: &Path,
-    src: Option<&Path>,
-    mi: &Import,
-    policy: DuplicatePolicy,
-    identifiers: Option<&BTreeMap<String, String>>,
-) -> Result<Option<i64>> {
-    let format = src
-        .map(|path| extension(path).map(|ext| (path, ext)))
-        .transpose()?;
+    if let Some(path) = src {
+        extension(path)?;
+    }
     let result = journal::write_book(root, |db, next| {
         let title = mi.title.trim();
         let title = if title.is_empty() {
@@ -769,41 +739,7 @@ fn add_with_policy_and_identifiers(
                 }
             }
         }
-        db.execute("INSERT INTO books(title) VALUES(?)", [title])?;
-        let id = db.last_insert_rowid();
-        let authors = if mi.authors.is_empty() {
-            vec!["Unknown".into()]
-        } else {
-            mi.authors.clone()
-        };
-        replace_links(db, id, "authors", &authors)?;
-        apply(db, id, &mi.fields)?;
-        if let Some(ids) = identifiers {
-            replace_identifiers(db, id, ids)?;
-        }
-        let (title, author) = title_author(db, id)?;
-        let dest = directory(id, &title, &author);
-        let stem = basename(&title, &author);
-        fs::create_dir(next)?;
-
-        if let Some(image) = &mi.cover {
-            write_cover(db, id, next, Some(image))?;
-        }
-        db.execute(
-            "UPDATE books SET path=? WHERE id=?",
-            params![dbpath(&dest), id],
-        )?;
-        if let Some((src, ext)) = &format {
-            let size = fs::copy(src, next.join(format!("{stem}.{ext}")))?;
-            db.execute(
-                "INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?)",
-                params![id, ext.to_ascii_uppercase(), stem, i64::try_from(size)?],
-            )?;
-            let _ = db.execute(
-                "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
-                [id],
-            );
-        }
+        let (id, dest) = insert_book(db, next, title, mi, src)?;
         crate::opf::save(db, id, next)?;
         Ok((id, None, dest))
     });
@@ -812,6 +748,66 @@ fn add_with_policy_and_identifiers(
         Err(e) if e.is::<Duplicate>() => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Insert one book in the caller's journal transaction. Save the sidecar once
+/// all format files and any additional metadata have been staged.
+pub(crate) fn insert_book<'a>(
+    db: &Connection,
+    next: &Path,
+    title: &str,
+    mi: &Import,
+    formats: impl IntoIterator<Item = &'a Path>,
+) -> Result<(i64, PathBuf)> {
+    db.execute("INSERT INTO books(title) VALUES(?)", [title])?;
+    let id = db.last_insert_rowid();
+    let authors = if mi.authors.is_empty() {
+        vec!["Unknown".into()]
+    } else {
+        mi.authors.clone()
+    };
+    replace_links(db, id, "authors", &authors)?;
+    apply(db, id, &mi.fields)?;
+    let (title, author) = title_author(db, id)?;
+    let dest = directory(id, &title, &author);
+    fs::create_dir(next)?;
+
+    if let Some(image) = &mi.cover {
+        write_cover(db, id, next, Some(image))?;
+    }
+    db.execute(
+        "UPDATE books SET path=? WHERE id=?",
+        params![dbpath(&dest), id],
+    )?;
+    insert_formats(db, id, next, formats)?;
+    Ok((id, dest))
+}
+
+pub(crate) fn insert_formats<'a>(
+    db: &Connection,
+    id: i64,
+    next: &Path,
+    formats: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let (title, author) = title_author(db, id)?;
+    let stem = basename(&title, &author);
+    for src in formats {
+        let ext = extension(src)?;
+        let target = next.join(format!("{stem}.{ext}"));
+        if target.try_exists()? {
+            return Err(format!("Format filename collision: {stem}.{ext}").into());
+        }
+        let size = fs::copy(src, target)?;
+        db.execute(
+            "INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?)",
+            params![id, ext.to_ascii_uppercase(), stem, i64::try_from(size)?],
+        )?;
+        let _ = db.execute(
+            "UPDATE books_pages_link SET needs_scan = 1 WHERE book = ?1",
+            [id],
+        );
+    }
+    Ok(())
 }
 fn dbpath(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
@@ -822,17 +818,7 @@ pub fn edit(
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
 ) -> Result<()> {
-    edit_validated(root, id, fields, cover, None, |_, _| Ok(()))
-}
-
-pub(crate) fn edit_with_identifiers(
-    root: &Path,
-    id: i64,
-    fields: &BTreeMap<String, String>,
-    cover: Option<Option<&[u8]>>,
-    identifiers: Option<&BTreeMap<String, String>>,
-) -> Result<()> {
-    edit_validated(root, id, fields, cover, identifiers, |_, _| Ok(()))
+    edit_validated(root, id, fields, cover, |_, _| Ok(()), |_, _| Ok(()))
 }
 
 /// Recheck the preview snapshot inside the same writer transaction that performs the edit.
@@ -843,20 +829,28 @@ pub fn edit_checked(
     cover: Option<Option<&[u8]>>,
     validate: impl FnOnce(&serde_json::Value, &Path) -> Result<()>,
 ) -> Result<()> {
-    edit_validated(root, id, fields, cover, None, |db, directory| {
-        validate(
-            &crate::read_metadata(db, id)?,
-            &journal::path_inside(root, directory)?,
-        )
-    })
+    edit_validated(
+        root,
+        id,
+        fields,
+        cover,
+        |db, directory| {
+            validate(
+                &crate::read_metadata(db, id)?,
+                &journal::path_inside(root, directory)?,
+            )
+        },
+        |_, _| Ok(()),
+    )
 }
-fn edit_validated(
+
+pub(crate) fn edit_validated(
     root: &Path,
     id: i64,
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
-    identifiers: Option<&BTreeMap<String, String>>,
     validate: impl FnOnce(&Connection, &Path) -> Result<()>,
+    finish: impl FnOnce(&Connection, &Path) -> Result<()>,
 ) -> Result<()> {
     journal::write_book(root, |db, next| {
         let old: PathBuf = PathBuf::from(db.query_row::<String, _, _>(
@@ -867,9 +861,6 @@ fn edit_validated(
         validate(db, &old)?;
         journal::stage(root, &old, next)?;
         apply(db, id, fields)?;
-        if let Some(ids) = identifiers {
-            replace_identifiers(db, id, ids)?;
-        }
         if let Some(c) = cover {
             write_cover(db, id, next, c)?;
         }
@@ -904,6 +895,7 @@ fn edit_validated(
                 params![dbpath(&dest), id],
             )?;
         }
+        finish(db, next)?;
         crate::opf::save(db, id, next)?;
         Ok(((), Some(old), dest))
     })
@@ -1000,7 +992,11 @@ struct TrashBackup {
 }
 
 pub fn remove(root: &Path, id: i64) -> Result<()> {
-    journal::write_book_replacing(root, |db, next| {
+    remove_locked(root, id, journal::LibraryLock::take(root)?)
+}
+
+pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) -> Result<()> {
+    journal::write_book_replacing(root, lock, |db, next| {
         let old = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],

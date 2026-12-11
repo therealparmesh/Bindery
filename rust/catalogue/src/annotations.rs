@@ -755,17 +755,13 @@ pub fn delete(root: &Path, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Copy all annotations for `src_book` in `src_root` onto `dst_book` in `dst_root`
-/// (used by Merge Books and Copy to Library).
-pub(crate) fn copy_annotations(
-    src_root: &Path,
+pub(crate) fn copy_into(
+    src_db: &Connection,
     src_book: i64,
-    dst_root: &Path,
+    tx: &Connection,
     dst_book: i64,
 ) -> Result<usize> {
-    crate::journal::recover(src_root)?;
-    let src_db = crate::connect_read(src_root)?;
-    if !has_annotations_table(&src_db) {
+    if !has_annotations_table(src_db) {
         return Ok(0);
     }
     let mut stmt = src_db.prepare(
@@ -775,33 +771,22 @@ pub(crate) fn copy_annotations(
            AND COALESCE(json_extract(annot_data, '$.removed'), 0) = 0",
     )?;
     type RowTuple = (String, String, String, f64, String, String, String, String);
-    let items: Vec<RowTuple> = stmt
-        .query_map([src_book], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    drop(stmt);
-    drop(src_db);
-    if items.is_empty() {
-        return Ok(0);
-    }
-    crate::journal::recover(dst_root)?;
-    let _lock = crate::journal::LibraryLock::take(dst_root)?;
-    let mut dst_db = crate::connect(dst_root)?;
-    let tx = dst_db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let items = stmt.query_map([src_book], |r| -> rusqlite::Result<RowTuple> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+        ))
+    })?;
     let mut copied = 0usize;
-    for (format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text) in
-        items
-    {
+    for item in items {
+        let (format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text) =
+            item?;
         let parsed_opt = serde_json::from_str::<Value>(&annot_data).ok();
         if let Some(ref parsed) = parsed_opt
             && is_removed(parsed)
@@ -841,7 +826,6 @@ pub(crate) fn copy_annotations(
             [dst_book],
         )?;
     }
-    tx.commit()?;
     Ok(copied)
 }
 
@@ -1590,7 +1574,13 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            copy_annotations(&src_lib, src_id, &dst_lib, dst_id).unwrap(),
+            copy_into(
+                &crate::connect_read(&src_lib).unwrap(),
+                src_id,
+                &crate::connect(&dst_lib).unwrap(),
+                dst_id
+            )
+            .unwrap(),
             4
         );
 

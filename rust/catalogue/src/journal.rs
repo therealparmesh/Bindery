@@ -168,14 +168,15 @@ pub(crate) fn write_book<T>(
     root: &Path,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
-    write_book_inner(root, None, false, work)
+    write_book_inner(root, LibraryLock::take(root)?, None, false, work)
 }
 
 pub(crate) fn write_book_replacing<T>(
     root: &Path,
+    lock: LibraryLock,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
-    write_book_inner(root, None, true, work)
+    write_book_inner(root, lock, None, true, work)
 }
 
 pub(crate) fn format_trash_path(id: i64) -> PathBuf {
@@ -198,17 +199,17 @@ pub(crate) fn write_book_with_trash<T>(
     book_id: Option<i64>,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
-    write_book_inner(root, book_id, false, work)
+    write_book_inner(root, LibraryLock::take(root)?, book_id, false, work)
 }
 
 fn write_book_inner<T>(
     root: &Path,
+    _lock: LibraryLock,
     book_id: Option<i64>,
     replace_dest: bool,
     work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
     let root = root.canonicalize()?;
-    let _lock = LibraryLock::take(&root)?;
     let mut db = connect(&root)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS rune_file_commits(id TEXT PRIMARY KEY)")?;
     restore(&root, &db)?;

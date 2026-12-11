@@ -4371,3 +4371,242 @@ fn kobo_import_uses_stable_metadata_when_the_epub_has_no_title() {
     let book = library.books.iter().find(|b| b.id == existing).unwrap();
     assert!(book.formats.iter().any(|f| f.name == "EPUB"));
 }
+
+#[test]
+fn calibre_links_and_conversion_settings_survive_copy_and_link_recovery() {
+    let (dir, src) = new_library();
+    let (_dst_dir, dst) = new_library();
+    for root in [&src, &dst] {
+        custom::create(root, "shelf", "Shelf", "text", true, json!({})).unwrap();
+    }
+    let id = add_txt(
+        &src,
+        dir.path(),
+        "source.txt",
+        "text",
+        import(
+            "Test",
+            &["Doe, Jane"],
+            &[
+                ("tags", "Maps, Other"),
+                ("series", "World"),
+                ("publisher", "Press"),
+                ("#shelf", "Box 1, Box 2"),
+            ],
+        ),
+    );
+    let db = rusqlite::Connection::open(src.join("metadata.db")).unwrap();
+    db.create_scalar_function(
+        "title_sort",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |ctx| ctx.get::<String>(0),
+    )
+    .unwrap();
+    db.execute_batch(
+        "UPDATE authors SET link='https://example.org/author', sort='J. Doe';
+        UPDATE publishers SET link='https://example.org/press';
+        UPDATE series SET link='https://example.org/series';
+        UPDATE tags SET link='https://example.org/maps' WHERE name='Maps';
+        UPDATE custom_column_1 SET link='https://example.org/box', value='Box A, B' WHERE value='Box 1';
+        INSERT INTO conversion_options(book, format, data) VALUES(1, 'PIPE', x'0080ff');",
+    )
+    .unwrap();
+    drop(db);
+    backup_metadata(&src, true).unwrap();
+    let expected = json!({
+        "authors":{"Doe, Jane":"https://example.org/author"},
+        "publisher":{"Press":"https://example.org/press"},
+        "series":{"World":"https://example.org/series"},
+        "tags":{"Maps":"https://example.org/maps"},
+        "#shelf":{"Box A, B":"https://example.org/box"}
+    });
+    let links = |root: &Path, id| {
+        let xml = String::from_utf8(backup_opf(root, id).unwrap()).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let maps: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.attribute("name") == Some("calibre:link_maps"))
+            .collect();
+        assert_eq!(maps.len(), 1);
+        serde_json::from_str::<Value>(maps[0].attribute("content").unwrap()).unwrap()
+    };
+    assert_eq!(links(&src, id), expected);
+    let report = bindery_catalogue::bulk::copy_to_library(&src, &dst, &[id], false).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let copied = Library::open(&dst).unwrap().books[0].id;
+    assert_eq!(links(&dst, copied), expected);
+    let db = rusqlite::Connection::open(dst.join("metadata.db")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT hex(data) FROM conversion_options WHERE book=? AND format='PIPE'",
+            [copied],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "0080FF"
+    );
+    assert_eq!(
+        db.query_row("SELECT sort FROM authors WHERE name='Doe| Jane'", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "J. Doe"
+    );
+    drop(db);
+    let report = recovery::restore(&src).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(links(&src, id), expected);
+    edit(&src, id, &fields(&[("tags", "Other")]), None).unwrap();
+    assert!(links(&src, id).get("tags").is_none());
+}
+
+#[test]
+fn failed_library_move_leaves_no_partial_destination_and_can_be_retried() {
+    let (dir, src) = new_library();
+    let (_dst_dir, dst) = new_library();
+    let id = add_txt(
+        &src,
+        dir.path(),
+        "source.txt",
+        "source",
+        import("Two formats", &["Writer"], &[]),
+    );
+    let second = dir.path().join("second.md");
+    fs::write(&second, "second").unwrap();
+    attach_format(&src, id, &second, false).unwrap();
+    let lib = Library::open(&src).unwrap();
+    let book = &lib.books[0];
+    let uuid = metadata(&src, id).unwrap()["uuid"].clone();
+    assert!(uuid.is_string());
+    let extras = src.join(&book.directory).join("supplements");
+    fs::create_dir(&extras).unwrap();
+    fs::write(extras.join("chapter.txt"), "appendix").unwrap();
+    let file = book.file(&src, &book.formats[1]).unwrap();
+    fs::remove_file(&file).unwrap();
+    let report = bindery_catalogue::bulk::copy_to_library(&src, &dst, &[id], true).unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!((report.copied_books, report.deleted_books), (0, 0));
+    assert!(Library::open(&dst).unwrap().books.is_empty());
+    assert!(metadata(&src, id).is_ok());
+    fs::write(file, "source").unwrap();
+    // Simulate a late failure after one of the two formats has been staged.
+    let db = rusqlite::Connection::open(dst.join("metadata.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_second BEFORE INSERT ON data
+        WHEN EXISTS(SELECT 1 FROM data WHERE book=NEW.book)
+        BEGIN SELECT RAISE(ABORT, 'second format failed'); END;",
+    )
+    .unwrap();
+    let failed = bindery_catalogue::bulk::copy_to_library(&src, &dst, &[id], true).unwrap();
+    assert!(failed.errors[0].contains("second format failed"));
+    assert_eq!((failed.copied_books, failed.deleted_books), (0, 0));
+    assert!(check::library(&dst).unwrap().is_empty());
+    assert!(Library::open(&dst).unwrap().books.is_empty());
+    db.execute_batch("DROP TRIGGER reject_second").unwrap();
+    let report = bindery_catalogue::bulk::copy_to_library(&src, &dst, &[id], true).unwrap();
+    assert_eq!((report.copied_books, report.deleted_books), (1, 1));
+    let result = Library::open(&dst).unwrap();
+    assert_eq!(result.books.len(), 1);
+    assert_eq!(metadata(&dst, result.books[0].id).unwrap()["uuid"], uuid);
+    assert_eq!(
+        fs::read_to_string(
+            dst.join(&result.books[0].directory)
+                .join("supplements/chapter.txt")
+        )
+        .unwrap(),
+        "appendix"
+    );
+    assert_eq!(result.books[0].formats.len(), 2);
+}
+
+#[test]
+fn merge_rejects_missing_formats_and_preserves_conflicting_supplements() {
+    let (dir, root) = new_library();
+    let target = add_txt(
+        &root,
+        dir.path(),
+        "a.txt",
+        "first",
+        import("One", &["Writer"], &[]),
+    );
+    let source = add_txt(
+        &root,
+        dir.path(),
+        "b.md",
+        "second",
+        import("Two", &["Writer"], &[("tags", "New")]),
+    );
+    let lib = Library::open(&root).unwrap();
+    let first = lib.books.iter().find(|b| b.id == target).unwrap();
+    let second = lib.books.iter().find(|b| b.id == source).unwrap();
+    let dst = root.join(&first.directory);
+    let src = root.join(&second.directory);
+    for (base, contents) in [(&dst, "old"), (&src, "new")] {
+        fs::create_dir_all(base.join("data")).unwrap();
+        fs::write(base.join("data/info.txt"), contents).unwrap();
+        fs::write(base.join("notes.json"), contents).unwrap();
+    }
+    let path = second.file(&root, &second.formats[0]).unwrap();
+    fs::remove_file(&path).unwrap();
+    let merge = || bindery_catalogue::bulk::merge_books(&root, target, &[source], true);
+    assert!(merge().is_err());
+    assert!(metadata(&root, source).is_ok());
+    assert_eq!(metadata(&root, target).unwrap()["tags"], json!([]));
+    fs::write(path, "second").unwrap();
+    let db = rusqlite::Connection::open(root.join("metadata.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_merge BEFORE INSERT ON data BEGIN SELECT RAISE(ABORT, 'reject merge'); END;").unwrap();
+    assert!(merge().unwrap_err().to_string().contains("reject merge"));
+    assert!(metadata(&root, source).is_ok());
+    assert_eq!(metadata(&root, target).unwrap()["tags"], json!([]));
+    assert!(!dst.join("merge conflict").exists());
+    db.execute_batch("DROP TRIGGER reject_merge").unwrap();
+    let result = merge().unwrap();
+    assert_eq!(result.removed_books, 1);
+    assert_eq!(result.added_formats, 1);
+    for path in ["data/info.txt", "notes.json"] {
+        assert_eq!(fs::read_to_string(dst.join(path)).unwrap(), "old");
+    }
+    for path in ["data/merge conflict/info.txt", "merge conflict/notes.json"] {
+        assert_eq!(fs::read_to_string(dst.join(path)).unwrap(), "new");
+    }
+}
+
+#[test]
+fn copy_respects_existing_category_links_and_incompatible_custom_columns() {
+    let (a, src) = new_library();
+    let (b, dst) = new_library();
+    for (root, dir, kind, title) in [
+        (&src, &a, "text", "Source"),
+        (&dst, &b, "series", "Existing"),
+    ] {
+        custom::create(root, "zone", "Zone", kind, false, json!({})).unwrap();
+        add_txt(
+            root,
+            dir.path(),
+            "test.txt",
+            "chapter",
+            import(title, &["Author"], &[("#zone", "Alpha")]),
+        );
+    }
+    let db = rusqlite::Connection::open(src.join("metadata.db")).unwrap();
+    db.execute_batch(
+        "UPDATE authors SET link='source';
+        UPDATE custom_column_1 SET link='source-zone'",
+    )
+    .unwrap();
+    drop(db);
+    let db = rusqlite::Connection::open(dst.join("metadata.db")).unwrap();
+    db.execute("UPDATE authors SET link='keep'", []).unwrap();
+    let report = bindery_catalogue::bulk::copy_to_library(&src, &dst, &[1], false).unwrap();
+    assert_eq!(report.copied_books, 1, "{:?}", report.errors);
+    let url = |sql| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(url("SELECT link FROM authors WHERE name='Author'"), "keep");
+    assert_eq!(
+        url("SELECT link FROM custom_column_1 WHERE value='Alpha'"),
+        ""
+    );
+    assert_ne!(
+        metadata(&src, 1).unwrap()["uuid"],
+        metadata(&dst, 2).unwrap()["uuid"]
+    );
+}

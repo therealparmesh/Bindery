@@ -20,6 +20,7 @@ pub mod template;
 mod title_order;
 use bindery_formats::languages;
 pub mod library;
+mod links;
 mod metadata;
 mod opf;
 pub mod preferences;
@@ -262,22 +263,21 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
     journal::recover(root)?;
     let _lock = journal::LibraryLock::take(root)?;
     let mut db = connect(root)?;
+    let track_annotations: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations_dirtied')",
+        [], |r| r.get(0)
+    )?;
     let sql = if all {
         "SELECT id FROM books ORDER BY id"
-    } else {
+    } else if track_annotations {
         "SELECT id FROM books WHERE id IN (SELECT book FROM metadata_dirtied UNION SELECT book FROM annotations_dirtied) ORDER BY id"
+    } else {
+        "SELECT b.id FROM books b JOIN metadata_dirtied d ON d.book=b.id ORDER BY b.id"
     };
-    let ids: Vec<i64> = match db.prepare(sql) {
-        Ok(mut stmt) => stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?,
-        Err(_) => db
-            .prepare(
-                "SELECT b.id FROM books b JOIN metadata_dirtied d ON d.book=b.id ORDER BY b.id",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?,
-    };
+    let ids = db
+        .prepare(sql)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
     let mut saved = Vec::new();
     for id in ids {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -290,22 +290,24 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
         tx.execute("DELETE FROM metadata_dirtied WHERE book=?", [id])?;
-        let _ = tx.execute("DELETE FROM annotations_dirtied WHERE book=?", [id]);
+        if track_annotations {
+            tx.execute("DELETE FROM annotations_dirtied WHERE book=?", [id])?;
+        }
         tx.commit()?;
         saved.push((id, title));
     }
-    if all {
-        let _ = db.execute("DELETE FROM annotations_dirtied", []);
-    } else {
-        let _ = db.execute(
+    // Only clear orphan rows here. A different writer may have dirtied a book
+    // again after its individual backup transaction committed.
+    if track_annotations {
+        db.execute(
             "DELETE FROM annotations_dirtied WHERE book NOT IN (SELECT id FROM books)",
             [],
-        );
-        let _ = db.execute(
-            "DELETE FROM metadata_dirtied WHERE book NOT IN (SELECT id FROM books)",
-            [],
-        );
+        )?;
     }
+    db.execute(
+        "DELETE FROM metadata_dirtied WHERE book NOT IN (SELECT id FROM books)",
+        [],
+    )?;
     recovery::backup_settings(&db, root)?;
     Ok(saved)
 }

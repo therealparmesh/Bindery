@@ -1447,28 +1447,28 @@ impl State {
                             delete_after,
                         )
                         .map_err(|e| e.to_string())?;
-                        let msg = if delete_after {
-                            format!(
-                                "Moved {} to {} ({} moved to library trash).",
-                                theme::plural(rep.copied_books, "book", "books"),
-                                dst_root.display(),
-                                rep.deleted_books
-                            )
+                        let mut msg = format!(
+                            "Copied {} to {}.",
+                            theme::plural(rep.copied_books, "book", "books"),
+                            dst_root.display()
+                        );
+                        if delete_after {
+                            msg.push_str(&format!(
+                                " Moved {} to the source library’s trash.",
+                                theme::plural(rep.deleted_books, "book", "books")
+                            ));
+                        }
+                        let level = if rep.errors.is_empty() {
+                            theme::StatusLevel::Success
                         } else {
-                            format!(
-                                "Copied {} to {}.",
-                                theme::plural(rep.copied_books, "book", "books"),
-                                dst_root.display()
-                            )
+                            msg.push('\n');
+                            msg.push_str(&rep.errors.join("\n"));
+                            theme::StatusLevel::Error
                         };
                         if delete_after {
-                            Ok(Update::Catalogue(
-                                Library::open(&src)?,
-                                msg,
-                                theme::StatusLevel::Success,
-                            ))
+                            Ok(Update::Catalogue(Library::open(&src)?, msg, level))
                         } else {
-                            Ok(Update::Notice(msg, theme::StatusLevel::Success))
+                            Ok(Update::Notice(msg, level))
                         }
                     },
                 );

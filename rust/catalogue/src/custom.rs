@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
 pub struct Column {
-    id: i64,
+    pub(crate) id: i64,
     pub key: String,
     pub name: String,
     pub kind: String,

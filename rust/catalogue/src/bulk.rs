@@ -131,7 +131,7 @@ fn compile_sr(sr: &SearchReplace) -> Result<Regex> {
         .map_err(|e| format!("Invalid search pattern: {e}").into())
 }
 
-fn read_field_text_sep(meta: &serde_json::Value, field: &str, list_sep: Option<&str>) -> String {
+fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
     let val = meta
         .get(field)
         .or_else(|| {
@@ -152,12 +152,8 @@ fn read_field_text_sep(meta: &serde_json::Value, field: &str, list_sep: Option<&
                 .get("user_metadata")
                 .and_then(|u| u.get(field))
                 .is_some_and(|c| c["display"]["is_names"] == true);
-            let sep = list_sep.unwrap_or(if field == "authors" || is_names {
-                " & "
-            } else {
-                ", "
-            });
-            let escape_amp = field == "authors" || is_names || sep.trim() == "&";
+            let escape_amp = field == "authors" || is_names;
+            let sep = if escape_amp { " & " } else { ", " };
             items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
@@ -179,10 +175,6 @@ fn read_field_text_sep(meta: &serde_json::Value, field: &str, list_sep: Option<&
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
     }
-}
-
-fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
-    read_field_text_sep(meta, field, None)
 }
 
 fn field_list_separator<'a>(meta: &'a serde_json::Value, field: &str) -> Option<&'a str> {
@@ -618,10 +610,11 @@ pub fn merge_books(
     source_ids: &[i64],
     delete_others: bool,
 ) -> Result<MergeReport> {
+    let mut seen = std::collections::BTreeSet::new();
     let sources: Vec<i64> = source_ids
         .iter()
         .copied()
-        .filter(|&id| id != target_id)
+        .filter(|&id| id != target_id && seen.insert(id))
         .collect();
     if sources.is_empty() {
         return Err("Select at least two distinct books to merge.".into());
@@ -707,12 +700,15 @@ pub fn merge_books(
     let target_has_cover = target_book.cover(root).is_some();
 
     let mut formats_to_attach = Vec::new();
+    let mut extras = Vec::new();
     let mut report = MergeReport::default();
 
     for &src_id in &sources {
-        let Some(src_book) = lib.books.iter().find(|b| b.id == src_id) else {
-            continue;
-        };
+        let src_book = lib
+            .books
+            .iter()
+            .find(|b| b.id == src_id)
+            .ok_or("Source book not found in library")?;
         let src_meta = metadata(root, src_id)?;
         report.merged_books += 1;
 
@@ -785,9 +781,8 @@ pub fn merge_books(
         if !target_has_cover
             && cover_bytes.is_none()
             && let Some(cpath) = src_book.cover(root)
-            && let Ok(bytes) = std::fs::read(cpath)
         {
-            cover_bytes = Some(bytes);
+            cover_bytes = Some(std::fs::read(cpath)?);
         }
         for col in &custom_cols {
             if col.multiple {
@@ -831,15 +826,16 @@ pub fn merge_books(
                 }
             }
         }
+        let dir = crate::journal::path_inside(root, &src_book.directory)?;
+        let mut managed = vec![dir.join("cover.jpg"), dir.join("metadata.opf")];
         for fmt in &src_book.formats {
-            let upper = fmt.name.to_ascii_uppercase();
-            if !existing_formats.contains(&upper)
-                && let Ok(path) = src_book.file(root, fmt)
-            {
-                existing_formats.insert(upper);
-                formats_to_attach.push(path);
+            let path = src_book.file(root, fmt)?;
+            if existing_formats.insert(fmt.name.to_ascii_uppercase()) {
+                formats_to_attach.push(path.clone());
             }
+            managed.push(path);
         }
+        extras.push((dir, managed));
     }
 
     fields.insert("tags".into(), tags.join(", "));
@@ -893,62 +889,43 @@ pub fn merge_books(
     }
 
     let cover_opt = cover_bytes.as_deref().map(Some);
-    crate::metadata::edit_with_identifiers(root, target_id, &fields, cover_opt, Some(&ids_map))?;
-
-    for path in formats_to_attach {
-        crate::attach_format(root, target_id, &path, false)?;
-        report.added_formats += 1;
-    }
-
-    for &src_id in &sources {
-        if lib.books.iter().any(|b| b.id == src_id) {
-            copy_data_files(root, src_id, root, target_id)?;
-            crate::annotations::copy_annotations(root, src_id, root, target_id)?;
-        }
-    }
+    // Commit the full target before any source can be trashed. Staging once also
+    // avoids a temporary spool and one rewrite per attached format.
+    crate::metadata::edit_validated(
+        root,
+        target_id,
+        &fields,
+        cover_opt,
+        |_, _| Ok(()),
+        |db, next| {
+            crate::metadata::replace_identifiers(db, target_id, &ids_map)?;
+            crate::metadata::insert_formats(
+                db,
+                target_id,
+                next,
+                formats_to_attach.iter().map(|p| p.as_path()),
+            )?;
+            for (dir, managed) in extras {
+                if dir.try_exists()? {
+                    copy_extras(&dir, next, &managed)?;
+                }
+            }
+            for &src_id in &sources {
+                crate::annotations::copy_into(db, src_id, db, target_id)?;
+            }
+            Ok(())
+        },
+    )?;
+    report.added_formats = formats_to_attach.len();
 
     if delete_others {
         for &src_id in &sources {
-            if lib.books.iter().any(|b| b.id == src_id) {
-                crate::remove(root, src_id)?;
-                report.removed_books += 1;
-            }
+            crate::remove(root, src_id)?;
+            report.removed_books += 1;
         }
     }
 
     Ok(report)
-}
-
-fn copy_data_files(src_root: &Path, src_id: i64, dst_root: &Path, dst_id: i64) -> Result<()> {
-    let mut spool_dir: Option<tempfile::TempDir> = None;
-    let spooled = {
-        let src_data = crate::data_files::BookData::open(src_root, src_id)?;
-        let list = src_data.list()?;
-        let mut files = Vec::with_capacity(list.len());
-        if !list.is_empty() {
-            let dir = tempfile::tempdir()?;
-            for (idx, entry) in list.into_iter().enumerate() {
-                let path = dir.path().join(format!("{idx}.spool"));
-                {
-                    let mut out = std::fs::File::create(&path)?;
-                    src_data.get(&entry.name, &mut out)?;
-                }
-                files.push((entry.name, path));
-            }
-            spool_dir = Some(dir);
-        }
-        files
-    };
-    if spooled.is_empty() {
-        return Ok(());
-    }
-    let dst_data = crate::data_files::BookData::open(dst_root, dst_id)?;
-    for (name, path) in spooled {
-        let file = std::fs::File::open(&path)?;
-        let _ = dst_data.attach(&name, file, false)?;
-    }
-    drop(spool_dir);
-    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1024,196 +1001,264 @@ pub fn copy_to_library(
         return Err("Destination folder is not a calibre library (missing metadata.db).".into());
     }
 
-    let src_lib = crate::library::Library::open(&src_canon)?;
-    let dst_lib = crate::library::Library::open(&dst_canon)?;
-    let shared_custom: Vec<(String, String, bool)> = src_lib
-        .custom_columns
-        .iter()
-        .filter_map(|sc| {
-            if sc.kind == "composite" {
-                return None;
-            }
-            let dc = dst_lib
-                .custom_columns
-                .iter()
-                .find(|dc| dc.key == sc.key && dc.kind == sc.kind && dc.editable)?;
-            Some((sc.key.clone(), dc.separator.clone(), sc.kind == "series"))
-        })
-        .collect();
+    // Validate both databases before starting a batch. Read only the selected
+    // books below, without evaluating every composite field in both libraries.
+    for root in [&src_canon, &dst_canon] {
+        crate::journal::recover(root)?;
+        drop(crate::connect_read(root)?);
+    }
     let mut report = CopyReport::default();
-
     for &id in ids {
-        let Some(book) = src_lib.books.iter().find(|b| b.id == id) else {
-            continue;
-        };
-        let meta = match metadata(&src_canon, id) {
-            Ok(m) => m,
+        let lock = match copy_book(&src_canon, &dst_canon, id, delete_after) {
+            Ok(lock) => lock,
             Err(e) => {
                 report.errors.push(format!("Book #{id}: {e}"));
                 continue;
             }
         };
-        let mut fields = BTreeMap::<String, String>::new();
-        for key in [
-            "publisher",
-            "series",
-            "series_index",
-            "comments",
-            "title_sort",
-            "author_sort",
-        ] {
-            let v = read_field_text(&meta, key);
-            if !v.trim().is_empty() {
-                fields.insert(key.into(), v);
-            }
-        }
-        let pd = read_field_text(&meta, "pubdate");
-        if !pd.trim().is_empty() && !pd.starts_with("0101-") {
-            fields.insert("pubdate".into(), pd);
-        }
-        for key in ["tags", "languages"] {
-            let v = read_field_text(&meta, key);
-            if !v.trim().is_empty() {
-                fields.insert(key.into(), v);
-            }
-        }
-        if let Some(r) = meta["rating"].as_f64().filter(|&v| v > 0.0) {
-            fields.insert("rating".into(), r.to_string());
-        }
-        let mut ids_map = BTreeMap::<String, String>::new();
-        if let Some(obj) = meta["identifiers"].as_object() {
-            for (k, v) in obj {
-                if let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    ids_map.insert(k.clone(), val.to_owned());
-                }
-            }
-        }
-        for (key, sep, is_series) in &shared_custom {
-            let v = read_field_text_sep(&meta, key, Some(sep));
-            if !v.trim().is_empty() {
-                fields.insert(key.clone(), v);
-                if *is_series {
-                    let idx_key = format!("{key}_index");
-                    let iv = read_field_text(&meta, &idx_key);
-                    if !iv.trim().is_empty() {
-                        fields.insert(idx_key, iv);
-                    }
-                }
-            }
-        }
-        let cover = book.cover(&src_canon).and_then(|p| std::fs::read(p).ok());
-        let import = crate::Import {
-            title: book.title.clone(),
-            authors: book.authors.clone(),
-            fields,
-            cover,
-        };
-        let mut format_paths = Vec::with_capacity(book.formats.len());
-        let mut attach_ok = true;
-        for f in &book.formats {
-            match book.file(&src_canon, f) {
-                Ok(path) => format_paths.push(path),
-                Err(e) => {
-                    report.errors.push(format!("Book #{id} ({}): {e}", f.name));
-                    attach_ok = false;
-                }
-            }
-        }
-        let first_file = format_paths.first().map(std::path::PathBuf::as_path);
-        let ids_opt = (!ids_map.is_empty()).then_some(&ids_map);
-        let new_id = match crate::metadata::add_checked_with_identifiers(
-            &dst_canon, first_file, &import, true, ids_opt,
-        ) {
-            Ok(Some(nid)) => nid,
-            Ok(None) => {
-                report.errors.push(format!("Book #{id}: skipped duplicate"));
-                continue;
-            }
-            Err(e) => {
-                report.errors.push(format!("Book #{id}: {e}"));
-                continue;
-            }
-        };
-        for extra_file in format_paths.iter().skip(1) {
-            if let Err(e) = crate::attach_format(&dst_canon, new_id, extra_file, false) {
-                report.errors.push(format!("Book #{id}: {e}"));
-                attach_ok = false;
-            }
-        }
-        if let Err(e) = copy_data_files(&src_canon, id, &dst_canon, new_id) {
-            report.errors.push(format!("Book #{id} data: {e}"));
-            attach_ok = false;
-        }
-        if let Err(e) = crate::annotations::copy_annotations(&src_canon, id, &dst_canon, new_id) {
-            report.errors.push(format!("Book #{id} annotations: {e}"));
-            attach_ok = false;
-        }
-        let ts = read_field_text(&meta, "timestamp");
-        let ts_val = (!ts.trim().is_empty() && !ts.starts_with("0101-")).then_some(ts);
-        let pages_row = crate::connect_read(&src_canon).ok().and_then(|src_db| {
-            src_db
-                .query_row(
-                    "SELECT pages, algorithm, format, format_size, needs_scan FROM books_pages_link WHERE book=?",
-                    [id],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                        ))
-                    },
-                )
-                .ok()
-        });
-        if ts_val.is_some() || pages_row.is_some() {
-            let sync_res: Result<()> = (|| {
-                crate::journal::recover(&dst_canon)?;
-                let _lock = crate::journal::LibraryLock::take(&dst_canon)?;
-                let mut dst_db = crate::connect(&dst_canon)?;
-                let tx =
-                    dst_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if let Some(ref ts) = ts_val {
-                    tx.execute(
-                        "UPDATE books SET timestamp=? WHERE id=?",
-                        rusqlite::params![ts, new_id],
-                    )?;
-                }
-                if let Some((pages, algorithm, format, format_size, needs_scan)) = pages_row {
-                    tx.execute(
-                        "INSERT INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan)
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(book) DO UPDATE SET pages=excluded.pages, algorithm=excluded.algorithm,
-                             format=excluded.format, format_size=excluded.format_size, needs_scan=excluded.needs_scan",
-                        rusqlite::params![new_id, pages, algorithm, format, format_size, needs_scan],
-                    )?;
-                }
-                tx.execute(
-                    "INSERT OR IGNORE INTO metadata_dirtied(book) VALUES(?)",
-                    [new_id],
-                )?;
-                let dst_rel: String =
-                    tx.query_row("SELECT path FROM books WHERE id=?", [new_id], |r| r.get(0))?;
-                let dst_dir = crate::journal::path_inside(&dst_canon, Path::new(&dst_rel))?;
-                crate::opf::save(&tx, new_id, &dst_dir)?;
-                tx.commit()?;
-                Ok(())
-            })();
-            if let Err(e) = sync_res {
-                report.errors.push(format!("Book #{id} metadata sync: {e}"));
-                attach_ok = false;
-            }
-        }
         report.copied_books += 1;
-        if delete_after && attach_ok {
-            match crate::remove(&src_canon, id) {
+        if delete_after {
+            match crate::metadata::remove_locked(&src_canon, id, lock) {
                 Ok(()) => report.deleted_books += 1,
-                Err(e) => report.errors.push(format!("Book #{id} remove: {e}")),
+                Err(e) => report
+                    .errors
+                    .push(format!("Book #{id} copied, source removal failed: {e}")),
             }
         }
     }
     Ok(report)
+}
+
+// Keep the source locked until a move has also committed its trash entry.
+fn copy_book(
+    src_root: &Path,
+    dst_root: &Path,
+    id: i64,
+    preserve_uuid: bool,
+) -> Result<crate::journal::LibraryLock> {
+    use crate::journal::LibraryLock;
+    // Opposite-direction copies must acquire both library locks in the same order.
+    let source_first = (src_root < dst_root)
+        .then(|| LibraryLock::take(src_root))
+        .transpose()?;
+    crate::journal::write_book(dst_root, |db, next| {
+        let lock = match source_first {
+            Some(lock) => lock,
+            None => LibraryLock::take(src_root)?,
+        };
+        let mut source = crate::connect_read(src_root)?;
+        let source = source.transaction()?;
+        let meta = crate::read_metadata(&source, id)?;
+        let directory = Path::new(meta["path"].as_str().ok_or("Missing book path")?);
+        let title = meta["title"].as_str().ok_or("Missing book title")?;
+        let mut formats = Vec::new();
+        let mut stmt = source.prepare("SELECT format,name FROM data WHERE book=?")?;
+        for row in stmt.query_map([id], |row| {
+            Ok(crate::library::Format {
+                name: row.get(0)?,
+                stem: row.get(1)?,
+            })
+        })? {
+            formats.push(crate::library::format_file(
+                src_root, directory, title, &row?,
+            )?);
+        }
+        let dir = crate::journal::path_inside(src_root, directory)?;
+        if dst_root.starts_with(&dir) {
+            return Err("Destination library is inside the source book folder".into());
+        }
+        let import = copy_metadata(&dir, title, &meta)?;
+        let authors = new_author_sorts(&source, db, id)?;
+        let (new_id, dest) = crate::metadata::insert_book(
+            db,
+            next,
+            &import.title,
+            &import,
+            formats.iter().map(|p| p.as_path()),
+        )?;
+        if preserve_uuid && let Some(uuid) = meta["uuid"].as_str().filter(|s| !s.is_empty()) {
+            db.execute(
+                "UPDATE books SET uuid=? WHERE id=?",
+                rusqlite::params![uuid, new_id],
+            )?;
+        }
+        if let Some(ts) = meta["timestamp"]
+            .as_str()
+            .filter(|ts| !ts.trim().is_empty() && !ts.starts_with("0101-"))
+        {
+            db.execute(
+                "UPDATE books SET timestamp=? WHERE id=?",
+                rusqlite::params![ts, new_id],
+            )?;
+        }
+        let identifiers = serde_json::from_value(meta["identifiers"].clone())?;
+        crate::metadata::replace_identifiers(db, new_id, &identifiers)?;
+        for (name, sort) in authors {
+            db.execute(
+                "UPDATE authors SET sort=? WHERE name=?",
+                rusqlite::params![sort, name],
+            )?;
+        }
+        let src_columns = crate::custom::columns(&source)?;
+        let mut dst_columns = crate::custom::columns(db)?;
+        // Apply the same compatibility rules to values and their category URLs.
+        dst_columns.retain(|col| {
+            col.editable
+                && src_columns
+                    .iter()
+                    .any(|sc| sc.key == col.key && sc.kind == col.kind)
+        });
+        for col in &dst_columns {
+            let value = &meta[&col.key];
+            if !col.multiple && value.is_array() {
+                col.set(db, new_id, &col.text(value))?;
+            } else {
+                col.restore(db, new_id, value, &meta[format!("{}_index", col.key)])?;
+            }
+        }
+        let maps = crate::links::read(&source, id, &src_columns)?;
+        crate::links::fill_missing(db, &dst_columns, &maps)?;
+        if dir.try_exists()? {
+            let mut managed = formats;
+            managed.extend([dir.join("metadata.opf"), dir.join("cover.jpg")]);
+            copy_extras(&dir, next, &managed)?;
+        }
+        crate::annotations::copy_into(&source, id, db, new_id)?;
+        copy_book_settings(&source, id, db, new_id)?;
+        crate::opf::save(db, new_id, next)?;
+        Ok((lock, None, dest))
+    })
+}
+
+fn copy_metadata(dir: &Path, title: &str, meta: &serde_json::Value) -> Result<crate::Import> {
+    let mut fields = BTreeMap::new();
+    for key in [
+        "publisher",
+        "series",
+        "series_index",
+        "comments",
+        "title_sort",
+        "author_sort",
+        "tags",
+        "languages",
+        "pubdate",
+    ] {
+        let v = read_field_text(meta, key);
+        if !v.trim().is_empty() && !(key == "pubdate" && v.starts_with("0101-")) {
+            fields.insert(key.into(), v);
+        }
+    }
+    if let Some(r) = meta["rating"].as_f64().filter(|&v| v > 0.0) {
+        fields.insert("rating".into(), r.to_string());
+    }
+    let cover_path = crate::journal::path_inside(dir, Path::new("cover.jpg"))?;
+    let cover = match std::fs::read(cover_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && meta["has_cover"] != true => None,
+        Err(e) => return Err(format!("Cannot copy cover.jpg for {title}: {e}").into()),
+    };
+    Ok(crate::Import {
+        title: title.to_owned(),
+        authors: serde_json::from_value(meta["authors"].clone())?,
+        fields,
+        cover,
+    })
+}
+
+// calibre includes arbitrary supplementary files, even outside data/. Never
+// share writable hard links across libraries or overwrite a renamed format.
+fn copy_extras(dir: &Path, next: &Path, managed: &[std::path::PathBuf]) -> Result<()> {
+    use std::fs;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if managed.contains(&path) {
+            continue;
+        }
+        let dst = next.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            fs::create_dir_all(&dst)?;
+            copy_extras(&path, &dst, &[])?;
+        } else if ty.is_file() {
+            let mut target = dst;
+            let mut n = 0;
+            while target.try_exists()? {
+                let conflict = if n == 0 {
+                    "merge conflict".to_owned()
+                } else {
+                    format!("merge conflict {n}")
+                };
+                target = next.join(conflict).join(entry.file_name());
+                n += 1;
+            }
+            fs::create_dir_all(target.parent().ok_or("Invalid supplement path")?)?;
+            fs::copy(&path, target)?;
+        } else {
+            return Err(format!("Cannot safely copy {}", path.display()).into());
+        }
+    }
+    Ok(())
+}
+
+fn new_author_sorts(
+    source: &rusqlite::Connection,
+    db: &rusqlite::Connection,
+    id: i64,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = source.prepare("SELECT a.name, a.sort FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=? AND a.sort<>''")?;
+    let mut exists = db.prepare("SELECT EXISTS(SELECT 1 FROM authors WHERE name=?)")?;
+    let mut sorts = Vec::new();
+    for row in stmt.query_map([id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (name, sort) = row?;
+        if !exists.query_row([&name], |r| r.get::<_, bool>(0))? {
+            sorts.push((name, sort));
+        }
+    }
+    Ok(sorts)
+}
+
+fn copy_book_settings(
+    source: &rusqlite::Connection,
+    id: i64,
+    db: &rusqlite::Connection,
+    new_id: i64,
+) -> Result<()> {
+    use rusqlite::{OptionalExtension, params};
+    let pages = source.query_row(
+        "SELECT pages, algorithm, format, format_size, needs_scan FROM books_pages_link WHERE book=?",
+        [id],
+        |row| Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, bool>(4)?,
+        )),
+    ).optional()?;
+    if let Some((count, algorithm, format, size, scan)) = pages {
+        db.execute(
+            "UPDATE books_pages_link SET pages=?, algorithm=?, format=?, format_size=?, needs_scan=? WHERE book=?",
+            params![count, algorithm, format, size, scan, new_id],
+        )?;
+    }
+    // Keep calibre's serialized conversion settings opaque.
+    let mut options = source.prepare("SELECT format,data FROM conversion_options WHERE book=?")?;
+    for row in options.query_map([id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, rusqlite::types::Value>(1)?,
+        ))
+    })? {
+        let (format, data) = row?;
+        db.execute(
+            "INSERT INTO conversion_options(book,format,data) VALUES(?,?,?)",
+            params![new_id, format, data],
+        )?;
+    }
+    Ok(())
 }
 
 /// Globally rename (or delete when `new_value` is `None` or blank) a category value across
