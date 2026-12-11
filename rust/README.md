@@ -30,6 +30,15 @@
 
 ---
 
+## Sharing a library with calibre
+
+- A copy gets a new book UUID. A move keeps the existing UUID and sends the source to trash after the destination book is saved. Both operations copy supplementary files and per-book conversion settings. Matching custom columns must already exist in the destination.
+- When merging books, check the destination for a `merge conflict` subfolder beside any file with a duplicate name. The original stays in place and the incoming file goes into that subfolder.
+- Back up the entire library, including `metadata.db`. The `metadata.opf` files preserve category links but omit per-book conversion settings. calibre 9.19 and 9.20 skip hyphenated extensions such as `.kfx-zip` when rebuilding a database from the book folders. Bindery recognizes KFX-ZIP during recovery.
+- For an HTML archive that calibre can identify by title and author, choose HTMLZ. Plain ZIP output contains HTML and its resources, which calibre’s ZIP metadata reader can report as “No ebook found”.
+
+---
+
 ## Documentation Guides
 
 | Guide | What it covers |
