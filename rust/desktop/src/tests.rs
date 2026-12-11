@@ -1,5 +1,6 @@
 use crate::{
-    Library, PAGE_SIZE, Sort, State, actions, duplicates, export_settings, parse_library_arg, ui,
+    BulkPanel, Library, PAGE_SIZE, Sort, State, actions, duplicates, export_settings,
+    parse_library_arg, ui,
 };
 use rune::TextEdit;
 use std::{ffi::OsString, fs, path::PathBuf};
@@ -994,9 +995,31 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
     click(&mut rt, &format!("select-book-{id1}"));
     click(&mut rt, &format!("select-book-{id2}"));
     click(&mut rt, "bulk-merge-selected");
-    assert!(rt.state.confirming_merge);
+    assert_eq!(rt.state.bulk_panel, Some(BulkPanel::Merge));
     assert!(rt.find("bulk-merge-delete").is_some());
     assert!(rt.find("bulk-merge-keep").is_some());
+
+    // Only one panel can be open. Select all keeps the format picker but
+    // dismisses confirmations that would now cover a different selection.
+    click(&mut rt, "bulk-convert-toggle");
+    rt.state.select_all_matching();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-merge-keep").is_none());
+    assert!(rt.find("bulk-convert-bar").is_some());
+    click(&mut rt, "bulk-remove-selected");
+    assert!(rt.find("bulk-convert-bar").is_none());
+    assert!(rt.find("bulk-confirm-remove-yes").is_some());
+    rt.state.select_all_matching();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-confirm-remove-yes").is_none());
+
+    rt.key(rune::Key::Text("m".into()).into());
+    rt.frame(0.5);
+    assert!(rt.find("bulk-merge-keep").is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.find("bulk-merge-keep").is_none());
+    assert_eq!(rt.state.selected_books.len(), 2);
 }
 
 #[test]
@@ -1805,7 +1828,7 @@ fn global_shortcuts_do_not_hijack_library_inputs_and_reveal_collapsed_details() 
     rt.key(rune::Key::Backspace.into());
     rt.frame(1. / 60.);
     assert!(
-        !rt.state.confirming_removal && !rt.state.confirming_bulk_removal,
+        !rt.state.confirming_removal && rt.state.bulk_panel != Some(BulkPanel::Remove),
         "Backspace in tb-filter must not trigger removal confirmation"
     );
 
@@ -3287,6 +3310,18 @@ fn pass3_audit_regressions() {
         None,
     );
     assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+
+    // Empty folder scans report the path without starting a second import job.
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    s.import_folder_recursive(&empty);
+    drain_job(&mut s);
+    assert!(!s.busy);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+    assert_eq!(
+        s.message,
+        format!("No supported ebook files found in {}.", empty.display())
+    );
 
     // 2. Job error clears pending_edit_book alongside saving_editor.
     s.pending_edit_book = Some(id1);

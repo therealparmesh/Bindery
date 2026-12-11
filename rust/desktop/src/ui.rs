@@ -1,5 +1,5 @@
 use crate::{
-    PAGE_SIZE, Sort, State,
+    BulkPanel, PAGE_SIZE, Sort, State,
     theme::{self, Palette},
 };
 use rune::{Cx, El, ScrollSpec, col, el, row, text, tok::TextStyle};
@@ -444,18 +444,14 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     match &k.key {
         rune::Key::Escape => {
             if s.confirming_removal
-                || s.confirming_bulk_removal
-                || s.confirming_merge
-                || s.bulk_convert_visible
+                || s.bulk_panel.is_some()
                 || s.conversion_visible
                 || s.saved_searches_open
                 || s.format_change.is_some()
                 || s.attachments.is_some()
             {
                 s.confirming_removal = false;
-                s.confirming_bulk_removal = false;
-                s.confirming_merge = false;
-                s.bulk_convert_visible = false;
+                s.bulk_panel = None;
                 s.conversion_visible = false;
                 s.saved_searches_open = false;
                 s.format_change = None;
@@ -516,18 +512,14 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         rune::Key::Text(ch) if ch.eq_ignore_ascii_case("m") => {
             if s.selected_books.len() >= 2 {
-                s.confirming_merge = !s.confirming_merge;
-                s.confirming_bulk_removal = false;
-                s.bulk_convert_visible = false;
+                s.toggle_bulk_panel(BulkPanel::Merge);
                 return true;
             }
             false
         }
         rune::Key::Delete | rune::Key::Backspace => {
             if !s.selected_books.is_empty() {
-                s.confirming_bulk_removal = true;
-                s.confirming_merge = false;
-                s.bulk_convert_visible = false;
+                s.bulk_panel = Some(BulkPanel::Remove);
                 return true;
             }
             if s.selected.is_some() {
@@ -1666,20 +1658,8 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         .min_h(80.)
 }
 
-fn catalogue_filter_bar(
-    s: &State,
-    lib: &crate::Library,
-    device_connected: bool,
-    p: Palette,
-    overlays: &mut Vec<El>,
-) -> El {
+fn catalogue_search(s: &State, p: Palette) -> El {
     let kit = theme::kit_ref(p);
-    let tb_label = if s.tag_filters.is_empty() {
-        "Tag browser".to_string()
-    } else {
-        format!("Tag browser ({})", s.tag_filters.len())
-    };
-    let current_sort = s.order.label();
     let mut search_input = text_input_control(
         &s.query,
         "Filter books",
@@ -1698,83 +1678,13 @@ fn catalogue_filter_bar(
             s.filter();
         });
     }
-    let mut filter_bar = row()
-        .key("catalogue-filter-bar")
-        .w_full()
-        .center_y()
-        .flex_wrap()
-        .px(14.)
-        .py(10.)
-        .gap(8.)
-        .fill(p.surface_container_low)
-        .child(
-            rune_kit::Button::new(&tb_label)
-                .variant(if s.tag_browser_open || !s.tag_filters.is_empty() {
-                    rune_kit::ButtonVariant::Neutral
-                } else {
-                    rune_kit::ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Regular)
-                .pressed(s.tag_browser_open || !s.tag_filters.is_empty())
-                .disabled(s.busy)
-                .on_press(|s: &mut State| s.tag_browser_open = !s.tag_browser_open)
-                .build(kit)
-                .key("toggle-tag-browser"),
-        )
-        .child(search_input.build(kit).key("search").grow(1.).min_w(200.));
-    if !s.query.text.is_empty() {
-        filter_bar = filter_bar.child(
-            rune_kit::Button::new("Save search…")
-                .variant(rune_kit::ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .disabled(s.busy)
-                .on_press(|s: &mut State| {
-                    let q = s.query.text.clone();
-                    s.open_tools();
-                    s.tools.open_saved_searches_tab(&q);
-                })
-                .build(kit)
-                .key("quick-save-search"),
-        );
-    }
-    if !lib.saved_searches.is_empty() {
-        filter_bar = filter_bar.child(
-            rune_kit::Button::new("Saved")
-                .variant(if s.saved_searches_open {
-                    rune_kit::ButtonVariant::Neutral
-                } else {
-                    rune_kit::ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Regular)
-                .pressed(s.saved_searches_open)
-                .disabled(s.busy)
-                .on_press(|s: &mut State| s.saved_searches_open = !s.saved_searches_open)
-                .build(kit)
-                .key("toggle-saved-searches"),
-        );
-    }
-    if device_connected {
-        filter_bar = filter_bar.child(
-            rune_kit::Button::new("On device")
-                .variant(if s.on_device_only {
-                    rune_kit::ButtonVariant::Neutral
-                } else {
-                    rune_kit::ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Regular)
-                .pressed(s.on_device_only)
-                .disabled(s.busy)
-                .on_press(|s: &mut State| {
-                    s.on_device_only = !s.on_device_only;
-                    s.filter();
-                })
-                .build(kit)
-                .key("filter-on-device"),
-        );
-    }
-    let sort_select = rune_kit::Select::new("sort-library", &Sort::ALL.map(Sort::label))
+    search_input.build(kit).key("search").grow(1.).min_w(200.)
+}
+
+fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+    rune_kit::Select::new("sort-library", &Sort::ALL.map(Sort::label))
         .label("Sort books by")
-        .current(Some(current_sort))
+        .current(Some(s.order.label()))
         .appearance(rune_kit::SelectAppearance::Field)
         .width(108.)
         .open(s.sort_select_open)
@@ -1787,30 +1697,97 @@ fn catalogue_filter_bar(
                 s.set_sort(column, column.descending_by_default());
             }
         })
-        .build(kit, overlays);
-    filter_bar = filter_bar
-        .child(sort_select)
-        .child(
-            IconButton::new(if s.sort_desc {
-                &glyphs::CHEVRON_DOWN
-            } else {
-                &glyphs::CHEVRON_UP
-            })
-            .variant(IconButtonVariant::Neutral)
+        .build(theme::kit_ref(p), overlays)
+}
+
+fn sort_direction(s: &State, p: Palette) -> El {
+    let (glyph, label) = if s.sort_desc {
+        (&glyphs::CHEVRON_DOWN, "Sort descending")
+    } else {
+        (&glyphs::CHEVRON_UP, "Sort ascending")
+    };
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .label(label)
+        .help("Toggle sort direction")
+        .disabled(s.busy)
+        .on_press(|s: &mut State| s.set_sort(s.order, !s.sort_desc))
+        .build(theme::kit_ref(p))
+        .key("sort-direction")
+}
+
+fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
+    let tb_label = if s.tag_filters.is_empty() {
+        "Tag browser".to_string()
+    } else {
+        format!("Tag browser ({})", s.tag_filters.len())
+    };
+    let control = |label: &str| {
+        rune_kit::Button::new(label)
             .control_size(ControlSize::Regular)
-            .label(if s.sort_desc {
-                "Sort descending"
-            } else {
-                "Sort ascending"
-            })
-            .help("Toggle sort direction")
             .disabled(s.busy)
-            .on_press(|s: &mut State| {
-                s.set_sort(s.order, !s.sort_desc);
-            })
-            .build(kit)
-            .key("sort-direction"),
+            .variant(rune_kit::ButtonVariant::Outline)
+    };
+    let toggle = |label: &str, active: bool| {
+        let button = control(label).pressed(active);
+        if active {
+            button.variant(rune_kit::ButtonVariant::Neutral)
+        } else {
+            button
+        }
+    };
+    let mut filter_bar = row()
+        .key("catalogue-filter-bar")
+        .w_full()
+        .center_y()
+        .flex_wrap()
+        .px(14.)
+        .py(10.)
+        .gap(8.)
+        .fill(p.surface_container_low)
+        .child(
+            toggle(&tb_label, s.tag_browser_open || !s.tag_filters.is_empty())
+                .on_press(|s: &mut State| s.tag_browser_open = !s.tag_browser_open)
+                .build(kit)
+                .key("toggle-tag-browser"),
         )
+        .child(catalogue_search(s, p));
+    if !s.query.text.is_empty() {
+        filter_bar = filter_bar.child(
+            control("Save search…")
+                .on_press(|s: &mut State| {
+                    let q = s.query.text.clone();
+                    s.open_tools();
+                    s.tools.open_saved_searches_tab(&q);
+                })
+                .build(kit)
+                .key("quick-save-search"),
+        );
+    }
+    if !lib.saved_searches.is_empty() {
+        filter_bar = filter_bar.child(
+            toggle("Saved", s.saved_searches_open)
+                .on_press(|s: &mut State| s.saved_searches_open = !s.saved_searches_open)
+                .build(kit)
+                .key("toggle-saved-searches"),
+        );
+    }
+    if s.devices.is_connected() {
+        filter_bar = filter_bar.child(
+            toggle("On device", s.on_device_only)
+                .on_press(|s: &mut State| {
+                    s.on_device_only = !s.on_device_only;
+                    s.filter();
+                })
+                .build(kit)
+                .key("filter-on-device"),
+        );
+    }
+    filter_bar = filter_bar
+        .child(catalogue_sort(s, p, overlays))
+        .child(sort_direction(s, p))
         .child(segmented_control(
             "view-mode",
             "Catalogue layout",
@@ -1828,10 +1805,7 @@ fn catalogue_filter_bar(
         ));
     if !s.cover_grid {
         filter_bar = filter_bar.child(
-            rune_kit::Button::new("Columns…")
-                .variant(rune_kit::ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .disabled(s.busy)
+            control("Columns…")
                 .on_press_tx(|s: &mut State, tx| open_columns_menu(s, "choose-columns", tx))
                 .build(kit)
                 .key("choose-columns"),
@@ -1839,10 +1813,8 @@ fn catalogue_filter_bar(
     }
     filter_bar
         .child(
-            rune_kit::Button::new("Find in book text")
+            control("Find in book text")
                 .variant(rune_kit::ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .disabled(s.busy)
                 .on_press(|s: &mut State| {
                     s.full_text = Some(Default::default());
                     s.clear_message();
@@ -1851,24 +1823,13 @@ fn catalogue_filter_bar(
                 .key("find-book-text"),
         )
         .child(
-            rune_kit::Button::new("Annotations")
-                .variant(rune_kit::ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .disabled(s.busy)
+            control("Annotations")
                 .on_press(|s: &mut State| s.open_annotations(None))
                 .build(kit)
                 .key("open-annotations"),
         )
         .child(
-            rune_kit::Button::new("Details")
-                .variant(if s.details_visible {
-                    rune_kit::ButtonVariant::Neutral
-                } else {
-                    rune_kit::ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Regular)
-                .pressed(s.details_visible)
-                .disabled(s.busy)
+            toggle("Details", s.details_visible)
                 .on_press(|s: &mut State| s.details_visible = !s.details_visible)
                 .build(kit)
                 .key("toggle-details-pane"),
@@ -1876,7 +1837,25 @@ fn catalogue_filter_bar(
 }
 
 fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) -> El {
-    let kit = theme::kit_ref(p);
+    let bulk_bar = col()
+        .key("bulk-actions-bar")
+        .w_full()
+        .px(14.)
+        .py(8.)
+        .gap(8.)
+        .fill(p.secondary_container.alpha(0.55))
+        .child(bulk_actions(s, p));
+    match s.bulk_panel {
+        Some(BulkPanel::Merge) if s.selected_books.len() >= 2 => {
+            bulk_bar.child(merge_confirmation(s, lib, p))
+        }
+        Some(BulkPanel::Convert) => bulk_bar.child(bulk_conversion(s, p, overlays)),
+        Some(BulkPanel::Remove) => bulk_bar.child(removal_confirmation(s, p)),
+        Some(BulkPanel::Merge) | None => bulk_bar,
+    }
+}
+
+fn bulk_actions(s: &State, p: Palette) -> El {
     let n = s.selected_books.len();
     let mut actions_row = row()
         .w_full()
@@ -1897,54 +1876,37 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
             "Merge…",
             p,
             !s.busy,
-            |s, _| {
-                s.confirming_merge = !s.confirming_merge;
-                s.confirming_bulk_removal = false;
-                s.bulk_convert_visible = false;
-            },
+            |s, _| s.toggle_bulk_panel(BulkPanel::Merge),
         ));
     }
-    actions_row = actions_row
+    actions_row
         .child(button(
             "bulk-convert-toggle",
             "Convert…",
             p,
             !s.busy,
-            |s, _| {
-                s.bulk_convert_visible = !s.bulk_convert_visible;
-                s.confirming_bulk_removal = false;
-                s.confirming_merge = false;
-            },
+            |s, _| s.toggle_bulk_panel(BulkPanel::Convert),
         ))
         .child(button(
             "bulk-embed-metadata",
             "Embed metadata",
             p,
             !s.busy,
-            |s, _| {
-                let ids: Vec<i64> = s.selected_books.iter().copied().collect();
-                s.embed_metadata_for(ids);
-            },
+            |s, _| s.embed_metadata_for(s.selected_book_ids()),
         ))
         .child(button(
             "bulk-copy-library",
             "Copy to library…",
             p,
             !s.busy,
-            |s, tx| {
-                let ids: Vec<i64> = s.selected_books.iter().copied().collect();
-                s.copy_books_to_library(tx, ids, false);
-            },
+            |s, tx| s.copy_books_to_library(tx, s.selected_book_ids(), false),
         ))
         .child(button(
             "bulk-move-library",
             "Move to library…",
             p,
             !s.busy,
-            |s, tx| {
-                let ids: Vec<i64> = s.selected_books.iter().copied().collect();
-                s.copy_books_to_library(tx, ids, true);
-            },
+            |s, tx| s.copy_books_to_library(tx, s.selected_book_ids(), true),
         ))
         .child(button(
             "bulk-save-selected",
@@ -1970,11 +1932,7 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
             p,
             !s.busy,
             false,
-            |s, _| {
-                s.confirming_bulk_removal = !s.confirming_bulk_removal;
-                s.confirming_merge = false;
-                s.bulk_convert_visible = false;
-            },
+            |s, _| s.toggle_bulk_panel(BulkPanel::Remove),
         ))
         .child(el().key("bulk-bar-spacer").grow(1.))
         .child(button(
@@ -1983,128 +1941,118 @@ fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mu
             p,
             !s.busy,
             |s, _| s.clear_selection(),
-        ));
-    let mut bulk_bar = col()
-        .key("bulk-actions-bar")
-        .w_full()
-        .px(14.)
-        .py(8.)
-        .gap(8.)
-        .fill(p.secondary_container.alpha(0.55))
-        .child(actions_row);
-    if s.confirming_merge && n >= 2 {
-        let target_title = s
-            .merge_target_id()
-            .and_then(|tid| lib.books.iter().find(|b| b.id == tid))
-            .map(|b| b.title.as_str())
-            .unwrap_or("target book");
-        bulk_bar = bulk_bar.child(
-            Card::new()
-                .accent(p.primary)
-                .title(
-                    format!("Merge {}?", theme::plural(n, "book", "books")),
-                    Some(&theme::INFO_ICON),
-                )
-                .description(format!(
-                    "Merge {} into “{target_title}”?",
-                    theme::plural(n, "selected book", "selected books")
-                ))
-                .action(filled_button(
-                    "bulk-merge-delete",
-                    "Merge & trash others",
-                    p,
-                    !s.busy,
-                    |s, _| s.merge_selected_books(true),
-                ))
-                .action(button(
-                    "bulk-merge-keep",
-                    "Merge & keep others",
-                    p,
-                    !s.busy,
-                    |s, _| s.merge_selected_books(false),
-                ))
-                .action(button("bulk-merge-cancel", "Cancel", p, !s.busy, |s, _| {
-                    s.confirming_merge = false;
-                }))
-                .build(kit)
-                .fill(p.surface_container)
-                .border(1., p.primary.alpha(0.45))
-                .key("bulk-confirm-merge"),
-        );
-    }
-    if s.bulk_convert_visible {
-        let options: Vec<rune_kit::ComboboxOption> =
-            ordered_output_formats(&s.tools.prefs.output_format)
-                .into_iter()
-                .map(|ext| rune_kit::ComboboxOption::new(ext, ext.to_uppercase()))
-                .collect();
-        let combo = rune_kit::Combobox::new(
-            "bulk-convert-target",
-            &s.bulk_convert_combo,
-            &options,
-            |s: &mut State| &mut s.bulk_convert_combo,
+        ))
+}
+
+fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
+    let n = s.selected_books.len();
+    let target_title = s
+        .merge_target_id()
+        .and_then(|tid| lib.books.iter().find(|b| b.id == tid))
+        .map(|b| b.title.as_str())
+        .unwrap_or("target book");
+    Card::new()
+        .accent(p.primary)
+        .title(
+            format!("Merge {}?", theme::plural(n, "book", "books")),
+            Some(&theme::INFO_ICON),
         )
-        .label("Bulk conversion target format")
-        .placeholder("Choose target format…")
-        .search_placeholder(format!("Search {} formats…", options.len()))
-        .width(220.)
-        .disabled(s.busy)
-        .on_choose(|s: &mut State, picked: &str, _| {
-            if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
-                .iter()
-                .find(|&&f| f.eq_ignore_ascii_case(picked))
-            {
-                s.bulk_convert_and_add(ext);
-            }
-        })
-        .build(kit, overlays)
-        .on_focus_within_change(|s: &mut State, focused, _| {
-            s.set_input_focus("bulk-convert-target", focused)
-        });
-        bulk_bar = bulk_bar.child(
-            row()
-                .key("bulk-convert-bar")
-                .w_full()
-                .gap(8.)
-                .center_y()
-                .child(muted("Convert & attach format:", p))
-                .child(combo),
-        );
-    }
-    if s.confirming_bulk_removal {
-        bulk_bar = bulk_bar.child(
-            Card::new()
-                .accent(p.error)
-                .title(
-                    format!("Remove {}?", theme::plural(n, "book", "books")),
-                    Some(&theme::WARNING_ICON),
-                )
-                .description(format!(
-                    "Move {} to library trash?",
-                    theme::plural(n, "selected book", "selected books")
-                ))
-                .action(danger_button(
-                    "bulk-confirm-remove-yes",
-                    "Remove selected",
-                    p,
-                    !s.busy,
-                    true,
-                    |s, _| s.bulk_remove_selected(),
-                ))
-                .action(button(
-                    "bulk-confirm-remove-no",
-                    "Cancel",
-                    p,
-                    !s.busy,
-                    |s, _| s.confirming_bulk_removal = false,
-                ))
-                .build(kit)
-                .fill(p.surface_container)
-                .border(1., p.error.alpha(0.45))
-                .key("bulk-confirm-remove"),
-        );
-    }
-    bulk_bar
+        .description(format!(
+            "Merge {} into “{target_title}”?",
+            theme::plural(n, "selected book", "selected books")
+        ))
+        .action(filled_button(
+            "bulk-merge-delete",
+            "Merge & trash others",
+            p,
+            !s.busy,
+            |s, _| s.merge_selected_books(true),
+        ))
+        .action(button(
+            "bulk-merge-keep",
+            "Merge & keep others",
+            p,
+            !s.busy,
+            |s, _| s.merge_selected_books(false),
+        ))
+        .action(button("bulk-merge-cancel", "Cancel", p, !s.busy, |s, _| {
+            s.bulk_panel = None
+        }))
+        .build(theme::kit_ref(p))
+        .fill(p.surface_container)
+        .border(1., p.primary.alpha(0.45))
+        .key("bulk-confirm-merge")
+}
+
+fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+    let options: Vec<rune_kit::ComboboxOption> =
+        ordered_output_formats(&s.tools.prefs.output_format)
+            .into_iter()
+            .map(|ext| rune_kit::ComboboxOption::new(ext, ext.to_uppercase()))
+            .collect();
+    let combo = rune_kit::Combobox::new(
+        "bulk-convert-target",
+        &s.bulk_convert_combo,
+        &options,
+        |s: &mut State| &mut s.bulk_convert_combo,
+    )
+    .label("Bulk conversion target format")
+    .placeholder("Choose target format…")
+    .search_placeholder(format!("Search {} formats…", options.len()))
+    .width(220.)
+    .disabled(s.busy)
+    .on_choose(|s: &mut State, picked: &str, _| {
+        if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
+            .iter()
+            .find(|&&f| f.eq_ignore_ascii_case(picked))
+        {
+            s.bulk_convert_and_add(ext);
+        }
+    })
+    .build(theme::kit_ref(p), overlays)
+    .on_focus_within_change(|s: &mut State, focused, _| {
+        s.set_input_focus("bulk-convert-target", focused)
+    });
+    row()
+        .key("bulk-convert-bar")
+        .w_full()
+        .gap(8.)
+        .center_y()
+        .child(muted("Convert & attach format:", p))
+        .child(combo)
+}
+
+fn removal_confirmation(s: &State, p: Palette) -> El {
+    let n = s.selected_books.len();
+    Card::new()
+        .accent(p.error)
+        .title(
+            format!("Remove {}?", theme::plural(n, "book", "books")),
+            Some(&theme::WARNING_ICON),
+        )
+        .description(format!(
+            "Move {} to library trash?",
+            theme::plural(n, "selected book", "selected books")
+        ))
+        .action(danger_button(
+            "bulk-confirm-remove-yes",
+            "Remove selected",
+            p,
+            !s.busy,
+            true,
+            |s, _| s.bulk_remove_selected(),
+        ))
+        .action(button(
+            "bulk-confirm-remove-no",
+            "Cancel",
+            p,
+            !s.busy,
+            |s, _| s.bulk_panel = None,
+        ))
+        .build(theme::kit_ref(p))
+        .fill(p.surface_container)
+        .border(1., p.error.alpha(0.45))
+        .key("bulk-confirm-remove")
 }
 
 fn empty_catalogue(s: &State, empty_library: bool, p: Palette) -> El {
@@ -2312,13 +2260,7 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
-        .child(catalogue_filter_bar(
-            s,
-            lib,
-            s.devices.is_connected(),
-            p,
-            overlays,
-        ))
+        .child(catalogue_filter_bar(s, lib, p, overlays))
         .child(divider("div-after-filter"));
     if s.saved_searches_open && !lib.saved_searches.is_empty() {
         card_box = card_box

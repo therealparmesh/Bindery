@@ -95,7 +95,7 @@ enum Update {
     ReplaceDuplicateFormats(bool),
     BulkSrPreview(Vec<(i64, String, String)>),
     XteinkMatch(Option<i64>),
-    FolderFilesFound(PathBuf, Vec<PathBuf>),
+    FolderFilesFound(Vec<PathBuf>),
     Notice(String, theme::StatusLevel),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
     ExtractedMetadata(i64, String, Box<bindery_formats::BookMetadata>),
@@ -132,6 +132,13 @@ fn book_cover_candidate(root: &Path, book: &Book) -> Option<PathBuf> {
     Some(root.join(&book.directory).join("cover.jpg"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkPanel {
+    Merge,
+    Convert,
+    Remove,
+}
+
 struct State {
     full_text: Option<full_text::Pane>,
     annotations: Option<annotations::Pane>,
@@ -150,9 +157,7 @@ struct State {
     selected_books: BTreeSet<i64>,
     last_checked: Option<i64>,
     confirming_removal: bool,
-    confirming_bulk_removal: bool,
-    confirming_merge: bool,
-    bulk_convert_visible: bool,
+    bulk_panel: Option<BulkPanel>,
     saved_searches_open: bool,
     details_description_expanded: bool,
     details_tags_expanded: bool,
@@ -239,9 +244,7 @@ impl Default for State {
             selected_books: BTreeSet::new(),
             last_checked: None,
             confirming_removal: false,
-            confirming_bulk_removal: false,
-            confirming_merge: false,
-            bulk_convert_visible: false,
+            bulk_panel: None,
             saved_searches_open: false,
             details_description_expanded: false,
             details_tags_expanded: false,
@@ -422,11 +425,7 @@ impl State {
             self.tools.prefs = prefs;
             self.export_editor = None;
             self.selected = None;
-            self.selected_books.clear();
-            self.last_checked = None;
-            self.confirming_bulk_removal = false;
-            self.confirming_merge = false;
-            self.bulk_convert_visible = false;
+            self.clear_selection();
             self.saved_searches_open = false;
             self.details_description_expanded = false;
             self.details_tags_expanded = false;
@@ -631,8 +630,14 @@ impl State {
                     }
                 }
             }
+            if files.is_empty() {
+                return Ok(Update::Notice(
+                    format!("No supported ebook files found in {}.", dir.display()),
+                    theme::StatusLevel::Error,
+                ));
+            }
             files.sort();
-            Ok(Update::FolderFilesFound(dir, files))
+            Ok(Update::FolderFilesFound(files))
         });
     }
 
@@ -747,18 +752,7 @@ impl State {
                 self.set_library(lib);
                 self.set_success("Created empty book — edit its metadata and save.");
             }
-            Update::LibraryCheck(report) => {
-                let count: usize = report.values().map(Vec::len).sum();
-                if count == 0 {
-                    self.set_success("No problems found in library files.");
-                } else {
-                    self.set_error(format!(
-                        "Found {}.",
-                        theme::plural(count, "library file issue", "library file issues")
-                    ));
-                }
-                self.tools.check_report = Some(report);
-            }
+            Update::LibraryCheck(report) => self.apply_library_check(report),
             Update::DeviceSendPrompt(prompt) => self.present_conversion_prompt(*prompt),
             Update::DeviceConverted(library, job, warning) => {
                 self.device_converted(library, job, warning)
@@ -860,40 +854,14 @@ impl State {
                 self.tools.bulk.sr_preview = rows;
                 self.clear_message();
             }
-            Update::XteinkMatch(Some(id)) => {
-                self.close_devices();
-                self.tools_visible = false;
-                self.query = TextEdit::new("");
-                self.tag_filters.clear();
-                self.active_virtual_library = None;
-                self.on_device_only = false;
-                self.selected = Some(id);
-                self.filter();
-                self.clear_message();
-            }
-            Update::XteinkMatch(None) => {
-                self.set_error("This reader book has no match in the open library.");
-            }
-            Update::FolderFilesFound(dir, files) => {
-                if files.is_empty() {
-                    self.set_error(format!(
-                        "No supported ebook files found in {}.",
-                        dir.display()
-                    ));
-                } else {
-                    self.import(files);
-                }
-            }
+            Update::XteinkMatch(matched) => self.apply_xteink_match(matched),
+            Update::FolderFilesFound(files) => self.import(files),
             Update::Xteink(response) => self.apply_xteink(response),
             Update::XteinkSaved(settings) => self.apply_xteink_saved(settings),
             Update::Kobo(path, books) => self.set_kobo_source(path, books),
             Update::Mtp(response) => self.apply_mtp(response),
             Update::Folder(dir, books, model, msg, level) => {
-                self.devices.mounted_selected = None;
-                self.devices.clear_mounted_editors();
-                self.devices.model = model;
-                self.devices.folder = Some(dir);
-                self.devices.books = books;
+                self.devices.set_mounted_folder(dir, books, model);
                 self.sync_on_device_filter();
                 self.set_status(msg, level);
             }
@@ -925,15 +893,7 @@ impl State {
                     self.tools.set_trash(formats, ids);
                 }
             }
-            Update::PrefsLoaded(loaded) => {
-                if !loaded.recent_libraries.is_empty() {
-                    self.recent_libraries = loaded.recent_libraries.clone();
-                }
-                self.tools.prefs.apply_loaded(*loaded);
-                if !self.tools.prefs.adding_dirty {
-                    self.devices.auto_convert = self.tools.prefs.auto_convert;
-                }
-            }
+            Update::PrefsLoaded(loaded) => self.apply_loaded_prefs(*loaded),
             Update::Repair(path, result) => self.received_repair(path, result),
             Update::RepairSettingsLoaded(configured) => self.on_repair_settings_loaded(configured),
             Update::RepairKeySaved(cleared) => self.on_repair_key_saved(cleared),
@@ -1017,14 +977,20 @@ impl State {
         self.focused_inputs.clear();
     }
 
+    fn selected_book_ids(&self) -> Vec<i64> {
+        self.selected_books.iter().copied().collect()
+    }
+
+    fn toggle_bulk_panel(&mut self, panel: BulkPanel) {
+        self.bulk_panel = (self.bulk_panel != Some(panel)).then_some(panel);
+    }
+
     pub(crate) fn toggle_book_checked(&mut self, id: i64) {
         if !self.selected_books.remove(&id) {
             self.selected_books.insert(id);
         }
         self.last_checked = Some(id);
-        self.confirming_bulk_removal = false;
-        self.confirming_merge = false;
-        self.bulk_convert_visible = false;
+        self.bulk_panel = None;
     }
 
     pub(crate) fn select_range_checked(&mut self, target_id: i64) {
@@ -1047,24 +1013,21 @@ impl State {
             self.selected_books.insert(target_id);
         }
         self.last_checked = Some(target_id);
-        self.confirming_bulk_removal = false;
-        self.confirming_merge = false;
-        self.bulk_convert_visible = false;
+        self.bulk_panel = None;
     }
 
     pub(crate) fn select_all_matching(&mut self) {
         let Some(lib) = &self.library else { return };
         self.selected_books = self.matches.iter().map(|&i| lib.books[i].id).collect();
-        self.confirming_bulk_removal = false;
-        self.confirming_merge = false;
+        if self.bulk_panel != Some(BulkPanel::Convert) {
+            self.bulk_panel = None;
+        }
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.selected_books.clear();
         self.last_checked = None;
-        self.confirming_bulk_removal = false;
-        self.confirming_merge = false;
-        self.bulk_convert_visible = false;
+        self.bulk_panel = None;
     }
 
     pub(crate) fn add_empty_book(&mut self) {
@@ -1115,7 +1078,7 @@ impl State {
         if sources.is_empty() {
             return;
         }
-        self.confirming_merge = false;
+        self.bulk_panel = None;
         self.selected_books.clear();
         self.run("Merging book records…", move || {
             let rep =
@@ -1215,7 +1178,7 @@ impl State {
         let lib = self.library.as_ref()?;
         let mut item = rune::DragItem::new();
         let ids: Vec<i64> = if self.selected_books.contains(&id) && self.selected_books.len() > 1 {
-            self.selected_books.iter().copied().collect()
+            self.selected_book_ids()
         } else {
             vec![id]
         };
@@ -1396,7 +1359,9 @@ impl State {
             "tb-filter" => self.tag_browser_open,
             "data-name" => self.attachments.is_some() && self.details_visible,
             "convert-target" => self.conversion_visible && self.details_visible,
-            "bulk-convert-target" => self.bulk_convert_visible && !self.selected_books.is_empty(),
+            "bulk-convert-target" => {
+                self.bulk_panel == Some(BulkPanel::Convert) && !self.selected_books.is_empty()
+            }
             key if key.starts_with("conv-") => {
                 self.conversion_visible && self.conversion_editor.is_some() && self.details_visible
             }
@@ -1699,15 +1664,15 @@ impl State {
     }
 
     pub(crate) fn bulk_remove_selected(&mut self) {
-        if !self.confirming_bulk_removal {
+        if self.bulk_panel != Some(BulkPanel::Remove) {
             return;
         }
         let Some(root) = self.root() else { return };
-        let ids: Vec<i64> = self.selected_books.iter().copied().collect();
+        let ids = self.selected_book_ids();
         if ids.is_empty() {
             return;
         }
-        self.confirming_bulk_removal = false;
+        self.bulk_panel = None;
         self.selected_books.clear();
         self.run("Removing selected books…", move || {
             let mut removed = 0usize;
@@ -1788,7 +1753,7 @@ impl State {
             .filter(|b| !b.formats.iter().any(|f| f.name.eq_ignore_ascii_case(ext)))
             .cloned()
             .collect();
-        self.bulk_convert_visible = false;
+        self.bulk_panel = None;
         if candidates.is_empty() {
             self.set_error(format!(
                 "None of the selected books have a convertible source format lacking {}.",

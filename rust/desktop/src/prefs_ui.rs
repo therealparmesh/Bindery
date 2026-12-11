@@ -76,7 +76,7 @@ pub(crate) struct LoadedPrefs {
     calibre_dir: Option<PathBuf>,
     bindery_dir: Option<PathBuf>,
     migrated_libraries: Option<Vec<PathBuf>>,
-    pub(crate) recent_libraries: Vec<PathBuf>,
+    recent_libraries: Vec<PathBuf>,
     metadata: Option<MetadataSourcePrefs>,
 }
 
@@ -113,31 +113,36 @@ impl LoadedPrefs {
     }
 }
 
-impl PrefsState {
-    pub(crate) fn apply_loaded(&mut self, loaded: LoadedPrefs) {
-        if !self.adding_dirty {
-            self.adding = loaded.adding;
-            self.auto_convert = loaded.auto_convert;
+impl State {
+    pub(crate) fn apply_loaded_prefs(&mut self, loaded: LoadedPrefs) {
+        if !loaded.recent_libraries.is_empty() {
+            self.recent_libraries = loaded.recent_libraries;
         }
-        if !self.conversion_dirty {
-            self.output_format = loaded.output_format;
-            self.output_format_combo = rune_kit::ComboboxState::default();
-            self.input_order = TextEdit::new(loaded.input_order);
+        let prefs = &mut self.tools.prefs;
+        if !prefs.adding_dirty {
+            prefs.adding = loaded.adding;
+            prefs.auto_convert = loaded.auto_convert;
+            self.devices.auto_convert = loaded.auto_convert;
         }
-        self.calibre_dir = loaded.calibre_dir;
-        self.bindery_dir = loaded.bindery_dir;
+        if !prefs.conversion_dirty {
+            prefs.output_format = loaded.output_format;
+            prefs.output_format_combo = rune_kit::ComboboxState::default();
+            prefs.input_order = TextEdit::new(loaded.input_order);
+        }
+        prefs.calibre_dir = loaded.calibre_dir;
+        prefs.bindery_dir = loaded.bindery_dir;
         if let Some(libs) = loaded.migrated_libraries
-            && self.migrated_libraries.is_empty()
+            && prefs.migrated_libraries.is_empty()
         {
-            self.migrated_libraries = libs;
+            prefs.migrated_libraries = libs;
         }
-        if !self.metadata_dirty
+        if !prefs.metadata_dirty
             && let Some(metadata) = loaded.metadata
         {
-            self.max_tags = NumberFieldState::new(Some(f64::from(metadata.max_tags)));
-            self.metadata = metadata;
+            prefs.max_tags = NumberFieldState::new(Some(f64::from(metadata.max_tags)));
+            prefs.metadata = metadata;
         }
-        self.loaded = true;
+        prefs.loaded = true;
     }
 }
 

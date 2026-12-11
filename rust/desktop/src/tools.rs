@@ -1,6 +1,6 @@
 //! Library tools, maintenance, custom columns, saved views, bulk metadata, and preferences.
 use crate::{
-    State, Update,
+    BulkPanel, State, Update,
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, danger_button, elevated_card, filled_button, heading,
@@ -146,6 +146,20 @@ impl State {
         }
         self.refresh_trash();
     }
+
+    pub(crate) fn apply_library_check(&mut self, report: bindery_catalogue::check::Report) {
+        let count: usize = report.values().map(Vec::len).sum();
+        if count == 0 {
+            self.set_success("No problems found in library files.");
+        } else {
+            self.set_error(format!(
+                "Found {}.",
+                theme::plural(count, "library file issue", "library file issues")
+            ));
+        }
+        self.tools.check_report = Some(report);
+    }
+
     pub(crate) fn mark_adding_prefs_dirty(&mut self) {
         self.tools.prefs.adding_dirty = true;
         self.prefs_loader.cancel();
@@ -903,9 +917,7 @@ fn duplicate_groups(
                             s.selected_books = ids.iter().copied().collect();
                             s.select(ids.first().copied());
                             s.tools_visible = false;
-                            s.confirming_merge = true;
-                            s.confirming_bulk_removal = false;
-                            s.bulk_convert_visible = false;
+                            s.bulk_panel = Some(BulkPanel::Merge);
                         },
                     )),
             );

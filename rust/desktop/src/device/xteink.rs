@@ -331,6 +331,23 @@ impl State {
             Ok(Update::XteinkMatch(matched))
         });
     }
+
+    pub(crate) fn apply_xteink_match(&mut self, matched: Option<i64>) {
+        let Some(id) = matched else {
+            self.set_error("This reader book has no match in the open library.");
+            return;
+        };
+        self.close_devices();
+        self.tools_visible = false;
+        self.query = TextEdit::new("");
+        self.tag_filters.clear();
+        self.active_virtual_library = None;
+        self.on_device_only = false;
+        self.selected = Some(id);
+        self.filter();
+        self.clear_message();
+    }
+
     fn xteink_receive(&mut self, tx: &mut Tx, import: bool) {
         let x = &self.devices.xteink;
         let Some(st) = &x.state else { return };

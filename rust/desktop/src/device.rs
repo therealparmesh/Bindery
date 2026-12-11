@@ -167,7 +167,20 @@ impl Devices {
     pub(crate) fn has_conversion(&self) -> bool {
         self.conversion.is_some()
     }
-    pub(crate) fn clear_mounted_editors(&mut self) {
+    pub(crate) fn set_mounted_folder(
+        &mut self,
+        dir: PathBuf,
+        books: Vec<DeviceBook>,
+        model: Option<Mounted>,
+    ) {
+        self.clear_mounted_editors();
+        self.model = model;
+        self.folder = Some(dir);
+        self.books = books;
+    }
+
+    fn clear_mounted_editors(&mut self) {
+        self.mounted_selected = None;
         self.driver_editor = None;
         self.kobo_cover = None;
         self.kobo_epub = None;
@@ -177,7 +190,6 @@ impl Devices {
         self.folder = None;
         self.model = None;
         self.books.clear();
-        self.mounted_selected = None;
         self.kobo_visibility = None;
         self.clear_mounted_editors();
     }
@@ -717,7 +729,7 @@ impl State {
         let (Some(dir), Some(lib)) = (self.devices.folder.clone(), self.root()) else {
             return;
         };
-        let ids: Vec<i64> = self.selected_books.iter().copied().collect();
+        let ids = self.selected_book_ids();
         if ids.is_empty() {
             return;
         }
@@ -902,7 +914,7 @@ impl State {
         let (Some(w), Some(root)) = (&self.devices.wireless, self.root()) else {
             return;
         };
-        let ids: Vec<i64> = self.selected_books.iter().copied().collect();
+        let ids = self.selected_book_ids();
         if ids.is_empty() {
             return;
         }

@@ -1619,26 +1619,56 @@ fn value_picker_combobox(
 }
 
 fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
+    let key = FIELDS[i].0;
+    let input = metadata_input(editor, i, p, ready, overlays);
+    let header = metadata_header(editor, i, p, ready, overlays);
+    let mut field = col()
+        .key(format!("field-wrap-{key}"))
+        .w_full()
+        .min_w(0.)
+        .gap(4.)
+        .child(header)
+        .child(input);
+    if field_supports_picker(key) {
+        field = with_suggestions(field, editor, key, p, ready);
+    }
+    if key == "tags" && !editor.catalog.tags.is_empty() {
+        field = field.child(tag_manager(editor, p, ready));
+    }
+    field
+}
+
+fn with_suggestions(field: El, editor: &Editor, key: &str, p: Palette, ready: bool) -> El {
+    let focus_key = key.to_owned();
+    let field = field.on_focus_within_change(move |s: &mut State, within, _| {
+        let Some(ed) = s.editor.as_mut() else { return };
+        if within {
+            ed.focused_field = Some(focus_key.clone());
+        } else if ed.focused_field.as_deref() == Some(&focus_key) {
+            ed.focused_field = None;
+        }
+    });
+    match suggestion_tray(editor, key, p, ready) {
+        Some(tray) => field.child(tray),
+        None => field,
+    }
+}
+
+fn metadata_input(
+    editor: &Editor,
+    i: usize,
+    p: Palette,
+    ready: bool,
+    overlays: &mut Vec<El>,
+) -> El {
     let (key, label) = FIELDS[i];
-    let key_focus = key.to_owned();
     let kit = theme::kit_ref(p);
-    let input = if i == 9 {
-        multiline_field(
-            &editor.fields[i],
-            format!("field-{i}"),
-            label,
-            p,
-            ready,
-            move |s: &mut State| {
-                if let Some(ed) = s.editor.as_mut() {
-                    &mut ed.fields[i]
-                } else {
-                    &mut s.scratch_edit
-                }
-            },
-        )
-    } else if key == "series_index" {
-        NumberField::new(&editor.series_index_field)
+    let field_key = format!("field-{i}");
+    match key {
+        "comments" => multiline_field(&editor.fields[i], field_key, label, p, ready, move |s| {
+            s.metadata_text_mut(i)
+        }),
+        "series_index" => NumberField::new(&editor.series_index_field)
             .label(label)
             .placeholder("1")
             .min(0.0)
@@ -1650,63 +1680,65 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
             .caret_color(p.primary)
             .disabled(!ready)
             .on_edit(|s: &mut State| {
-                if let Some(ed) = s.editor.as_mut() {
-                    &mut ed.series_index_field
-                } else {
-                    &mut s.scratch_number
-                }
+                s.editor
+                    .as_mut()
+                    .map(|ed| &mut ed.series_index_field)
+                    .unwrap_or(&mut s.scratch_number)
             })
-            .on_change(|s: &mut State, val: Option<f64>| {
+            .on_change(move |s: &mut State, val: Option<f64>| {
                 if let Some(ed) = s.editor.as_mut() {
                     let txt = val
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| ed.series_index_field.text().to_owned());
-                    ed.fields[3] = TextEdit::new(txt);
+                    ed.fields[i] = TextEdit::new(txt);
                     ed.series_index_synced = ed.series_index_field.text().to_owned();
                 }
             })
             .build(kit)
-            .key(format!("field-{i}"))
-    } else if key == "pubdate" {
-        let mut date_el = DateField::new(&editor.pubdate_field)
-            .key(format!("field-{i}"))
-            .label(label)
-            .width(None)
-            .disabled(!ready)
-            .on_edit(|s: &mut State| {
-                if let Some(ed) = s.editor.as_mut() {
-                    &mut ed.pubdate_field
-                } else {
-                    &mut s.scratch_date
-                }
-            })
-            .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.fields[10] = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
-                }
-            });
-        if let Some(today) = theme::local_today_date() {
-            date_el = date_el.today(today);
+            .key(field_key),
+        "pubdate" => {
+            let mut date_el = DateField::new(&editor.pubdate_field)
+                .key(field_key)
+                .label(label)
+                .width(None)
+                .disabled(!ready)
+                .on_edit(|s: &mut State| {
+                    s.editor
+                        .as_mut()
+                        .map(|ed| &mut ed.pubdate_field)
+                        .unwrap_or(&mut s.scratch_date)
+                })
+                .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        ed.fields[i] =
+                            TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
+                    }
+                });
+            if let Some(today) = theme::local_today_date() {
+                date_el = date_el.today(today);
+            }
+            date_el.build(kit, overlays)
         }
-        date_el.build(kit, overlays)
-    } else {
-        text_field(
+        _ => text_field(
             &editor.fields[i],
-            format!("field-{i}"),
+            field_key,
             label,
             field_placeholder(key),
             p,
             ready,
-            move |s: &mut State| {
-                if let Some(ed) = s.editor.as_mut() {
-                    &mut ed.fields[i]
-                } else {
-                    &mut s.scratch_edit
-                }
-            },
-        )
-    };
+            move |s| s.metadata_text_mut(i),
+        ),
+    }
+}
 
+fn metadata_header(
+    editor: &Editor,
+    i: usize,
+    p: Palette,
+    ready: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let (key, label) = FIELDS[i];
     let mut header = row()
         .w_full()
         .min_h(32.)
@@ -1719,8 +1751,8 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
     {
         header = header.child(picker);
     }
-    if key == "title_sort" {
-        header = header.child(button(
+    match key {
+        "title_sort" => header.child(button(
             "compute-title-sort",
             "Auto-compute",
             p,
@@ -1730,36 +1762,31 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
                     ed.compute_title_sort();
                 }
             },
-        ));
-    }
-    if key == "author_sort" {
-        header = header.child(button(
+        )),
+        "author_sort" => header.child(button(
             "compute-author-sort",
             "Auto-compute",
             p,
             ready,
             |s, _| s.compute_author_sort(),
-        ));
-    }
-    if key == "comments"
-        && editor.fields[9].text.contains('<')
-        && editor.fields[9].text.contains('>')
-    {
-        header = header.child(button(
-            "comments-strip-html",
-            "Clean HTML",
-            p,
-            ready,
-            |s, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    let cleaned = crate::ui::strip_html_description(&ed.fields[9].text);
-                    ed.set_field_text("comments", cleaned);
-                }
-            },
-        ));
-    }
-    if key == "pubdate" {
-        header = header
+        )),
+        "comments"
+            if editor.fields[i].text.contains('<') && editor.fields[i].text.contains('>') =>
+        {
+            header.child(button(
+                "comments-strip-html",
+                "Clean HTML",
+                p,
+                ready,
+                move |s, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        let cleaned = crate::ui::strip_html_description(&ed.fields[i].text);
+                        ed.set_field_text("comments", cleaned);
+                    }
+                },
+            ))
+        }
+        "pubdate" => header
             .child(button("pubdate-today", "Today", p, ready, |s, _| {
                 if let Some(ed) = s.editor.as_mut() {
                     ed.set_field_text("pubdate", bindery_catalogue::local_today());
@@ -1770,76 +1797,50 @@ fn labeled_field(editor: &Editor, i: usize, p: Palette, ready: bool, overlays: &
                     ed.pubdate_field.close_picker();
                     ed.set_field_text("pubdate", String::new());
                 }
-            }));
+            })),
+        _ => header,
     }
+}
 
-    let mut box_col = col()
-        .key(format!("field-wrap-{key}"))
-        .w_full()
-        .min_w(0.)
-        .gap(4.)
-        .child(header)
-        .child(input);
-    if field_supports_picker(key) {
-        let k_enter = key_focus;
-        box_col = box_col.on_focus_within_change(move |s: &mut State, within, _| {
-            if let Some(ed) = s.editor.as_mut() {
-                if within {
-                    ed.focused_field = Some(k_enter.clone());
-                } else if ed.focused_field.as_deref() == Some(k_enter.as_str()) {
-                    ed.focused_field = None;
-                }
-            }
-        });
-    }
-
-    if let Some(tray) = suggestion_tray(editor, key, p, ready) {
-        box_col = box_col.child(tray);
-    }
-    if key == "tags" && !editor.catalog.tags.is_empty() {
-        let kit = theme::kit_ref(p);
-        let mut tag_chips = row().w_full().gap(5.).flex_wrap();
-        for (idx, (tag, count)) in editor.catalog.tags.iter().enumerate() {
-            let active = editor.has_tag(tag);
-            let t = tag.clone();
-            tag_chips = tag_chips.child(
-                rune_kit::Checkbox::new(active)
-                    .label(format!("{tag} ({count})"))
-                    .disabled(!ready)
-                    .on_toggle(move |s: &mut State| {
-                        if let Some(ed) = s.editor.as_mut() {
-                            ed.toggle_tag(&t);
-                        }
-                    })
-                    .build(kit)
-                    .key(format!("tag-mgr-{idx}")),
-            );
-        }
-        let drawer = col()
-            .key("tag-manager-drawer")
-            .w_full()
-            .padding(10.)
-            .gap(6.)
-            .radius(10.)
-            .fill(p.surface_container)
-            .border(1., p.outline_variant)
-            .child(muted("Click tags to add or remove from this book:", p))
-            .child(tag_chips);
-        box_col = box_col.child(
-            Collapsible::new("Manage tags", editor.tag_manager_open)
-                .arrow_always()
+fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
+    let kit = theme::kit_ref(p);
+    let mut tag_chips = row().w_full().gap(5.).flex_wrap();
+    for (idx, (tag, count)) in editor.catalog.tags.iter().enumerate() {
+        let tag = tag.clone();
+        tag_chips = tag_chips.child(
+            rune_kit::Checkbox::new(editor.has_tag(&tag))
+                .label(format!("{tag} ({count})"))
                 .disabled(!ready)
-                .on_toggle(|s: &mut State| {
+                .on_toggle(move |s: &mut State| {
                     if let Some(ed) = s.editor.as_mut() {
-                        ed.tag_manager_open = !ed.tag_manager_open;
+                        ed.toggle_tag(&tag);
                     }
                 })
-                .child(drawer)
                 .build(kit)
-                .key("toggle-tag-manager"),
+                .key(format!("tag-mgr-{idx}")),
         );
     }
-    box_col
+    let drawer = col()
+        .key("tag-manager-drawer")
+        .w_full()
+        .padding(10.)
+        .gap(6.)
+        .radius(10.)
+        .fill(p.surface_container)
+        .border(1., p.outline_variant)
+        .child(muted("Click tags to add or remove from this book:", p))
+        .child(tag_chips);
+    Collapsible::new("Manage tags", editor.tag_manager_open)
+        .arrow_always()
+        .disabled(!ready)
+        .on_toggle(|s: &mut State| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.tag_manager_open = !ed.tag_manager_open;
+            }
+        })
+        .child(drawer)
+        .build(kit)
+        .key("toggle-tag-manager")
 }
 
 fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
@@ -2073,6 +2074,13 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
 }
 
 impl State {
+    fn metadata_text_mut(&mut self, i: usize) -> &mut TextEdit {
+        self.editor
+            .as_mut()
+            .map(|ed| &mut ed.fields[i])
+            .unwrap_or(&mut self.scratch_edit)
+    }
+
     fn custom_field_mut(&mut self, index: usize) -> Option<&mut CustomField> {
         self.editor.as_mut()?.custom.get_mut(index)
     }
@@ -2211,28 +2219,17 @@ fn custom_field_row(
         }
     };
 
-    let mut custom_box = col()
+    let custom_box = col()
         .key(format!("custom-wrap-{key}"))
         .w_full()
         .gap(4.)
         .child(header)
         .child(input);
     if supports_suggestions {
-        let key_focus = key.clone();
-        custom_box = custom_box.on_focus_within_change(move |s: &mut State, within, _| {
-            if let Some(ed) = s.editor.as_mut() {
-                if within {
-                    ed.focused_field = Some(key_focus.clone());
-                } else if ed.focused_field.as_deref() == Some(key_focus.as_str()) {
-                    ed.focused_field = None;
-                }
-            }
-        });
-        if let Some(tray) = suggestion_tray(editor, key, p, ready) {
-            custom_box = custom_box.child(tray);
-        }
+        with_suggestions(custom_box, editor, key, p, ready)
+    } else {
+        custom_box
     }
-    custom_box
 }
 
 fn custom_date(cf: &CustomField, i: usize, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
