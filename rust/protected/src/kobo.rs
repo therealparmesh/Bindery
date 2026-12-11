@@ -165,7 +165,7 @@ impl Library {
         let mut zip = ZipArchive::new(File::open(&file)?)?;
         if keys.is_empty() {
             super::adobe::check_clear_manifest(&mut zip)?;
-            xml(&mut zip, "META-INF/container.xml")?;
+            check_epub_package(&mut zip)?;
             let mut source = zip.into_inner();
             source.rewind()?;
             let mut temp = temporary(".epub")?;

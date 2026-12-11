@@ -121,11 +121,14 @@ fn kobo_library_discovers_clear_and_protected_titles_and_exports_clear() {
     )
     .unwrap();
     drop(conn);
+    let container = br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let package = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest><item id="c" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
     write_zip(
         &kdir.join("kepub/clear1"),
         &[
             ("mimetype", b"application/epub+zip"),
-            ("META-INF/container.xml", b"<container/>"),
+            ("META-INF/container.xml", container),
+            ("book.opf", package),
             ("chapter.xhtml", b"<html/>"),
         ],
     );
@@ -137,7 +140,8 @@ fn kobo_library_discovers_clear_and_protected_titles_and_exports_clear() {
         &kdir.join("kepub/prot1"),
         &[
             ("mimetype", b"application/epub+zip"),
-            ("META-INF/container.xml", b"<container/>"),
+            ("META-INF/container.xml", container),
+            ("book.opf", package),
             ("chapter.xhtml", &encrypted),
         ],
     );
@@ -614,5 +618,52 @@ fn epub_import_preserves_utf16_font_manifest_encoding() {
         assert!(manifest.contains("encoding=\"UTF-16\""));
         assert!(manifest.contains(font));
         assert!(!manifest.contains("chapter.xhtml"));
+    }
+}
+
+#[test]
+fn import_rejects_an_epub_with_a_missing_package_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("Kobo.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE content(ContentID, Title, Attribution, Series);")
+        .unwrap();
+    let downloads = dir.path().join("kepub");
+    fs::create_dir(&downloads).unwrap();
+    let book = downloads.join("book.epub");
+    let key = dir.path().join("passhash.txt");
+    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
+    let library = kobo::Library::open(dir.path()).unwrap();
+
+    for encrypted in [false, true] {
+        let input = include_bytes!("fixtures/passhash.epub");
+        let mut template = zip::ZipArchive::new(std::io::Cursor::new(input)).unwrap();
+        let mut out = ZipWriter::new(fs::File::create(&book).unwrap());
+        for i in 0..template.len() {
+            let member = template.by_index(i).unwrap();
+            let name = member.name().unwrap();
+            if name == "book.opf"
+                || (!encrypted
+                    && matches!(
+                        name.as_ref(),
+                        "META-INF/encryption.xml" | "META-INF/rights.xml" | "chapter.xhtml"
+                    ))
+            {
+                continue;
+            }
+            out.raw_copy_file(member).unwrap();
+        }
+        if !encrypted {
+            out.start_file("chapter.xhtml", SimpleFileOptions::default())
+                .unwrap();
+            out.write_all(b"<html/>").unwrap();
+        }
+        out.finish().unwrap();
+        let result = if encrypted {
+            open_book(&book, &key)
+        } else {
+            library.prepare("book.epub", None)
+        };
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("book.opf"), "{error}");
     }
 }

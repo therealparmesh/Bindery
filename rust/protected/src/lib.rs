@@ -59,6 +59,37 @@ fn xml(zip: &mut Archive, name: &str) -> Result<(String, XmlEncoding)> {
         .collect::<std::result::Result<String, _>>()?;
     Ok((text, encoding))
 }
+fn check_epub_package(zip: &mut Archive) -> Result<()> {
+    let (container, _) = xml(zip, "META-INF/container.xml")?;
+    let doc = roxmltree::Document::parse(&container)?;
+    let root = doc.root_element();
+    let mut packages = root
+        .children()
+        .filter(|node| node.tag_name().name() == "rootfiles")
+        .flat_map(|node| node.children())
+        .filter(|node| node.tag_name().name() == "rootfile");
+    let path = packages
+        .clone()
+        .find(|node| node.attribute("media-type") == Some("application/oebps-package+xml"))
+        .or_else(|| packages.next())
+        .and_then(|node| node.attribute("full-path"))
+        .filter(|path| !path.is_empty())
+        .ok_or("Missing EPUB package path in META-INF/container.xml")?;
+    let index = zip
+        .index_for_name(path)
+        .or_else(|| {
+            percent_encoding::percent_decode_str(path)
+                .decode_utf8()
+                .ok()
+                .and_then(|decoded| zip.index_for_name(&decoded))
+        })
+        .ok_or_else(|| format!("Missing EPUB package document: {path}"))?;
+    let package = zip.by_index(index)?;
+    if !package.is_file() || package.size() == 0 {
+        return Err(format!("Empty EPUB package document: {path}").into());
+    }
+    Ok(())
+}
 fn decode64(s: &[u8]) -> Result<Vec<u8>> {
     Ok(STANDARD.decode(
         s.iter()
@@ -109,15 +140,14 @@ pub(crate) fn rewrite(
     changed: &HashSet<String>,
     mut transform: impl FnMut(&str, Vec<u8>) -> Result<Option<Vec<u8>>>,
 ) -> Result<TempPath> {
+    check_epub_package(&mut zip)?;
     let mut temp = temporary(".epub")?;
     let mut out = ZipWriter::new(temp.as_file_mut());
     let names: Vec<String> = zip
         .file_names()
         .map(|r| r.map(|n| n.into_owned()))
         .collect::<zip::result::ZipResult<_>>()?;
-    if !names.iter().any(|s| s == "mimetype")
-        || !names.iter().any(|s| s == "META-INF/container.xml")
-    {
+    if !names.iter().any(|s| s == "mimetype") {
         return Err("Missing EPUB container".into());
     }
     if !changed.iter().all(|s| names.contains(s)) {
