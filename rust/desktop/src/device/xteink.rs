@@ -364,7 +364,10 @@ impl State {
                     if let Some(dest) = s.picked(answer) {
                         let remote = path;
                         let reader = session;
+                        let library = s.root();
                         s.run("Saving X4 book…", move || {
+                            let dest =
+                                crate::actions::export_destination(library.as_deref(), &dest)?;
                             reader.download(&remote, &dest).map_err(|e| e.to_string())?;
                             Ok(Update::Notice(
                                 format!("Saved {}.", dest.display()),

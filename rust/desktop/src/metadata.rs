@@ -2617,7 +2617,7 @@ fn cover_art_card(editor: &Editor, p: Palette, ready: bool) -> El {
                                     {
                                         let root = s.root();
                                         s.run("Saving cover…", move || {
-                                            actions::save_cover_copy(root.as_deref(), &src, &dest)?;
+                                            actions::save_file_copy(root.as_deref(), &src, &dest)?;
                                             Ok(Update::Notice(
                                                 format!("Saved cover to {}.", dest.display()),
                                                 theme::StatusLevel::Success,

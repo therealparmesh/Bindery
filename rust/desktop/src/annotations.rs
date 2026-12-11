@@ -348,6 +348,7 @@ impl State {
             };
             let root = root.clone();
             s.run("Exporting annotations…", move || {
+                let dest = crate::actions::export_destination(Some(&root), &dest)?;
                 let text = match kind {
                     "md" => bindery_catalogue::annotations::export_markdown(&root, book_id)
                         .map_err(|e| e.to_string())?,
@@ -359,7 +360,8 @@ impl State {
                     _ => bindery_catalogue::annotations::export_calibre_json(&root, book_id)
                         .map_err(|e| e.to_string())?,
                 };
-                std::fs::write(&dest, text).map_err(|e| e.to_string())?;
+                bindery_catalogue::data_files::save_to(&mut text.as_bytes(), &dest, true)
+                    .map_err(|e| e.to_string())?;
                 Ok(Update::Notice(
                     format!("Exported annotations to {}.", dest.display()),
                     theme::StatusLevel::Success,

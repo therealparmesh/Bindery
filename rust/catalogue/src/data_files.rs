@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -23,6 +23,7 @@ pub struct Entry {
 /// Hold the library's existing file-operation lock while finding the book and changing its files.
 pub struct BookData {
     _lock: LibraryLock,
+    library: PathBuf,
     dir: PathBuf,
 }
 impl BookData {
@@ -38,7 +39,11 @@ impl BookData {
         if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_symlink()) {
             return Err("The book data directory is a symbolic link".into());
         }
-        Ok(Self { _lock: lock, dir })
+        Ok(Self {
+            _lock: lock,
+            library: library.canonicalize()?,
+            dir,
+        })
     }
     pub fn list(&self) -> Result<Vec<Entry>> {
         if !self.dir.try_exists()? {
@@ -132,7 +137,7 @@ impl BookData {
             return Ok(false);
         }
         fs::create_dir_all(dest.parent().ok_or("Missing parent directory")?)?;
-        copy_to(&mut data, &dest, replace)?;
+        save_to(&mut data, &dest, replace)?;
         Ok(true)
     }
     pub fn get(&self, name: &str, mut out: impl Write) -> Result<()> {
@@ -144,7 +149,8 @@ impl BookData {
         if dest.exists() && same_file::is_same_file(&src, dest)? {
             return Err("The destination is the book data file".into());
         }
-        save_to(&mut fs::File::open(src)?, dest, replace)
+        let target = crate::export::file_destination(Some(&self.library), dest)?;
+        save_to(&mut fs::File::open(src)?, &target, replace)
     }
     pub fn rename(&self, name: &str, new_name: &str, replace: bool) -> Result<()> {
         let src = self.existing(name)?;
@@ -183,50 +189,9 @@ impl BookData {
         }
     }
 }
-/// Validate and finish reading a download before opening an existing output for
-/// truncation. Replacing file contents preserves its ownership, mode and links.
+
+/// Stage in the destination directory so a write failure leaves the original intact.
 pub fn save_to(input: &mut impl Read, dest: &Path, replace: bool) -> Result<()> {
-    if dest.is_dir() {
-        return Err(format!(
-            "The output must be a file, not a directory: {}",
-            dest.display()
-        )
-        .into());
-    }
-    if replace {
-        let mut spool = tempfile::tempfile()?;
-        io::copy(input, &mut spool)?;
-        spool.rewind()?;
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dest)?;
-        io::copy(&mut spool, &mut out)?;
-    } else {
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    io::Error::new(
-                        e.kind(),
-                        format!("The output file already exists: {}", dest.display()),
-                    )
-                } else {
-                    e
-                }
-            })?;
-        if let Err(e) = io::copy(input, &mut out) {
-            drop(out);
-            fs::remove_file(dest)?;
-            return Err(e.into());
-        }
-    }
-    Ok(())
-}
-fn copy_to(input: &mut impl Read, dest: &Path, replace: bool) -> Result<()> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -296,10 +261,13 @@ fn export_file(dir: &Path, rel: &str, mut reader: impl Read) -> Result<()> {
     }
     let dest = path_inside(dir, Path::new(rel))?;
     fs::create_dir_all(dest.parent().ok_or("Missing export directory")?)?;
-    copy_to(&mut reader, &dest, true)
+    save_to(&mut reader, &dest, true)
 }
 impl BookData {
     pub fn export(&self, dir: &Path) -> Result<()> {
+        crate::export::save_attachments(self, &self.library, dir)
+    }
+    pub(crate) fn stage(&self, dir: &Path) -> Result<()> {
         for item in self.list()? {
             let source = fs::File::open(self.existing(&item.name)?)?;
             export_file(dir, &format!("data/{}", item.name), source)?;

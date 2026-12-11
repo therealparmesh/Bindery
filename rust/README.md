@@ -30,6 +30,10 @@
 
 ---
 
+## Recovering an interrupted Save to disk export
+
+Bindery saves each book and its companion files together. A failed replacement restores the previous files. If the app stops during replacement, save to the same destination folder again with the same Bindery profile. Bindery will try to restore that folder before writing the next book. Leave the hidden staging folder in place until recovery finishes. If a file has changed since the interruption, move the edited file aside and retry. Other books already saved in the batch stay in place.
+
 ## Sharing a library with calibre
 
 - A copy gets a new book UUID. A move keeps the existing UUID and sends the source to trash after the destination book is saved. Both operations copy supplementary files and per-book conversion settings. Matching custom columns must already exist in the destination.

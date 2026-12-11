@@ -49,15 +49,8 @@ pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Resul
 }
 
 pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
-    let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
-    let parent = destination
-        .parent()
-        .ok_or("Invalid file path")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    if parent.starts_with(&canon_root) {
-        return Err("Choose a destination outside the managed library.".into());
-    }
+    let destination = export_destination(Some(root), destination)?;
+    let parent = destination.parent().ok_or("Invalid file path")?;
     let suffix = source
         .extension()
         .and_then(|s| s.to_str())
@@ -102,24 +95,14 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
     Ok(())
 }
 
-pub fn save_cover_copy(root: Option<&Path>, source: &Path, destination: &Path) -> Result<()> {
-    let parent = destination
-        .parent()
-        .ok_or("Invalid file path")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    if let Some(lib_root) = root {
-        let canon_root = lib_root.canonicalize().map_err(|e| e.to_string())?;
-        if parent.starts_with(&canon_root) {
-            return Err("Choose a destination outside the managed library.".into());
-        }
-    }
-    let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
+pub fn export_destination(root: Option<&Path>, dest: &Path) -> Result<std::path::PathBuf> {
+    bindery_catalogue::export::file_destination(root, dest).map_err(|e| e.to_string())
+}
+
+pub fn save_file_copy(root: Option<&Path>, source: &Path, destination: &Path) -> Result<()> {
+    let dest = export_destination(root, destination)?;
     let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-    std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
-    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-    tmp.persist(destination).map_err(|e| e.to_string())?;
-    Ok(())
+    bindery_catalogue::data_files::save_to(&mut file, &dest, true).map_err(|e| e.to_string())
 }
 
 pub fn validated_library_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {

@@ -260,7 +260,9 @@ impl State {
                 if let Some(to) = s.picked(answer) {
                     let reader = reader.clone();
                     let entry = entry.clone();
+                    let library = s.root();
                     s.run("Receiving MTP book…", move || {
+                        let to = crate::actions::export_destination(library.as_deref(), &to)?;
                         reader
                             .download(volume, &entry, &to)
                             .map_err(|e| e.to_string())?;

@@ -4779,3 +4779,68 @@ fn save_to_disk_checks_data_paths_before_publishing_any_files() {
         assert!(!lib.join("notes/map.txt").exists());
     }
 }
+
+#[test]
+fn saving_an_attachment_cannot_change_the_library_through_a_file_or_link() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "book",
+        import("First", &["One"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let original = book.file(&lib, &book.formats[0]).unwrap();
+    let data = data_files::BookData::open(&lib, id).unwrap();
+    data.add("notes.txt", &b"notes"[..], false).unwrap();
+    assert!(data.save("notes.txt", &original, true).is_err());
+    assert_eq!(fs::read(&original).unwrap(), b"book");
+    let link = dir.path().join("outside.txt");
+    fs::hard_link(&original, &link).unwrap();
+    data.save("notes.txt", &link, true).unwrap();
+    assert_eq!(fs::read(&link).unwrap(), b"notes");
+    assert_eq!(fs::read(&original).unwrap(), b"book");
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert!(data.save("notes.txt", &link, true).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"book");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&lib, &alias).unwrap();
+        assert!(
+            data.save("notes.txt", &alias.join("leak.txt"), true)
+                .is_err()
+        );
+        assert!(!lib.join("leak.txt").exists());
+    }
+}
+
+#[test]
+fn standalone_attachment_export_checks_the_entire_set_before_replacing_files() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "book",
+        import("Test", &["A"], &[]),
+    );
+    let data = data_files::BookData::open(&lib, id).unwrap();
+    data.add("a.txt", &b"new"[..], false).unwrap();
+    data.add("z.txt", &b"attachment"[..], false).unwrap();
+    let out = dir.path().join("copies");
+    fs::create_dir_all(out.join("data/z.txt")).unwrap();
+    fs::write(out.join("data/a.txt"), "original").unwrap();
+    assert!(data.export(&out).is_err());
+    assert_eq!(fs::read(out.join("data/a.txt")).unwrap(), b"original");
+    assert!(data.export(&lib).is_err());
+    assert!(!lib.join("data").exists());
+    fs::remove_dir(out.join("data/z.txt")).unwrap();
+    data.export(&out).unwrap();
+    assert_eq!(fs::read(out.join("data/a.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(out.join("data/z.txt")).unwrap(), b"attachment");
+}

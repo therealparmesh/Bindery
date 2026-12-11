@@ -1,4 +1,6 @@
 //! calibre's Save to disk filenames and companion files.
+mod transaction;
+
 use crate::{Result, conversion, data_files::BookData, library::Book};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
@@ -518,6 +520,27 @@ fn components(
     Ok(parts)
 }
 
+/// Resolve the chosen parent once. Reject links at the filename itself and
+/// keep user-selected downloads and single-file exports out of the open library.
+pub fn file_destination(library: Option<&Path>, dest: &Path) -> Result<PathBuf> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    if let Some(root) = library
+        && parent.starts_with(root.canonicalize()?)
+    {
+        return Err("Choose a destination outside the managed library.".into());
+    }
+    let name = dest.file_name().ok_or("Missing output file name")?;
+    let target = crate::journal::path_inside(&parent, Path::new(name))?;
+    if target.try_exists()? && !target.is_file() {
+        return Err(format!("Choose a file for the export: {}", target.display()).into());
+    }
+    Ok(target)
+}
+
 // A template can point back into a library when the selected directory is
 // one of its ancestors. Check each resolved component, including data folders.
 fn export_directory(path: &Path, library: Option<&Path>) -> Result<PathBuf> {
@@ -535,6 +558,14 @@ fn export_directory(path: &Path, library: Option<&Path>) -> Result<PathBuf> {
         return Err("Choose an export directory outside the library".into());
     }
     Ok(dir)
+}
+
+pub(crate) fn save_attachments(data: &BookData, library: &Path, out: &Path) -> Result<()> {
+    let dir = export_directory(out, Some(library))?;
+    let folder = transaction::Folder::open(&dir, library)?;
+    let stage = tempfile::tempdir_in(&dir)?;
+    data.stage(stage.path())?;
+    folder.publish(stage, &mut BTreeSet::new())
 }
 
 #[derive(Default)]
@@ -745,11 +776,6 @@ impl Options {
         let stored = crate::template::Stored::for_library(root)?;
         let output =
             Destination::with_stored(out, &m, book.id, self, Some(&stored), Some(&library))?;
-        let stage = tempfile::tempdir_in(&output.directory)?;
-        let dest = Destination {
-            directory: stage.path().to_owned(),
-            stem: output.stem,
-        };
         let cover = if self.cover || self.update {
             book.cover(root).map(fs::read).transpose()?
         } else {
@@ -760,12 +786,23 @@ impl Options {
         } else {
             None
         };
+        // Take the library lock before the export lock, as in standalone data exports.
+        let data = self
+            .extra_files
+            .then(|| BookData::open(root, book.id))
+            .transpose()?;
+        let folder = transaction::Folder::open(&output.directory, &library)?;
+        let stage = tempfile::tempdir_in(&output.directory)?;
+        let dest = Destination {
+            directory: stage.path().to_owned(),
+            stem: output.stem,
+        };
         dest.companions(
             if self.cover { cover.as_deref() } else { None },
             opf.as_deref(),
         )?;
-        if self.extra_files {
-            BookData::open(root, book.id)?.export(&dest.directory)?;
+        if let Some(data) = data {
+            data.stage(&dest.directory)?;
         }
         let boards = if self.update {
             crate::plugboard::for_library(root)?
@@ -798,13 +835,7 @@ impl Options {
                 Ok(())
             })?;
         }
-        let mut files = Vec::new();
-        collect_outputs(stage.path(), &output.directory, &library, saved, &mut files)?;
-        for (source, target) in files {
-            fs::rename(source, &target)?;
-            saved.insert(target.canonicalize()?);
-        }
-        Ok(())
+        folder.publish(stage, saved)
     }
 }
 

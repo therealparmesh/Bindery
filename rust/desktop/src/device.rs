@@ -847,16 +847,10 @@ impl State {
                 move |s: &mut State, answer, _| {
                     if let Some(dest) = s.picked(answer) {
                         let folder = folder.clone();
+                        let library = s.root();
                         s.run("Saving reader book…", move || {
                             let source = resolve_mounted_source(&folder, &rel)?;
-                            let parent = dest.parent().ok_or("Select a destination file")?;
-                            let mut tmp = tempfile::NamedTempFile::new_in(parent)
-                                .map_err(|e| e.to_string())?;
-                            let mut file =
-                                std::fs::File::open(&source).map_err(|e| e.to_string())?;
-                            std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
-                            tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-                            tmp.persist(&dest).map_err(|e| e.to_string())?;
+                            crate::actions::save_file_copy(library.as_deref(), &source, &dest)?;
                             Ok(Update::Notice(
                                 format!("Saved {}.", dest.display()),
                                 crate::theme::StatusLevel::Success,
@@ -1032,7 +1026,9 @@ impl State {
                 move |s: &mut State, answer, _| {
                     if let Some(to) = s.picked(answer) {
                         let remote = book.path;
+                        let library = s.root();
                         s.run("Receiving book…", move || {
+                            let to = crate::actions::export_destination(library.as_deref(), &to)?;
                             connection
                                 .download(remote, to.clone())
                                 .map_err(|e| e.to_string())?;

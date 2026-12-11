@@ -179,9 +179,9 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
 
     let cover_src = dir.path().join("cover-src.jpg");
     fs::write(&cover_src, b"jpeg-bytes").unwrap();
-    assert!(actions::save_cover_copy(Some(&lib), &cover_src, &lib.join("bad.jpg")).is_err());
+    assert!(actions::save_file_copy(Some(&lib), &cover_src, &lib.join("bad.jpg")).is_err());
     let cover_dst = dir.path().join("cover-dst.jpg");
-    actions::save_cover_copy(Some(&lib), &cover_src, &cover_dst).unwrap();
+    actions::save_file_copy(Some(&lib), &cover_src, &cover_dst).unwrap();
     assert_eq!(fs::read(&cover_dst).unwrap(), b"jpeg-bytes");
 }
 
