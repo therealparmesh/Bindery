@@ -1,5 +1,6 @@
 use super::{Context, Result, collator, compare, compare_with, number, regex, truth};
 use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) fn has_empty_argument(name: &str) -> bool {
     matches!(
@@ -14,17 +15,9 @@ fn list_joiner(sep: &str) -> &str {
     if sep == "," { ", " } else { sep }
 }
 fn list_filter_by_set(a: &str, b: &str, sep: &str, keep_matches: bool) -> Result<String> {
-    let b_set: std::collections::HashSet<String> = items(b, sep)?
-        .into_iter()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    Ok(items(a, sep)?
-        .into_iter()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+    let b_set = list_set(b, sep)?;
+    let mut seen = HashSet::new();
+    Ok(list_items(a, sep)?
         .filter(|v| {
             let low = v.to_lowercase();
             (b_set.contains(&low) == keep_matches) && seen.insert(low)
@@ -203,6 +196,13 @@ fn index(i: isize, len: usize) -> usize {
         (i as usize).min(len)
     }
 }
+// Template slices use negative offsets and treat an end of zero as the full length.
+fn slice_range(start: isize, end: isize, len: usize) -> std::ops::Range<usize> {
+    let start = index(start, len);
+    let end = if end == 0 { len } else { index(end, len) };
+    start..end.max(start)
+}
+
 fn items<'a>(value: &'a str, sep: &str) -> Result<Vec<&'a str>> {
     if sep.is_empty() {
         return Err("Empty template list separator".into());
@@ -282,6 +282,294 @@ fn substitute(value: &str, pattern: &str, repl: &str) -> Result<String> {
     result.push_str(&value[end..]);
     Ok(result)
 }
+
+fn list_items<'a>(value: &'a str, sep: &str) -> Result<impl Iterator<Item = &'a str>> {
+    Ok(items(value, sep)?
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty()))
+}
+
+fn list_set(value: &str, sep: &str) -> Result<HashSet<String>> {
+    Ok(list_items(value, sep)?.map(str::to_lowercase).collect())
+}
+
+fn list_union(a: &str, b: &str, sep: &str) -> Result<String> {
+    let mut positions = HashMap::new();
+    let mut out = Vec::new();
+    // Keep the first position and the last spelling of each item.
+    for item in list_items(a, sep)?.chain(list_items(b, sep)?) {
+        let pos = *positions.entry(item.to_lowercase()).or_insert(out.len());
+        if pos == out.len() {
+            out.push(item);
+        } else {
+            out[pos] = item;
+        }
+    }
+    Ok(out.join(list_joiner(sep)))
+}
+
+fn map_matching_items(
+    src: &str,
+    sep: &str,
+    pattern: &str,
+    mut transform: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    let re = regex(pattern)?;
+    let mut out = Vec::new();
+    for item in list_items(src, sep)? {
+        if re.is_match(item)? {
+            out.push(transform(item)?);
+        }
+    }
+    Ok(out.join(list_joiner(sep)))
+}
+
+fn subitems(val: &str, start: isize, end: isize) -> Result<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in list_items(val, ",")? {
+        let parts: Vec<_> = item.split('.').collect();
+        let joined = parts[slice_range(start, end, parts.len())].join(".");
+        if !joined.is_empty() && seen.insert(joined.to_lowercase()) {
+            out.push(joined);
+        }
+    }
+    Ok(out.join(", "))
+}
+
+fn in_list(val: &str, sep: &str, pairs: &[&str], default: &str) -> Result<String> {
+    let values: Vec<_> = list_items(val, sep)?.collect();
+    for [pattern, result] in pairs.as_chunks::<2>().0 {
+        let re = regex(&format!("^(?:{pattern})$"))?;
+        for item in &values {
+            if re.is_match(item)? {
+                return Ok((*result).to_owned());
+            }
+        }
+    }
+    Ok(default.to_owned())
+}
+
+fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) -> Result<String> {
+    let _guard = crate::search::TemplateSearchGuard::enter()
+        .ok_or("Template search recursion limit exceeded")?;
+    let stored = ctx.stored.ok_or("This template requires a library")?;
+    let library = stored.library(if values.is_some() {
+        "book_values"
+    } else {
+        "book_count"
+    })?;
+    let search = library.search_checked(query)?;
+    let books = library.books.iter().filter(|b| search.matches(b));
+    let Some((column, sep)) = values else {
+        return Ok(books.count().to_string());
+    };
+    let mut result = BTreeSet::new();
+    for b in books {
+        match column {
+            "title" => {
+                result.insert(b.title.clone());
+            }
+            "id" => {
+                result.insert(b.id.to_string());
+            }
+            "authors" => result.extend(b.authors.iter().cloned()),
+            "tags" => result.extend(b.tags.iter().cloned()),
+            "series" => result.extend(b.series.iter().cloned()),
+            "formats" => result.extend(b.formats.iter().map(|f| f.name.clone())),
+            field => result.extend(b.extra.get(field).into_iter().flatten().cloned()),
+        }
+    }
+    Ok(result.into_iter().collect::<Vec<_>>().join(sep))
+}
+
+fn current_book<'a>(
+    ctx: &'a Context<'_>,
+    name: &str,
+) -> Option<(&'a crate::library::Library, &'a crate::library::Book)> {
+    let library = ctx.stored?.library(name).ok()?;
+    let id = ctx.metadata.get("id")?.as_i64()?;
+    let book = library.books.iter().find(|b| b.id == id)?;
+    Some((library, book))
+}
+
+fn annotation_count(ctx: &Context<'_>) -> i64 {
+    if let Some(n) = ctx.metadata["annotation_count"].as_i64() {
+        return n;
+    }
+    if let Some(items) = ctx.metadata["annotations"].as_array() {
+        return items.len() as i64;
+    }
+    current_book(ctx, "annotation_count")
+        .and_then(|(_, book)| book.extra.get("annotations"))
+        .map_or(0, |items| items.len() as i64)
+}
+
+fn virtual_libraries(ctx: &Context<'_>) -> String {
+    if let Some(value) = ctx.metadata.get("virtual_libraries") {
+        return match value {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            serde_json::Value::String(s) => s.clone(),
+            _ => String::new(),
+        };
+    }
+    let Some(_guard) = crate::search::TemplateSearchGuard::enter() else {
+        return String::new();
+    };
+    let Some((library, book)) = current_book(ctx, "virtual_libraries") else {
+        return String::new();
+    };
+    let mut names = Vec::new();
+    for (name, query) in &library.virtual_libraries {
+        if !query.trim().is_empty()
+            && !query.to_ascii_lowercase().contains("virtual_libraries")
+            && let Ok(search) = library.search_checked(query)
+            && search.matches(book)
+        {
+            names.push(name.as_str());
+        }
+    }
+    names.join(", ")
+}
+
+fn human_readable(s: &str) -> String {
+    if let Ok(mut n) = s.trim().parse::<f64>()
+        && n.is_finite()
+    {
+        let units = ["B", "KB", "MB", "GB", "TB", "PB"];
+        let mut idx = 0usize;
+        while n.abs() >= 1024.0 && idx + 1 < units.len() {
+            n /= 1024.0;
+            idx += 1;
+        }
+        if idx == 0 {
+            format!("{} B", n.round() as i64)
+        } else {
+            let formatted = format!("{n:.1}");
+            let clean = formatted.strip_suffix(".0").unwrap_or(&formatted);
+            format!("{clean} {}", units[idx])
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn format_date(value: &str, fmt: &str) -> String {
+    crate::composite::parse_calibre_datetime(value)
+        .map(|(dt, off)| crate::composite::format_qt_datetime(dt, off, fmt))
+        .unwrap_or_default()
+}
+
+fn days_between(d1: &str, d2: &str) -> String {
+    match (
+        crate::composite::parse_calibre_datetime(d1),
+        crate::composite::parse_calibre_datetime(d2),
+    ) {
+        (Some((dt1, off1)), Some((dt2, off2))) => {
+            let delta = match (off1, off2) {
+                (Some(o1), Some(o2)) => {
+                    let u1 = dt1 - chrono::TimeDelta::seconds(i64::from(o1.local_minus_utc()));
+                    let u2 = dt2 - chrono::TimeDelta::seconds(i64::from(o2.local_minus_utc()));
+                    u1 - u2
+                }
+                _ => dt1 - dt2,
+            };
+            let days = delta.num_seconds() as f64 / 86_400.0;
+            format!("{days:.1}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn rating_to_stars(val: &str, half: Option<&str>) -> String {
+    let use_half = half.is_some_and(|h| {
+        !h.trim().is_empty()
+            && !matches!(h.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no")
+    });
+    match val.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n > 0.0 => {
+            let clamped = n.clamp(0.0, 5.0);
+            if use_half {
+                let halves = (clamped * 2.0).round() as usize;
+                let full = halves / 2;
+                let half = halves % 2 == 1;
+                let mut stars = "★".repeat(full);
+                if half {
+                    stars.push('⯨');
+                }
+                stars
+            } else {
+                "★".repeat(clamped.floor() as usize)
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn series_sort(ctx: &Context<'_>) -> String {
+    let existing = (ctx.field)("series_sort").unwrap_or_default();
+    if !existing.is_empty() {
+        return existing;
+    }
+    let series = (ctx.field)("series").unwrap_or_default();
+    if series.is_empty() {
+        return String::new();
+    }
+    crate::title_sort(&series)
+}
+
+fn has_cover(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+        serde_json::Value::String(s) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
+        }
+        _ => false,
+    }
+}
+
+fn book_size(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+    .filter(|&v| v > 0)
+    .map(|v| v.to_string())
+    .unwrap_or_default()
+}
+
+fn modulo(a: &str, b: &str) -> Result<String> {
+    let divisor = number(b)?;
+    if divisor == 0.0 {
+        return Err("Modulo by zero in template".into());
+    }
+    // Python's remainder follows the sign of the divisor.
+    let r = number(a)? % divisor;
+    Ok(fmt_num(if r != 0.0 && (r < 0.0) != (divisor < 0.0) {
+        r + divisor
+    } else {
+        r
+    }))
+}
+
+fn extremum(first: &str, rest: &[&str], order: Ordering) -> Result<String> {
+    let mut best = number(first)?;
+    for x in rest {
+        let value = number(x)?;
+        if value.partial_cmp(&best) == Some(order) {
+            best = value;
+        }
+    }
+    Ok(fmt_num(best))
+}
+
 pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let value = match (name, args.as_slice()) {
@@ -289,42 +577,9 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             let k = key.to_lowercase();
             truth(ctx.metadata.get(&k).is_some() || ctx.metadata["user_metadata"].get(&k).is_some())
         }
-        ("book_count", [query, _]) => {
-            let _guard = crate::search::TemplateSearchGuard::enter()
-                .ok_or("Template search recursion limit exceeded")?;
-            let stored = ctx.stored.ok_or("This template requires a library")?;
-            let library = stored.library("book_count")?;
-            let search = library.search_checked(query)?;
-            library
-                .books
-                .iter()
-                .filter(|b| search.matches(b))
-                .count()
-                .to_string()
-        }
+        ("book_count", [query, _]) => search_library(ctx, query, None)?,
         ("book_values", [column, query, sep, _]) => {
-            let _guard = crate::search::TemplateSearchGuard::enter()
-                .ok_or("Template search recursion limit exceeded")?;
-            let stored = ctx.stored.ok_or("This template requires a library")?;
-            let library = stored.library("book_values")?;
-            let search = library.search_checked(query)?;
-            let mut result = std::collections::BTreeSet::new();
-            for b in library.books.iter().filter(|b| search.matches(b)) {
-                match *column {
-                    "title" => {
-                        result.insert(b.title.clone());
-                    }
-                    "id" => {
-                        result.insert(b.id.to_string());
-                    }
-                    "authors" => result.extend(b.authors.iter().cloned()),
-                    "tags" => result.extend(b.tags.iter().cloned()),
-                    "series" => result.extend(b.series.iter().cloned()),
-                    "formats" => result.extend(b.formats.iter().map(|f| f.name.clone())),
-                    field => result.extend(b.extra.get(field).into_iter().flatten().cloned()),
-                }
-            }
-            result.into_iter().collect::<Vec<_>>().join(sep)
+            search_library(ctx, query, Some((column, sep)))?
         }
         ("field", [k]) => (ctx.field)(k)?,
         ("raw_field", [k]) => ctx.raw(k, None),
@@ -366,8 +621,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             if regex(pat)?.is_match(s)? { yes } else { no }.to_string()
         }
         ("lookup", [s, a, b]) => (ctx.field)(if s.is_empty() { b.trim() } else { a.trim() })?,
-        ("switch" | "lookup", [s, rest @ ..]) if rest.len() % 2 == 1 => {
-            let (mut selected, pairs) = (*rest.last().unwrap(), &rest[..rest.len() - 1]);
+        ("switch" | "lookup", [s, pairs @ .., default]) if pairs.len().is_multiple_of(2) => {
+            let mut selected = *default;
             for p in pairs.as_chunks::<2>().0 {
                 if regex(p[0])?.is_match(s)? {
                     selected = p[1];
@@ -396,10 +651,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             .split_once(',')
             .map(|(a, b)| format!("{} {}", b.trim(), a.trim()))
             .unwrap_or_else(|| s.to_string()),
-        ("swap_around_articles", [s, sep]) => items(s, sep)?
-            .into_iter()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        ("swap_around_articles", [s, sep]) => list_items(s, sep)?
             .map(|v| {
                 let sorted = crate::title_sort(v);
                 if sorted != v
@@ -412,57 +664,14 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             })
             .collect::<Vec<_>>()
             .join(sep),
-        ("human_readable", [s]) => {
-            if let Ok(mut n) = s.trim().parse::<f64>()
-                && n.is_finite()
-            {
-                let units = ["B", "KB", "MB", "GB", "TB", "PB"];
-                let mut idx = 0usize;
-                while n.abs() >= 1024.0 && idx + 1 < units.len() {
-                    n /= 1024.0;
-                    idx += 1;
-                }
-                if idx == 0 {
-                    format!("{} B", n.round() as i64)
-                } else {
-                    let formatted = format!("{n:.1}");
-                    let clean = formatted.strip_suffix(".0").unwrap_or(&formatted);
-                    format!("{clean} {}", units[idx])
-                }
-            } else {
-                String::new()
-            }
-        }
-        ("list_union", [a, b, sep]) => {
-            let joiner = list_joiner(sep);
-            let mut out: Vec<String> = Vec::new();
-            let mut seen: Vec<String> = Vec::new();
-            for item in items(a, sep)?
-                .into_iter()
-                .chain(items(b, sep)?)
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                let key = item.to_lowercase();
-                if let Some(pos) = seen.iter().position(|k| k == &key) {
-                    out[pos] = item.to_owned();
-                } else {
-                    seen.push(key);
-                    out.push(item.to_owned());
-                }
-            }
-            out.join(joiner)
-        }
+        ("human_readable", [s]) => human_readable(s),
+        ("list_union", [a, b, sep]) => list_union(a, b, sep)?,
         ("list_intersection", [a, b, sep]) => list_filter_by_set(a, b, sep, true)?,
         ("list_difference", [a, b, sep]) => list_filter_by_set(a, b, sep, false)?,
         ("list_sort", [s, dir, sep]) => {
             let joiner = list_joiner(sep);
             let desc = number(dir).unwrap_or(0.0) != 0.0;
-            let mut vals: Vec<&str> = items(s, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .collect();
+            let mut vals: Vec<&str> = list_items(s, sep)?.collect();
             let col = collator();
             vals.sort_by(|x, y| {
                 let ord = compare_with(col.as_deref(), x, y);
@@ -472,12 +681,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         }
         ("substr", [s, start, end]) => {
             let chars: Vec<_> = s.chars().collect();
-            let n = chars.len();
-            let start = index(start.trim().parse()?, n);
-            let end: isize = end.trim().parse()?;
-            chars[start..(if end == 0 { n } else { index(end, n) }).max(start)]
-                .iter()
-                .collect()
+            let range = slice_range(start.trim().parse()?, end.trim().parse()?, chars.len());
+            chars[range].iter().collect()
         }
         ("shorten", [s, l, m, r]) => {
             let l = l.trim().parse::<isize>()?.max(0) as usize;
@@ -512,10 +717,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         }
         ("sublist", [s, start, end, sep]) => {
             let a = items(s, sep)?;
-            let n = a.len();
-            let start = index(start.trim().parse()?, n);
-            let end: isize = end.trim().parse()?;
-            a[start..(if end == 0 { n } else { index(end, n) }).max(start)]
+            let range = slice_range(start.trim().parse()?, end.trim().parse()?, a.len());
+            a[range]
                 .iter()
                 .map(|v| v.trim())
                 .collect::<Vec<_>>()
@@ -539,12 +742,8 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         .into(),
         ("to_hex", [s]) => s.bytes().map(|b| format!("{b:02x}")).collect(),
         // Dates
-        ("format_date", [val, fmt]) => crate::composite::parse_calibre_datetime(val)
-            .map(|(dt, off)| crate::composite::format_qt_datetime(dt, off, fmt))
-            .unwrap_or_default(),
-        ("format_date", [val]) => crate::composite::parse_calibre_datetime(val)
-            .map(|(dt, off)| crate::composite::format_qt_datetime(dt, off, "dd MMM yyyy"))
-            .unwrap_or_default(),
+        ("format_date", [val, fmt]) => format_date(val, fmt),
+        ("format_date", [val]) => format_date(val, "dd MMM yyyy"),
         ("format_date_field", [field_name, fmt]) => {
             let key = field_name.trim().to_lowercase();
             let key = if key == "date" {
@@ -552,106 +751,23 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             } else {
                 key.as_str()
             };
-            let raw = ctx.raw(key, Some(""));
-            crate::composite::parse_calibre_datetime(&raw)
-                .map(|(dt, off)| crate::composite::format_qt_datetime(dt, off, fmt))
-                .unwrap_or_default()
+            format_date(&ctx.raw(key, Some("")), fmt)
         }
-        ("days_between", [d1, d2]) => {
-            match (
-                crate::composite::parse_calibre_datetime(d1),
-                crate::composite::parse_calibre_datetime(d2),
-            ) {
-                (Some((dt1, off1)), Some((dt2, off2))) => {
-                    let delta = match (off1, off2) {
-                        (Some(o1), Some(o2)) => {
-                            let u1 =
-                                dt1 - chrono::TimeDelta::seconds(i64::from(o1.local_minus_utc()));
-                            let u2 =
-                                dt2 - chrono::TimeDelta::seconds(i64::from(o2.local_minus_utc()));
-                            u1 - u2
-                        }
-                        _ => dt1 - dt2,
-                    };
-                    let days = delta.num_seconds() as f64 / 86_400.0;
-                    format!("{days:.1}")
-                }
-                _ => String::new(),
-            }
-        }
+        ("days_between", [d1, d2]) => days_between(d1, d2),
         ("today", []) => chrono::Local::now().format("%Y-%m-%d").to_string(),
         // Book / metadata helpers
-        ("series_sort", []) => {
-            let existing = (ctx.field)("series_sort").unwrap_or_default();
-            if !existing.is_empty() {
-                existing
-            } else {
-                let series = (ctx.field)("series").unwrap_or_default();
-                if series.is_empty() {
-                    String::new()
-                } else {
-                    crate::title_sort(&series)
-                }
-            }
+        ("series_sort", []) => series_sort(ctx),
+        ("series_sort", [s]) if s.trim().is_empty() => String::new(),
+        ("series_sort", [s]) => crate::title_sort(s),
+        ("has_cover", []) => if has_cover(ctx.value("has_cover")) {
+            "Yes"
+        } else {
+            ""
         }
-        ("series_sort", [s]) => {
-            if s.trim().is_empty() {
-                String::new()
-            } else {
-                crate::title_sort(s)
-            }
-        }
-        ("has_cover", []) => {
-            let yes = match ctx.value("has_cover") {
-                serde_json::Value::Bool(b) => *b,
-                serde_json::Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
-                serde_json::Value::String(s) => {
-                    matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
-                }
-                _ => false,
-            };
-            if yes { "Yes" } else { "" }.into()
-        }
-        ("booksize", []) => match ctx.value("size") {
-            serde_json::Value::Number(n) => {
-                let v = n
-                    .as_i64()
-                    .or_else(|| n.as_f64().map(|f| f as i64))
-                    .unwrap_or(0);
-                if v > 0 { v.to_string() } else { String::new() }
-            }
-            serde_json::Value::String(s) => s
-                .trim()
-                .parse::<i64>()
-                .ok()
-                .filter(|&v| v > 0)
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-            _ => String::new(),
-        },
+        .into(),
+        ("booksize", []) => book_size(ctx.value("size")),
         ("rating_to_stars", [val]) | ("rating_to_stars", [val, _]) => {
-            let use_half = args.get(1).is_some_and(|h| {
-                !h.trim().is_empty()
-                    && !matches!(h.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no")
-            });
-            match val.trim().parse::<f64>() {
-                Ok(n) if n.is_finite() && n > 0.0 => {
-                    let clamped = n.clamp(0.0, 5.0);
-                    if use_half {
-                        let halves = (clamped * 2.0).round() as usize;
-                        let full = halves / 2;
-                        let half = halves % 2 == 1;
-                        let mut stars = "★".repeat(full);
-                        if half {
-                            stars.push('⯨');
-                        }
-                        stars
-                    } else {
-                        "★".repeat(clamped.floor() as usize)
-                    }
-                }
-                _ => String::new(),
-            }
+            rating_to_stars(val, args.get(1).copied())
         }
         ("language_codes", [s]) => s
             .split(',')
@@ -676,141 +792,42 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             .to_string()
         }
         ("identifier_in_list", [val, id_name]) => truth(match_identifier_in_list(val, id_name)?),
-        ("annotation_count", []) => {
-            if let Some(n) = ctx
-                .metadata
-                .get("annotation_count")
-                .and_then(|v| v.as_i64())
-            {
-                n.to_string()
-            } else if let Some(arr) = ctx.metadata.get("annotations").and_then(|v| v.as_array()) {
-                arr.len().to_string()
-            } else if let Some(stored) = ctx.stored
-                && let Ok(library) = stored.library("annotation_count")
-                && let Some(book_id) = ctx.metadata.get("id").and_then(|v| v.as_i64())
-                && let Some(book) = library.books.iter().find(|b| b.id == book_id)
-            {
-                book.extra
-                    .get("annotations")
-                    .map_or(0usize, Vec::len)
-                    .to_string()
-            } else {
-                "0".to_owned()
-            }
-        }
-        ("virtual_libraries", []) => {
-            if let Some(v) = ctx.metadata.get("virtual_libraries") {
-                match v {
-                    serde_json::Value::Array(items) => items
-                        .iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => String::new(),
-                }
-            } else if let Some(_guard) = crate::search::TemplateSearchGuard::enter()
-                && let Some(stored) = ctx.stored
-                && let Ok(library) = stored.library("virtual_libraries")
-                && let Some(book_id) = ctx.metadata.get("id").and_then(|v| v.as_i64())
-                && let Some(book) = library.books.iter().find(|b| b.id == book_id)
-            {
-                let mut names = Vec::new();
-                for (name, query) in &library.virtual_libraries {
-                    if !query.trim().is_empty()
-                        && !query.to_ascii_lowercase().contains("virtual_libraries")
-                        && let Ok(search) = library.search_checked(query)
-                        && search.matches(book)
-                    {
-                        names.push(name.as_str());
-                    }
-                }
-                names.join(", ")
-            } else {
-                String::new()
-            }
-        }
+        ("annotation_count", []) => annotation_count(ctx).to_string(),
+        ("virtual_libraries", []) => virtual_libraries(ctx),
         // Lists
-        ("in_list", [val, sep, rest @ ..]) if rest.len() >= 3 && rest.len() % 2 == 1 => {
-            let (default_val, pairs) = (*rest.last().unwrap(), &rest[..rest.len() - 1]);
-            let list_items: Vec<&str> = items(val, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .collect();
-            let mut result = default_val;
-            'outer: for pair in pairs.as_chunks::<2>().0 {
-                let anchored = format!("^(?:{})$", pair[0]);
-                let re = regex(&anchored)?;
-                for item in &list_items {
-                    if re.is_match(item)? {
-                        result = pair[1];
-                        break 'outer;
-                    }
-                }
-            }
-            result.to_string()
+        ("in_list", [val, sep, pairs @ .., default])
+            if pairs.len() >= 2 && pairs.len().is_multiple_of(2) =>
+        {
+            in_list(val, sep, pairs, default)?
         }
-        ("list_re", [src, sep, include_re, opt_replace]) => {
-            let inc = regex(include_re)?;
-            let mut out = Vec::new();
-            for item in items(src, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                if inc.is_match(item)? {
-                    if opt_replace.is_empty() {
-                        out.push(item.to_owned());
-                    } else {
-                        out.push(substitute(item, include_re, opt_replace)?);
-                    }
+        ("list_re", [src, sep, pattern, replacement]) => {
+            map_matching_items(src, sep, pattern, |item| {
+                if replacement.is_empty() {
+                    Ok(item.to_owned())
+                } else {
+                    substitute(item, pattern, replacement)
                 }
-            }
-            out.join(list_joiner(sep))
+            })?
         }
-        ("list_re_group", [src, sep, include_re, search_re, rest @ ..]) => {
-            let inc = regex(include_re)?;
-            let mut out = Vec::new();
-            for item in items(src, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                if inc.is_match(item)? {
-                    out.push(apply_re_group(ctx, item, search_re, rest)?);
-                }
-            }
-            out.join(list_joiner(sep))
+        ("list_re_group", [src, sep, include, search, rest @ ..]) => {
+            map_matching_items(src, sep, include, |item| {
+                apply_re_group(ctx, item, search, rest)
+            })?
         }
-        ("list_equals", [list1, sep1, list2, sep2, yes_val, no_val]) => {
-            let s1: std::collections::HashSet<String> = items(list1, sep1)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            let s2: std::collections::HashSet<String> = items(list2, sep2)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            if s1 == s2 { yes_val } else { no_val }.to_string()
+        ("list_equals", [a, sep_a, b, sep_b, yes, no]) => {
+            if list_set(a, sep_a)? == list_set(b, sep_b)? {
+                yes
+            } else {
+                no
+            }
+            .to_string()
         }
         ("list_remove_duplicates", [list, sep]) => {
-            let mut seen = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            for item in items(list, sep)?
-                .into_iter()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                if seen.insert(item.to_lowercase()) {
-                    out.push(item);
-                }
-            }
-            out.join(list_joiner(sep))
+            let mut seen = HashSet::new();
+            list_items(list, sep)?
+                .filter(|item| seen.insert(item.to_lowercase()))
+                .collect::<Vec<_>>()
+                .join(list_joiner(sep))
         }
         ("list_split", [list, sep, _]) => {
             if list.trim().is_empty() {
@@ -820,38 +837,14 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             }
         }
         ("subitems", [val, start, end]) => {
-            let start_i: isize = start.trim().parse()?;
-            let end_i: isize = end.trim().parse()?;
-            let mut seen = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let parts: Vec<&str> = item.split('.').collect();
-                let n = parts.len();
-                let s = index(start_i, n);
-                let e = if end_i == 0 { n } else { index(end_i, n) }.max(s);
-                let joined = parts[s..e].join(".");
-                if !joined.is_empty() && seen.insert(joined.to_lowercase()) {
-                    out.push(joined);
-                }
-            }
-            out.join(", ")
+            subitems(val, start.trim().parse()?, end.trim().parse()?)?
         }
         ("re_group", [val, pattern, rest @ ..]) => apply_re_group(ctx, val, pattern, rest)?,
         // Math
-        ("add", xs) if xs.len() >= 2 => {
-            let mut sum = 0.0;
-            for x in xs {
-                sum += number(x)?;
-            }
-            fmt_num(sum)
-        }
+        ("add", xs) if xs.len() >= 2 => fmt_num(xs.iter().map(|x| number(x)).sum::<Result<f64>>()?),
         ("subtract", [a, b]) => fmt_num(number(a)? - number(b)?),
         ("multiply", xs) if xs.len() >= 2 => {
-            let mut prod = 1.0;
-            for x in xs {
-                prod *= number(x)?;
-            }
-            fmt_num(prod)
+            fmt_num(xs.iter().map(|x| number(x)).product::<Result<f64>>()?)
         }
         ("divide", [a, b]) => {
             let divisor = number(b)?;
@@ -869,39 +862,9 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
             let factor = 10_f64.powi(d);
             fmt_num((n * factor).round() / factor)
         }
-        ("mod", [a, b]) => {
-            let divisor = number(b)?;
-            if divisor == 0.0 {
-                return Err("Modulo by zero in template".into());
-            }
-            let r = number(a)? % divisor;
-            let py_mod = if r != 0.0 && (r < 0.0) != (divisor < 0.0) {
-                r + divisor
-            } else {
-                r
-            };
-            fmt_num(py_mod)
-        }
-        ("min", xs) if !xs.is_empty() => {
-            let mut best = number(xs[0])?;
-            for x in &xs[1..] {
-                let v = number(x)?;
-                if v < best {
-                    best = v;
-                }
-            }
-            fmt_num(best)
-        }
-        ("max", xs) if !xs.is_empty() => {
-            let mut best = number(xs[0])?;
-            for x in &xs[1..] {
-                let v = number(x)?;
-                if v > best {
-                    best = v;
-                }
-            }
-            fmt_num(best)
-        }
+        ("mod", [a, b]) => modulo(a, b)?,
+        ("min", [first, rest @ ..]) => extremum(first, rest, Ordering::Less)?,
+        ("max", [first, rest @ ..]) => extremum(first, rest, Ordering::Greater)?,
         _ => return Err(format!("Unsupported template function or argument count: {name}").into()),
     };
     Ok(value)

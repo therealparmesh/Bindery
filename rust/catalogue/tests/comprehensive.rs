@@ -587,6 +587,29 @@ fn gpm_templates_evaluate_expressions_loops_functions_and_reject_python_template
             .unwrap(),
         "abc"
     );
+    // String, list and hierarchical slices share negative offsets and an open end.
+    for (expr, expected) in [
+        ("substr('aβc', -2, 0)", "βc"),
+        ("sublist('a, b, c', -2, 0, ',')", "b, c"),
+        ("subitems('a.b.c, d.e', -2, 0)", "b.c, d.e"),
+        ("sublist('a,b,c', 2, 1, ',')", ""),
+        (
+            "in_list('a,b', ',', 'b', 'first', 'a', 'second', 'none')",
+            "first",
+        ),
+    ] {
+        assert_eq!(
+            ctx.render(&format!("program: {expr}")).unwrap(),
+            expected,
+            "{expr}"
+        );
+    }
+    assert!(ctx.render("program: list_union('a', 'b', '')").is_err());
+    assert!(
+        ctx.render("program: switch('a', 'pattern', 'missing default')")
+            .is_err()
+    );
+
     // Excluded Python templates must fail cleanly rather than execute Python.
     assert!(
         ctx.render("python: def evaluate(book, context): return 'no'")

@@ -1,7 +1,8 @@
 //! Bulk metadata editing matching stock calibre's MetadataBulkDialog operations.
 use crate::{Result, edit, metadata, metadata_with_definitions};
 use regex::{Regex, RegexBuilder};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,6 +598,158 @@ pub struct MergeReport {
     pub removed_books: usize,
 }
 
+#[derive(Default)]
+struct MergedMetadata {
+    fields: BTreeMap<String, String>,
+    series_indices: BTreeMap<String, String>,
+    identifiers: BTreeMap<String, String>,
+    tags: Vec<String>,
+    lists: BTreeMap<String, Vec<String>>,
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+// Preserve the target's order and spelling, then append only new values.
+fn append_distinct(list: &mut Vec<String>, value: &Value) {
+    let mut seen: BTreeSet<_> = list.iter().map(|s| s.to_lowercase()).collect();
+    for item in strings(value).map(str::trim) {
+        if !item.is_empty() && seen.insert(item.to_lowercase()) {
+            list.push(item.to_owned());
+        }
+    }
+}
+
+fn identifiers(meta: &Value) -> impl Iterator<Item = (String, String)> {
+    meta["identifiers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let value = value.as_str()?.trim();
+            (!value.is_empty()).then(|| (key.to_lowercase(), value.to_owned()))
+        })
+}
+
+impl MergedMetadata {
+    fn new(target: &Value, columns: &[crate::custom::Column]) -> Self {
+        let mut merged = Self {
+            tags: strings(&target["tags"]).map(str::to_owned).collect(),
+            identifiers: identifiers(target).collect(),
+            ..Self::default()
+        };
+        for col in columns.iter().filter(|c| c.multiple) {
+            merged.lists.insert(
+                col.key.clone(),
+                strings(&target[&col.key]).map(str::to_owned).collect(),
+            );
+        }
+        merged.fill_fields(target, columns);
+        merged
+    }
+
+    fn add_source(&mut self, source: &Value, columns: &[crate::custom::Column]) {
+        append_distinct(&mut self.tags, &source["tags"]);
+        for (key, list) in &mut self.lists {
+            append_distinct(list, &source[key]);
+        }
+        for (key, value) in identifiers(source) {
+            self.identifiers.entry(key).or_insert(value);
+        }
+        self.fill_fields(source, columns);
+    }
+
+    fn append_comment(&mut self, key: &str, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let entry = self.fields.entry(key.to_owned()).or_default();
+        if !entry.contains(text.trim()) {
+            if !entry.is_empty() {
+                entry.push_str("\n\n");
+            }
+            entry.push_str(&text);
+        }
+    }
+
+    // Visit the target first. A series and its index come from the same book.
+    fn fill_fields(&mut self, meta: &Value, columns: &[crate::custom::Column]) {
+        self.append_comment("comments", read_field_text(meta, "comments"));
+        for key in ["publisher", "languages", "pubdate", "series"] {
+            if self.fields.contains_key(key) {
+                continue;
+            }
+            let value = read_field_text(meta, key);
+            if value.trim().is_empty() || (key == "pubdate" && value.starts_with("0101-")) {
+                continue;
+            }
+            self.fields.insert(key.into(), value);
+            if key == "series" {
+                self.series_index(meta, key);
+            }
+        }
+        if !self.fields.contains_key("rating")
+            && let Some(rating) = meta["rating"].as_f64().filter(|&n| n > 0.0)
+        {
+            self.fields.insert("rating".into(), rating.to_string());
+        }
+        for col in columns.iter().filter(|c| !c.multiple) {
+            let value = col.text(&meta[&col.key]);
+            if col.kind == "comments" {
+                self.append_comment(&col.key, value);
+            } else if !value.trim().is_empty() && !self.fields.contains_key(&col.key) {
+                self.fields.insert(col.key.clone(), value);
+                if col.kind == "series" {
+                    self.series_index(meta, &col.key);
+                }
+            }
+        }
+    }
+
+    fn series_index(&mut self, meta: &Value, key: &str) {
+        let value = read_field_text(meta, &format!("{key}_index"));
+        if !value.trim().is_empty() {
+            self.series_indices.insert(key.to_owned(), value);
+        }
+    }
+
+    fn finish(
+        mut self,
+        target: &Value,
+        columns: &[crate::custom::Column],
+    ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        if self.fields.contains_key("series") && !self.series_indices.contains_key("series") {
+            self.series_index(target, "series");
+        }
+        if let Some(index) = self.series_indices.remove("series") {
+            self.fields.insert("series_index".into(), index);
+        }
+        self.fields.insert("tags".into(), self.tags.join(", "));
+        // A custom column can itself be named "#foo_index". Apply generated
+        // index keys in the same column order as the other merged values.
+        let mut custom = BTreeMap::new();
+        for col in columns {
+            if let Some(list) = self.lists.remove(&col.key) {
+                if !list.is_empty() {
+                    custom.insert(col.key.clone(), col.text(&Value::from(list)));
+                }
+            } else if let Some(value) = self.fields.remove(&col.key) {
+                custom.insert(col.key.clone(), value);
+                if let Some(index) = self.series_indices.remove(&col.key) {
+                    custom.insert(format!("{}_index", col.key), index);
+                }
+            }
+        }
+        self.fields.append(&mut custom);
+        (self.fields, self.identifiers)
+    }
+}
+
 /// Merge `source_ids` into `target_id` matching stock calibre's Merge Book Records:
 /// - Keeps target's populated scalar fields and fills missing ones from sources
 /// - Unions tags and identifiers (target wins on duplicate identifier keys)
@@ -625,8 +778,7 @@ pub fn merge_books(
         .books
         .iter()
         .find(|b| b.id == target_id)
-        .ok_or("Target book not found in library")?
-        .clone();
+        .ok_or("Target book not found in library")?;
     let target_meta = metadata(root, target_id)?;
     let custom_cols: Vec<crate::custom::Column> = {
         let db = crate::connect_read(root)?;
@@ -635,63 +787,8 @@ pub fn merge_books(
     .into_iter()
     .filter(|c| c.editable)
     .collect();
-    let mut custom_scalars: BTreeMap<String, String> = BTreeMap::new();
-    let mut custom_series_idx: BTreeMap<String, String> = BTreeMap::new();
-    let mut custom_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for col in &custom_cols {
-        if col.multiple {
-            let list: Vec<String> = target_meta[&col.key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            custom_lists.insert(col.key.clone(), list);
-        } else {
-            let v = col.text(&target_meta[&col.key]);
-            if !v.trim().is_empty() {
-                custom_scalars.insert(col.key.clone(), v);
-                if col.kind == "series" {
-                    let idx_key = format!("{}_index", col.key);
-                    let iv = read_field_text(&target_meta, &idx_key);
-                    if !iv.trim().is_empty() {
-                        custom_series_idx.insert(idx_key, iv);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut fields = BTreeMap::<String, String>::new();
-    let mut tags: Vec<String> = target_meta["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    let mut ids_map = BTreeMap::<String, String>::new();
-    if let Some(obj) = target_meta["identifiers"].as_object() {
-        for (k, v) in obj {
-            if let Some(val) = v.as_str()
-                && !val.trim().is_empty()
-            {
-                ids_map.insert(k.to_lowercase(), val.trim().to_owned());
-            }
-        }
-    }
-    let mut comments = read_field_text(&target_meta, "comments");
-    let mut publisher = read_field_text(&target_meta, "publisher");
-    let mut series = read_field_text(&target_meta, "series");
-    let mut series_index = read_field_text(&target_meta, "series_index");
-    let mut languages = read_field_text(&target_meta, "languages");
-    let mut pubdate = read_field_text(&target_meta, "pubdate");
-    if pubdate.starts_with("0101-") {
-        pubdate.clear();
-    }
-    let mut rating = target_meta["rating"].as_f64().unwrap_or(0.0);
-    let mut existing_formats: std::collections::BTreeSet<String> = target_book
+    let mut merged = MergedMetadata::new(&target_meta, &custom_cols);
+    let mut existing_formats: BTreeSet<String> = target_book
         .formats
         .iter()
         .map(|f| f.name.to_ascii_uppercase())
@@ -712,119 +809,12 @@ pub fn merge_books(
         let src_meta = metadata(root, src_id)?;
         report.merged_books += 1;
 
-        for t in src_meta["tags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-        {
-            let trimmed = t.trim();
-            let trimmed_lower = trimmed.to_lowercase();
-            if !trimmed.is_empty() && !tags.iter().any(|e| e.to_lowercase() == trimmed_lower) {
-                tags.push(trimmed.to_owned());
-            }
-        }
-        if let Some(obj) = src_meta["identifiers"].as_object() {
-            for (k, v) in obj {
-                if let Some(val) = v.as_str()
-                    && !val.trim().is_empty()
-                {
-                    ids_map
-                        .entry(k.to_lowercase())
-                        .or_insert_with(|| val.trim().to_owned());
-                }
-            }
-        }
-        let src_comments = read_field_text(&src_meta, "comments");
-        if !src_comments.trim().is_empty() && !comments.contains(src_comments.trim()) {
-            if comments.trim().is_empty() {
-                comments = src_comments;
-            } else {
-                comments.push_str("\n\n");
-                comments.push_str(&src_comments);
-            }
-        }
-        if publisher.trim().is_empty() {
-            let p = read_field_text(&src_meta, "publisher");
-            if !p.trim().is_empty() {
-                publisher = p;
-            }
-        }
-        if series.trim().is_empty() {
-            let s = read_field_text(&src_meta, "series");
-            if !s.trim().is_empty() {
-                series = s;
-                let si = read_field_text(&src_meta, "series_index");
-                if !si.trim().is_empty() {
-                    series_index = si;
-                }
-            }
-        }
-        if languages.trim().is_empty() {
-            let l = read_field_text(&src_meta, "languages");
-            if !l.trim().is_empty() {
-                languages = l;
-            }
-        }
-        if pubdate.trim().is_empty() {
-            let pd = read_field_text(&src_meta, "pubdate");
-            if !pd.trim().is_empty() && !pd.starts_with("0101-") {
-                pubdate = pd;
-            }
-        }
-        if rating <= 0.0 {
-            let sr = src_meta["rating"].as_f64().unwrap_or(0.0);
-            if sr > 0.0 {
-                rating = sr;
-            }
-        }
+        merged.add_source(&src_meta, &custom_cols);
         if !target_has_cover
             && cover_bytes.is_none()
             && let Some(cpath) = src_book.cover(root)
         {
             cover_bytes = Some(std::fs::read(cpath)?);
-        }
-        for col in &custom_cols {
-            if col.multiple {
-                if let Some(list) = custom_lists.get_mut(&col.key) {
-                    for item in src_meta[&col.key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(serde_json::Value::as_str)
-                    {
-                        let trimmed = item.trim();
-                        let trimmed_lower = trimmed.to_lowercase();
-                        if !trimmed.is_empty()
-                            && !list.iter().any(|e| e.to_lowercase() == trimmed_lower)
-                        {
-                            list.push(trimmed.to_owned());
-                        }
-                    }
-                }
-            } else {
-                let sv = col.text(&src_meta[&col.key]);
-                if !sv.trim().is_empty() {
-                    if col.kind == "comments" {
-                        let entry = custom_scalars.entry(col.key.clone()).or_default();
-                        if !entry.contains(sv.trim()) {
-                            if !entry.trim().is_empty() {
-                                entry.push_str("\n\n");
-                            }
-                            entry.push_str(&sv);
-                        }
-                    } else if !custom_scalars.contains_key(&col.key) {
-                        custom_scalars.insert(col.key.clone(), sv);
-                        if col.kind == "series" {
-                            let idx_key = format!("{}_index", col.key);
-                            let iv = read_field_text(&src_meta, &idx_key);
-                            if !iv.trim().is_empty() {
-                                custom_series_idx.insert(idx_key, iv);
-                            }
-                        }
-                    }
-                }
-            }
         }
         let dir = crate::journal::path_inside(root, &src_book.directory)?;
         let mut managed = vec![dir.join("cover.jpg"), dir.join("metadata.opf")];
@@ -838,56 +828,7 @@ pub fn merge_books(
         extras.push((dir, managed));
     }
 
-    fields.insert("tags".into(), tags.join(", "));
-    if !comments.trim().is_empty() {
-        fields.insert("comments".into(), comments);
-    }
-    if !publisher.trim().is_empty() {
-        fields.insert("publisher".into(), publisher);
-    }
-    if !series.trim().is_empty() {
-        fields.insert("series".into(), series);
-        if !series_index.trim().is_empty() {
-            fields.insert("series_index".into(), series_index);
-        }
-    }
-    if !languages.trim().is_empty() {
-        fields.insert("languages".into(), languages);
-    }
-    if !pubdate.trim().is_empty() {
-        fields.insert("pubdate".into(), pubdate);
-    }
-    if rating > 0.0 {
-        fields.insert("rating".into(), rating.to_string());
-    }
-    for col in &custom_cols {
-        if col.multiple {
-            if let Some(list) = custom_lists.get(&col.key)
-                && !list.is_empty()
-            {
-                let joined = if col.display["is_names"] == true {
-                    list.iter()
-                        .map(|s| s.replace('&', "&&"))
-                        .collect::<Vec<_>>()
-                        .join(col.separator())
-                } else {
-                    list.join(col.separator())
-                };
-                fields.insert(col.key.clone(), joined);
-            }
-        } else if let Some(val) = custom_scalars.get(&col.key)
-            && !val.trim().is_empty()
-        {
-            fields.insert(col.key.clone(), val.clone());
-            if col.kind == "series" {
-                let idx_key = format!("{}_index", col.key);
-                if let Some(iv) = custom_series_idx.get(&idx_key) {
-                    fields.insert(idx_key, iv.clone());
-                }
-            }
-        }
-    }
-
+    let (fields, ids_map) = merged.finish(&target_meta, &custom_cols);
     let cover_opt = cover_bytes.as_deref().map(Some);
     // Commit the full target before any source can be trashed. Staging once also
     // avoids a temporary spool and one rewrite per attached format.
@@ -1966,7 +1907,7 @@ mod tests {
             serde_json::json!(["Sci-Fi", "été"])
         );
 
-        // Attach multiple data files to id2 and merge into id1 (tests tempdir spooling + tag dedup).
+        // Merge attachments once, even if the selection contains duplicate IDs.
         {
             let data = crate::data_files::BookData::open(&root, id2).unwrap();
             for i in 0..5 {
@@ -1974,7 +1915,9 @@ mod tests {
                     .unwrap();
             }
         }
-        merge_books(&root, id1, &[id2], false).unwrap();
+        let report = merge_books(&root, id1, &[id1, id2, id2], false).unwrap();
+        assert_eq!(report.merged_books, 1);
+        assert_eq!(report.removed_books, 0);
         assert_eq!(
             metadata(&root, id1).unwrap()["tags"],
             serde_json::json!(["Sci-Fi", "été", "Fantasy"])

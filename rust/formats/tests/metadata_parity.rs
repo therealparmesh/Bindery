@@ -1804,6 +1804,24 @@ fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
     assert_eq!(after.series.as_deref(), Some("Hybrid Saga"));
     assert_eq!(after.series_index, Some(7.5));
 
+    // Renaming preserves an omitted index. Explicitly clearing it removes the refinement.
+    edit_epub(
+        &hybrid,
+        &BTreeMap::from([("series".into(), "New Saga".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&hybrid).unwrap().series_index, Some(7.5));
+    edit_epub(
+        &hybrid,
+        &BTreeMap::from([("series_index".into(), String::new())]),
+        None,
+    )
+    .unwrap();
+    let cleared = read_zip_string(&hybrid, "content.opf");
+    assert!(cleared.contains("New Saga"));
+    assert!(!cleared.contains("group-position"));
+
     // 2. Multiple belongs-to-collection nodes lacking id must receive distinct XML IDs.
     let multi = dir.path().join("multi_collection.epub");
     let opf_multi = r#"<?xml version="1.0" encoding="utf-8"?>
