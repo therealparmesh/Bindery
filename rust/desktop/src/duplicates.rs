@@ -7,7 +7,7 @@ use crate::{
         status_banner, tonal_button, top_bar,
     },
 };
-use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate};
+use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate_with_status};
 use rune::{El, ScrollSpec, col, row};
 use rune_kit::ScrollBar;
 use std::{
@@ -77,6 +77,9 @@ impl Batch {
             let (added, updated) = merge.import(root, file, &mi)?;
             self.added += added;
             self.updated += updated;
+            if added == 0 && updated == 0 {
+                self.skipped += 1;
+            }
         } else if add_unless_same_title(root, file, &mi)?.is_some() {
             self.added += 1;
         } else {
@@ -143,15 +146,18 @@ impl Batch {
                     if !input.candidates.contains(&(id, uuid.clone())) {
                         return Err("Choose a matching edition.".into());
                     }
-                    update_duplicate(
+                    if update_duplicate_with_status(
                         root,
                         id,
                         &uuid,
                         &input.file,
                         self.replace,
                         mi.cover.as_deref(),
-                    )?;
-                    self.updated += 1;
+                    )? {
+                        self.updated += 1;
+                    } else {
+                        self.skipped += 1;
+                    }
                 }
                 Choice::Skip => unreachable!(),
             }
@@ -353,4 +359,26 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 )
                 .scroll_bar(crate::theme::kit_ref(p)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeping_a_duplicate_reports_a_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        bindery_catalogue::create(&root).unwrap();
+        let path = dir.path().join("Shared Title.txt");
+        fs::write(&path, "test prose").unwrap();
+        let mut batch = Batch::default();
+        batch.consider(&root, &path, None).unwrap();
+        batch.consider(&root, &path, None).unwrap();
+        let (id, uuid) = batch.pending[0].candidates[0].clone();
+        batch.apply(&root, Choice::Update(id, uuid)).unwrap();
+        assert_eq!((batch.updated, batch.skipped), (0, 1));
+        assert!(batch.pending.is_empty());
+        assert!(batch.summary().contains("Skipped 1 duplicate"));
+    }
 }

@@ -370,7 +370,7 @@ pub(super) fn extension(src: &Path) -> Result<String> {
 
 pub fn attach_format(root: &Path, id: i64, src: &Path, replace: bool) -> Result<()> {
     let ext = extension(src)?;
-    format_change(root, id, &ext, FormatChange::Attach(src, replace))
+    format_change(root, id, &ext, FormatChange::Attach(src, replace)).map(|_| ())
 }
 
 pub fn update_duplicate(
@@ -381,6 +381,18 @@ pub fn update_duplicate(
     replace: bool,
     cover: Option<&[u8]>,
 ) -> Result<()> {
+    update_duplicate_with_status(root, id, uuid, src, replace, cover).map(|_| ())
+}
+
+/// Returns false when the existing format and cover were both kept.
+pub fn update_duplicate_with_status(
+    root: &Path,
+    id: i64,
+    uuid: &str,
+    src: &Path,
+    replace: bool,
+    cover: Option<&[u8]>,
+) -> Result<bool> {
     let ext = extension(src)?;
     format_change(
         root,
@@ -397,11 +409,11 @@ pub fn update_duplicate(
 }
 
 pub fn remove_format(root: &Path, id: i64, format: &str) -> Result<()> {
-    format_change(root, id, format, FormatChange::Remove)
+    format_change(root, id, format, FormatChange::Remove).map(|_| ())
 }
 
 pub fn restore_format(root: &Path, id: i64, format: &str) -> Result<()> {
-    format_change(root, id, format, FormatChange::Restore)
+    format_change(root, id, format, FormatChange::Restore).map(|_| ())
 }
 
 pub(super) enum FormatChange<'a> {
@@ -458,7 +470,7 @@ pub(super) fn format_change(
     id: i64,
     extension: &str,
     change: FormatChange<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     if !valid_extension(extension) {
         return Err("Invalid format extension".into());
     }
@@ -516,6 +528,11 @@ pub(super) fn format_change(
             .clone()
             .unwrap_or_else(|| basename(&title, &first_author));
         let target = path_inside(next, Path::new(&format!("{stem}.{ext}")))?;
+        if existing.is_none() && incoming.is_some() && target.try_exists()? {
+            return Err(
+                format!("Book #{id} already has an unregistered file named {stem}.{ext}").into(),
+            );
+        }
         if existing.is_some()
             && matches!(
                 change,
@@ -607,10 +624,10 @@ pub(super) fn format_change(
             apply(db, id, &BTreeMap::new())?;
         }
         crate::opf::save(db, id, next)?;
-        Ok(((), Some(old.clone()), old))
+        Ok((true, Some(old.clone()), old))
     });
     match result {
-        Err(e) if e.is::<NoFormatChange>() => Ok(()),
+        Err(e) if e.is::<NoFormatChange>() => Ok(false),
         other => other,
     }
 }

@@ -53,7 +53,7 @@ impl AutoMerge {
             .into_owned()
     }
 
-    /// Returns the number of new records and the number of existing editions processed.
+    /// Returns the number of new records and the number of existing editions changed.
     pub fn import(&self, root: &Path, file: &Path, mi: &Import) -> Result<(usize, usize)> {
         journal::recover(root)?;
         let ext = extension(file)?;
@@ -115,8 +115,9 @@ impl AutoMerge {
             add(root, file, mi)?;
             return Ok((1, 0));
         }
+        let mut updated = 0;
         for (id, uuid) in &editions {
-            format_change(
+            if format_change(
                 root,
                 *id,
                 &ext,
@@ -127,15 +128,42 @@ impl AutoMerge {
                     archive: false,
                     cover: mi.cover.as_deref(),
                 },
-            )?;
+            )? {
+                updated += 1;
+            }
         }
-        Ok((0, editions.len()))
+        Ok((0, updated))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_mode_counts_only_editions_that_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        crate::create(&root).unwrap();
+        let mi = Import {
+            title: "Guide".into(),
+            authors: vec!["Writer".into()],
+            ..Default::default()
+        };
+        let file = dir.path().join("Guide.txt");
+        std::fs::write(&file, "original").unwrap();
+        add(&root, &file, &mi).unwrap();
+        let merger = AutoMerge {
+            mode: Mode::Keep,
+            articles: None,
+            space: Regex::new(r"\s+").unwrap(),
+        };
+        assert_eq!(merger.import(&root, &file, &mi).unwrap(), (0, 0));
+        let second = dir.path().join("Guide.md");
+        std::fs::write(&second, "edition").unwrap();
+        add(&root, &second, &mi).unwrap();
+        assert_eq!(merger.import(&root, &file, &mi).unwrap(), (0, 1));
+    }
 
     #[test]
     fn new_record_mode_creates_new_record_without_mutating_existing_editions() {

@@ -2048,21 +2048,20 @@ impl State {
                 if let Some(out) = s.picked(answer) {
                     s.run("Saving selected books…", move || {
                         let options = bindery_catalogue::export::Options::desktop();
-                        let mut saved = 0usize;
-                        for book in &books {
-                            options
-                                .save_book(&root, book, &out)
-                                .map_err(|e| e.to_string())?;
-                            saved += 1;
-                        }
-                        Ok(Update::Notice(
-                            format!(
-                                "Saved {} to {}.",
-                                theme::plural(saved, "book", "books"),
-                                out.display()
-                            ),
-                            theme::StatusLevel::Success,
-                        ))
+                        let report = options.save_books(&root, &books, &out);
+                        let mut message = format!(
+                            "Saved {} to {}.",
+                            theme::plural(report.saved, "book", "books"),
+                            out.display()
+                        );
+                        let level = if report.errors.is_empty() {
+                            theme::StatusLevel::Success
+                        } else {
+                            message.push('\n');
+                            message.push_str(&report.errors.join("\n"));
+                            theme::StatusLevel::Error
+                        };
+                        Ok(Update::Notice(message, level))
                     });
                 }
             },

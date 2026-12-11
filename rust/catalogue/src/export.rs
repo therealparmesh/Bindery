@@ -3,6 +3,7 @@ use crate::{Result, conversion, data_files::BookData, library::Book};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -517,13 +518,68 @@ fn components(
     Ok(parts)
 }
 
+// A template can point back into a library when the selected directory is
+// one of its ancestors. Check each resolved component, including data folders.
+fn export_directory(path: &Path, library: Option<&Path>) -> Result<PathBuf> {
+    if !path.try_exists()? {
+        if let Some(root) = library
+            && let Some(parent) = path.ancestors().find(|p| p.exists())
+            && parent.canonicalize()?.starts_with(root)
+        {
+            return Err("Choose an export directory outside the library".into());
+        }
+        fs::create_dir_all(path)?;
+    }
+    let dir = path.canonicalize()?;
+    if library.is_some_and(|root| dir.starts_with(root)) {
+        return Err("Choose an export directory outside the library".into());
+    }
+    Ok(dir)
+}
+
+#[derive(Default)]
+pub struct SaveReport {
+    pub saved: usize,
+    pub errors: Vec<String>,
+}
+
+// Validate the whole output set before replacing any existing files. Staging
+// also keeps a failed metadata writer from publishing half a book.
+fn collect_outputs(
+    staged: &Path,
+    dest: &Path,
+    library: &Path,
+    saved: &BTreeSet<PathBuf>,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        let target = crate::journal::path_inside(dest, Path::new(&entry.file_name()))?;
+        if entry.file_type()?.is_dir() {
+            let dir = export_directory(&target, Some(library))?;
+            collect_outputs(&entry.path(), &dir, library, saved, files)?;
+        } else {
+            if target.try_exists()? && !target.is_file() {
+                return Err(format!("Cannot replace {}", target.display()).into());
+            }
+            if saved.contains(&target)
+                || (target.try_exists()? && saved.contains(&target.canonicalize()?))
+            {
+                return Err(format!("Another selected book already wrote {}. Use {{id}} in the export template to separate editions.", target.display()).into());
+            }
+            files.push((entry.path(), target));
+        }
+    }
+    Ok(())
+}
+
 pub struct Destination {
     pub directory: PathBuf,
     stem: String,
 }
 impl Destination {
     pub fn new(out: &Path, m: &Value, id: i64, opts: &Options) -> Result<Self> {
-        Self::with_stored(out, m, id, opts, None)
+        Self::with_stored(out, m, id, opts, None, None)
     }
     fn with_stored(
         out: &Path,
@@ -531,9 +587,9 @@ impl Destination {
         id: i64,
         opts: &Options,
         stored: Option<&crate::template::Stored>,
+        library: Option<&Path>,
     ) -> Result<Self> {
-        fs::create_dir_all(out)?;
-        let root = out.canonicalize()?;
+        let root = export_directory(out, library)?;
         let limit = (if cfg!(windows) { 240usize } else { 1009usize }).saturating_sub(
             root.to_string_lossy()
                 .trim_start_matches(r"\\?\")
@@ -548,7 +604,7 @@ impl Destination {
         let mut directory = root;
         for part in parts {
             directory = crate::journal::path_inside(&directory, Path::new(&part))?;
-            fs::create_dir_all(&directory)?;
+            directory = export_directory(&directory, library)?;
         }
         Ok(Self { directory, stem })
     }
@@ -652,13 +708,48 @@ impl Options {
                 .any(|s| s.trim().eq_ignore_ascii_case(f))
     }
     pub fn save_book(&self, root: &Path, book: &Book, out: &Path) -> Result<()> {
-        fs::create_dir_all(out)?;
-        if out.canonicalize()?.starts_with(root.canonicalize()?) {
-            return Err("Choose an export directory outside the library".into());
+        self.save_one(root, book, out, &mut BTreeSet::new())
+    }
+
+    pub fn save_books(&self, root: &Path, books: &[Book], out: &Path) -> SaveReport {
+        let mut report = SaveReport::default();
+        let mut saved = BTreeSet::new();
+        for book in books {
+            match self.save_one(root, book, out, &mut saved) {
+                Ok(()) => report.saved += 1,
+                Err(e) => report
+                    .errors
+                    .push(format!("{} (#{}) — {e}", book.title, book.id)),
+            }
         }
+        report
+    }
+
+    fn save_one(
+        &self,
+        root: &Path,
+        book: &Book,
+        out: &Path,
+        saved: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let formats: Vec<_> = book
+            .formats
+            .iter()
+            .filter(|f| self.includes(&f.name))
+            .collect();
+        if formats.is_empty() {
+            return Err(format!("No requested formats available for “{}”", book.title).into());
+        }
+        let library = root.canonicalize()?;
         let m = crate::metadata_with_definitions(root, book.id, true)?;
         let stored = crate::template::Stored::for_library(root)?;
-        let dest = Destination::with_stored(out, &m, book.id, self, Some(&stored))?;
+        let output =
+            Destination::with_stored(out, &m, book.id, self, Some(&stored), Some(&library))?;
+        let stage = tempfile::tempdir_in(&output.directory)?;
+        let dest = Destination {
+            directory: stage.path().to_owned(),
+            stem: output.stem,
+        };
         let cover = if self.cover || self.update {
             book.cover(root).map(fs::read).transpose()?
         } else {
@@ -681,7 +772,16 @@ impl Options {
         } else {
             Value::Null
         };
-        for f in book.formats.iter().filter(|f| self.includes(&f.name)) {
+        for f in formats {
+            if (self.opf && f.name.eq_ignore_ascii_case("opf"))
+                || (self.cover && cover.is_some() && f.name.eq_ignore_ascii_case("jpg"))
+            {
+                return Err(format!(
+                    "The {} format and a companion file have the same export name",
+                    f.name
+                )
+                .into());
+            }
             let src = book.file(root, f)?;
             dest.format(&f.name, |p| {
                 fs::copy(&src, p)?;
@@ -697,6 +797,12 @@ impl Options {
                 }
                 Ok(())
             })?;
+        }
+        let mut files = Vec::new();
+        collect_outputs(stage.path(), &output.directory, &library, saved, &mut files)?;
+        for (source, target) in files {
+            fs::rename(source, &target)?;
+            saved.insert(target.canonicalize()?);
         }
         Ok(())
     }

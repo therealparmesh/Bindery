@@ -33,6 +33,7 @@ pub use metadata::{
     edit, edit_checked, import_file, local_today, normalize_datetime, normalize_isbn,
     normalize_pubdate, read_import, remove, remove_format, removed, removed_formats, restore_book,
     restore_format, same_title_editions, sort_authors, split_authors, update_duplicate,
+    update_duplicate_with_status,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};

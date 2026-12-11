@@ -4610,3 +4610,172 @@ fn copy_respects_existing_category_links_and_incompatible_custom_columns() {
         metadata(&dst, 2).unwrap()["uuid"]
     );
 }
+
+#[test]
+fn save_to_disk_checks_template_destination_and_requested_formats() {
+    let (dir, lib) = new_library();
+    add_txt(
+        &lib,
+        dir.path(),
+        "first.txt",
+        "payload",
+        import("First", &["One"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let mut options = export::Options {
+        template: "Library/Unexpected".into(),
+        ..Default::default()
+    };
+    let saved = options.save_book(&lib, book, dir.path());
+    assert!(
+        !lib.join("Unexpected.txt").exists(),
+        "template wrote into the managed library"
+    );
+    assert!(saved.is_err());
+    options.template = "{title}".into();
+    options.formats = "epub".into();
+    let out = dir.path().join("export");
+    assert!(options.save_book(&lib, book, &out).is_err());
+    assert!(!out.join("First.opf").exists());
+}
+
+#[test]
+fn save_to_disk_failure_preserves_previous_files_and_companions() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "first.txt",
+        "changed text",
+        import("First", &["One"], &[]),
+    );
+    let md = dir.path().join("second.md");
+    fs::write(&md, "new markdown").unwrap();
+    attach_format(&lib, id, &md, false).unwrap();
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let out = dir.path().join("saved");
+    fs::create_dir(&out).unwrap();
+    let options = export::Options {
+        template: "{title}".into(),
+        ..Default::default()
+    };
+    for ext in ["txt", "md", "opf"] {
+        fs::write(out.join(format!("First.{ext}")), "previous").unwrap();
+    }
+    fs::remove_file(book.file(&lib, book.formats.last().unwrap()).unwrap()).unwrap();
+    assert!(options.save_book(&lib, book, &out).is_err());
+    for ext in ["opf", "txt", "md"] {
+        assert_eq!(
+            fs::read_to_string(out.join(format!("First.{ext}"))).unwrap(),
+            "previous",
+            "{ext}"
+        );
+    }
+}
+
+#[test]
+fn save_to_disk_batch_rejects_clashes_and_continues() {
+    let (dir, lib) = new_library();
+    for (file, title, author) in [
+        ("a.txt", "Same", "One"),
+        ("b.txt", "Same", "Two"),
+        ("c.txt", "Other", "Three"),
+    ] {
+        add_txt(
+            &lib,
+            dir.path(),
+            file,
+            author,
+            import(title, &[author], &[]),
+        );
+    }
+    let mut books = Library::open(&lib).unwrap().books;
+    books.sort_by_key(|b| b.id);
+    let options = export::Options {
+        template: "{title}".into(),
+        ..Default::default()
+    };
+    let out = dir.path().join("saved");
+    let report = options.save_books(&lib, &books, &out);
+    assert_eq!(report.saved, 2);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("#2"));
+    assert_eq!(fs::read_to_string(out.join("Same.txt")).unwrap(), "One");
+    assert_eq!(fs::read_to_string(out.join("Other.txt")).unwrap(), "Three");
+    assert!(
+        fs::read_to_string(out.join("Same.opf"))
+            .unwrap()
+            .contains("One")
+    );
+}
+
+#[test]
+fn attaching_new_format_refuses_to_overwrite_an_unregistered_supplement() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "original.txt",
+        "text",
+        import("Notes", &["Writer"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let extra = book
+        .file(&lib, &book.formats[0])
+        .unwrap()
+        .with_extension("md");
+    fs::write(&extra, "unregistered notes").unwrap();
+    let incoming = dir.path().join("book.md");
+    fs::write(&incoming, "different book").unwrap();
+    let result = attach_format(&lib, id, &incoming, false);
+    assert_eq!(fs::read_to_string(extra).unwrap(), "unregistered notes");
+    assert!(result.is_err());
+    assert_eq!(metadata(&lib, id).unwrap()["formats"], json!(["TXT"]));
+}
+
+#[test]
+fn save_to_disk_checks_data_paths_before_publishing_any_files() {
+    let (dir, lib) = new_library();
+    for title in ["First", "Second"] {
+        let id = add_txt(
+            &lib,
+            dir.path(),
+            &format!("{title}.txt"),
+            title,
+            import(title, &["One"], &[]),
+        );
+        data_files::BookData::open(&lib, id)
+            .unwrap()
+            .add("notes/map.txt", title.as_bytes(), false)
+            .unwrap();
+    }
+    let mut books = Library::open(&lib).unwrap().books;
+    books.sort_by_key(|b| b.id);
+    let options = export::Options {
+        template: "{title}".into(),
+        ..Default::default()
+    };
+    let out = dir.path().join("saved");
+    let report = options.save_books(&lib, &books, &out);
+    assert_eq!(report.saved, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(
+        fs::read_to_string(out.join("data/notes/map.txt")).unwrap(),
+        "First"
+    );
+    assert!(!out.join("Second.opf").exists());
+    assert!(!out.join("Second.txt").exists());
+
+    #[cfg(unix)]
+    {
+        let protected = dir.path().join("elsewhere");
+        fs::create_dir(&protected).unwrap();
+        std::os::unix::fs::symlink(&lib, protected.join("data")).unwrap();
+        assert!(options.save_book(&lib, &books[0], &protected).is_err());
+        assert!(!protected.join("First.txt").exists());
+        assert!(!lib.join("notes/map.txt").exists());
+    }
+}
