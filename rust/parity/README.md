@@ -8,7 +8,8 @@ The [compatibility workflow](../../.github/workflows/compatibility.yml) runs in 
 2. Bindery opens the library, upgrades it to schema 28 if needed, renames the book and writes an OPF backup. The test copies only that OPF and the two book files to a separate folder before calibre reopens the library.
 3. Calibre 9.20 reads the edited library and rebuilds the separate copy. The tests compare book ID, UUID, metadata, custom column value and the exact bytes of both formats. The original calibre release reopens the edited library and changes the publisher. Bindery reads that change back.
 4. Bindery sends a book to a temporary folder. Calibre 9.20 decodes and rewrites the device cache. The test compares the metadata, path and identifiers, then checks that Bindery can reopen the rewritten cache.
-5. The live template test compares 54 expressions and rejection cases with calibre 9.20. The native driver suite includes 15 recorded Kobo cases from calibre 9.20’s `KOBOTOUCH.set_core_metadata`. These check series display text, series IDs, numeric order and language in simulated Kobo databases.
+5. Mounted-folder tests check conflicting book UUIDs, case-only renames, damaged caches and unreadable drive information.
+6. The live template test compares 54 expressions and rejection cases with calibre 9.20. The native driver suite includes 15 recorded Kobo cases from calibre 9.20’s `KOBOTOUCH.set_core_metadata`. These check series display text, series IDs, numeric order and language in simulated Kobo databases.
 
 ## Running locally
 
@@ -23,7 +24,7 @@ Close other calibre processes first. The calibre command line uses a process loc
   trap 'rm -rf "$config"' EXIT
   export BINDERY_CONFIG_DIRECTORY="$config"
   cd rust/devices
-  cargo test --locked --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1
+  cargo test --locked --test comprehensive --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1
 )
 ```
 

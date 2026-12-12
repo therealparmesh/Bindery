@@ -22,6 +22,8 @@
 
 ## Key Behaviors
 
+- **Mounted reader filenames** — When a file already exists and the cached book UUID differs from the incoming UUID, Bindery stops that transfer. Change the filename template to keep both editions. A matching UUID allows a resend. If either UUID is missing, Bindery keeps the existing filename-based replacement behavior.
+- **Damaged reader metadata** — Bindery can list files on a folder device even when its metadata cache fails to parse. Back up and repair the cache before sending, removing or updating books. Bindery leaves unreadable drive information in place when connecting.
 - **Outgoing metadata & plugboards:** Transfers always prepare a temporary copy—your library file is never modified. Supported formats (EPUB, KEPUB, MOBI/PRC/AZW/AZW3/AZW4, KFX, PDF, DOCX, HTMLZ, TXTZ, FB2/FBZ, ODT, RTF, PDB) receive fresh library metadata, cover artwork, and any matching metadata plugboards before upload.
 - **Mounted reader annotation import:** Import highlights, notes, and bookmarks directly from mounted Kobo (`KoboReader.sqlite`), Kindle (`My Clippings.txt`), and KOReader (`.sdr/metadata.*.lua`) readers into Bindery's calibre-compatible `annotations` database, automatically matching entries to library books by title and author.
 - **Automatic conversion before send:** If a connected reader accepts none of a book's existing formats, Bindery prompts to convert it to the reader's highest-priority format, attaches the converted file to the library, and delivers it. Declining leaves both library and reader untouched.

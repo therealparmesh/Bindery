@@ -1044,18 +1044,35 @@ fn read_contained_file(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> 
     }
 }
 
+// An absent or empty file can be initialized. Never replace unreadable metadata
+// with defaults. The primary file takes precedence over the older dotted name.
+fn read_device_json<T: serde::de::DeserializeOwned + Default>(
+    root: &Path,
+    primary: &str,
+    legacy: Option<&str>,
+) -> io::Result<T> {
+    for name in std::iter::once(primary).chain(legacy) {
+        let Some(data) = read_contained_file(root, &root.join(name))? else {
+            continue;
+        };
+        if data.is_empty() {
+            break;
+        }
+        return serde_json::from_slice(&data).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Cannot read {name} on the reader. Back up and repair the file before making changes. {e}"),
+            )
+        });
+    }
+    Ok(T::default())
+}
+
 fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
-    let parse = |data: &[u8]| -> Vec<Value> { serde_json::from_slice(data).unwrap_or_default() };
-    if let Some(data) = read_contained_file(root, &root.join(&profile.cache))? {
-        return Ok(parse(&data));
-    }
-    if profile.config == "FOLDER_DEVICE_FOR_CONFIG"
-        && profile.cache == "metadata.calibre"
-        && let Some(data) = read_contained_file(root, &root.join(".metadata.calibre"))?
-    {
-        return Ok(parse(&data));
-    }
-    Ok(vec![])
+    let legacy = (profile.config == "FOLDER_DEVICE_FOR_CONFIG"
+        && profile.cache == "metadata.calibre")
+        .then_some(".metadata.calibre");
+    read_device_json(root, &profile.cache, legacy)
 }
 
 fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
@@ -1119,9 +1136,15 @@ pub fn mounted_books(
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
     let allowed = profile.formats_from(&settings);
-    let cached: BTreeMap<_, _> = metadata_cache_for(&root, &profile)?
-        .iter()
-        .filter_map(|v| DeviceBook::from_metadata(v).ok())
+    // Browsing can fall back to scanning files. Writes must preserve a cache
+    // that we cannot decode instead of silently replacing it with an empty one.
+    let records = match metadata_cache_for(&root, &profile) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Vec::new(),
+        result => result?,
+    };
+    let cached: BTreeMap<_, _> = records
+        .into_iter()
+        .filter_map(|v| DeviceBook::from_metadata(&v).ok())
         .map(|b| (b.path.clone(), b))
         .collect();
     let mut books = if profile.kobo()
@@ -1260,16 +1283,11 @@ fn update_driveinfo(
     library: Option<&Path>,
 ) -> io::Result<()> {
     let path = root.join("driveinfo.calibre");
-    let mut info: Value = match read_contained_file(root, &path)? {
-        Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
-        None => match read_contained_file(root, &root.join(".driveinfo.calibre"))? {
-            Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
-            None => json!({}),
-        },
-    };
-    if !info.is_object() {
-        info = json!({});
-    }
+    let mut info = Value::Object(read_device_json(
+        root,
+        "driveinfo.calibre",
+        Some(".driveinfo.calibre"),
+    )?);
     if info["device_store_uuid"].as_str().is_none_or(str::is_empty) {
         info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
     }
@@ -1752,6 +1770,50 @@ pub fn send_to_folder(root: &Path, library: &Path, id: i64) -> io::Result<Device
     send_mounted(root, library, id, &Profile::folder(), Storage::Main)
 }
 
+// Templates can map distinct editions to one filename. Numeric book IDs are
+// local to a library, so only a known UUID conflict rules out a re-send.
+fn resolve_send_name(
+    root: &Path,
+    mut name: String,
+    uuid: Option<&str>,
+    records: &[Value],
+) -> io::Result<String> {
+    let target = root.join(&name);
+    if !target.try_exists()? {
+        return Ok(name);
+    }
+    let uuid = uuid.map(str::trim).filter(|s| !s.is_empty());
+    for record in records {
+        let Some(path) = record["lpath"].as_str() else {
+            continue;
+        };
+        if path != name {
+            // Preserve the spelling of existing files on case-insensitive
+            // readers. A case-sensitive volume can hold both names.
+            if !path.eq_ignore_ascii_case(&name) {
+                continue;
+            }
+            let cached = root.join(path);
+            if !cached.try_exists()? || cached.canonicalize()? != target.canonicalize()? {
+                continue;
+            }
+            name = path.to_owned();
+        }
+        if let (Some(incoming), Some(existing)) = (uuid, record["uuid"].as_str())
+            && !existing.trim().is_empty()
+            && !existing.trim().eq_ignore_ascii_case(incoming)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Another book already uses {name} on the reader. Choose a different filename template or remove that book first."
+                ),
+            ));
+        }
+    }
+    Ok(name)
+}
+
 pub fn send_mounted(
     root: &Path,
     library: &Path,
@@ -1871,6 +1933,8 @@ pub fn send_mounted(
             ));
         }
     }
+    let name = resolve_send_name(&root, name, book.metadata["uuid"].as_str(), &records)?;
+    let rel = Path::new(&name);
     let mut file = NamedTempFile::new_in(&dest)?;
     let payload = if converted.is_some() {
         &book.file

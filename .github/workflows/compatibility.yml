@@ -46,4 +46,4 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$BINDERY_CONFIG_DIRECTORY"
-          cargo test --locked --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1
+          cargo test --locked --test comprehensive --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1

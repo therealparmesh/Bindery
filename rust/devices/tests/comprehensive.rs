@@ -957,3 +957,98 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     let sent_folder = folder::send_to_folder(&folder_pb_dev, &lib, az_id).unwrap();
     assert_eq!(sent_folder.title, "EXACT_FOLDER: Azbooka Tale");
 }
+
+#[test]
+fn mounted_send_does_not_replace_a_different_edition_at_the_same_path() {
+    let (dir, library, id) = setup_library();
+    let device = dir.path().join("Reader");
+    fs::create_dir(&device).unwrap();
+    let original = send_to_folder(&device, &library, id).unwrap();
+    // Two libraries can reuse the same numeric ID, author and title.
+    let (_second, other, other_id) = setup_library();
+    assert_eq!(other_id, id);
+    assert_ne!(
+        bindery_catalogue::metadata(&other, other_id).unwrap()["uuid"],
+        original.uuid.as_deref().unwrap()
+    );
+    let target = device.join(&original.path);
+    fs::write(&target, b"First edition").unwrap();
+    let cache = device.join("metadata.calibre");
+    let before = fs::read(&cache).unwrap();
+    let result = send_to_folder(&device, &other, other_id);
+    assert_eq!(fs::read(&target).unwrap(), b"First edition");
+    assert_eq!(fs::read(&cache).unwrap(), before);
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    // Re-sending the original is still an update, even if its bytes changed.
+    send_to_folder(&device, &library, id).unwrap();
+    assert_eq!(
+        fs::read(target).unwrap(),
+        b"Voyage prose for device transfer."
+    );
+    assert_eq!(folder_books(&device).unwrap().len(), 1);
+}
+
+#[test]
+fn damaged_reader_cache_allows_browsing_but_survives_writes() {
+    let (dir, library, id) = setup_library();
+    let device = dir.path().join("Reader");
+    fs::create_dir(&device).unwrap();
+    let sent = send_to_folder(&device, &library, id).unwrap();
+    let target = device.join(sent.path);
+    let cache = device.join("metadata.calibre");
+    let damaged = br#"[{"title":"Existing","lpath":"existing.txt"},"#;
+    fs::write(&cache, damaged).unwrap();
+    fs::write(&target, b"Keep this").unwrap();
+    let books = folder_books(&device).unwrap();
+    assert_eq!(books.len(), 1);
+    let result = send_to_folder(&device, &library, id);
+    assert_eq!(fs::read(&cache).unwrap(), damaged);
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert!(folder::remove_mounted(&device, None, folder::Storage::Main, &books[0]).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"Keep this");
+    assert_eq!(fs::read(cache).unwrap(), damaged);
+}
+
+#[test]
+fn opening_reader_does_not_reset_unreadable_drive_identity() {
+    let device = tempfile::tempdir().unwrap();
+    let info = device.path().join("driveinfo.calibre");
+    for damaged in [
+        r#"{"device_store_uuid":"existing","#,
+        r#"["unknown schema"]"#,
+    ] {
+        fs::write(&info, damaged).unwrap();
+        folder::open_mounted(
+            device.path(),
+            &folder::Profile::folder(),
+            folder::Storage::Main,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&info).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn mounted_resend_after_case_only_rename_keeps_one_record_per_file() {
+    let (dir, library, id) = setup_library();
+    let device = dir.path().join("Reader");
+    fs::create_dir(&device).unwrap();
+    let first = send_to_folder(&device, &library, id).unwrap();
+    bindery_catalogue::edit(
+        &library,
+        id,
+        &[("title".into(), "SEA VOYAGE".into())].into(),
+        None,
+    )
+    .unwrap();
+    let second = send_to_folder(&device, &library, id).unwrap();
+    assert!(first.path.eq_ignore_ascii_case(&second.path));
+    let records: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(device.join("metadata.calibre")).unwrap()).unwrap();
+    let files = folder_books(&device).unwrap();
+    assert_eq!(records.len(), files.len());
+    assert!(files.iter().any(|book| book.title == "SEA VOYAGE"));
+}
