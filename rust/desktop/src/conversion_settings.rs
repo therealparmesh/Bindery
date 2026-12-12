@@ -5,7 +5,7 @@
 use crate::{
     State, Update,
     theme::{self, Palette},
-    ui::{button, field_label, filled_button, heading, segmented_control, text_field},
+    ui::{button, field_label, filled_button, heading, text_field},
 };
 use bindery_catalogue::conversion_preferences::Defaults;
 use rune::{El, TextEdit, col, row};
@@ -86,17 +86,12 @@ impl Editor {
         Ok(prefs)
     }
 
-    fn page_preset(&self) -> usize {
-        let w = self.pdf_width.text().trim();
-        let h = self.pdf_height.text().trim();
-        if (w.is_empty() && h.is_empty()) || (w == "612" && h == "792") {
-            0
-        } else if w == "595" && h == "842" {
-            1
-        } else if w == "432" && h == "648" {
-            2
-        } else {
-            3
+    fn page_preset(&self) -> Option<usize> {
+        match (self.pdf_width.text().trim(), self.pdf_height.text().trim()) {
+            ("", "") | ("612", "792") => Some(0),
+            ("595.28", "841.89") | ("595", "842") => Some(1),
+            ("432", "648") => Some(2),
+            _ => None,
         }
     }
 
@@ -202,14 +197,10 @@ pub fn view(s: &State, p: Palette) -> El {
     }
 
     let kit = theme::kit_ref(p);
-    let pdf_presets = segmented_control(
-        "conv-pdf-preset",
-        "PDF page size",
-        &["Letter", "A4", "6×9 Trade", "Custom"],
-        edit.page_preset(),
-        p,
-        ready,
-        |s, idx, _| {
+    let pdf_presets = rune_kit::SegmentedControl::new(&["Letter", "A4", "6×9"], edit.page_preset())
+        .width(None)
+        .label("PDF page size")
+        .on_pick(|s: &mut State, idx, _| {
             if let Some(ed) = s.conversion_editor.as_mut() {
                 match idx {
                     0 => {
@@ -217,8 +208,8 @@ pub fn view(s: &State, p: Palette) -> El {
                         ed.pdf_height.set_value(None);
                     }
                     1 => {
-                        ed.pdf_width.set_value(Some(595.0));
-                        ed.pdf_height.set_value(Some(842.0));
+                        ed.pdf_width.set_value(Some(595.28));
+                        ed.pdf_height.set_value(Some(841.89));
                     }
                     2 => {
                         ed.pdf_width.set_value(Some(432.0));
@@ -227,8 +218,10 @@ pub fn view(s: &State, p: Palette) -> El {
                     _ => {}
                 }
             }
-        },
-    );
+        })
+        .build(kit)
+        .key("conv-pdf-preset")
+        .disabled(!ready);
 
     struct PtFieldSpec {
         key: &'static str,
@@ -263,11 +256,11 @@ pub fn view(s: &State, p: Palette) -> El {
             None => nf.min(spec.min),
         };
         Field::new()
-            .label(spec.label)
+            .label(format!("{} (pt)", spec.label))
             .control(nf.build(kit).key(key))
             .build(kit)
             .grow(1.)
-            .min_w(0.)
+            .min_w(96.)
     };
 
     pane.child(
@@ -292,7 +285,7 @@ pub fn view(s: &State, p: Palette) -> El {
     )
     .child(
         Field::new()
-            .label("PDF layout (points)")
+            .label("PDF page size preset")
             .control(pdf_presets)
             .build(kit),
     )
@@ -300,6 +293,7 @@ pub fn view(s: &State, p: Palette) -> El {
         row()
             .w_full()
             .gap(8.)
+            .flex_wrap()
             .child(pt_field(
                 &edit.pdf_width,
                 PtFieldSpec {
@@ -355,7 +349,12 @@ pub fn view(s: &State, p: Palette) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.)
-                .child(field_label("Search & replace regex rules", p).grow(1.))
+                .child(
+                    field_label("Search and replace", p)
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap(),
+                )
                 .child(button("conv-sr-add", "Add rule", p, ready, |s, _| {
                     if let Some(ed) = s.conversion_editor.as_mut() {
                         ed.sr_rules.push((TextEdit::new(""), TextEdit::new("")));
@@ -366,6 +365,7 @@ pub fn view(s: &State, p: Palette) -> El {
             sr_box = sr_box.child(
                 row()
                     .key(format!("conv-sr-row-{idx}"))
+                    .flex_wrap()
                     .w_full()
                     .center_y()
                     .gap(6.)
@@ -387,7 +387,8 @@ pub fn view(s: &State, p: Palette) -> El {
                                 }
                             },
                         )
-                        .grow(1.),
+                        .grow(1.)
+                        .min_w(150.),
                     )
                     .child(
                         text_field(
@@ -407,7 +408,8 @@ pub fn view(s: &State, p: Palette) -> El {
                                 }
                             },
                         )
-                        .grow(1.),
+                        .grow(1.)
+                        .min_w(150.),
                     )
                     .child(button(
                         &format!("conv-sr-del-{idx}"),
@@ -442,6 +444,7 @@ mod tests {
         prefs.pdf_output.pdf_font_size = Some(11.5_f32);
 
         let editor = Editor::from_defaults(prefs);
+        assert_eq!(editor.page_preset(), Some(1));
         assert_eq!(editor.pdf_width.text(), "595.28");
         assert_eq!(editor.pdf_height.text(), "841.89");
         assert_eq!(editor.pdf_margin.text(), "0");
@@ -468,6 +471,20 @@ mod tests {
             },
         );
         rt.frame(0.5);
+        let (x, y) = rt.find("conv-pdf-preset/segment1").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        let pdf = rt
+            .state
+            .conversion_editor
+            .as_ref()
+            .unwrap()
+            .prepared()
+            .unwrap()
+            .pdf_output;
+        assert_eq!(pdf.pdf_page_width, Some(595.28));
+        assert_eq!(pdf.pdf_page_height, Some(841.89));
         let (mx, my) = rt.find("conv-pdf-margin").expect("missing conv-pdf-margin");
         rt.pointer_down(mx, my);
         rt.pointer_up(mx, my);

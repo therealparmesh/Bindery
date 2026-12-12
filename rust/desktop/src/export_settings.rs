@@ -7,8 +7,7 @@ use crate::{
     },
 };
 use bindery_catalogue::{export::Options, plugboard};
-use rune::{El, ScrollSpec, TextEdit, col, row};
-use rune_kit::ScrollBar;
+use rune::{El, TextEdit, col, row};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -155,7 +154,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             s.focused_inputs.clear();
         }));
 
-    let mut content = col().w(920.).gap(16.);
+    let mut content = col().gap(16.);
 
     if let Some(r) = &e.rules {
         let mut rules_card = card(p)
@@ -539,24 +538,10 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             false
         })
         .child(top_bar(bar, p))
-        .child(
-            col()
-                .key("export-settings-scroll")
-                .w_full()
-                .grow(1.)
-                .min_h(0.)
-                .padding(20.)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .shrink_by(0.)
-                        .child(rune::el().grow(1.))
-                        .child(content)
-                        .child(rune::el().grow(1.)),
-                )
-                .scroll_bar(kit),
-        )
+        .child(crate::theme::scroll_page(
+            "export-settings-scroll",
+            content,
+            920.,
+            p,
+        ))
 }

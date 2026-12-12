@@ -2383,7 +2383,19 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     );
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
 
-    // Once confirm_discard is already armed, a second open_external_files proceeds with import.
+    // A repeated OS event cannot approve an outstanding discard prompt.
+    rt.state.open_external_files(std::slice::from_ref(&extra));
+    assert!(!rt.state.busy);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    assert!(!rt.state.can_leave_editor());
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    rt.key(rune::Key::Escape.into());
+    discard_draft(&mut rt);
     rt.state.open_external_files(std::slice::from_ref(&extra));
     assert!(rt.state.busy);
     drain_job(&mut rt.state);
@@ -3221,11 +3233,12 @@ fn pass2_audit_regressions() {
     rt.update(|st, tx| {
         assert!(crate::trigger_native_menu(st, "menu-refresh", tx));
     });
+    assert!(!rt.state.busy);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    discard_draft(&mut rt);
+    rt.update(|st, tx| assert!(crate::trigger_native_menu(st, "menu-refresh", tx)));
     drain_job(&mut rt.state);
-    assert!(
-        rt.state.editor.is_none(),
-        "second Cmd+R after confirm_discard must discard the dirty editor"
-    );
+    assert!(rt.state.editor.is_none());
 
     // 3. StatusLevel propagation on Update::Catalogue / Update::Notice.
     rt.state.apply_update(
@@ -3340,7 +3353,7 @@ fn pass3_audit_regressions() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(s.prefs_loader.take().is_none());
 
-    // 4. menu-open-library after confirm_discard clears dirty editor and focused_inputs.
+    // 4. Repeating Open library cannot approve the prompt.
     let mut rt = rune::Runtime::new(
         s,
         ui::view,
@@ -3374,10 +3387,8 @@ fn pass3_audit_regressions() {
     rt.update(|st, tx| {
         assert!(crate::trigger_native_menu(st, "menu-open-library", tx));
     });
-    assert!(
-        rt.state.editor.is_none(),
-        "second menu-open-library after confirm_discard must clear dirty editor"
-    );
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    discard_draft(&mut rt);
     assert!(rt.state.focused_inputs.is_empty());
 
     // 5. trash-restore-all reports StatusLevel::Error when a trashed item fails to restore.
@@ -3417,4 +3428,204 @@ fn tag_matching_keeps_exclusions_when_switching_between_any_and_all() {
     s.sort_desc = true;
     s.filter();
     assert_eq!(ids(&s), [1, 4, 5]);
+}
+
+fn discard_draft(rt: &mut rune::Runtime<State>) {
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt.find("metadata-discard-yes").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.state.editor.is_none());
+}
+
+#[test]
+fn desktop_controls_fit_small_and_regular_windows() {
+    let (_dir, lib) = make_library(3);
+    for (width, height) in [(780., 520.), (1180., 760.), (1440., 900.)] {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            ui::view,
+            (width, height),
+            rune::Env::new(false, 1.),
+        );
+        rt.state.set_library(Library::open(&lib).unwrap());
+        let check = |rt: &mut rune::Runtime<State>, keys: &[&str]| {
+            rt.invalidate();
+            rt.frame(0.5);
+            let elements = rt.elements();
+            for e in elements.iter().filter(|e| e.focusable && !e.exiting) {
+                let [x, _, w, h] = e.rect;
+                assert!(
+                    x >= -1. && x + w <= width + 1. && w > 0. && h > 0.,
+                    "control outside {width} pt window: {} {:?}",
+                    e.path,
+                    e.rect
+                );
+            }
+            for key in keys {
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    (0.0..width).contains(&x) && (0.0..height).contains(&y),
+                    "{key} off screen at {x},{y}"
+                );
+            }
+        };
+        check(
+            &mut rt,
+            &[
+                "open",
+                "add",
+                "add-empty-book",
+                "purchased",
+                "refresh",
+                "toggle-shortcuts",
+            ],
+        );
+        let mut end = 0.;
+        for key in ["open", "add", "add-empty-book", "purchased", "refresh"] {
+            let [x, _, w, _] = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect;
+            assert!(x >= end, "{key} overlaps its preceding action");
+            end = x + w;
+        }
+        rt.state.shortcuts_open = true;
+        check(&mut rt, &["close-shortcuts"]);
+        rt.state.shortcuts_open = false;
+        rt.state.tag_browser_open = true;
+        rt.state.toggle_book_checked(1);
+        rt.state.toggle_book_checked(2);
+        rt.state.bulk_panel = Some(BulkPanel::Merge);
+        check(&mut rt, &["bulk-merge-cancel", "catalogue-footer"]);
+        rt.state.clear_selection();
+        rt.state.tag_browser_open = false;
+        rt.state.conversion_visible = true;
+        rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+            Default::default(),
+        ));
+        check(&mut rt, &["toggle-details-pane"]);
+        rt.state.full_text = Some(Default::default());
+        check(&mut rt, &["book-text-go"]);
+        rt.state.full_text = None;
+        rt.state.annotations = Some(crate::annotations::Pane::new(None));
+        check(&mut rt, &["ann-go", "annotations-close"]);
+        let scroll = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ann-scroll"))
+            .unwrap();
+        assert!(scroll.rect[3] > 100.);
+        rt.state.annotations = None;
+        rt.state.edit();
+        rt.state
+            .editor
+            .as_mut()
+            .unwrap()
+            .set_field_text("title", "A very long book title ".repeat(8));
+        check(&mut rt, &["cancel", "save"]);
+        rt.state.editor = None;
+        rt.state.open_bulk_editor();
+        check(&mut rt, &["bulk-tabs/segment0"]);
+    }
+}
+
+#[test]
+fn full_text_hit_reveals_filtered_book_and_clears_search_status() {
+    let (_dir, lib) = make_library(3);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(true, 1.),
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.query = TextEdit::new("does-not-match");
+    rt.state.filter();
+    assert!(rt.state.matches.is_empty());
+    rt.state.full_text = Some(Default::default());
+    rt.state
+        .text_results(bindery_catalogue::full_text::Results {
+            hits: vec![bindery_catalogue::full_text::Hit {
+                book_id: 1,
+                format: "TXT".into(),
+                snippet: "A passage".into(),
+            }],
+            unreadable: 0,
+        });
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt.find("text-hit-1-TXT").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert_eq!(rt.state.selected, Some(1));
+    assert!(rt.state.message.is_empty());
+    assert!(rt.state.full_text.is_none());
+    assert_eq!(rt.state.matches.len(), 3);
+}
+
+#[test]
+fn bulk_review_is_reachable_by_scrolling_the_tools_panel() {
+    let (_dir, lib) = make_library(2);
+    let mut s = State::default();
+    s.set_library(Library::open(&lib).unwrap());
+    s.open_bulk_editor();
+    let mut rt = rune::Runtime::new(s, ui::view, (780., 520.), rune::Env::new(false, 1.));
+    rt.frame(0.5);
+    let before = rt.find("preview-bulk").unwrap().1;
+    rt.wheel(730., 340., -1400.);
+    rt.frame(0.5);
+    rt.frame(0.5);
+    let after = rt.find("preview-bulk").unwrap().1;
+    assert!(
+        after < before && (60.0..504.0).contains(&after),
+        "Review moved from {before} to {after}"
+    );
+}
+
+#[test]
+fn populated_reader_catalogue_has_space_for_books_at_minimum_size() {
+    let (_dir, lib) = make_library(1);
+    let mut s = State::default();
+    s.set_library(Library::open(&lib).unwrap());
+    s.open_protected();
+    s.set_kobo_source(
+        PathBuf::from("Reader"),
+        (0..55)
+            .map(|n| bindery_catalogue::protected::kobo::Book {
+                id: n.to_string(),
+                title: format!("Example {n}"),
+                author: "An Author".into(),
+                series: String::new(),
+                protected: false,
+                downloaded: true,
+            })
+            .collect(),
+    );
+    // Import feedback also needs room alongside the list and pagination.
+    s.set_info("Imported 1 book. Skipped 0 duplicates.");
+    let mut rt = rune::Runtime::new(s, ui::view, (780., 520.), rune::Env::new(false, 1.));
+    rt.frame(0.5);
+    let list = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("kobo-list"))
+        .unwrap();
+    assert!(
+        list.rect[3] >= 70.,
+        "Reader list has only {} pt",
+        list.rect[3]
+    );
+    let (x, y) = rt.find("kobo-next").unwrap();
+    assert!(y < 520.);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.find("kobo-book-4").is_some());
+    assert!(rt.find("kobo-book-5").is_none());
 }

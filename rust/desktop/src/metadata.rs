@@ -5,8 +5,8 @@ use crate::{
     cover,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, field_label, filled_button, headline,
-        multiline_field, muted, section, segmented_control, status_banner, text_field, top_bar,
+        button, card, danger_button, field_label, filled_button, headline, multiline_field, muted,
+        section, segmented_control, status_banner, text_field, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -1339,11 +1339,15 @@ impl State {
 
     fn cancel_metadata(&mut self) {
         if self.can_leave_editor() {
-            self.editor = None;
-            self.pending_edit_book = None;
-            self.focused_inputs.clear();
-            self.clear_message();
+            self.discard_metadata();
         }
+    }
+
+    fn discard_metadata(&mut self) {
+        self.editor = None;
+        self.pending_edit_book = None;
+        self.focused_inputs.clear();
+        self.clear_message();
     }
 
     fn select_edition(&mut self, index: usize) {
@@ -1754,7 +1758,7 @@ fn metadata_header(
     match key {
         "title_sort" => header.child(button(
             "compute-title-sort",
-            "Auto-compute",
+            "Calculate",
             p,
             ready,
             |s, _| {
@@ -1765,7 +1769,7 @@ fn metadata_header(
         )),
         "author_sort" => header.child(button(
             "compute-author-sort",
-            "Auto-compute",
+            "Calculate",
             p,
             ready,
             |s, _| s.compute_author_sort(),
@@ -1843,6 +1847,8 @@ fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
         .key("toggle-tag-manager")
 }
 
+const RATING_LABELS: &[&str] = &["None", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"];
+
 fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
     let current = editor.value("rating").trim().parse::<f64>().unwrap_or(0.0);
     let selected = if current <= 0.0 {
@@ -1853,7 +1859,7 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
     let stars = segmented_control(
         "rating-picker",
         "Book rating",
-        &["None", "★", "★★", "★★★", "★★★★", "★★★★★"],
+        RATING_LABELS,
         selected,
         p,
         ready,
@@ -1874,6 +1880,7 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
                 .w_full()
                 .gap(8.)
                 .center_y()
+                .flex_wrap()
                 .child(stars)
                 .child(el().grow(1.))
                 .child(
@@ -2012,7 +2019,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
                 .child(section("Bibliographic details", p).grow(1.))
                 .child(button(
                     "swap-title-author",
-                    "Swap title ↔ author",
+                    "Swap title and author",
                     p,
                     ready,
                     |s, _| {
@@ -2026,36 +2033,77 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 0, p, ready, overlays).grow(3.))
-                .child(labeled_field(editor, 11, p, ready, overlays).grow(2.)),
+                .flex_wrap()
+                .child(
+                    labeled_field(editor, 0, p, ready, overlays)
+                        .grow(3.)
+                        .min_w(200.),
+                )
+                .child(
+                    labeled_field(editor, 11, p, ready, overlays)
+                        .grow(2.)
+                        .min_w(244.),
+                ),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 1, p, ready, overlays).grow(3.))
-                .child(labeled_field(editor, 12, p, ready, overlays).grow(2.)),
+                .flex_wrap()
+                .child(
+                    labeled_field(editor, 1, p, ready, overlays)
+                        .grow(3.)
+                        .min_w(200.),
+                )
+                .child(
+                    labeled_field(editor, 12, p, ready, overlays)
+                        .grow(2.)
+                        .min_w(244.),
+                ),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 2, p, ready, overlays).grow(3.))
+                .flex_wrap()
+                .child(
+                    labeled_field(editor, 2, p, ready, overlays)
+                        .grow(3.)
+                        .min_w(200.),
+                )
                 .child(labeled_field(editor, 3, p, ready, overlays).w(130.)),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 5, p, ready, overlays).grow(3.))
-                .child(labeled_field(editor, 10, p, ready, overlays).grow(2.)),
+                .flex_wrap()
+                .child(
+                    labeled_field(editor, 5, p, ready, overlays)
+                        .grow(3.)
+                        .min_w(200.),
+                )
+                .child(
+                    labeled_field(editor, 10, p, ready, overlays)
+                        .grow(2.)
+                        .min_w(244.),
+                ),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.)
-                .child(labeled_field(editor, 7, p, ready, overlays).grow(2.))
-                .child(labeled_field(editor, 6, p, ready, overlays).grow(3.)),
+                .flex_wrap()
+                .child(
+                    labeled_field(editor, 7, p, ready, overlays)
+                        .grow(2.)
+                        .min_w(200.),
+                )
+                .child(
+                    labeled_field(editor, 6, p, ready, overlays)
+                        .grow(3.)
+                        .min_w(200.),
+                ),
         )
         .child(labeled_field(editor, 4, p, ready, overlays))
         .child(rating_picker(editor, p, ready))
@@ -2182,7 +2230,7 @@ fn custom_field_row(
             row().child(segmented_control(
                 field_key(),
                 name.clone(),
-                &["None", "★", "★★", "★★★", "★★★★", "★★★★★"],
+                RATING_LABELS,
                 sel,
                 p,
                 ready,
@@ -2367,20 +2415,13 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
         .center_y()
         .gap(10.)
         .child(headline("Edit metadata", p));
-    if !title_preview.is_empty() {
-        let shown_title = if title_preview.chars().count() > 36 {
-            let prefix: String = title_preview.chars().take(36).collect();
-            format!("{prefix}…")
-        } else {
-            title_preview.to_owned()
-        };
-        bar = bar.child(row().key("metadata-title-badge").max_w(260.).child(badge(
-            shown_title,
-            BadgeTone::Neutral,
-            p,
-        )));
-    }
-    bar = bar.child(el().key("metadata-bar-spacer").grow(1.));
+    bar = bar.child(
+        theme::title_sm(title_preview, p)
+            .key("metadata-title")
+            .min_w(0.)
+            .grow(1.)
+            .truncate(),
+    );
     if has_prev || has_next {
         bar = bar.child(
             row()
@@ -2447,7 +2488,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 if s.editor.as_ref().is_some_and(Editor::has_open_popover) {
                     return false;
                 }
-                s.cancel_metadata();
+                if let Some(editor) = &mut s.editor
+                    && editor.confirm_discard
+                {
+                    editor.confirm_discard = false;
+                } else {
+                    s.cancel_metadata();
+                }
                 true
             } else {
                 false
@@ -2465,14 +2512,14 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     Card::new()
                         .accent(p.error)
                         .title("Discard unsaved changes?", Some(&theme::WARNING_ICON))
-                        .description("Discard unsaved metadata and cover changes?")
+                        .description("Your changes to this book’s metadata and cover will be lost.")
                         .action(danger_button(
                             "metadata-discard-yes",
                             "Discard changes",
                             p,
                             ready,
                             true,
-                            |s, _| s.cancel_metadata(),
+                            |s, _| s.discard_metadata(),
                         ))
                         .action(button(
                             "metadata-discard-no",

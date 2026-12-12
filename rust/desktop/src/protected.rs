@@ -36,10 +36,7 @@ impl State {
         self.protected.source = Some(source);
         self.protected.selected.clear();
         self.protected.page = 0;
-        self.set_info(format!(
-            "Found {}.",
-            crate::theme::plural(books.len(), "Kobo title", "Kobo titles")
-        ));
+        self.clear_message();
         self.protected.books = books
     }
     fn import_selected_kobo(&mut self) {
@@ -89,12 +86,32 @@ impl State {
 pub fn view(s: &State, p: Palette) -> El {
     let pane = &s.protected;
     let ready = !s.busy;
-    let key_name = pane
+    let key_name = if pane.key.is_some() {
+        "Change key or password file…"
+    } else {
+        "Choose key or password file…"
+    };
+    let key_help = pane
         .key
-        .as_ref()
+        .as_deref()
         .and_then(|path| path.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Choose key or password file…".into());
+        .map_or_else(
+            || key_name.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let source_panel = |title: &str, description: &str| {
+        if pane.source.is_some() {
+            col().grow(1.).min_w(0.)
+        } else {
+            card(p)
+                .grow(1.)
+                .min_w(0.)
+                .padding(18.)
+                .gap(12.)
+                .child(heading(title, 17., p))
+                .child(muted(description, p))
+        }
+    };
 
     let mut body = col()
         .w_full()
@@ -132,36 +149,30 @@ pub fn view(s: &State, p: Palette) -> El {
                 .w_full()
                 .gap(16.)
                 .child(
-                    card(p)
-                        .grow(1.)
-                        .min_w(0.)
-                        .padding(18.)
-                        .gap(12.)
-                        .child(heading("Import with local key or password file", 17., p))
-                        .child(muted(
-                            "Provide an exported Kobo, Adobe, NOOK, Kindle/Mobipocket PID, KFX, eReader, or PDF password file. Keys remain in memory for this session only.",
-                            p,
-                        ))
+                    source_panel(
+                        "Import with a key or password file",
+                        "Choose an exported key, device ID, or password file for your books. Bindery uses it only for this session.",
+                    )
                         .child(
                             row()
                                 .gap(8.)
                                 .flex_wrap()
                                 .child(tonal_button(
                                     "choose-import-key",
-                                    &key_name,
+                                    key_name,
                                     p,
                                     ready,
                                     |_, tx| {
                                         tx.open_file(
                                             dialog("Choose an exported key or password file"),
                                             |s: &mut State, result, _| {
-                                                if let Some(path) = s.picked(result) {
+                                                if s.protected.visible && let Some(path) = s.picked(result) {
                                                     s.protected.key = Some(path)
                                                 }
                                             },
                                         )
                                     },
-                                ))
+                                ).help(key_help))
                                 .child(filled_button(
                                     "import-protected-files",
                                     "Add book files…",
@@ -224,16 +235,10 @@ pub fn view(s: &State, p: Palette) -> El {
                         ),
                 )
                 .child(
-                    card(p)
-                        .grow(1.)
-                        .min_w(0.)
-                        .padding(18.)
-                        .gap(12.)
-                        .child(heading("Kobo Desktop or mounted Kobo reader", 17., p))
-                        .child(muted(
-                            "Scan a Kobo Desktop library folder or connected Kobo reader to select downloaded titles for import.",
-                            p,
-                        ))
+                    source_panel(
+                        "Kobo Desktop or mounted Kobo reader",
+                        "Choose your Kobo Desktop library or a connected Kobo reader to see which books are available to import.",
+                    )
                         .child(row().child(tonal_button(
                             "browse-kobo",
                             "Choose Kobo folder or reader…",
@@ -263,6 +268,13 @@ pub fn view(s: &State, p: Palette) -> El {
 
     if pane.source.is_none() {
         return body;
+    }
+
+    if pane.books.is_empty() {
+        return body.child(muted(
+            "No Kobo titles found. Choose another folder or reader.",
+            p,
+        ));
     }
 
     let policies = ["Skip duplicates", "Add missing EPUB", "Create new book"];

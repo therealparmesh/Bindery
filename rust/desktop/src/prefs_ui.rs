@@ -1,5 +1,5 @@
 //! Focused Preferences screens for essential library, conversion, and metadata download settings.
-//! Every setting persists directly to Calibre 9.20-compatible JSON files.
+//! Every setting persists directly to calibre 9.20-compatible JSON files.
 use crate::{
     State, Update,
     theme::{self, Palette},
@@ -176,7 +176,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .gap(12.)
         .child(heading("Adding books & devices", 18., p))
         .child(muted(
-            "Essential import and device-transfer preferences. All other adding options use standard Calibre defaults.",
+            "Choose how to handle duplicate books and incompatible device formats.",
             p,
         ))
         .child(section("Duplicate handling on Add books", p))
@@ -239,13 +239,13 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     if let (Some(src), Some(dst)) = (st.calibre_dir.clone(), st.bindery_dir.clone()) {
         migrate_actions = migrate_actions.child(tonal_button(
             "pref-migrate-detected",
-            "Import detected Calibre settings",
+            "Import detected calibre settings",
             p,
             ready,
             move |s, _| {
                 let src = src.clone();
                 let dst = dst.clone();
-                s.run("Importing Calibre settings…", move || {
+                s.run("Importing calibre settings…", move || {
                     let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
                         .map_err(|e| e.to_string())?;
                     Ok(Update::CalibreMigrated(report))
@@ -255,7 +255,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     }
     migrate_actions = migrate_actions.child(tonal_button(
         "pref-migrate-choose",
-        "Choose Calibre settings folder…",
+        "Choose calibre settings folder…",
         p,
         ready,
         |s, tx| {
@@ -270,10 +270,10 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 return;
             };
             tx.open_folder(
-                crate::dialog("Choose Calibre settings folder to import"),
+                crate::dialog("Choose calibre settings folder to import"),
                 move |s: &mut State, answer, _| {
                     if let Some(src) = s.picked(answer) {
-                        s.run("Importing Calibre settings…", move || {
+                        s.run("Importing calibre settings…", move || {
                             let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
                                 .map_err(|e| e.to_string())?;
                             Ok(Update::CalibreMigrated(report))
@@ -285,17 +285,16 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     ));
 
     let source_note = match &st.calibre_dir {
-        Some(dir) => format!("Detected Calibre settings folder: {}", dir.display()),
-        None => "No default Calibre settings folder detected. Choose a folder manually to import."
-            .to_owned(),
+        Some(dir) => format!("Detected calibre settings folder: {}", dir.display()),
+        None => "Choose the folder that contains your calibre settings.".to_owned(),
     };
     let mut migrate_card = card(p)
         .key("prefs-migrate-calibre-card")
         .padding(20.)
         .gap(12.)
-        .child(heading("Migrate from Calibre", 18., p))
+        .child(heading("Migrate from calibre", 18., p))
         .child(muted(
-            "Non-destructively copy Calibre settings into Bindery (keeping Calibre files untouched) and open existing Calibre libraries directly.",
+            "Copy settings into Bindery without changing the original files. You can open existing calibre libraries directly.",
             p,
         ))
         .child(muted(&source_note, p))
@@ -327,7 +326,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         }
         migrate_card = migrate_card
             .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(section("Calibre libraries found", p))
+            .child(section("calibre libraries found", p))
             .child(libs_col);
     }
 
@@ -382,7 +381,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                 .gap(12.)
                 .child(heading("Conversion defaults", 18., p))
                 .child(muted(
-                    "Shared defaults applied to every conversion, Convert & add, and automatic convert-before-send.",
+                    "Choose the output format and which source format to use first when converting books.",
                     p,
                 ))
                 .child(
@@ -413,7 +412,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                                             &mut s.tools.prefs.input_order
                                         },
                                     )
-                                    .grow(1.),
+                                    .grow(1.).min_w(0.),
                                 )
                                 .child(filled_button(
                                     "pref-save-input-order",

@@ -75,56 +75,62 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             },
         ));
 
-    let mut content = col().w(920.).h_full().min_h(0.).gap(14.).child(
-        card(p).padding(16.).child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    text_input_control(
-                        &pane.query,
-                        "Words or phrase",
-                        "Search inside all books (use quotes for an exact phrase)…",
+    let mut content = col()
+        .w_full()
+        .max_w(920.)
+        .h_full()
+        .min_h(0.)
+        .gap(14.)
+        .child(
+            card(p).padding(16.).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        text_input_control(
+                            &pane.query,
+                            "Words or phrase",
+                            "Search inside all books (use quotes for an exact phrase)…",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(p) = s.full_text.as_mut() {
+                                    &mut p.query
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        )
+                        .leading_icon(theme::kit_ref(p).glyph.search)
+                        .on_submit(|s: &mut State, _| s.find_book_text())
+                        .build(theme::kit_ref(p))
+                        .key("book-text-query")
+                        .grow(1.)
+                        .min_w(0.),
+                    )
+                    .child(theme::switch_control(
+                        "book-text-stem",
+                        "Word forms",
+                        pane.stemming,
                         p,
                         ready,
-                        |s: &mut State| {
-                            if let Some(p) = s.full_text.as_mut() {
-                                &mut p.query
-                            } else {
-                                &mut s.scratch_edit
+                        |s| {
+                            if let Some(ft) = &mut s.full_text {
+                                ft.stemming = !ft.stemming;
+                                ft.result = None;
                             }
                         },
-                    )
-                    .leading_icon(theme::kit_ref(p).glyph.search)
-                    .on_submit(|s: &mut State, _| s.find_book_text())
-                    .build(theme::kit_ref(p))
-                    .key("book-text-query")
-                    .grow(1.)
-                    .min_w(0.),
-                )
-                .child(theme::switch_control(
-                    "book-text-stem",
-                    "Word forms",
-                    pane.stemming,
-                    p,
-                    ready,
-                    |s| {
-                        if let Some(ft) = &mut s.full_text {
-                            ft.stemming = !ft.stemming;
-                            ft.result = None;
-                        }
-                    },
-                ))
-                .child(filled_button(
-                    "book-text-go",
-                    "Search",
-                    p,
-                    ready && !pane.query.text.trim().is_empty(),
-                    |s, _| s.find_book_text(),
-                )),
-        ),
-    );
+                    ))
+                    .child(filled_button(
+                        "book-text-go",
+                        "Search",
+                        p,
+                        ready && !pane.query.text.trim().is_empty(),
+                        |s, _| s.find_book_text(),
+                    )),
+            ),
+        );
 
     if let Some(results) = &pane.result {
         let n = results.hits.len();
@@ -165,23 +171,19 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             .w_full()
                             .center_y()
                             .gap(8.)
-                            .child(button(
-                                &format!("text-hit-{id}-{}", hit.format),
-                                title,
-                                p,
-                                ready,
-                                move |s, _| {
-                                    s.full_text = None;
-                                    s.tools_visible = false;
-                                    s.close_devices();
-                                    s.query = TextEdit::new("");
-                                    s.tag_filters.clear();
-                                    s.active_virtual_library = None;
-                                    s.on_device_only = false;
-                                    s.selected = Some(id);
-                                    s.filter();
-                                },
-                            ))
+                            .child(
+                                button(
+                                    &format!("text-hit-{id}-{}", hit.format),
+                                    title,
+                                    p,
+                                    ready,
+                                    move |s, _| {
+                                        s.reveal_library_book(id);
+                                    },
+                                )
+                                .min_w(0.)
+                                .grow(1.),
+                            )
                             .child(badge(&hit.format, BadgeTone::Subtle, p)),
                     )
                     .child(muted(snippet, p)),

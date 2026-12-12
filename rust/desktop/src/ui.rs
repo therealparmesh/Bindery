@@ -24,7 +24,7 @@ fn mount_overlays(
 ) -> El {
     let kit = theme::kit_ref(p);
     if s.shortcuts_open {
-        mount_shortcuts_dialog(p, kit, &mut overlays);
+        mount_shortcuts_dialog(p, kit, cx.window_size().1, &mut overlays);
     }
     if allow_cover_preview
         && s.cover_lightbox
@@ -62,22 +62,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (crate::metadata::view(s, editor, p, &mut overlays), false)
     } else {
         (
-            window(s, p, &mut overlays),
+            window(s, p, cx.window_size(), &mut overlays),
             in_library && !s.protected.visible,
         )
     };
     mount_overlays(s, cx, p, allow_preview, base, overlays)
 }
 
-fn window(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+fn window(s: &State, p: Palette, (width, height): (f32, f32), overlays: &mut Vec<El>) -> El {
     let mut root = col()
         .key("window")
         .w_full()
         .h_full()
         .fill(p.surface)
         .key_layer(handle_library_key)
-        .child(top_bar(navigation_bar(s, p), p))
-        .child(workspace(s, p, overlays));
+        .child(navigation_bar(s, p, width))
+        .child(workspace(s, p, height, overlays));
 
     if !s.message.is_empty() {
         root = root.child(
@@ -92,7 +92,7 @@ fn window(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     root
 }
 
-fn navigation_bar(s: &State, p: Palette) -> El {
+fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
     let ready = !s.busy;
     let kit = theme::kit_ref(p);
     let bar = row()
@@ -103,34 +103,60 @@ fn navigation_bar(s: &State, p: Palette) -> El {
         .child(Divider::vertical().build(kit).h(20.))
         .child(navigation_tabs(s, p));
 
-    let bar = library_controls(bar, s, p);
+    // Keep the library identity and its actions together when the toolbar runs out of room.
+    let second_row = width < 1350.
+        && s.library.is_some()
+        && !s.tools_visible
+        && !s.devices.visible
+        && !s.protected.visible;
+    let bar = if second_row {
+        bar.child(el().grow(1.))
+    } else {
+        library_controls(bar, s, p, width < 900.)
+    };
     let theme_label = match s.theme_override {
         None => "Auto",
         Some(false) => "Light",
         Some(true) => "Dark",
     };
-    bar.child(
-        rune_kit::Button::new(theme_label)
-            .variant(rune_kit::ButtonVariant::Outline)
-            .control_size(ControlSize::Large)
-            .help("Cycle appearance (Auto / Light / Dark)")
-            .disabled(!ready)
-            .on_press_tx(|s: &mut State, tx| s.cycle_theme(tx))
-            .build(kit)
-            .key("toggle-theme"),
-    )
-    .child(
-        IconButton::new(&glyphs::KEYBOARD)
-            .variant(IconButtonVariant::Neutral)
-            .control_size(ControlSize::Large)
-            .label("Keyboard shortcuts & gestures")
-            .help("Keyboard shortcuts & gestures")
-            .shortcut("mod+slash")
-            .disabled(!ready)
-            .on_press(|s: &mut State| s.shortcuts_open = !s.shortcuts_open)
-            .build(kit)
-            .key("toggle-shortcuts"),
-    )
+    let bar = bar
+        .child(
+            rune_kit::Button::new(theme_label)
+                .variant(rune_kit::ButtonVariant::Outline)
+                .control_size(ControlSize::Large)
+                .help("Cycle appearance (Auto / Light / Dark)")
+                .disabled(!ready)
+                .on_press_tx(|s: &mut State, tx| s.cycle_theme(tx))
+                .build(kit)
+                .key("toggle-theme"),
+        )
+        .child(
+            IconButton::new(&glyphs::KEYBOARD)
+                .variant(IconButtonVariant::Neutral)
+                .control_size(ControlSize::Large)
+                .label("Keyboard shortcuts & gestures")
+                .help("Keyboard shortcuts & gestures")
+                .shortcut("mod+slash")
+                .disabled(!ready)
+                .on_press(|s: &mut State| s.shortcuts_open = !s.shortcuts_open)
+                .build(kit)
+                .key("toggle-shortcuts"),
+        );
+    let header = top_bar(bar, p);
+    if second_row {
+        col()
+            .key("navigation-stacked")
+            .w_full()
+            .child(header)
+            .child(library_controls(
+                row().w_full().px(20.).pt(8.).gap(10.).center_y(),
+                s,
+                p,
+                false,
+            ))
+    } else {
+        header.key("navigation-inline")
+    }
 }
 
 fn brand(p: Palette) -> El {
@@ -189,11 +215,20 @@ fn navigation_tabs(s: &State, p: Palette) -> El {
     )
 }
 
-fn library_controls(mut bar: El, s: &State, p: Palette) -> El {
+fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
     if let Some(lib) = &s.library {
         let name = lib.root.file_name().unwrap_or_default().to_string_lossy();
+        if compact {
+            return bar.child(el().grow(1.)).child(button(
+                "open",
+                "Switch library",
+                p,
+                ready,
+                switch_library,
+            ));
+        }
         let count_label = theme::plural(lib.books.len(), "book", "books");
         bar = bar.child(Divider::vertical().build(kit).h(20.)).child(
             row()
@@ -205,6 +240,7 @@ fn library_controls(mut bar: El, s: &State, p: Palette) -> El {
                     text(name.into_owned())
                         .font(TextStyle::new(14., 620.))
                         .color(p.on_surface)
+                        .min_w(0.)
                         .truncate(),
                 )
                 .child(badge(count_label, BadgeTone::Neutral, p))
@@ -224,7 +260,7 @@ fn library_controls(mut bar: El, s: &State, p: Palette) -> El {
                 ))
                 .child(tonal_button(
                     "purchased",
-                    "Import purchased",
+                    "Import purchased books",
                     p,
                     ready,
                     |s, _| s.open_protected(),
@@ -272,7 +308,7 @@ fn switch_library(s: &mut State, tx: &mut rune::Tx) {
     });
 }
 
-fn workspace(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+fn workspace(s: &State, p: Palette, height: f32, overlays: &mut Vec<El>) -> El {
     let pane = |key: &'static str, child: El| {
         col()
             .key(key)
@@ -290,15 +326,21 @@ fn workspace(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     } else if s.protected.visible && s.library.is_some() {
         pane("pane-protected", crate::protected::view(s, p))
     } else if let Some(lib) = &s.library {
-        library_pane(s, lib, p, overlays)
+        library_pane(s, lib, p, height, overlays)
     } else {
         welcome(p, !s.busy)
     }
 }
 
-fn library_pane(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) -> El {
+fn library_pane(
+    s: &State,
+    lib: &crate::Library,
+    p: Palette,
+    height: f32,
+    overlays: &mut Vec<El>,
+) -> El {
     let kit = theme::kit_ref(p);
-    let cat_el = catalogue(s, lib, p, overlays);
+    let cat_el = catalogue(s, lib, p, height, overlays);
     let center_and_right = if s.details_visible {
         rune_kit::SplitPane::horizontal(s.details_split, cat_el, details(s, lib, p, overlays))
             .key("split-details")
@@ -323,7 +365,7 @@ fn library_pane(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<
     } else {
         center_and_right
     };
-    let mut pane = row()
+    let mut pane = col()
         .key("pane-library")
         .w_full()
         .grow(1.)
@@ -336,8 +378,11 @@ fn library_pane(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<
             if !s.busy && !files.is_empty() {
                 s.import(files.to_vec());
             }
-        })
-        .child(split_body);
+        });
+    if !s.selected_books.is_empty() {
+        pane = pane.child(catalogue_bulk_bar(s, lib, p, height, overlays));
+    }
+    pane = pane.child(row().w_full().grow(1.).min_h(0.).child(split_body));
     if s.drop_hover_library {
         pane = pane.border(2., p.primary);
     }
@@ -374,7 +419,7 @@ fn welcome(p: Palette, ready: bool) -> El {
                     .child(display("Welcome to Bindery", p))
                     .child(
                         muted(
-                            "Open an existing Bindery or Calibre library folder, or create a new library to start organizing your books.",
+                            "Open a Bindery or calibre library folder, or create a new library to start adding books.",
                             p,
                         )
                         .w_full()
@@ -534,29 +579,35 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     }
 }
 
-fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El>) {
+fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, height: f32, overlays: &mut Vec<El>) {
     type ShortcutGroup<'a> = (&'a str, &'a [(&'a [&'a str], &'a str)]);
+    let modifier = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
     let groups: &[ShortcutGroup<'_>] = &[
         (
             "Library",
             &[
-                (&["Cmd", "O"], "Open library"),
-                (&["Cmd", "Shift", "N"], "Create library"),
-                (&["Cmd", "I"], "Add books to library"),
-                (&["Cmd", "R"], "Refresh library"),
-                (&["Cmd", ","], "Open preferences"),
-                (&["Cmd", "/"], "Toggle keyboard shortcuts"),
+                (&[modifier, "O"], "Open library"),
+                (&[modifier, "Shift", "N"], "Create library"),
+                (&[modifier, "I"], "Add books to library"),
+                (&[modifier, "R"], "Refresh library"),
+                (&[modifier, ","], "Open preferences"),
+                (&[modifier, "/"], "Toggle keyboard shortcuts"),
             ],
         ),
         (
-            "Navigation & View",
+            "Navigation and view",
             &[
                 (&["↑", "↓"], "Move book selection"),
-                (&["/"], "Focus library search box (or Cmd/Ctrl+F)"),
-                (&["Cmd", "Shift", "F"], "Find in book text"),
-                (&["Cmd", "Shift", "T"], "Toggle Tag browser"),
-                (&["Cmd", "Shift", "G"], "Toggle Cover grid"),
-                (&["Cmd", "Shift", "D"], "Toggle Book details"),
+                (&["/"], "Focus library search"),
+                (&[modifier, "F"], "Focus library search"),
+                (&[modifier, "Shift", "F"], "Find in book text"),
+                (&[modifier, "Shift", "T"], "Toggle tag browser"),
+                (&[modifier, "Shift", "G"], "Toggle cover grid"),
+                (&[modifier, "Shift", "D"], "Toggle book details"),
                 (&["Double-click"], "View book in default reader app"),
                 (&["Right-click"], "Open book or category context menu"),
                 (&["Esc"], "Close open dialog, menu, or panel"),
@@ -565,16 +616,16 @@ fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El
         (
             "Editing",
             &[
-                (&["E"], "Edit metadata (or Bulk edit when 2+ books checked)"),
+                (&["E"], "Edit metadata for the selected book or books"),
                 (&["V"], "View selected book"),
-                (&["C"], "Toggle Convert & add formats"),
+                (&["C"], "Show or hide conversion options"),
                 (&["O"], "Reveal book folder on disk"),
                 (&["M"], "Merge checked books (2+)"),
                 (&["Delete"], "Remove selected or checked books"),
-                (&["Cmd", "A"], "Select all matching books"),
+                (&[modifier, "A"], "Select all matching books"),
                 (&["Shift", "Click"], "Select range of books"),
-                (&["Cmd", "Click"], "Toggle book checkbox"),
-                (&["Cmd", "S"], "Save inside Edit metadata"),
+                (&[modifier, "Click"], "Toggle book checkbox"),
+                (&[modifier, "S"], "Save metadata changes"),
             ],
         ),
     ];
@@ -605,7 +656,7 @@ fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El
             col()
                 .key("shortcuts-scroll")
                 .w_full()
-                .max_h(440.)
+                .max_h((height - 204.).clamp(160., 440.))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -1836,15 +1887,23 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         )
 }
 
-fn catalogue_bulk_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) -> El {
-    let bulk_bar = col()
+fn catalogue_bulk_bar(
+    s: &State,
+    lib: &crate::Library,
+    p: Palette,
+    height: f32,
+    overlays: &mut Vec<El>,
+) -> El {
+    let mut bulk_bar = col()
         .key("bulk-actions-bar")
         .w_full()
         .px(14.)
         .py(8.)
         .gap(8.)
-        .fill(p.secondary_container.alpha(0.55))
-        .child(bulk_actions(s, p));
+        .fill(p.secondary_container.alpha(0.55));
+    if height >= 680. || s.bulk_panel.is_none() {
+        bulk_bar = bulk_bar.child(bulk_actions(s, p));
+    }
     match s.bulk_panel {
         Some(BulkPanel::Merge) if s.selected_books.len() >= 2 => {
             bulk_bar.child(merge_confirmation(s, lib, p))
@@ -1963,14 +2022,14 @@ fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
         ))
         .action(filled_button(
             "bulk-merge-delete",
-            "Merge & trash others",
+            "Merge and trash others",
             p,
             !s.busy,
             |s, _| s.merge_selected_books(true),
         ))
         .action(button(
             "bulk-merge-keep",
-            "Merge & keep others",
+            "Merge and keep others",
             p,
             !s.busy,
             |s, _| s.merge_selected_books(false),
@@ -2018,8 +2077,15 @@ fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .w_full()
         .gap(8.)
         .center_y()
-        .child(muted("Convert & attach format:", p))
+        .child(muted("Convert and add", p))
         .child(combo)
+        .child(button(
+            "bulk-convert-cancel",
+            "Cancel",
+            p,
+            !s.busy,
+            |s, _| s.bulk_panel = None,
+        ))
 }
 
 fn removal_confirmation(s: &State, p: Palette) -> El {
@@ -2107,6 +2173,8 @@ fn catalogue_footer(s: &State, lib: &crate::Library, p: Palette) -> El {
 
     let count_summary = if s.matches.is_empty() {
         "No books".to_owned()
+    } else if from == 1 && to == s.matches.len() {
+        theme::plural(to, "book", "books")
     } else if from == to {
         format!(
             "Showing {from} of {}",
@@ -2119,7 +2187,7 @@ fn catalogue_footer(s: &State, lib: &crate::Library, p: Palette) -> El {
         )
     };
 
-    row()
+    let footer = row()
         .key("catalogue-footer")
         .w_full()
         .center_y()
@@ -2150,7 +2218,11 @@ fn catalogue_footer(s: &State, lib: &crate::Library, p: Palette) -> El {
                     }
                 },
             )
-        })
+        });
+    if s.matches.len() <= PAGE_SIZE {
+        return footer;
+    }
+    footer
         .child(button(
             "prev",
             "Previous",
@@ -2248,34 +2320,33 @@ fn virtual_libraries(s: &State, lib: &crate::Library, p: Palette) -> El {
         }))
 }
 
-fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) -> El {
+fn catalogue(
+    s: &State,
+    lib: &crate::Library,
+    p: Palette,
+    height: f32,
+    overlays: &mut Vec<El>,
+) -> El {
     let divider = |key: &'static str| {
         Divider::horizontal()
             .build(theme::kit_ref(p))
             .opacity(0.5)
             .key(key)
     };
-    let mut card_box = surface_card(p)
-        .h_full()
-        .grow(1.)
-        .min_w(0.)
-        .min_h(0.)
+    let mut filters = col()
+        .w_full()
+        .shrink_by(0.)
         .child(catalogue_filter_bar(s, lib, p, overlays))
         .child(divider("div-after-filter"));
     if s.saved_searches_open && !lib.saved_searches.is_empty() {
-        card_box = card_box
+        filters = filters
             .child(saved_searches(s, lib, p))
             .child(divider("div-after-ss"));
     }
     if !lib.virtual_libraries.is_empty() || s.active_virtual_library.is_some() {
-        card_box = card_box
+        filters = filters
             .child(virtual_libraries(s, lib, p))
             .child(divider("div-after-vl"));
-    }
-    if !s.selected_books.is_empty() {
-        card_box = card_box
-            .child(catalogue_bulk_bar(s, lib, p, overlays))
-            .child(divider("div-after-bulk"));
     }
     let list = if s.matches.is_empty() {
         empty_catalogue(s, lib.books.is_empty(), p)
@@ -2284,7 +2355,26 @@ fn catalogue(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>
     } else {
         catalogue_table(s, lib, p)
     };
-    card_box
+    let max_filter_height = if s.selected_books.is_empty() {
+        height * 0.4
+    } else {
+        height * 0.2
+    };
+    let filter_scroll = col()
+        .key("catalogue-filters-scroll")
+        .w_full()
+        .max_h(max_filter_height)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(filters)
+        .scroll_bar(theme::kit_ref(p));
+    surface_card(p)
+        .h_full()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .child(filter_scroll)
         .child(list)
         .child(divider("div-before-footer"))
         .child(catalogue_footer(s, lib, p))
@@ -2767,6 +2857,7 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
         row()
             .w_full()
             .gap(6.)
+            .flex_wrap()
             .child(
                 button(
                     "embed-metadata",
@@ -2775,7 +2866,8 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
                     !s.busy && has_embeddable,
                     move |s, _| s.embed_metadata_for(vec![book_id]),
                 )
-                .grow(1.),
+                .grow(1.)
+                .min_w(126.),
             )
             .child(
                 button(
@@ -2785,11 +2877,13 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
                     !s.busy,
                     move |s, tx| s.copy_books_to_library(tx, vec![book_id], false),
                 )
-                .grow(1.),
+                .grow(1.)
+                .min_w(126.),
             ),
         row()
             .w_full()
             .gap(6.)
+            .flex_wrap()
             .child(
                 button(
                     "move-to-library",
@@ -2798,34 +2892,40 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
                     !s.busy,
                     move |s, tx| s.copy_books_to_library(tx, vec![book_id], true),
                 )
-                .grow(1.),
+                .grow(1.)
+                .min_w(126.),
             )
             .child(
                 button("copy-metadata", "Copy metadata", p, !s.busy, |s, tx| {
                     s.copy_book_metadata(tx)
                 })
-                .grow(1.),
+                .grow(1.)
+                .min_w(126.),
             ),
         row()
             .w_full()
             .gap(6.)
+            .flex_wrap()
             .child(
                 button("data-files", "Data files…", p, !s.busy, |s, _| {
                     s.open_attachments()
                 })
-                .grow(1.),
+                .grow(1.)
+                .min_w(126.),
             )
             .child(
                 button("open-folder", "Reveal folder", p, !s.busy, |s, tx| {
                     s.open_book_folder(tx)
                 })
-                .grow(1.),
+                .grow(1.)
+                .min_w(126.),
             ),
         row().w_full().child(
             button("detail-annotations", &ann_label, p, !s.busy, move |s, _| {
                 s.open_annotations(Some(book_id))
             })
-            .grow(1.),
+            .grow(1.)
+            .min_w(126.),
         ),
     ]
 }
@@ -2862,7 +2962,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     };
     let mut panel = col()
         .w_full()
-        .gap(12.)
+        .gap(8.)
         .shrink_by(0.)
         .child(details_hero(s, book, p));
 

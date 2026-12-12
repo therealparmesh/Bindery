@@ -1528,19 +1528,16 @@ fn folder_card(s: &State, p: Palette) -> El {
     let Some(folder) = &d.folder else {
         return card_el;
     };
-    card_el = card_el.child(badge(
-        format!(
-            "{}{} · {}",
-            d.model
-                .as_ref()
-                .map(|m| format!("{} · ", m.name))
-                .unwrap_or_default(),
-            folder.display(),
-            crate::theme::plural(d.books.len(), "book", "books")
-        ),
-        BadgeTone::Neutral,
-        p,
-    ));
+    let destination = d.model.as_ref().map_or("Folder", |m| m.name.as_str());
+    let count = crate::theme::plural(d.books.len(), "book", "books");
+    card_el = card_el
+        .child(muted(format!("{destination} · {count}"), p))
+        .child(
+            muted(folder.display().to_string(), p)
+                .w_full()
+                .truncate()
+                .help(folder.display().to_string()),
+        );
     if d.model.as_ref().is_some_and(|m| m.profile.kobo()) {
         card_el = card_el.child(muted(
             "Kobo readers index newly sent files after safely disconnecting. Reconnect to organize shelves.",
@@ -1584,9 +1581,14 @@ fn folder_card(s: &State, p: Palette) -> El {
             } else {
                 "folder"
             };
+            card_el = card_el.child(
+                muted(format!("Selected book · {}", b.title), p)
+                    .w_full()
+                    .truncate(),
+            );
             send_row = send_row.child(filled_button(
                 "send",
-                &format!("Send “{}” to {dest_label}", b.title),
+                &format!("Send to {dest_label}"),
                 p,
                 !s.busy,
                 |s, _| s.send_folder(),

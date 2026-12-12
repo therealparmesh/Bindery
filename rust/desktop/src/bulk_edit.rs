@@ -568,7 +568,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let rating_row = row().child(segmented_control(
         "bulk-rating",
         "Bulk rating",
-        &["Keep", "Clear", "★", "★★", "★★★", "★★★★", "★★★★★"],
+        &["Keep", "Clear", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"],
         rating_selected,
         p,
         ready,
@@ -683,7 +683,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .w_full()
         .gap(12.)
         .child(muted(
-            "Only non-empty fields and enabled options will be modified across targeted books.",
+            "Fill in the fields you want to change. Separate tags with commas.",
             p,
         ))
         .child(
@@ -863,8 +863,8 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                         s,
                         PickerField {
                             key: "add_tags",
-                            label: "Add tags (comma-separated)",
-                            placeholder: "e.g. Favorites, Read",
+                            label: "Add tags",
+                            placeholder: "Favorites, Read",
                             edit: &bulk.add_tags,
                             accessor: |s| &mut s.tools.bulk.add_tags,
                         },
@@ -878,8 +878,8 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                         s,
                         PickerField {
                             key: "remove_tags",
-                            label: "Remove tags (comma-separated)",
-                            placeholder: "e.g. Draft, Unread",
+                            label: "Remove tags",
+                            placeholder: "Draft, Unread",
                             edit: &bulk.remove_tags,
                             accessor: |s| &mut s.tools.bulk.remove_tags,
                         },

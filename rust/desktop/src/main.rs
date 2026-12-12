@@ -943,7 +943,6 @@ impl State {
     pub(crate) fn can_leave_editor(&mut self) -> bool {
         if let Some(ed) = self.editor.as_mut()
             && ed.is_dirty()
-            && !ed.confirm_discard
         {
             ed.confirm_discard = true;
             return false;

@@ -192,19 +192,19 @@ impl State {
         self.tools.prefs.loaded = false;
         self.reload_prefs();
         let msg = match (n_files, n_libs) {
-            (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
+            (0, 0) => "No calibre settings files or libraries were found to import.".into(),
             (0, l) => format!(
                 "Settings already share this folder; found {}.",
-                theme::plural(l, "Calibre library", "Calibre libraries")
+                theme::plural(l, "calibre library", "calibre libraries")
             ),
             (f, 0) => format!(
                 "Imported {}.",
-                theme::plural(f, "Calibre settings file", "Calibre settings files")
+                theme::plural(f, "calibre settings file", "calibre settings files")
             ),
             (f, l) => format!(
                 "Imported {} and found {}.",
-                theme::plural(f, "Calibre settings file", "Calibre settings files"),
-                theme::plural(l, "Calibre library", "Calibre libraries")
+                theme::plural(f, "calibre settings file", "calibre settings files"),
+                theme::plural(l, "calibre library", "calibre libraries")
             ),
         };
         if n_files == 0 && n_libs == 0 {
@@ -417,7 +417,7 @@ fn tool_field(
 fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let mut recovery_card = card(p)
-        .w(680.)
+        .w_full().max_w(680.)
         .padding(20.)
         .child(heading("Library management", 17., p))
         .child(muted(
@@ -505,7 +505,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let nav_row =
         |key: &str, label: &str, active: bool, enabled: bool, action: fn(&mut State)| -> El {
-            let mut r = SidebarRow::new(label).height(34.0).selected(active);
+            let mut r = SidebarRow::new(label).height(30.0).selected(active);
             if enabled {
                 r = r.on_select(move |s: &mut State, _| action(s));
             }
@@ -517,11 +517,11 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
             }
         };
     let has_lib = s.library.is_some();
-    card(p).w(232.).min_h(0.).padding(4.).child(
+    card(p).w(206.).min_h(0.).padding(4.).child(
         Sidebar::new()
             .label("Library tools")
             .inset(6.0)
-            .row_gap(2.0)
+            .row_gap(1.0)
             .section(
                 SidebarSection::new("Organize & edit")
                     .key("sec-organize")
@@ -1410,7 +1410,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
         .gap(12.)
         .child(heading("Create a custom metadata column", 17., p))
         .child(muted(
-            "Add your own structured field to every book in this library.",
+            "Use a lowercase lookup name to refer to this column in searches and templates.",
             p,
         ))
         .child(
@@ -1432,7 +1432,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                 .child(
                     tool_field(
                         "tools-col-label",
-                        "Lookup name (lowercase)",
+                        "Lookup name",
                         &s.tools.label,
                         ready,
                         |s| &mut s.tools.label,
@@ -1693,7 +1693,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     .key("manage-categories-list")
                     .padding(18.)
                     .gap(8.)
-                    .child(section("Existing values (click to select)", p))
+                    .child(section("Existing values", p))
                     .child(chips),
             );
         }
@@ -1853,7 +1853,6 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let mut panel = col()
         .key(format!("tools-tab-{:?}", s.tools.tab))
         .w_full()
-        .grow(1.)
         .min_w(0.)
         .min_h(0.)
         .gap(14.);
@@ -1874,8 +1873,9 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         Tab::MetadataPrefs => panel = panel.child(crate::prefs_ui::metadata_view(s, p, overlays)),
     }
 
+    // Only Repair owns a nested viewport. Other panels need their natural height to scroll.
     let content = if s.tools.tab == Tab::Repair {
-        panel
+        panel.grow(1.)
     } else {
         col()
             .key("tools-content-scroll")

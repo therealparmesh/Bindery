@@ -130,6 +130,21 @@ impl Reader {
     }
 }
 
+pub(super) fn firmware(main: &Path) -> Vec<u32> {
+    kobo_covers::version_info(main)
+        .split(',')
+        .nth(2)
+        .unwrap_or("")
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .unwrap_or_default()
+}
+
+pub(super) fn supports_series_list(version: i64, fw: &[u32]) -> bool {
+    version >= 136 && fw >= &[4, 20, 14601][..]
+}
+
 pub(crate) fn books(
     main: &Path,
     root: &Path,
@@ -149,13 +164,7 @@ pub(crate) fn books(
     } else {
         serde_json::from_value(settings.clone()).unwrap_or_default()
     };
-    let fw: Vec<u32> = kobo_covers::version_info(main)
-        .split(',')
-        .nth(2)
-        .unwrap_or("")
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let fw = firmware(main);
     let version = if device_db::has(db, "dbversion", "version")? {
         db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?
     } else {
@@ -167,7 +176,7 @@ pub(crate) fn books(
         options,
         tolino: kobo_covers::is_tolino(profile.usb_product, Some(main)),
         overdrive: fw.as_slice() >= &[4, 0, 7523][..],
-        series_list: version >= 136 && fw.as_slice() >= &[4, 20, 14601][..],
+        series_list: supports_series_list(version, &fw),
         stats: version >= 168 && fw.as_slice() >= &[4, 32, 19501][..],
     };
     let columns: BTreeSet<String> = db

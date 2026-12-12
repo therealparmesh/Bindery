@@ -8,8 +8,7 @@ use crate::{
     },
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate_with_status};
-use rune::{El, ScrollSpec, col, row};
-use rune_kit::ScrollBar;
+use rune::{El, col, row};
 use std::{
     collections::VecDeque,
     fs,
@@ -217,7 +216,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .child(headline("Duplicate title detected", p).grow(1.))
         .child(badge(count_badge, BadgeTone::Tertiary, p));
 
-    let mut content = col().w(880.).gap(16.).child(
+    let mut content = col().gap(16.).child(
         elevated_card(p)
             .w_full()
             .padding(20.)
@@ -339,26 +338,12 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .w_full()
         .h_full()
         .child(top_bar(bar, p))
-        .child(
-            col()
-                .key("duplicates-scroll")
-                .w_full()
-                .grow(1.)
-                .min_h(0.)
-                .padding(20.)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .shrink_by(0.)
-                        .child(rune::el().grow(1.))
-                        .child(content)
-                        .child(rune::el().grow(1.)),
-                )
-                .scroll_bar(crate::theme::kit_ref(p)),
-        )
+        .child(crate::theme::scroll_page(
+            "duplicates-scroll",
+            content,
+            880.,
+            p,
+        ))
 }
 
 #[cfg(test)]

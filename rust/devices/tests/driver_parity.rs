@@ -1702,3 +1702,94 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
         },
     );
 }
+#[test]
+fn kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules() {
+    run_in_isolated_config(
+        "kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules",
+        "BINDERY_KOBO_SERIES_CHILD",
+        |cfg| {
+            let lib = cfg.join("Library");
+            let dev = cfg.join("Kobo");
+            bindery_catalogue::create(&lib).unwrap();
+            let src = cfg.join("book.txt");
+            fs::write(&src, "text").unwrap();
+            let id = bindery_catalogue::add(
+                &lib,
+                &src,
+                &bindery_catalogue::Import {
+                    title: "Book".into(),
+                    authors: vec!["Author".into()],
+                    fields: [
+                        ("series".into(), "Saga".into()),
+                        ("series_index".into(), "2.12345".into()),
+                        ("languages".into(), "eng".into()),
+                    ]
+                    .into(),
+                    cover: None,
+                },
+            )
+            .unwrap();
+            let db = Connection::open(create_kobo_db(&dev, true)).unwrap();
+            db.execute_batch("INSERT INTO content (ContentID,Series,SeriesID,Language) VALUES
+                ('store-uuid','Saga','store-id','en'),
+                ('file:///mnt/onboard/book.kepub.epub','Saga','stale-id','en-GB');
+                INSERT INTO content (ContentID,BookID,Series,SeriesID) VALUES ('chapter','store-uuid','Saga','chapter-id');").unwrap();
+            let books = [DeviceBook {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                path: "book.kepub.epub".into(),
+                uuid: None,
+                application_id: Some(id),
+                kobo: None,
+                collections: vec![],
+            }];
+            let config = cfg.join("device_drivers_KOBOTOUCH.py.json");
+            fs::write(&config, json!({"update_core_metadata":true,"use_series_index_template":true,"series_index_template":"99"}).to_string()).unwrap();
+            let save_rule = |format: &str| {
+                bindery_catalogue::plugboard::save(
+                    &lib,
+                    format,
+                    "KOBOTOUCH",
+                    &serde_json::Value::Null,
+                    vec![(format!("{format} {{title}}"), "title".into())],
+                )
+                .unwrap();
+            };
+            let read = || {
+                db.query_row("SELECT Title,SeriesNumber,SeriesNumberFloat,SeriesID,Language FROM content WHERE ContentID='file:///mnt/onboard/book.kepub.epub'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,f64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).unwrap()
+            };
+            save_rule("device_db");
+            save_rule("epub");
+            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 1);
+            assert_eq!(
+                read(),
+                (
+                    "epub Book".into(),
+                    "99".into(),
+                    2.12345,
+                    "store-id".into(),
+                    "en-GB".into()
+                )
+            );
+            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 0);
+            save_rule("kepub");
+            fs::write(
+                &config,
+                json!({"update_core_metadata":true,"force_series_id":true}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 1);
+            assert_eq!(
+                read(),
+                (
+                    "kepub Book".into(),
+                    "2.12345".into(),
+                    2.12345,
+                    "Saga".into(),
+                    "en-GB".into()
+                )
+            );
+            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 0);
+        },
+    );
+}

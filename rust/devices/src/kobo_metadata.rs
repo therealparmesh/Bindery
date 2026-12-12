@@ -200,6 +200,21 @@ pub(crate) fn render_template(
     .map_err(io::Error::other)
 }
 
+/// KoboTouch uses Python's default `:g` precision for the display number.
+fn kobo_series_number(value: f64) -> String {
+    let scientific = format!("{value:.5e}");
+    let Some((digits, exponent)) = scientific.split_once('e') else {
+        return String::new();
+    };
+    let exponent: i32 = exponent.parse().expect("formatted decimal exponent");
+    let trim = |text: &str| text.trim_end_matches('0').trim_end_matches('.').to_owned();
+    match exponent {
+        -4..=4 => trim(&format!("{value:.prec$}", prec = (5 - exponent) as usize)),
+        5 => format!("{value:.0}"),
+        _ => format!("{}e{exponent:+03}", trim(digits)),
+    }
+}
+
 fn format_series_index(value: f64) -> String {
     if !value.is_finite() {
         return String::new();
@@ -396,202 +411,26 @@ fn clean_pubdate(raw: Option<&str>) -> Option<String> {
     Some(iso)
 }
 
-const ISO639_2_TO_1: &[(&str, &str)] = &[
-    ("aar", "aa"),
-    ("abk", "ab"),
-    ("afr", "af"),
-    ("aka", "ak"),
-    ("amh", "am"),
-    ("ara", "ar"),
-    ("arg", "an"),
-    ("asm", "as"),
-    ("ava", "av"),
-    ("ave", "ae"),
-    ("aym", "ay"),
-    ("aze", "az"),
-    ("bak", "ba"),
-    ("bam", "bm"),
-    ("bel", "be"),
-    ("ben", "bn"),
-    ("bis", "bi"),
-    ("bod", "bo"),
-    ("bos", "bs"),
-    ("bre", "br"),
-    ("bul", "bg"),
-    ("cat", "ca"),
-    ("ces", "cs"),
-    ("cha", "ch"),
-    ("che", "ce"),
-    ("chu", "cu"),
-    ("chv", "cv"),
-    ("cor", "kw"),
-    ("cos", "co"),
-    ("cre", "cr"),
-    ("cym", "cy"),
-    ("dan", "da"),
-    ("deu", "de"),
-    ("div", "dv"),
-    ("dzo", "dz"),
-    ("ell", "el"),
-    ("eng", "en"),
-    ("epo", "eo"),
-    ("est", "et"),
-    ("eus", "eu"),
-    ("ewe", "ee"),
-    ("fao", "fo"),
-    ("fas", "fa"),
-    ("fij", "fj"),
-    ("fin", "fi"),
-    ("fra", "fr"),
-    ("fry", "fy"),
-    ("ful", "ff"),
-    ("gla", "gd"),
-    ("gle", "ga"),
-    ("glg", "gl"),
-    ("glv", "gv"),
-    ("grn", "gn"),
-    ("guj", "gu"),
-    ("hat", "ht"),
-    ("hau", "ha"),
-    ("hbs", "sh"),
-    ("heb", "he"),
-    ("her", "hz"),
-    ("hin", "hi"),
-    ("hmo", "ho"),
-    ("hrv", "hr"),
-    ("hun", "hu"),
-    ("hye", "hy"),
-    ("ibo", "ig"),
-    ("ido", "io"),
-    ("iii", "ii"),
-    ("iku", "iu"),
-    ("ile", "ie"),
-    ("ina", "ia"),
-    ("ind", "id"),
-    ("ipk", "ik"),
-    ("isl", "is"),
-    ("ita", "it"),
-    ("jav", "jv"),
-    ("jpn", "ja"),
-    ("kal", "kl"),
-    ("kan", "kn"),
-    ("kas", "ks"),
-    ("kat", "ka"),
-    ("kau", "kr"),
-    ("kaz", "kk"),
-    ("khm", "km"),
-    ("kik", "ki"),
-    ("kin", "rw"),
-    ("kir", "ky"),
-    ("kom", "kv"),
-    ("kon", "kg"),
-    ("kor", "ko"),
-    ("kua", "kj"),
-    ("kur", "ku"),
-    ("lao", "lo"),
-    ("lat", "la"),
-    ("lav", "lv"),
-    ("lim", "li"),
-    ("lin", "ln"),
-    ("lit", "lt"),
-    ("ltz", "lb"),
-    ("lub", "lu"),
-    ("lug", "lg"),
-    ("mah", "mh"),
-    ("mal", "ml"),
-    ("mar", "mr"),
-    ("mkd", "mk"),
-    ("mlg", "mg"),
-    ("mlt", "mt"),
-    ("mon", "mn"),
-    ("mri", "mi"),
-    ("msa", "ms"),
-    ("mya", "my"),
-    ("nau", "na"),
-    ("nav", "nv"),
-    ("nbl", "nr"),
-    ("nde", "nd"),
-    ("ndo", "ng"),
-    ("nep", "ne"),
-    ("nld", "nl"),
-    ("nno", "nn"),
-    ("nob", "nb"),
-    ("nor", "no"),
-    ("nya", "ny"),
-    ("oci", "oc"),
-    ("oji", "oj"),
-    ("ori", "or"),
-    ("orm", "om"),
-    ("oss", "os"),
-    ("pan", "pa"),
-    ("pli", "pi"),
-    ("pol", "pl"),
-    ("por", "pt"),
-    ("pus", "ps"),
-    ("que", "qu"),
-    ("roh", "rm"),
-    ("ron", "ro"),
-    ("run", "rn"),
-    ("rus", "ru"),
-    ("sag", "sg"),
-    ("san", "sa"),
-    ("sin", "si"),
-    ("slk", "sk"),
-    ("slv", "sl"),
-    ("sme", "se"),
-    ("smo", "sm"),
-    ("sna", "sn"),
-    ("snd", "sd"),
-    ("som", "so"),
-    ("sot", "st"),
-    ("spa", "es"),
-    ("sqi", "sq"),
-    ("srd", "sc"),
-    ("srp", "sr"),
-    ("ssw", "ss"),
-    ("sun", "su"),
-    ("swa", "sw"),
-    ("swe", "sv"),
-    ("tah", "ty"),
-    ("tam", "ta"),
-    ("tat", "tt"),
-    ("tel", "te"),
-    ("tgk", "tg"),
-    ("tgl", "tl"),
-    ("tha", "th"),
-    ("tir", "ti"),
-    ("ton", "to"),
-    ("tsn", "tn"),
-    ("tso", "ts"),
-    ("tuk", "tk"),
-    ("tur", "tr"),
-    ("twi", "tw"),
-    ("uig", "ug"),
-    ("ukr", "uk"),
-    ("urd", "ur"),
-    ("uzb", "uz"),
-    ("ven", "ve"),
-    ("vie", "vi"),
-    ("vol", "vo"),
-    ("wln", "wa"),
-    ("wol", "wo"),
-    ("xho", "xh"),
-    ("yid", "yi"),
-    ("yor", "yo"),
-    ("zha", "za"),
-    ("zho", "zh"),
-    ("zul", "zu"),
-];
+// A sideloaded book belongs in the same series as its store editions.
+fn purchased_series(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    conn.prepare(
+        "SELECT Series, SeriesID FROM content
+         WHERE BookID IS NULL AND Series IS NOT NULL AND SeriesID IS NOT NULL
+         AND ContentID NOT LIKE 'file:///mnt/%' AND ContentID NOT LIKE '/mnt/%'
+         ORDER BY ContentID",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
 
-fn kobo_language_code(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(canon) = bindery_formats::languages::canonical(trimmed) {
-        if let Ok(idx) = ISO639_2_TO_1.binary_search_by_key(&canon, |(k, _)| *k) {
-            return ISO639_2_TO_1[idx].1.to_owned();
-        }
-        return canon.to_owned();
+fn plugboard_format(content_id: &str) -> &str {
+    if content_id.to_ascii_lowercase().ends_with(".kepub.epub") {
+        return "kepub";
     }
-    trimmed.to_owned()
+    Path::new(content_id)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("kepub")
 }
 
 fn sql_values_equal(a: &Sql, b: &Sql) -> bool {
@@ -679,6 +518,21 @@ pub(crate) fn sync_for_device_storage(
     }
     let col = |name: &str| cols.get(&name.to_ascii_lowercase()).cloned();
 
+    let series_list = settings.update_series
+        && crate::kobo_catalogue::supports_series_list(
+            ver,
+            &crate::kobo_catalogue::firmware(&root),
+        );
+    let store_ids = if series_list
+        && !settings.force_series_id
+        && col("SeriesID").is_some()
+        && col("Series").is_some()
+    {
+        purchased_series(&kobo_db).map_err(io::Error::other)?
+    } else {
+        BTreeMap::new()
+    };
+
     let mut report = SyncReport::default();
     let mut pending_writes: Vec<(String, Vec<(String, Sql)>)> = Vec::new();
 
@@ -703,15 +557,32 @@ pub(crate) fn sync_for_device_storage(
             continue;
         }
 
-        let meta = bindery_catalogue::plugboard::apply_with_stored(
-            &raw_meta,
-            &plugboards,
-            "device_db",
-            device,
-            Some(&stored),
-        )
-        .map_err(io::Error::other)?
-        .into_owned();
+        // calibre tries the actual format, then EPUB for KEPUB. Keep Bindery's
+        // device_db rules as the fallback for existing libraries.
+        let mut meta = std::borrow::Cow::Borrowed(&raw_meta);
+        if settings.update_core_metadata {
+            let format = plugboard_format(&content_id).to_ascii_lowercase();
+            for candidate in [
+                Some(format.as_str()),
+                (format == "kepub").then_some("epub"),
+                Some("device_db"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                meta = bindery_catalogue::plugboard::apply_with_stored(
+                    &raw_meta,
+                    &plugboards,
+                    candidate,
+                    device,
+                    Some(&stored),
+                )
+                .map_err(io::Error::other)?;
+                if matches!(meta, std::borrow::Cow::Owned(_)) {
+                    break;
+                }
+            }
+        }
         let mut updates: Vec<(String, Sql)> = Vec::new();
 
         // 1. Series metadata
@@ -723,19 +594,6 @@ pub(crate) fn sync_for_device_storage(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let series_index = meta["series_index"].as_f64();
-            let current_series: Option<String> = kobo_db
-                .query_row(
-                    &format!(
-                        "SELECT \"{series_col}\" FROM content WHERE ContentID = ? AND BookID IS NULL"
-                    ),
-                    [&content_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(io::Error::other)?
-                .flatten();
-
-            let series_changed = current_series.as_deref() != series;
             let series_number = if series.is_some() {
                 if settings.use_series_index_template
                     && !settings.series_index_template.trim().is_empty()
@@ -750,7 +608,7 @@ pub(crate) fn sync_for_device_storage(
                     }
                 } else {
                     series_index
-                        .map(format_series_index)
+                        .map(kobo_series_number)
                         .filter(|s| !s.is_empty())
                 }
             } else {
@@ -769,39 +627,16 @@ pub(crate) fn sync_for_device_storage(
                         .map_or(Sql::Null, |s| Sql::Text(s.clone())),
                 ));
             }
-            if let Some(id_col) = col("SeriesID") {
-                let current_id: Option<String> = kobo_db
-                    .query_row(
-                        &format!(
-                            "SELECT \"{id_col}\" FROM content WHERE ContentID = ? AND BookID IS NULL"
-                        ),
-                        [&content_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(io::Error::other)?
-                    .flatten();
-                let need_id = settings.force_series_id
-                    || series_changed
-                    || (series.is_some() && current_id.as_deref().is_none_or(str::is_empty));
-                if need_id {
-                    updates.push((
-                        id_col,
-                        series.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
-                    ));
+            if settings.force_series_id || (series_list && !is_purchased_kepub) {
+                if let Some(id_col) = col("SeriesID") {
+                    let id = series.map(|name| store_ids.get(name).map_or(name, String::as_str));
+                    updates.push((id_col, id.map_or(Sql::Null, |s| Sql::Text(s.to_owned()))));
                 }
-            }
-            if let Some(float_col) = col("SeriesNumberFloat") {
-                let float_val = if series.is_some() {
-                    series_number
-                        .as_deref()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .or(series_index)
-                        .filter(|v| v.is_finite())
-                } else {
-                    None
-                };
-                updates.push((float_col, float_val.map_or(Sql::Null, Sql::Real)));
+                if let Some(float_col) = col("SeriesNumberFloat") {
+                    // The display template can be arbitrary text, including a different number.
+                    let index = series.and(series_index).filter(|v| v.is_finite());
+                    updates.push((float_col, index.map_or(Sql::Null, Sql::Real)));
+                }
             }
         }
 
@@ -901,7 +736,7 @@ pub(crate) fn sync_for_device_storage(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(kobo_language_code);
+                    .map(str::to_owned);
                 updates.push((lang_col, lang.map_or(Sql::Null, Sql::Text)));
             }
         }
@@ -926,7 +761,20 @@ pub(crate) fn sync_for_device_storage(
             updates
                 .into_iter()
                 .zip(existing)
-                .filter_map(|((c, desired), current)| {
+                .filter_map(|((c, mut desired), current)| {
+                    if c.eq_ignore_ascii_case("Language")
+                        && let Sql::Text(language) = &desired
+                    {
+                        let original = match &current {
+                            Sql::Text(text) => Some(text.as_str()),
+                            _ => None,
+                        };
+                        let normalized =
+                            bindery_formats::languages::for_opf(original.into_iter(), language);
+                        if let Some(code) = normalized.into_iter().next() {
+                            desired = Sql::Text(code);
+                        }
+                    }
                     (!sql_values_equal(&current, &desired)).then_some((c, desired))
                 })
                 .collect()
@@ -974,6 +822,21 @@ pub(crate) fn sync_for_device_storage(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn kobo_series_display_uses_six_significant_digits() {
+        for (value, expected) in [
+            (0., "0"),
+            (2.5, "2.5"),
+            (1.23456789, "1.23457"),
+            (0.00001234, "1.234e-05"),
+            (1234567., "1.23457e+06"),
+            (100000., "100000"),
+            (999999.9, "1e+06"),
+        ] {
+            assert_eq!(kobo_series_number(value), expected);
+        }
+    }
 
     #[test]
     fn sync_skips_unsupported_dbversion_and_rejects_symlink_db() {

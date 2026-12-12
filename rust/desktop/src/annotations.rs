@@ -10,8 +10,8 @@ use crate::{
     },
 };
 use bindery_catalogue::annotations::{Annotation, NewAnnotation};
-use rune::{El, ScrollSpec, TextEdit, Tx, col, row};
-use rune_kit::{Field, ScrollBar};
+use rune::{El, TextEdit, Tx, col, row};
+use rune_kit::Field;
 use std::path::PathBuf;
 
 pub struct Pane {
@@ -259,7 +259,7 @@ impl State {
             .map(|f| f.name.to_ascii_uppercase())
             .unwrap_or_else(|| "EPUB".to_owned());
         let fallback_filter = pane.reload_filter(Some(book_id));
-        let opts = dialog("Import annotations (PDF, Kindle Clippings, KOReader Lua, Calibre JSON)")
+        let opts = dialog("Import annotations (PDF, Kindle Clippings, KOReader Lua, calibre JSON)")
             .filter(
                 "Annotations",
                 &["pdf", "txt", "lua", "json", "calibre-annotations"],
@@ -335,7 +335,7 @@ impl State {
                 "jsonld",
             ),
             _ => (
-                "Export annotations as Calibre JSON",
+                "Export annotations as calibre JSON",
                 "annotations.calibre-annotations",
                 "calibre-annotations",
             ),
@@ -519,7 +519,7 @@ fn annotations_controls_card(
         ))
         .child(button(
             "ann-export-json",
-            "Export Calibre JSON…",
+            "Export calibre JSON…",
             p,
             ready && !pane.items.is_empty(),
             |s, tx| s.export_annotations_as("calibre", tx),
@@ -623,7 +623,8 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
                             }
                         },
                     )
-                    .grow(2.),
+                    .grow(2.)
+                    .min_w(0.),
                 )
                 .child(
                     text_field(
@@ -819,7 +820,6 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
 }
 
 pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
-    let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let active_book = pane.book_id.or(s.selected).and_then(|id| {
         s.library
@@ -838,7 +838,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .w_full()
         .center_y()
         .gap(8.)
-        .child(headline(page_title, p).grow(1.))
+        .child(headline(page_title, p).grow(1.).min_w(0.).truncate())
         .child(button(
             "annotations-close",
             "Back to library",
@@ -852,9 +852,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         ));
 
     let mut content = col()
-        .w(960.)
-        .h_full()
-        .min_h(0.)
+        .shrink_by(0.)
         .gap(12.)
         .child(annotations_controls_card(s, pane, active_book, p));
 
@@ -888,7 +886,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     if filtered {
                         "Try broadening your search query or clearing active annotation filters."
                     } else {
-                        "Add a highlight, bookmark, or note above, or import from a PDF, Kindle My Clippings.txt, Kobo reader, KOReader sidecar, or Calibre JSON."
+                        "Add a highlight, bookmark, or note above, or import from a PDF, Kindle My Clippings.txt, Kobo reader, KOReader sidecar, or calibre JSON."
                     },
                     p,
                 )
@@ -915,17 +913,6 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             list = list.child(annotation_item_card(pane, ann, ready, p));
         }
     }
-
-    let scroll = col()
-        .key("ann-scroll")
-        .w_full()
-        .min_h(0.)
-        .grow(1.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list)
-        .scroll_bar(kit);
 
     col()
         .key("annotations-pane")
@@ -955,14 +942,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             false
         })
         .child(top_bar(bar, p))
-        .child(
-            row()
-                .w_full()
-                .min_h(0.)
-                .grow(1.)
-                .padding(20.)
-                .child(rune::el().grow(1.))
-                .child(content.child(scroll))
-                .child(rune::el().grow(1.)),
-        )
+        .child(crate::theme::scroll_page(
+            "ann-scroll",
+            content.child(list),
+            960.,
+            p,
+        ))
 }

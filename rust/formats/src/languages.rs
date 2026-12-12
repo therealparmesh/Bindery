@@ -124,7 +124,7 @@ pub(crate) fn bcp47(raw: &str) -> Option<String> {
 }
 
 /// OPF updates keep a publisher's script/country suffix unless the new metadata specifies one.
-pub(crate) fn for_opf<'a>(original: impl Iterator<Item = &'a str>, requested: &str) -> Vec<String> {
+pub fn for_opf<'a>(original: impl Iterator<Item = &'a str>, requested: &str) -> Vec<String> {
     let originals: HashMap<_, _> = original
         .filter_map(locale)
         .map(|(code, script, country)| (code, (script, country)))

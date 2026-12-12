@@ -339,8 +339,8 @@ pub fn title_sm(value: impl Into<String>, p: Palette) -> El {
 }
 
 pub fn section(value: &str, p: Palette) -> El {
-    text(value.to_uppercase())
-        .font(TextStyle::new(11., 680.))
+    text(value.to_owned())
+        .font(TextStyle::new(12.5, 650.))
         .color(p.on_surface_variant)
 }
 
@@ -390,6 +390,28 @@ pub fn top_bar(content: El, p: Palette) -> El {
                 .child(content),
         )
         .child(Divider::horizontal().build(kit_ref(p)))
+}
+
+/// Scroll the form and results together so a tall form cannot hide the results.
+pub(crate) fn scroll_page(key: &'static str, content: El, max_width: f32, p: Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .padding(20.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .w_full()
+                .shrink_by(0.)
+                .child(rune::el().grow(1.))
+                .child(content.w_full().max_w(max_width))
+                .child(rune::el().grow(1.)),
+        )
+        .scroll_bar(kit_ref(p))
 }
 
 /// Clean elevated content surface (e.g., data table or primary pane).
