@@ -66,10 +66,20 @@ fn render_thumbnail(
     if !attr.file_type().is_file() {
         return Ok(None);
     }
-    let mut img = ImageReader::open(cover)?
+    let img = ImageReader::open(cover)?
         .with_guessed_format()?
         .decode()
         .map_err(io::Error::other)?;
+    encode_thumbnail(img, width, height, quality, preserve_aspect).map(Some)
+}
+
+pub(crate) fn encode_thumbnail(
+    mut img: DynamicImage,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+    preserve_aspect: bool,
+) -> io::Result<Thumbnail> {
     let height = height.clamp(1, 2048);
     img = if preserve_aspect {
         let max_w = width.map(|w| w.clamp(1, 2048)).unwrap_or(height);
@@ -92,11 +102,11 @@ fn render_thumbnail(
     JpegEncoder::new_with_quality(&mut jpeg, quality)
         .encode_image(&DynamicImage::ImageRgb8(img.to_rgb8()))
         .map_err(io::Error::other)?;
-    Ok(Some(Thumbnail {
+    Ok(Thumbnail {
         width,
         height,
         jpeg,
-    }))
+    })
 }
 
 #[cfg(test)]

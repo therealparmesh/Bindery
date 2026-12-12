@@ -106,10 +106,17 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
             } else {
                 format!("{stem}_6090.t2b")
             };
-            store(parent, &name, &bookeen(decoded()?, four)?)
+            let img = decoded()?.or_else(|| generated(book).ok());
+            store(parent, &name, &bookeen(img, four)?)
         }
         "PDNOVEL" | "PDNOVEL_KOBO" | "LUMIREAD" => {
-            let Some(t) = thumb else { return Ok(()) };
+            let jpeg = match thumb {
+                Some(t) => t.jpeg,
+                None => encode(
+                    &generated(book)?.resize(height, height, FilterType::Lanczos3),
+                    ImageFormat::Jpeg,
+                )?,
+            };
             let (dir, name) = match model {
                 "LUMIREAD" => (
                     parent
@@ -121,7 +128,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
                 "PDNOVEL_KOBO" => (parent.join(".thumbnail"), format!("{stem}.jpg")),
                 _ => (parent.into(), format!("{stem}.jpg")),
             };
-            store(&dir, &name, &t.jpeg)
+            store(&dir, &name, &jpeg)
         }
         _ => {
             let img = match decoded()? {
@@ -156,6 +163,43 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
                     parent,
                     &format!("{stem}.jpg"),
                     &encode(&img, ImageFormat::Jpeg)?,
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readers_without_library_art_receive_model_specific_thumbnails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let book = TransferBook {
+            file: root.join("original.epub"),
+            format: "epub".into(),
+            metadata: serde_json::json!({"title":"Harbour","authors":["A Writer"]}),
+            plugboards: Default::default(),
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        for (model, path) in [
+            ("CYBOOK", "books/Book_6090.t2b"),
+            ("ORIZON", "books/Book.epub.thn"),
+            ("PDNOVEL", "books/Book.jpg"),
+            ("PDNOVEL_KOBO", "books/.thumbnail/Book.jpg"),
+            ("LUMIREAD", "covers/Book.epub.jpg"),
+        ] {
+            write(root, Path::new("books/Book.epub"), &book, model).unwrap();
+            let data = std::fs::read(root.join(path)).unwrap();
+            match model {
+                "CYBOOK" => assert_eq!(data.len(), 96 * 144 / 4),
+                "ORIZON" => assert!(data.starts_with(b"t4bp") && data.len() == 4 + 96 * 144 / 2),
+                _ => assert_eq!(
+                    image::load_from_memory(&data).unwrap().height(),
+                    if model == "LUMIREAD" { 200 } else { 130 }
                 ),
             }
         }

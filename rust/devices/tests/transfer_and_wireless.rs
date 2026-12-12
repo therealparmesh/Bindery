@@ -51,9 +51,9 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert!(sent.uuid.as_deref().is_some_and(|u| !u.is_empty()));
     assert_eq!(sent.application_id, Some(id));
 
-    // Check driveinfo.calibre for FOLDER_DEVICE (no leading dot, matching stock Calibre)
+    // Check driveinfo.calibre for FOLDER_DEVICE (runtime driver)
     let driveinfo: Value =
-        serde_json::from_slice(&fs::read(dev.join("driveinfo.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
     let store_uuid = driveinfo["device_store_uuid"].as_str().unwrap().to_owned();
     assert!(!store_uuid.is_empty());
     assert_eq!(driveinfo["device_name"], "Folder Device");
@@ -64,7 +64,19 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     );
     assert_eq!(driveinfo["calibre_version"], "9.20.0");
     assert!(driveinfo["date_last_connected"].as_str().is_some());
-    assert_eq!(driveinfo["prefix"], "");
+    let full = dev
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_eq!(
+        driveinfo["prefix"],
+        format!("{}/", full.trim_start_matches("//?/"))
+    );
+    let mut custom = driveinfo.clone();
+    custom["device_name"] = json!("Ada's Reader");
+    custom["prefix"] = json!("/previous/mount/");
+    fs::write(dev.join(".driveinfo.calibre"), custom.to_string()).unwrap();
     assert!(!dev.join(".bindery-device.lock").exists());
 
     // Reopening preserves device_store_uuid
@@ -79,12 +91,14 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert_eq!(listed[0].uuid, sent.uuid);
     assert_eq!(listed[0].application_id, Some(id));
     let driveinfo2: Value =
-        serde_json::from_slice(&fs::read(dev.join("driveinfo.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
     assert_eq!(driveinfo2["device_store_uuid"], store_uuid);
+    assert_eq!(driveinfo2["device_name"], "Ada's Reader");
+    assert_eq!(driveinfo2["prefix"], driveinfo["prefix"]);
 
     // Check metadata.calibre schema
     let cache: Vec<Value> =
-        serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();
     assert_eq!(cache.len(), 1);
     let rec = &cache[0];
     assert_eq!(rec["pubdate"], "None");
@@ -172,7 +186,7 @@ fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
     assert_eq!(books[0].title, "The Odyssey Revised");
     assert_eq!(books[0].path, sent.path);
     let cache: Vec<Value> =
-        serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();
     assert_eq!(cache[0]["publisher"], "Bindery Press");
     assert_eq!(cache[0]["lpath"], sent.path);
 }

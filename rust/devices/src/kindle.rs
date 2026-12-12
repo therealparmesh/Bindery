@@ -1,4 +1,5 @@
 //! USB Kindle cover restoration, read-only collections and MOBI page maps.
+pub(crate) mod assets;
 mod kfx;
 mod pages;
 use crate::{DeviceBook, TransferBook, covers};

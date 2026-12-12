@@ -71,6 +71,52 @@ pub(crate) fn is_tolino(product: u16, main: Option<&Path>) -> bool {
         })
 }
 
+/// KOBOTOUCH.set_device_name reads the final version-file field for
+/// readers sharing the 2024 product ID. Unknown models keep the family name.
+pub(crate) fn device_name(product: u16, main: Option<&Path>) -> &'static str {
+    match product {
+        0x4203 => "Kobo Aura",
+        0x4226 => "Kobo Aura Edition 2",
+        0x4193 => "Kobo Aura HD",
+        0x4213 => "Kobo Aura H2O",
+        0x4227 => "Kobo Aura H2O Edition 2",
+        0x4173 => "Kobo Glo",
+        0x4223 => "Kobo Glo HD",
+        0x4183 => "Kobo Mini",
+        0x4163 => "Kobo Touch",
+        0x4224 => "Kobo Touch 2",
+        0x4225 => "Kobo Aura ONE",
+        0x4228 => "Kobo Clara HD",
+        0x4229 => "Kobo Forma",
+        0x4232 => "Kobo Libra H2O",
+        0x4230 => "Kobo Nia",
+        0x4233 => "Kobo Elipsa",
+        0x4231 => "Kobo Sage",
+        0x4234 => "Kobo Libra 2",
+        0x4235 => "Kobo Clara 2E",
+        0x4236 => "Kobo Elipsa 2E",
+        0x4238 => "Kobo Clara Colour",
+        0x4239 => "Kobo Clara BW",
+        0x5237 => "Tolino Vision Color",
+        0x5238 => "Tolino Shine Color",
+        0x5239 => "Tolino Shine 5",
+        0x4237 => {
+            let version = main.map(version_info).unwrap_or_default();
+            let model = version.trim().rsplit(',').next().unwrap_or_default();
+            match model.get(model.len().saturating_sub(3)..) {
+                Some("390") => "Kobo Libra Colour",
+                Some("391") => "Kobo Clara BW",
+                Some("393") => "Kobo Clara Colour",
+                Some("690") => "Tolino Vision Color",
+                Some("691") => "Tolino Shine 5",
+                Some("693") => "Tolino Shine Color",
+                _ => "Kobo eReader",
+            }
+        }
+        _ => "Kobo eReader",
+    }
+}
+
 pub(super) fn screen(product: u16, model: &str) -> (Size, bool) {
     // The original 2024 product ID is shared by six readers. Nickel's final
     // version-file field distinguishes their screen and cache conventions.

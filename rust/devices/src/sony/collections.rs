@@ -20,10 +20,42 @@ pub(super) struct FirmwareBook {
     pub modified: i64,
 }
 
+#[derive(Default)]
 pub(crate) struct Plan {
+    pub(super) covers: BTreeMap<String, super::Artwork>,
     pub order: BTreeMap<String, Vec<String>>,
     pub remove: BTreeMap<String, Vec<String>>,
     pub(super) titles: BTreeMap<String, FirmwareBook>,
+    pub(super) periodicals: BTreeMap<String, (String, i64)>,
+}
+
+// PRS-T1 uses the publication's name separately from the dated issue title.
+pub(super) fn periodical(metadata: &Value) -> Option<(String, i64)> {
+    let tags = metadata["tags"].as_array()?;
+    if !tags.iter().any(|tag| tag == "News") {
+        return None;
+    }
+    let date = chrono::DateTime::parse_from_rfc3339(metadata["pubdate"].as_str()?).ok()?;
+    if date.date_naive() < chrono::NaiveDate::from_ymd_opt(2010, 10, 17)? {
+        return None;
+    }
+    let title = metadata["title"].as_str()?;
+    let name = title
+        .split_once('[')
+        .map(|(name, _)| name.trim())
+        .filter(|name| name.chars().count() >= 4)
+        .or_else(|| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .find(|tag| *tag != "News" && !tag.is_empty())
+        })
+        .unwrap_or(title);
+    // calibre uses time.mktime on the issue's local wall-clock fields.
+    let published = date
+        .naive_local()
+        .and_local_timezone(chrono::Local)
+        .earliest()?;
+    Some((name.into(), published.timestamp() * 1000))
 }
 
 struct Rules {
@@ -269,6 +301,7 @@ pub(crate) fn plan(
     {
         actual.push(DeviceBook::from_metadata(meta)?);
     }
+    let refresh_covers = incoming.is_none() && settings["extra_customization"][2] == true;
     let db = if rules.auto {
         library
             .map(|p| {
@@ -295,11 +328,7 @@ pub(crate) fn plan(
         .map_err(io::Error::other)?;
     let mut touched = BTreeSet::new();
     let mut ranked: BTreeMap<String, Vec<(String, Rank)>> = BTreeMap::new();
-    let mut plan = Plan {
-        order: BTreeMap::new(),
-        remove: BTreeMap::new(),
-        titles: BTreeMap::new(),
-    };
+    let mut plan = Plan::default();
     let mut by_path: BTreeMap<String, usize> = cache
         .iter()
         .enumerate()
@@ -324,16 +353,24 @@ pub(crate) fn plan(
         {
             m = meta.clone();
             refresh = true;
-        } else if let (Some(db), Some(lib), Some(uuid)) = (&db, library, old["uuid"].as_str()) {
+        } else if let (Some(db), Some(lib), Some(uuid)) =
+            (&db, library, old["uuid"].as_str().filter(|s| !s.is_empty()))
+        {
             use rusqlite::OptionalExtension;
             let id = db
-                .query_row("SELECT id FROM books WHERE uuid=?", [uuid], |r| {
-                    r.get::<_, i64>(0)
+                .query_row("SELECT id,path FROM books WHERE uuid=?", [uuid], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })
                 .optional()
                 .map_err(io::Error::other)?;
-            if let Some(id) = id {
+            if let Some((id, dir)) = id {
                 let fields = bindery_catalogue::metadata(lib, id).map_err(io::Error::other)?;
+                if refresh_covers
+                    && let Ok(dir) = folder::verify_no_symlinks_within(lib, &lib.join(dir))
+                {
+                    plan.covers
+                        .insert(b.path.clone(), super::Artwork::new(&dir, &fields));
+                }
                 for k in [
                     "title",
                     "title_sort",
@@ -408,6 +445,12 @@ pub(crate) fn plan(
             }
         }
         if refresh {
+            if profile.config == "PRST1"
+                && b.path.to_ascii_lowercase().ends_with(".epub")
+                && let Some(issue) = periodical(&m)
+            {
+                plan.periodicals.insert(b.path.clone(), issue);
+            }
             let generated = rules.groups(&m, &[], true);
             m["_rune_sony_collections"] = json!(generated.keys().collect::<Vec<_>>());
             if rules.auto && new_path != Some(b.path.as_str()) {

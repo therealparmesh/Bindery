@@ -1,4 +1,6 @@
 //! APNX page-map offsets for sideloaded Kindle books.
+mod huff;
+
 use crate::TransferBook;
 use serde_json::Value;
 use std::io;
@@ -29,22 +31,40 @@ fn markup(path: &std::path::Path, length: u32) -> Option<Vec<u8>> {
     file.read_exact(&mut directory).ok()?;
     let offset = |i| super::word(&directory, i * 8).map(u64::from);
     file.seek(SeekFrom::Start(offset(0)?)).ok()?;
-    let mut first = [0; 16];
+    let mut first = [0; 24];
     file.read_exact(&mut first).ok()?;
     let compression = u16::from_be_bytes([first[0], first[1]]);
     let records = usize::from(u16::from_be_bytes([first[8], first[9]]));
-    if first[12..14] != [0, 0] || records >= count || !matches!(compression, 1 | 2) {
+    if first[12..14] != [0, 0] || records >= count || !matches!(compression, 1 | 2 | 0x4448) {
         return None;
     }
     let mut flags = [0; 2];
-    if offset(1)?.checked_sub(offset(0)?)? >= 244 {
+    if offset(1)?.checked_sub(offset(0)?)? >= 244
+        && &header[60..68] != b"TEXTREAD"
+        && (0xe4..=500).contains(&super::word(&first, 20)?)
+    {
         file.seek(SeekFrom::Start(offset(0)? + 242)).ok()?;
         file.read_exact(&mut flags).ok()?;
     }
     let flags = u16::from_be_bytes(flags);
-    let mut html = Vec::new();
+    let tables = if compression == 0x4448 {
+        if offset(1)?.checked_sub(offset(0)?)? < 120 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset(0)? + 112)).ok()?;
+        let mut fields = [0; 8];
+        file.read_exact(&mut fields).ok()?;
+        let start = super::word(&fields, 0)? as usize;
+        let n = super::word(&fields, 4)? as usize;
+        if start <= records || n < 2 || start.checked_add(n)? > count {
+            return None;
+        }
+        Some(start..start + n)
+    } else {
+        None
+    };
     let end = file.metadata().ok()?.len();
-    for i in 1..=records {
+    let mut read_record = |i| {
         let start = offset(i)?;
         let size = offset(i + 1).unwrap_or(end).checked_sub(start)?;
         if size > 1024 * 1024 {
@@ -53,6 +73,24 @@ fn markup(path: &std::path::Path, length: u32) -> Option<Vec<u8>> {
         file.seek(SeekFrom::Start(start)).ok()?;
         let mut data = vec![0; size as usize];
         file.read_exact(&mut data).ok()?;
+        Some(data)
+    };
+    let mut dictionaries = Vec::new();
+    let dictionary = if let Some(range) = tables {
+        let mut remaining = 32usize * 1024 * 1024;
+        for i in range {
+            let record = read_record(i)?;
+            remaining = remaining.checked_sub(record.len())?;
+            dictionaries.push(record);
+        }
+        Some(huff::Dictionary::load(&dictionaries)?)
+    } else {
+        None
+    };
+    let mut html = Vec::new();
+    let mut budget = 4 * length as usize + 4096;
+    for i in 1..=records {
+        let mut data = read_record(i)?;
         // Each flagged trailer encodes its own length backwards in 7-bit groups.
         for _ in 0..(flags >> 1).count_ones() {
             let mut size = 0;
@@ -67,10 +105,13 @@ fn markup(path: &std::path::Path, length: u32) -> Option<Vec<u8>> {
         if flags & 1 != 0 {
             data.truncate(data.len().checked_sub(usize::from(data.last()? & 3) + 1)?);
         }
-        if compression == 2 {
-            data = bindery_formats::ebook_rs::decompress_palmdoc(&data);
+        if let Some(dict) = &dictionary {
+            dict.unpack(&data, &mut html, length as usize + 4096, &mut budget, 32)?;
+        } else if compression == 2 {
+            html.extend(bindery_formats::ebook_rs::decompress_palmdoc(&data));
+        } else {
+            html.extend_from_slice(&data);
         }
-        html.extend_from_slice(&data);
         if html.len() >= length as usize {
             break;
         }
@@ -227,4 +268,76 @@ pub(crate) fn read_page_columns(
         metadata[key] = value;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_mobi_matches_calibre_and_cyclic_phrases_fail_safely() {
+        // A direct 8-bit code expands to two phrases. A 9-bit code uses
+        // the range table and leaves seven padding bits in the record.
+        let mut huff = vec![0u8; 1048 + 256];
+        huff[..8].copy_from_slice(b"HUFF\0\0\0\x18");
+        huff[8..12].copy_from_slice(&24u32.to_be_bytes());
+        huff[12..16].copy_from_slice(&1048u32.to_be_bytes());
+        for i in 0..256 {
+            let entry = if i == 128 { 9u32 } else { 0xff88 };
+            huff[24 + 4 * i..28 + 4 * i].copy_from_slice(&entry.to_be_bytes());
+        }
+        huff[1112..1116].copy_from_slice(&256u32.to_be_bytes());
+        huff[1116..1120].copy_from_slice(&259u32.to_be_bytes());
+        let mut cdic = b"CDIC\0\0\0\x10\0\0\0\x04\0\0\0\x02".to_vec();
+        cdic.extend([0; 8]);
+        let first = format!("<html><p>{}</p>", "abc".repeat(800));
+        let mut len = 0;
+        for (i, phrase) in [
+            b"\xfe\xfd".as_slice(),
+            first.as_bytes(),
+            b"<mbp:pagebreak/>",
+            b"<p>Hello</p><mbp:pagebreak/></html>",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = (cdic.len() - 16) as u16;
+            cdic[16 + 2 * i..18 + 2 * i].copy_from_slice(&offset.to_be_bytes());
+            let mut size = phrase.len() as u16;
+            if i != 0 {
+                len += phrase.len() as u32;
+                size |= 0x8000;
+            }
+            cdic.extend(size.to_be_bytes());
+            cdic.extend(phrase);
+        }
+        let mut header = [0u8; 248];
+        header[..2].copy_from_slice(b"DH");
+        header[4..8].copy_from_slice(&len.to_be_bytes());
+        header[9] = 1;
+        header[16..20].copy_from_slice(b"MOBI");
+        header[23] = 232;
+        header[115] = 2;
+        header[119] = 2;
+        let mut file = vec![0u8; 112];
+        file[60..68].copy_from_slice(b"BOOKMOBI");
+        file[77] = 4;
+        for (i, record) in [header.as_slice(), &[0xff, 0x80, 0], &huff, &cdic]
+            .into_iter()
+            .enumerate()
+        {
+            let offset = file.len() as u32;
+            file[78 + 8 * i..82 + 8 * i].copy_from_slice(&offset.to_be_bytes());
+            file.extend(record);
+        }
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), &file).unwrap();
+        let html = markup(temp.path(), len).unwrap();
+        assert_eq!(from_markup(&html, "accurate"), [5, 2248]);
+        assert_eq!(from_markup(&html, "pagebreak"), [2429, 2457]);
+        let nested = file.len() - cdic.len() + 26;
+        file[nested] = 0xff;
+        std::fs::write(temp.path(), &file).unwrap();
+        assert!(markup(temp.path(), len).is_none());
+    }
 }

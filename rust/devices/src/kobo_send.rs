@@ -1,4 +1,5 @@
 //! KOBOTOUCH.upload_books preparation and post-transfer firmware updates.
+mod css;
 use crate::folder::{
     self, Profile, Storage, TransferBook, nullable_bool_false, nullable_bool_true, nullable_text,
 };
@@ -25,6 +26,14 @@ pub struct Settings {
     pub override_kobo_replace_existing: bool,
     #[serde(deserialize_with = "nullable_bool_false")]
     pub modify_css: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
+    pub affect_hyphenation: bool,
+    #[serde(deserialize_with = "nullable_bool_false")]
+    pub disable_hyphenation: bool,
+    pub hyphenation_min_chars: u32,
+    pub hyphenation_min_chars_before: u32,
+    pub hyphenation_min_chars_after: u32,
+    pub hyphenation_limit_lines: u32,
     #[serde(deserialize_with = "nullable_per_device_css")]
     pub per_device_css: String,
 }
@@ -53,6 +62,12 @@ impl Default for Settings {
             template_for_kepubify: String::new(),
             override_kobo_replace_existing: true,
             modify_css: false,
+            affect_hyphenation: false,
+            disable_hyphenation: false,
+            hyphenation_min_chars: 6,
+            hyphenation_min_chars_before: 3,
+            hyphenation_min_chars_after: 3,
+            hyphenation_limit_lines: 2,
             per_device_css: "{}".into(),
         }
     }
@@ -63,7 +78,11 @@ impl Settings {
         if v.is_null() {
             Ok(Self::default())
         } else {
-            serde_json::from_value(v.clone()).map_err(io::Error::other)
+            let mut values = v.clone();
+            if let Some(map) = values.as_object_mut() {
+                map.retain(|key, value| !key.starts_with("hyphenation_") || !value.is_null());
+            }
+            serde_json::from_value(values).map_err(io::Error::other)
         }
     }
     pub fn load() -> io::Result<Self> {
@@ -108,11 +127,12 @@ pub fn effective_product(product: u16, main: Option<&Path>) -> u16 {
     .unwrap_or(product)
 }
 fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<String> {
+    if !prefs.modify_css {
+        return Ok(String::new());
+    }
     let mut all = Vec::new();
     let pid = effective_product(product, main);
-    if prefs.modify_css
-        && let Some(main) = main
-    {
+    if let Some(main) = main {
         let extra = main.join("kobo_extra.css");
         if extra
             .symlink_metadata()
@@ -151,7 +171,13 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn inject_css_in_place(source: &Path, dest: &Path, extra_css: &str) -> io::Result<bool> {
+fn style_book(
+    source: &Path,
+    dest: &Path,
+    extra_css: &str,
+    kepub: bool,
+    justify: bool,
+) -> io::Result<bool> {
     let mut archive = ZipArchive::new(File::open(source)?).map_err(io::Error::other)?;
     let mut has_css = false;
     for i in 0..archive.len() {
@@ -169,51 +195,51 @@ fn inject_css_in_place(source: &Path, dest: &Path, extra_css: &str) -> io::Resul
     }
     let mut writer = ZipWriter::new(File::create(dest)?);
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let safe_css = (!has_css).then(|| bindery_formats::sanitize_extra_css(extra_css));
+    let overrides = css::Overrides::new(extra_css);
+    let safe_css = (kepub || !has_css).then(|| bindery_formats::sanitize_extra_css(extra_css));
     let mut modified = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
         let name = entry.name().map_err(io::Error::other)?.into_owned();
-        if !entry.is_dir() && has_css && name.to_ascii_lowercase().ends_with(".css") {
+        let sheet = name.to_ascii_lowercase().ends_with(".css");
+        let html = safe_css.is_some() && is_html_entry(&name);
+        if !entry.is_dir() && ((sheet && (!kepub || overrides.active())) || html) {
             let mut data = Vec::new();
             entry.read_to_end(&mut data)?;
-            if !data.is_empty() && !data.ends_with(b"\n") {
-                data.push(b'\n');
-            }
-            data.push(b'\n');
-            data.extend_from_slice(extra_css.as_bytes());
-            if !data.ends_with(b"\n") {
-                data.push(b'\n');
+            if sheet {
+                if overrides.active()
+                    && let Ok(text) = std::str::from_utf8(&data)
+                {
+                    data = overrides.apply(text, kepub).into_bytes();
+                }
+                if !kepub {
+                    data.extend_from_slice(b"\n\n");
+                    data.extend_from_slice(extra_css.as_bytes());
+                    data.push(b'\n');
+                    modified = true;
+                }
+            } else if let (Ok(text), Some(css)) = (std::str::from_utf8(&data), safe_css.as_deref())
+            {
+                let mut updated = if kepub && (overrides.active() || justify) {
+                    overrides.inline(text, justify)
+                } else {
+                    text.to_owned()
+                };
+                if !css.trim().is_empty()
+                    && let Some(pos) = find_ascii_case_insensitive(&updated, "</head>")
+                {
+                    updated.insert_str(
+                        pos,
+                        &format!("\n<style type=\"text/css\">\n{css}\n</style>\n"),
+                    );
+                }
+                modified |= justify || updated != text;
+                data = updated.into_bytes();
             }
             writer
                 .start_file(&name, deflated)
                 .map_err(io::Error::other)?;
             writer.write_all(&data)?;
-            modified = true;
-        } else if !entry.is_dir() && !has_css && is_html_entry(&name) {
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-            if let Ok(text) = std::str::from_utf8(&data)
-                && let Some(pos) = find_ascii_case_insensitive(text, "</head>")
-            {
-                let safe_css = safe_css.as_deref().unwrap_or_default();
-                let mut updated = String::with_capacity(text.len() + safe_css.len() + 48);
-                updated.push_str(&text[..pos]);
-                updated.push_str("\n<style type=\"text/css\">\n");
-                updated.push_str(safe_css);
-                updated.push_str("\n</style>\n");
-                updated.push_str(&text[pos..]);
-                writer
-                    .start_file(&name, deflated)
-                    .map_err(io::Error::other)?;
-                writer.write_all(updated.as_bytes())?;
-                modified = true;
-            } else {
-                writer
-                    .start_file(&name, deflated)
-                    .map_err(io::Error::other)?;
-                writer.write_all(&data)?;
-            }
         } else {
             writer.raw_copy_file(entry).map_err(io::Error::other)?;
         }
@@ -264,7 +290,13 @@ pub(super) fn prepare(
         return Ok(None);
     }
     let convert = can_convert;
-    let css = css_for(main, product, &prefs)?;
+    let mut css = css_for(main, product, &prefs)?;
+    if convert {
+        let hyphens = prefs.hyphenation();
+        if !hyphens.is_empty() {
+            css = format!("{hyphens}\n\n{css}");
+        }
+    }
     if !convert && css.trim().is_empty() {
         return Ok(None);
     }
@@ -282,14 +314,23 @@ pub(super) fn prepare(
         kepub: convert,
         output_kepub: convert || book.format == "kepub",
     };
-    if !convert && inject_css_in_place(source, &new.file(), &css).unwrap_or(false) {
-        return Ok(Some(new));
+    if convert {
+        let justify = bindery_catalogue::conversion_preferences::kepub_prefer_justification()
+            .unwrap_or(false);
+        if !justify && css.trim().is_empty() {
+            bindery_formats::convert(source, &new.file()).map_err(io::Error::other)?;
+        } else {
+            let raw = new.dir.path().join("converted.kepub");
+            bindery_formats::convert(source, &raw).map_err(io::Error::other)?;
+            if !style_book(&raw, &new.file(), &css, true, justify)? {
+                return Err(io::Error::other(
+                    "The converted book has no chapters for Kobo styles.",
+                ));
+            }
+        }
+    } else if !style_book(source, &new.file(), &css, false, false)? {
+        return Ok(None);
     }
-    let opts = bindery_formats::ConvertOptions {
-        extra_css: (!css.trim().is_empty()).then_some(css),
-        ..Default::default()
-    };
-    bindery_formats::convert_with_options(source, &new.file(), &opts).map_err(io::Error::other)?;
     Ok(Some(new))
 }
 

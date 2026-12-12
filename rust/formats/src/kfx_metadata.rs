@@ -553,6 +553,43 @@ pub fn on_reader(path: &Path, root: &Path) -> BookMetadata {
     apply_filename(path, result)
 }
 
+/// Read public companion metadata without extracting paths from the archive.
+pub(crate) fn archive_metadata(path: &Path) -> Result<BookMetadata, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut names = archive
+        .file_names()
+        .filter_map(Result::ok)
+        .filter(|n| n.to_ascii_lowercase().ends_with(".kfx"))
+        .map(|n| n.into_owned())
+        .collect::<Vec<_>>();
+    names.sort_by_key(|name| {
+        !name
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("metadata.kfx"))
+    });
+    let mut budget = METADATA_LIMIT + IMAGE_LIMIT;
+    for name in names {
+        let entry = archive.by_name(&name).map_err(|e| e.to_string())?;
+        if entry.size() > budget {
+            continue;
+        }
+        let mut tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        let size =
+            std::io::copy(&mut entry.take(budget + 1), &mut tmp).map_err(|e| e.to_string())?;
+        budget = budget
+            .checked_sub(size)
+            .ok_or("KFX metadata exceeds the import limit")?;
+        if let Ok(meta) = read(tmp.path())
+            && !matches!(meta.title.trim(), "" | "metadata" | "Unknown")
+        {
+            return Ok(meta);
+        }
+    }
+    Ok(apply_filename(path, None))
+}
+
 /// The general library reader only opens the selected file. Companion assets
 /// belong to the mounted Kindle driver's layout.
 pub(crate) fn library_metadata(path: &Path) -> Result<BookMetadata, String> {
@@ -565,6 +602,19 @@ pub(crate) fn library_metadata(path: &Path) -> Result<BookMetadata, String> {
     } else {
         read(path)
     }
+}
+
+/// Kindle wireless downloads can have a transport suffix in place of a title.
+/// Keep real embedded titles, including those supplied by companion metadata.
+pub fn kindle_title<'a>(stem: &'a str, title: &'a str) -> &'a str {
+    if (title.is_empty()
+        || title == "Unknown"
+        || title.contains("-asin") && title.contains("-type"))
+        && let Some(name) = WIRELESS.captures(stem).and_then(|c| c.get(1))
+    {
+        return name.as_str();
+    }
+    title
 }
 
 fn apply_filename(path: &Path, result: Option<BookMetadata>) -> BookMetadata {
@@ -583,10 +633,9 @@ fn apply_filename(path: &Path, result: Option<BookMetadata>) -> BookMetadata {
             ..Default::default()
         }
     });
-    if (m.title == "Unknown" || m.title.contains("-asin") && m.title.contains("-type"))
-        && let Some(c) = WIRELESS.captures(filename)
-    {
-        m.title = c[1].into();
+    let title = kindle_title(filename, &m.title);
+    if title != m.title {
+        m.title = title.to_owned();
     }
     m
 }

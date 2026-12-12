@@ -39,6 +39,34 @@ fn author(metadata: &Value, settings: &Value, t1: bool) -> String {
     list.join(" & ")
 }
 
+pub(super) struct Artwork {
+    dir: PathBuf,
+    title: String,
+    authors: String,
+}
+impl Artwork {
+    fn new(dir: &Path, meta: &Value) -> Self {
+        Self {
+            dir: dir.into(),
+            title: meta["title"].as_str().unwrap_or("Unknown").to_owned(),
+            authors: author(meta, &Value::Null, false),
+        }
+    }
+
+    fn thumbnail(&self, opts: &Value, width: u32, height: u32) -> Option<covers::Thumbnail> {
+        let width = (!opts[3].as_bool().unwrap_or(true)).then_some(width);
+        // An invalid cover must not prevent a reader from connecting.
+        match covers::thumbnail_from_dir(&self.dir, width, height, 75) {
+            Ok(Some(t)) => Some(t),
+            Ok(None) => {
+                let image = bindery_formats::cover::generate(&self.title, &self.authors).ok()?;
+                covers::encode_thumbnail(image.into(), width, height, 75, false).ok()
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 pub(crate) fn t1(
     root: &Path,
     rel: &Path,
@@ -90,14 +118,25 @@ pub(crate) fn t1(
     };
     index::sql(&tx, plan, store).map_err(io::Error::other)?;
     let opts = &settings["extra_customization"];
-    if opts[1].as_bool().unwrap_or(true)
-        && let Some(cover) = covers::thumbnail(
-            &book.file,
-            (!opts[3].as_bool().unwrap_or(true)).then_some(108),
-            144,
-            75,
-        )?
-    {
+    let upload = if existing.is_some() {
+        opts[2] == true
+    } else {
+        opts[1].as_bool().unwrap_or(true)
+    };
+    if upload && let Some(dir) = book.file.parent() {
+        t1_cover(root, &tx, id, &Artwork::new(dir, &book.metadata), opts)?;
+    }
+    tx.commit().map_err(io::Error::other)
+}
+
+fn t1_cover(
+    root: &Path,
+    tx: &rusqlite::Connection,
+    id: i64,
+    art: &Artwork,
+    opts: &Value,
+) -> io::Result<()> {
+    if let Some(cover) = art.thumbnail(opts, 108, 144) {
         let sub = format!("Sony_Reader/database/cache/books/{id}/thumbnail");
         let dir = subdir(root, Path::new(&sub), true)?.unwrap();
         write_at(&dir.join("main_thumbnail.jpg"), &cover.jpeg)?;
@@ -107,7 +146,7 @@ pub(crate) fn t1(
         )
         .map_err(io::Error::other)?;
     }
-    tx.commit().map_err(io::Error::other)
+    Ok(())
 }
 
 use bindery_formats::escape_xml_text as xml_escape;
@@ -415,57 +454,76 @@ pub(crate) fn xml_send(
     }
     let xml = finish(raw, edits)?;
     let opts = &settings["extra_customization"];
-    if opts[1].as_bool().unwrap_or(false)
-        && let Some(t) = covers::thumbnail(
-            &book.file,
-            (!opts[3].as_bool().unwrap_or(true)).then_some(168),
-            217,
-            75,
-        )?
+    if (opts[1] == true || opts[2] == true)
+        && let Some(dir) = book.file.parent()
     {
-        let relative = if storage == Storage::Main {
-            "database/thumbnail"
-        } else {
-            "Sony Reader/thumbnail"
-        };
-        let dir = subdir(root, &Path::new(relative).join(rel), true)?.unwrap();
-        write_at(&dir.join("main_thumbnail.jpg"), &t.jpeg)?;
-        let ext = xml_path(
+        xml_covers(
             root,
-            if storage == Storage::Main {
-                "database/cache/cacheExt.xml"
-            } else {
-                "Sony Reader/database/cacheExt.xml"
-            },
-            true,
+            storage,
+            opts,
+            [(path.as_str(), &Artwork::new(dir, &book.metadata))],
         )?;
-        let mut ex = match fs::read_to_string(&ext) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => EXT_TEMPLATE.into(),
-            Err(e) => return Err(e),
-        };
-        let d = Document::parse(&ex).map_err(io::Error::other)?;
-        let mut items = Edits::new();
-        if !d.descendants().any(|n| n.attribute("path") == Some(&path)) {
-            append(
-                &ex,
-                &mut items,
-                d.root_element(),
-                format!(
-                    "<text path=\"{}\"><thumbnail width=\"{}\" height=\"{}\">main_thumbnail.jpg</thumbnail></text>",
-                    xml_escape(&path),
-                    t.width,
-                    t.height
-                ),
-            )?;
-            ex = finish(ex, items)?;
-            write_at(&ext, ex.as_bytes())?;
-        }
     }
     if storage != Storage::Main {
         subdir(root, Path::new(CARD).parent().unwrap(), true)?;
     }
     write_at(&target, xml.as_bytes())
+}
+
+// Batch reconnect updates so cacheExt.xml is parsed and written once per volume.
+fn xml_covers<'a>(
+    root: &Path,
+    storage: Storage,
+    opts: &Value,
+    books: impl IntoIterator<Item = (&'a str, &'a Artwork)>,
+) -> io::Result<()> {
+    let (base, cache) = if storage == Storage::Main {
+        ("database/thumbnail", "database/cache/cacheExt.xml")
+    } else {
+        ("Sony Reader/thumbnail", "Sony Reader/database/cacheExt.xml")
+    };
+    let ext = xml_path(root, cache, true)?;
+    let raw = match fs::read_to_string(&ext) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => EXT_TEMPLATE.into(),
+        Err(e) => return Err(e),
+    };
+    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let existing: BTreeMap<_, _> = doc
+        .descendants()
+        .filter_map(|n| Some((n.attribute("path")?, n)))
+        .collect();
+    let mut edits = Edits::new();
+    let mut new = String::new();
+    for (path, art) in books {
+        let Some(t) = art.thumbnail(opts, 168, 217) else {
+            continue;
+        };
+        let target = subdir(root, &Path::new(base).join(path), true)?
+            .ok_or_else(|| io::Error::other("Missing Sony thumbnail folder"))?;
+        write_at(&target.join("main_thumbnail.jpg"), &t.jpeg)?;
+        let thumbnail = format!(
+            r#"<thumbnail width="{}" height="{}">main_thumbnail.jpg</thumbnail>"#,
+            t.width, t.height
+        );
+        if let Some(&node) = existing.get(path) {
+            if let Some(old) = node.children().find(|n| n.has_tag_name("thumbnail")) {
+                edits.push((old.range(), thumbnail));
+            } else {
+                append(&raw, &mut edits, node, thumbnail)?;
+            }
+        } else {
+            new.push_str(&format!(
+                r#"<text path="{}">{thumbnail}</text>"#,
+                xml_escape(path)
+            ));
+        }
+    }
+    append(&raw, &mut edits, doc.root_element(), new)?;
+    if !edits.is_empty() {
+        write_at(&ext, finish(raw, edits)?.as_bytes())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn xml_removal(
@@ -658,9 +716,28 @@ pub(crate) fn reconnect(
             .map_err(io::Error::other)?;
         index::sql(&tx, &plan, if storage == Storage::Main { 0 } else { 1 })
             .map_err(io::Error::other)?;
+        for (path, dir) in &plan.covers {
+            if let Some(id) = tx
+                .query_row("SELECT _id FROM books WHERE file_path=?", [path], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(io::Error::other)?
+            {
+                t1_cover(root, &tx, id, dir, &settings["extra_customization"])?;
+            }
+        }
         tx.commit().map_err(io::Error::other)?;
     } else {
         reconnect_xml(root, profile, storage, &plan)?;
+        if !plan.covers.is_empty() {
+            xml_covers(
+                root,
+                storage,
+                &settings["extra_customization"],
+                plan.covers.iter().map(|(path, art)| (path.as_str(), art)),
+            )?;
+        }
     }
     if previous != rows {
         crate::folder::save_json(&cache, &rows)?;
@@ -700,11 +777,7 @@ mod tests {
             .unwrap();
         profile.main_storage = Some(main.clone());
 
-        let mut plan = Plan {
-            order: BTreeMap::new(),
-            remove: BTreeMap::new(),
-            titles: BTreeMap::new(),
-        };
+        let mut plan = Plan::default();
         plan.order.insert("SciFi".into(), vec!["book.epub".into()]);
         reconnect_xml(&card, &profile, Storage::CardA, &plan).unwrap();
 

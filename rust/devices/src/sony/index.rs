@@ -33,6 +33,19 @@ pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<
     for (path, b) in &plan.titles {
         db.execute("UPDATE books SET title=?1,author=?2,file_size=?3,modified_date=?4 WHERE file_path=?5 AND (title IS NOT ?1 OR author IS NOT ?2 OR file_size IS NOT ?3 OR modified_date IS NOT ?4)",params![b.title,b.author,b.size,b.modified,path])?;
     }
+    // Older Sony schemas lack the periodical columns. Keep their ordinary
+    // book records intact. Setting a schema URI breaks navigation on some readers.
+    if !plan.periodicals.is_empty() && db.query_row(
+        "SELECT count(*)=4 FROM pragma_table_info('books') WHERE name IN ('conforms_to','periodical_name','description','publication_date')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        let mut update = db.prepare(
+            "UPDATE books SET conforms_to=NULL,periodical_name=?1,description=NULL,publication_date=?2 WHERE file_path=?3"
+        )?;
+        for (path, (name, published)) in &plan.periodicals {
+            update.execute(params![name, published, path])?;
+        }
+    }
     let names: BTreeSet<_> = plan.order.keys().chain(plan.remove.keys()).collect();
     for name in names {
         let mut group = db
@@ -218,6 +231,36 @@ impl Xml<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sony_periodicals_use_issue_title_then_tag_and_respect_old_schemas() {
+        use super::super::collections::periodical;
+        let mut metadata = serde_json::json!({"tags":["News","Local"],"title":"Daily Post [Friday]", "pubdate":"2010-10-17T00:00:00+00:00"});
+        let (name, date) = periodical(&metadata).unwrap();
+        assert_eq!(name, "Daily Post");
+        metadata["title"] = serde_json::json!("ABC [Friday]");
+        assert_eq!(periodical(&metadata).unwrap().0, "Local");
+        metadata["pubdate"] = serde_json::json!("2010-10-16T00:00:00+00:00");
+        assert!(periodical(&metadata).is_none());
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE books(_id INTEGER, file_path TEXT);
+            INSERT INTO books VALUES(1,'issue.epub')",
+        )
+        .unwrap();
+        let mut plan = Plan::default();
+        plan.periodicals.insert("issue.epub".into(), (name, date));
+        sql(&db, &plan, 0).unwrap();
+        db.execute_batch(
+            "ALTER TABLE books ADD conforms_to TEXT;
+            ALTER TABLE books ADD description TEXT;
+            ALTER TABLE books ADD publication_date INTEGER;
+            ALTER TABLE books ADD periodical_name TEXT;",
+        )
+        .unwrap();
+        sql(&db, &plan, 0).unwrap();
+        assert!(db.query_row("SELECT periodical_name='Daily Post' AND publication_date=? AND conforms_to IS NULL AND description IS NULL FROM books", [date], |row| row.get::<_,bool>(0)).unwrap());
+    }
 
     #[test]
     fn sony_ids_remain_above_the_last_deleted_row_and_card_floor() {

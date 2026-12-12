@@ -514,6 +514,73 @@ impl Reader {
             Ok(())
         })
     }
+    /// Stage a library import, preserving companion assets in a KFX-ZIP.
+    /// Saving an individual file still uses download().
+    pub fn stage_import(
+        &self,
+        volume: u64,
+        entry: &Entry,
+        path: &Path,
+    ) -> io::Result<std::path::PathBuf> {
+        let _op = self.operation()?;
+        self.download(volume, entry, path)?;
+        if !self.is_kindle() || !entry.name.to_ascii_lowercase().ends_with(".kfx") {
+            return Ok(path.into());
+        }
+        block_on(async {
+            use crate::kindle::assets::{self, Package};
+            let storage = self
+                .device
+                .storage(StorageId(volume))
+                .await
+                .map_err(io::Error::other)?;
+            let info = storage
+                .get_object_info(ObjectHandle(entry.id))
+                .await
+                .map_err(io::Error::other)?;
+            if info.filename != entry.name || info.size != entry.size {
+                return Err(io::Error::other(
+                    "The selected Kindle book changed. Refresh the listing.",
+                ));
+            }
+            let parent = (info.parent != ObjectHandle::ROOT).then_some(info.parent);
+            let stem = &entry.name[..entry.name.len() - 4];
+            let Some(folder) = kindle::directory_from(
+                &storage,
+                parent,
+                &[format!("{stem}.sdr"), "assets".into()],
+                false,
+            )
+            .await?
+            else {
+                return Ok(path.into());
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![(folder, String::new())];
+            let mut package = None;
+            while let Some((dir, prefix)) = stack.pop() {
+                if !seen.insert(dir) {
+                    return Err(io::Error::other("Repeated Kindle asset directory"));
+                }
+                for item in complete_listing(&storage, Some(dir)).await? {
+                    let name = format!("{prefix}{}", assets::component(&item.filename)?);
+                    if item.is_folder() {
+                        stack.push((item.handle, format!("{name}/")));
+                    } else if item.is_file() && assets::is_asset(&item.filename) {
+                        catalogue::transfer(
+                            &storage,
+                            item.handle,
+                            item.size,
+                            Package::asset(&mut package, path, &name)?,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            package.map_or_else(|| Ok(path.into()), Package::finish)
+        })
+    }
+
     pub fn download(&self, volume: u64, entry: &Entry, path: &Path) -> io::Result<()> {
         block_on(async {
             let storage = self
@@ -1057,6 +1124,11 @@ mod tests {
         std::fs::create_dir_all(&assets).unwrap();
         bindery_formats::convert(&source, &assets.join("metadata.kfx")).unwrap();
         std::fs::write(dir.path().join("documents/Book.kfx"), b"stub kfx").unwrap();
+        std::fs::create_dir_all(assets.join("parts")).unwrap();
+        std::fs::write(assets.join("parts/part.kfx"), b"nested").unwrap();
+        std::fs::write(assets.join("Book.kfx"), b"other container").unwrap();
+        std::fs::write(assets.join("voucher"), b"fixture").unwrap();
+        std::fs::write(assets.join("notes.txt"), b"private").unwrap();
         // Plant an invalid cover index so kindle::remove_cover returns Err
         let index_name = format!("{:x}", Sha1::digest(b"documents/book.mobi"));
         std::fs::write(
@@ -1108,5 +1180,45 @@ mod tests {
         let remaining = dev.catalogue(volume).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].title, "Harbour Ledger");
+        let entry = dev
+            .list(volume, Some(docs.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Book.kfx")
+            .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mtp = dev
+            .stage_import(volume, &entry, &staging.path().join("Book.kfx"))
+            .unwrap();
+        let mounted = crate::stage_mounted(
+            &dir.path().join("documents/Book.kfx"),
+            &library.path().join("Book.kfx"),
+        )
+        .unwrap();
+        for path in [mtp, mounted] {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(zip.len(), 5);
+            for name in [
+                "Book.kfx",
+                "Book.sdr/assets/Book.kfx",
+                "Book.sdr/assets/metadata.kfx",
+                "Book.sdr/assets/parts/part.kfx",
+                "Book.sdr/assets/voucher",
+            ] {
+                assert!(zip.by_name(name).is_ok(), "{name}");
+            }
+            let root = tempfile::tempdir().unwrap();
+            bindery_catalogue::create(root.path()).unwrap();
+            let (id, warning) = bindery_catalogue::import_file(root.path(), &path).unwrap();
+            assert!(warning.is_none());
+            assert_eq!(
+                bindery_catalogue::metadata(root.path(), id).unwrap()["title"],
+                "Harbour Ledger"
+            );
+            assert_eq!(
+                bindery_formats::read_metadata(&path).unwrap().title,
+                "Harbour Ledger"
+            );
+        }
     }
 }

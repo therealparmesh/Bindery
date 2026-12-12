@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 use std::path::PathBuf;
 use std::{io, path::Path, process::Command};
+pub(super) mod slots;
 
 /// Safely eject or unmount a USB mass-storage device volume.
 pub fn eject_mounted(root: &Path) -> io::Result<()> {
@@ -260,6 +261,28 @@ pub(super) fn volumes(sysfs: &Path, blocks: &Path, mountinfo: &str) -> io::Resul
     Ok(paths.into_iter().map(|(_, p)| p).collect())
 }
 
+/// PRS-T1 also advertises its USB IDs in charging mode and after eject.
+/// A block device with nonzero capacity distinguishes data mode, even
+/// before the filesystem is mounted.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(super) fn has_storage(usb: &Path, blocks: &Path) -> io::Result<bool> {
+    let usb = usb.canonicalize()?;
+    for entry in std::fs::read_dir(blocks)? {
+        let Ok(node) = entry?.path().canonicalize() else {
+            continue;
+        };
+        if node.starts_with(&usb)
+            && std::fs::read_to_string(node.join("size"))?
+                .trim()
+                .parse::<u64>()
+                .is_ok_and(|sectors| sectors > 0)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn mounted(usb: &Path) -> Vec<PathBuf> {
     std::fs::read_to_string("/proc/self/mountinfo")
@@ -272,6 +295,25 @@ pub(super) fn mounted(usb: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn sony_data_mode_requires_nonempty_storage_on_the_same_usb_device() {
+        let temp = tempfile::tempdir().unwrap();
+        let usb = temp.path().join("1-2");
+        let blocks = temp.path().join("dev-block");
+        let disk = usb.join("block/sdb");
+        fs::create_dir_all(&disk).unwrap();
+        fs::create_dir(&blocks).unwrap();
+        assert!(!has_storage(&usb, &blocks).unwrap());
+        std::os::unix::fs::symlink(&disk, blocks.join("8:16")).unwrap();
+        fs::write(disk.join("size"), "0\n").unwrap();
+        assert!(!has_storage(&usb, &blocks).unwrap());
+        fs::write(disk.join("size"), "8192\n").unwrap();
+        assert!(has_storage(&usb, &blocks).unwrap());
+        let other = temp.path().join("1-20");
+        fs::create_dir(&other).unwrap();
+        assert!(!has_storage(&other, &blocks).unwrap());
+    }
+
     #[test]
     fn associate_only_exact_usb_ancestor() {
         let tmp = tempfile::tempdir().unwrap();

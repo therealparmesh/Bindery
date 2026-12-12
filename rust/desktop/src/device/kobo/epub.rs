@@ -1,7 +1,23 @@
 //! KoboTouch preferences used while sending EPUBs.
 use super::*;
 use bindery_devices::kobo_send::Settings;
+const LIMITS: [(&str, &str, u32); 4] = [
+    ("kobo-hyphen-word", "Minimum word length (0 for off)", 0),
+    (
+        "kobo-hyphen-before",
+        "Minimum characters before a hyphen",
+        2,
+    ),
+    ("kobo-hyphen-after", "Minimum characters after a hyphen", 2),
+    (
+        "kobo-hyphen-lines",
+        "Maximum consecutive hyphenated lines (0 for off)",
+        0,
+    ),
+];
+
 pub(crate) struct Editor {
+    limits: [TextEdit; 4],
     options: Settings,
     condition: TextEdit,
     formats: TextEdit,
@@ -20,6 +36,13 @@ impl Editor {
         .map_err(|e| e.to_string())?;
         let edit = |key: &str| TextEdit::new(map[key].as_str().unwrap_or(""));
         Ok(Self {
+            limits: [
+                options.hyphenation_min_chars,
+                options.hyphenation_min_chars_before,
+                options.hyphenation_min_chars_after,
+                options.hyphenation_limit_lines,
+            ]
+            .map(|v| TextEdit::new(v.to_string())),
             condition: TextEdit::new(&options.template_for_kepubify),
             formats: TextEdit::new(options.format_map.as_deref().unwrap_or(defaults).join(", ")),
             css: edit("pid=-1"),
@@ -47,6 +70,24 @@ impl Editor {
         }
         if formats.is_empty() {
             return Err("Choose at least one book format.".into());
+        }
+        if options.kepubify && options.affect_hyphenation && !options.disable_hyphenation {
+            let mut limits = [0; 4];
+            for (i, (_, label, min)) in LIMITS.iter().enumerate() {
+                limits[i] = self.limits[i]
+                    .text
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (*min..=20).contains(n))
+                    .ok_or_else(|| format!("{label} must be between {min} and 20."))?;
+            }
+            [
+                options.hyphenation_min_chars,
+                options.hyphenation_min_chars_before,
+                options.hyphenation_min_chars_after,
+                options.hyphenation_limit_lines,
+            ] = limits;
         }
         options.format_map = Some(formats);
         options.template_for_kepubify = self.condition.text.clone();
@@ -172,6 +213,44 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 .build(kit)
                 .key("kobo-kepubify-options"),
         );
+        controls = controls.child(toggle(
+            "kobo-affect-hyphenation",
+            "Customize KEPUB hyphenation",
+            opts.affect_hyphenation,
+            true,
+            |o| &mut o.affect_hyphenation,
+        ));
+        if opts.affect_hyphenation {
+            controls = controls.child(toggle(
+                "kobo-disable-hyphenation",
+                "Turn off all hyphenation",
+                opts.disable_hyphenation,
+                true,
+                |o| &mut o.disable_hyphenation,
+            ));
+            if !opts.disable_hyphenation {
+                let mut limits = row().gap(12.).flex_wrap();
+                for (i, (key, label, _)) in LIMITS.into_iter().enumerate() {
+                    limits = limits.child(
+                        rune_kit::Field::new()
+                            .label(label)
+                            .control(
+                                text_field(&e.limits[i], key, label, "", p, !s.busy, move |s| {
+                                    if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                                        &mut ed.limits[i]
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                })
+                                .w(120.),
+                            )
+                            .build(kit)
+                            .w(310.),
+                    );
+                }
+                controls = controls.child(limits);
+            }
+        }
     }
     controls = controls.child(toggle(
         "kobo-modify-css",

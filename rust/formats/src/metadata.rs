@@ -892,6 +892,9 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if ext == "rtf" {
         return crate::rtf_metadata::read(path);
     }
+    if ext == "kfx-zip" {
+        return crate::kfx_metadata::archive_metadata(path);
+    }
     if ext == "kfx" {
         return crate::kfx_metadata::library_metadata(path);
     }

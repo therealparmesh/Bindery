@@ -130,7 +130,7 @@ impl Default for Devices {
             selected: None,
             confirm_delete: false,
             password: TextEdit::new("").secure(),
-            port: NumberFieldState::new(Some(9090.0)),
+            port: NumberFieldState::new(Some(0.0)),
             bind: TextEdit::new("0.0.0.0"),
             sync_marks: Default::default(),
             status: String::new(),
@@ -536,10 +536,11 @@ impl State {
         );
     }
     pub(super) fn choose_storage(&mut self, dir: PathBuf, model: Option<Mounted>, tx: &mut Tx) {
-        if let Some(m) = model
-            .as_ref()
-            .filter(|m| m.profile.config == "PRS505" && m.storage != folder::Storage::Main)
-        {
+        if let Some(m) = model.as_ref().filter(|m| {
+            m.profile.config == "PRS505"
+                && m.storage != folder::Storage::Main
+                && m.profile.main_storage.is_none()
+        }) {
             let mut model = m.clone();
             tx.open_folder(
                 dialog("Choose the Sony main volume for its shared record IDs"),
@@ -669,12 +670,8 @@ impl State {
                 Some(m) => ((*m.profile).clone(), m.storage),
                 None => (folder::Profile::folder(), folder::Storage::Main),
             };
-            let updated_cache = if profile.standalone() {
-                folder::update_mounted_metadata(&dir, &lib, &profile, storage, &book_ids)
-                    .map_err(|e| e.to_string())?
-            } else {
-                0
-            };
+            let updated_cache = folder::update_mounted_metadata(&dir, &lib, &profile, storage, &book_ids)
+                    .map_err(|e| e.to_string())?;
             let kobo_updated = if profile.kobo() {
                 let kobo_root = profile.main_storage.as_deref().unwrap_or(&dir);
                 let report = bindery_devices::kobo_metadata::sync_for_device(
@@ -833,7 +830,8 @@ impl State {
                 let source = resolve_mounted_source(&folder, &rel)?;
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let local = temp.path().join(name);
-                std::fs::copy(&source, &local).map_err(|e| e.to_string())?;
+                let local =
+                    bindery_devices::stage_mounted(&source, &local).map_err(|e| e.to_string())?;
                 let (_, warning) =
                     bindery_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
                 let (msg, level) = match warning {
@@ -1336,11 +1334,11 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     )
                     .child(
                         Field::new()
-                            .label("TCP port")
+                            .label("TCP port (0 for automatic)")
                             .control(
                                 NumberField::new(&d.port)
                                     .label("TCP port")
-                                    .placeholder("9090")
+                                    .placeholder("0")
                                     .integer()
                                     .range(0.0..=65535.0)
                                     .allow_empty(false)
@@ -1573,39 +1571,37 @@ fn folder_card(s: &State, p: Palette) -> El {
         ));
     }
     card_el = card_el.child(device_actions);
-    if d.model.as_ref().is_none_or(|m| m.profile.standalone()) {
-        let mut send_row = row().w_full().gap(6.).flex_wrap();
-        if let Some(b) = s.book() {
-            let dest_label = if d.model.is_some() {
-                "reader"
-            } else {
-                "folder"
-            };
-            card_el = card_el.child(
-                muted(format!("Selected book · {}", b.title), p)
-                    .w_full()
-                    .truncate(),
-            );
-            send_row = send_row.child(filled_button(
-                "send",
-                &format!("Send to {dest_label}"),
-                p,
-                !s.busy,
-                |s, _| s.send_folder(),
-            ));
-        }
-        if s.selected_books.len() >= 2 {
-            send_row = send_row.child(tonal_button(
-                "send-selected-folder",
-                &format!("Send {} selected books", s.selected_books.len()),
-                p,
-                !s.busy,
-                |s, _| s.send_selected_folder(),
-            ));
-        }
-        if s.book().is_some() || s.selected_books.len() >= 2 {
-            card_el = card_el.child(send_row);
-        }
+    let mut send_row = row().w_full().gap(6.).flex_wrap();
+    if let Some(b) = s.book() {
+        let dest_label = if d.model.is_some() {
+            "reader"
+        } else {
+            "folder"
+        };
+        card_el = card_el.child(
+            muted(format!("Selected book · {}", b.title), p)
+                .w_full()
+                .truncate(),
+        );
+        send_row = send_row.child(filled_button(
+            "send",
+            &format!("Send to {dest_label}"),
+            p,
+            !s.busy,
+            |s, _| s.send_folder(),
+        ));
+    }
+    if s.selected_books.len() >= 2 {
+        send_row = send_row.child(tonal_button(
+            "send-selected-folder",
+            &format!("Send {} selected books", s.selected_books.len()),
+            p,
+            !s.busy,
+            |s, _| s.send_selected_folder(),
+        ));
+    }
+    if s.book().is_some() || s.selected_books.len() >= 2 {
+        card_el = card_el.child(send_row);
     }
     let selected = d.mounted_selected.and_then(|i| d.books.get(i));
     if let Some(info) = selected.and_then(|b| b.kobo.as_deref()) {
@@ -1657,7 +1653,6 @@ fn folder_card(s: &State, p: Palette) -> El {
             .kobo
             .as_ref()
             .is_none_or(|k| k.sideloaded && k.available_file)
-        && d.model.as_ref().is_none_or(|m| m.profile.can_remove())
     {
         let path = folder.join(&book.path);
         if d.confirm_mounted.as_ref() == Some(&path) {

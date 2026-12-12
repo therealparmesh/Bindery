@@ -171,7 +171,9 @@ fn check_device(stock: &Calibre, library: &Path, device: &Path, uuid: &Value) {
 import json, os, sys
 from calibre.devices.usbms.books import Book
 from calibre.ebooks.metadata.book.json_codec import JsonCodec
-cache = os.path.join(sys.argv[1], 'metadata.calibre')
+from calibre.devices.folder_device.driver import FOLDER_DEVICE
+cache = os.path.join(sys.argv[1], FOLDER_DEVICE.METADATA_CACHE)
+assert os.path.isfile(os.path.join(sys.argv[1], FOLDER_DEVICE.DRIVEINFO))
 codec, books = JsonCodec(), []
 with open(cache, 'rb') as f:
     codec.decode_from_file(f, books, Book, sys.argv[1] + os.sep)
@@ -399,8 +401,21 @@ def describe(c):
         d["usb"] = usb_cases(a)
     if name == "ANDROID":
         a.post_open_callback()
+    from calibre.devices.folder_device.driver import FOLDER_DEVICE
+    runtime = FOLDER_DEVICE if name == 'FOLDER_DEVICE_FOR_CONFIG' else c
+    d['runtime_files'] = [runtime.METADATA_CACHE, runtime.DRIVEINFO]
+    # With no hardware present simulate two ordered disks, the first
+    # containing the Kobo database. Platform-specific code runs on all hosts.
+    if name == "KOBOTOUCH":
+        a.is_main_drive = lambda path: path == 'C:'
+    d['drive_order'] = [
+        a.linux_swap_drives(['disk1','disk2'])[0] == 'disk2',
+        a.osx_sort_names(dict(main='disk1',carda='disk2'))['main'] == 'disk2',
+        a.windows_sort_drives(dict(main='C:',carda='D:'))['main'] == 'D:',
+    ]
     p = d["profile"] = dict(
         formats=c.FORMATS,
+        gui_name=a.get_gui_name(),
         cache=c.METADATA_CACHE,
         delete_exts=c.DELETE_EXTS,
         subdirs=bool(c.SUPPORTS_SUB_DIRS and c.SUPPORTS_SUB_DIRS_DEFAULT),
@@ -414,6 +429,18 @@ def describe(c):
         for upload in [True, False]:
             key = ("" if upload else "scan_") + k.replace("card", "card_")
             p[key] = seq(getattr(a, "get_" + k + "_ebook_dir")(upload))
+    if name == "KOBOTOUCH":
+        from types import SimpleNamespace
+        d["device_names"] = []
+        for pid in c.PRODUCT_ID:
+            models = ["", "390", "391", "393", "690", "691", "693"] if pid == 0x4237 else [""]
+            for model in models:
+                probe = c(None)
+                probe.gui_name = p["gui_name"]
+                probe.detected_device = SimpleNamespace(idProduct=pid)
+                probe.get_device_model_id = lambda: model
+                d["device_names"].append([pid, model, probe.set_device_name()])
+        c.gui_name = p["gui_name"]
     d["paths"] = {}
     for title in [
         "River Song",
@@ -518,6 +545,42 @@ print(
             "{class}"
         );
         let Some(profile) = profile else { continue };
+        assert_eq!(
+            reference["runtime_files"],
+            json!([profile.mounted_cache(), profile.drive_info_names().0]),
+            "{class} runtime files"
+        );
+        if profile.config == "KOBOTOUCH" {
+            let names: Vec<(u16, String, String)> =
+                serde_json::from_value(reference["device_names"].take()).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let kobo = root.path().join(".kobo");
+            fs::create_dir(&kobo).unwrap();
+            for (product, model, expected) in names {
+                let mut device = profile.clone();
+                device.apply_usb_revision(product, 0);
+                fs::write(
+                    kobo.join("version"),
+                    format!("serial,build,version,{model}"),
+                )
+                .unwrap();
+                assert_eq!(
+                    device.mounted_name(Some(root.path())),
+                    expected,
+                    "{product:x} {model}"
+                );
+            }
+        }
+        let swaps = ["linux", "macos", "windows"].map(|os| {
+            profile
+                .swap_storage(os, (0, 0, 0), &Value::Null)
+                .unwrap_or(false)
+        });
+        assert_eq!(
+            reference["drive_order"],
+            json!(swaps),
+            "{class} volume order"
+        );
         let fields = serde_json::to_value(profile).unwrap();
         for (key, value) in reference["profile"].as_object().unwrap() {
             assert_eq!(&fields[key], value, "{class} {key}");

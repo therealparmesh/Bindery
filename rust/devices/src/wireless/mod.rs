@@ -174,9 +174,27 @@ fn mdns(host: &str, options: &Options, port: u16) -> io::Result<(ServiceDaemon, 
     }
 }
 
+// Port zero means automatic in the SmartDevice preferences. A fixed
+// port must fail visibly if another service already owns it.
+fn bind_listener(bind: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
+    if port != 0 {
+        return TcpListener::bind(SocketAddrV4::new(bind, port));
+    }
+    let mut candidate = 9090;
+    for attempt in 0..100 {
+        match TcpListener::bind(SocketAddrV4::new(bind, candidate)) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 99 => {
+                candidate = fastrand::u16(8192..=65525);
+            }
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::AddrInUse.into())
+}
+
 impl Wireless {
     pub fn start(options: Options, wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
-        let listener = TcpListener::bind(SocketAddrV4::new(options.bind, options.port))?;
+        let listener = bind_listener(options.bind, options.port)?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let hostname = hostname::get().unwrap_or_default();
@@ -439,5 +457,24 @@ impl Drop for Wireless {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_port_falls_back_while_fixed_port_reports_a_conflict() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let _busy = TcpListener::bind((ip, 9090)).ok();
+        assert_eq!(
+            bind_listener(ip, 9090).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        let listener = bind_listener(ip, 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, 9090);
+        assert!((8192..=65525).contains(&port));
     }
 }

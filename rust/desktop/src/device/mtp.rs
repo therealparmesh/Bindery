@@ -61,39 +61,31 @@ fn detect_automatic_mount(
     // Only auto-open volumes with both a unique USB match and evidence
     // identifying the storage slot, independent of Linux mount order.
     let [reader] = usb else { return None };
-    if reader.mounts.len() != 1 || reader.candidates.len() != 1 {
+    let [d] = reader.candidates.as_slice() else {
         return None;
-    }
-    let d = &reader.candidates[0];
-    let path = &reader.mounts[0];
-    let p = d
-        .profile
-        .as_ref()
-        .filter(|p| p.standalone() || p.reader_catalogue())?;
-    let info = std::fs::read(path.join("driveinfo.calibre"))
-        .or_else(|_| std::fs::read(path.join(".driveinfo.calibre")))
-        .ok()
-        .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok());
-    let store = match info.as_ref().and_then(|v| v["location_code"].as_str()) {
-        Some("main") => Some(bindery_devices::folder::Storage::Main),
-        Some("A" | "carda") => Some(bindery_devices::folder::Storage::CardA),
-        Some("B" | "cardb") => Some(bindery_devices::folder::Storage::CardB),
-        _ if (p.kobo() && path.join(".kobo/KoboReader.sqlite").is_file())
-            || (p.config.starts_with("KINDLE")
-                && path.join("system").is_dir()
-                && path.join("documents").is_dir()) =>
-        {
-            Some(bindery_devices::folder::Storage::Main)
+    };
+    let p = d.profile.as_ref()?;
+    let (path, store) = match (reader.mounts.as_slice(), reader.slots.as_slice()) {
+        ([path], [Some(slot)]) => (path, *slot),
+        ([a, b], [Some(first), Some(second)]) => {
+            use bindery_devices::folder::Storage::Main;
+            if *first == Main {
+                (a, Main)
+            } else if *second == Main {
+                (b, Main)
+            } else {
+                return None;
+            }
         }
-        _ => None,
-    }?;
+        _ => return None,
+    };
     if p.config == "PRS505" && store != bindery_devices::folder::Storage::Main {
         return None;
     }
     Some((
         path.clone(),
         super::Mounted {
-            name: d.name.clone(),
+            name: p.gui_name.clone(),
             profile: Box::new(p.clone()),
             storage: store,
         },
@@ -235,8 +227,8 @@ impl State {
             self.run("Adding MTP book to library…", move || {
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let local = temp.path().join(filename);
-                reader
-                    .download(volume, &entry, &local)
+                let local = reader
+                    .stage_import(volume, &entry, &local)
                     .map_err(|e| e.to_string())?;
                 let (_, warning) =
                     bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
@@ -304,28 +296,6 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             let Some(profile) = &driver.profile else {
                 continue;
             };
-            if profile.reader_catalogue() && !profile.standalone() {
-                let model = super::Mounted {
-                    name: driver.name.clone(),
-                    profile: Box::new(profile.clone()),
-                    storage: bindery_devices::folder::Storage::Main,
-                };
-                section_ui = section_ui.child(button(
-                    &format!("mount-db-{i}-{j}"),
-                    &format!("Browse {} library (read-only)", driver.name),
-                    p,
-                    !s.busy,
-                    move |_, tx| State::open_mounted(Some(model.clone()), tx),
-                ));
-                continue;
-            }
-            if !profile.standalone() {
-                section_ui = section_ui.child(muted(
-                    format!("{} · use mounted folder or MTP storage", driver.name),
-                    p,
-                ));
-                continue;
-            }
             for (slot, label, storage) in [
                 (0, "main storage", bindery_devices::folder::Storage::Main),
                 (1, "card A", bindery_devices::folder::Storage::CardA),
@@ -335,16 +305,25 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     continue;
                 }
                 let model = super::Mounted {
-                    name: driver.name.clone(),
+                    name: profile.gui_name.clone(),
                     profile: Box::new(profile.clone()),
                     storage,
                 };
                 for (n, path) in device.mounts.iter().enumerate() {
+                    if device
+                        .slots
+                        .get(n)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|slot| slot != storage)
+                    {
+                        continue;
+                    }
                     let path = path.clone();
                     let model = model.clone();
                     section_ui = section_ui.child(tonal_button(
                         &format!("found-mount-{i}-{j}-{slot}-{n}"),
-                        &format!("Use {} as {label} for {}", path.display(), driver.name),
+                        &format!("Use {} as {label} for {}", path.display(), profile.gui_name),
                         p,
                         !s.busy,
                         move |s, tx| s.choose_storage(path.clone(), Some(model.clone()), tx),
@@ -352,7 +331,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 }
                 section_ui = section_ui.child(button(
                     &format!("mount-{i}-{j}-{slot}"),
-                    &format!("Choose {label} for {}", driver.name),
+                    &format!("Choose {label} for {}", profile.gui_name),
                     p,
                     !s.busy,
                     move |_, tx| State::open_mounted(Some(model.clone()), tx),

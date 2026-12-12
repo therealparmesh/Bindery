@@ -845,7 +845,12 @@ pub fn migrate_calibre_preferences(
     }
 
     // 3. Active conversion preference files (supports modern `json:` and legacy Python literals).
-    for name in ["look_and_feel.py", "search_and_replace.py", "pdf_output.py"] {
+    for name in [
+        "look_and_feel.py",
+        "search_and_replace.py",
+        "pdf_output.py",
+        "kepub_output.py",
+    ] {
         let rel = format!("conversion/{name}");
         if merge_conversion_file(
             &source_calibre_dir.join("conversion").join(name),
@@ -1234,6 +1239,11 @@ save_template_title_series_sorting = "strictly_alphabetic"
         )
         .unwrap();
         fs::write(
+            src.join("conversion/kepub_output.py"),
+            r#"json:{"kepub_prefer_justification":true}"#,
+        )
+        .unwrap();
+        fs::write(
             src.join("conversion/pdf_output.py"),
             r#"json:{"paper_size": "a4", "pdf_page_margin_left": 0.0, "pdf_page_margin_right": 0.0, "pdf_page_margin_top": 0.0, "pdf_page_margin_bottom": 0.0, "pdf_default_font_size": 32.0}"#,
         )
@@ -1347,6 +1357,7 @@ save_template_title_series_sorting = "strictly_alphabetic"
         );
         assert_eq!(read_json("gui.json")["custom_gui_state"]["split"], 0.4);
         assert_eq!(read_tweaks()["author_sort_copy_method"], "copy");
+        assert!(crate::conversion_preferences::kepub_prefer_justification().unwrap());
         let conv = crate::conversion_preferences::Defaults::load()
             .unwrap()
             .convert_options()

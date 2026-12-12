@@ -355,6 +355,17 @@ impl TransferBook {
         {
             fields.insert("user_metadata".into(), encoded);
         }
+        // calibre writes a separate metadata copy when a format plugboard
+        // applies. Only the untransformed PRS-505 copy gets the compatibility text.
+        if device == "PRS505"
+            && !has_format_plugboard(&self.plugboards, format, device)
+            && !has_format_plugboard(&self.plugboards, "any format", device)
+        {
+            fields.insert(
+                "comments".into(),
+                "Comments have been removed as the SONY reader chokes on them".into(),
+            );
+        }
         // Stock DOCX writes document properties only. For other formats the
         // absence of library artwork leaves the artwork in the ebook intact.
         let cover = self.file.with_file_name("cover.jpg");
@@ -836,6 +847,7 @@ fn split_ext_keep_kepub(name: &str) -> (&str, &str) {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Profile {
+    pub gui_name: String,
     #[serde(default)]
     pub usb_product: u16,
     #[serde(skip)]
@@ -846,7 +858,6 @@ pub struct Profile {
     pub scan_main: Vec<String>,
     pub scan_card_a: Vec<String>,
     pub scan_card_b: Vec<String>,
-    pub model_rules: bool,
     pub formats: Vec<String>,
     pub cache: String,
     #[serde(default)]
@@ -857,7 +868,6 @@ pub struct Profile {
     pub scan_root: bool,
     pub template: String,
     pub config: String,
-    pub overrides: Vec<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Storage {
@@ -867,17 +877,46 @@ pub enum Storage {
 }
 
 impl Profile {
-    pub fn can_remove(&self) -> bool {
-        self.standalone()
+    // FOLDER_DEVICE_FOR_CONFIG describes preferences. The runtime FOLDER_DEVICE
+    // and BOOX drivers both use hidden files.
+    pub fn mounted_cache(&self) -> &str {
+        if matches!(
+            self.config.as_str(),
+            "FOLDER_DEVICE_FOR_CONFIG" | "FOLDER_DEVICE"
+        ) {
+            ".metadata.calibre"
+        } else {
+            &self.cache
+        }
+    }
+
+    pub fn drive_info_names(&self) -> (&'static str, &'static str) {
+        if self.mounted_cache() == ".metadata.calibre" {
+            (".driveinfo.calibre", "driveinfo.calibre")
+        } else {
+            ("driveinfo.calibre", ".driveinfo.calibre")
+        }
+    }
+
+    pub fn mounted_name(&self, main: Option<&Path>) -> &str {
+        if self.config == "KOBOTOUCH" {
+            crate::kobo_covers::device_name(self.usb_product, main.or(self.main_storage.as_deref()))
+        } else {
+            &self.gui_name
+        }
     }
     pub fn kobo(&self) -> bool {
         matches!(self.config.as_str(), "KOBO" | "KOBOTOUCH")
     }
-    pub fn reader_catalogue(&self) -> bool {
-        matches!(self.config.as_str(), "KOBO" | "KOBOTOUCH" | "PRST1")
-    }
-    pub fn standalone(&self) -> bool {
-        self.overrides.is_empty() || self.model_rules
+    pub(crate) fn configure_usb(&mut self, vendor: u16, product: u16, revision: u16) {
+        self.apply_usb_revision(product, revision);
+        let label = match (self.config.as_str(), vendor, product) {
+            ("WAYTEQ", 0x05e8, _) => "SPC Dickens",
+            ("TOLINO", _, 0x6053) => "tolino epos",
+            ("TOLINO", _, 0x8000) => "tolino vision 6",
+            _ => return,
+        };
+        self.gui_name = label.into();
     }
     pub fn apply_usb_revision(&mut self, product: u16, revision: u16) {
         self.usb_product = product;
@@ -940,8 +979,13 @@ impl Profile {
         };
         match self.config.as_str() {
             "ANDROID" => {
-                if let Some(v) = settings["extra_customization"][0].as_str() {
-                    profile.main = csv(v);
+                let dirs = |value: &Value| match value {
+                    Value::String(s) => Some(csv(s)),
+                    Value::Array(_) => serde_json::from_value(value.clone()).ok(),
+                    _ => None,
+                };
+                if let Some(v) = dirs(&settings["extra_customization"][0]) {
+                    profile.main = v;
                     profile.scan_main = profile
                         .main
                         .iter()
@@ -954,8 +998,8 @@ impl Profile {
                         })
                         .collect();
                 }
-                if let Some(v) = settings["extra_customization"][1].as_str() {
-                    profile.card_a = csv(v);
+                if let Some(v) = dirs(&settings["extra_customization"][1]) {
+                    profile.card_a = v;
                     // calibre's Android Card B uploads always use the root.
                 }
             }
@@ -1063,6 +1107,7 @@ impl Profile {
     }
     pub fn folder() -> Self {
         Self {
+            gui_name: "Folder Device".into(),
             usb_product: 0,
             main_storage: None,
             main: vec![String::new()],
@@ -1071,7 +1116,6 @@ impl Profile {
             scan_main: vec![String::new()],
             scan_card_a: vec![String::new()],
             scan_card_b: vec![String::new()],
-            model_rules: false,
             formats: EXTENSIONS
                 .iter()
                 .cloned()
@@ -1085,7 +1129,6 @@ impl Profile {
             scan_root: false,
             template: TEMPLATE.into(),
             config: "FOLDER_DEVICE_FOR_CONFIG".into(),
-            overrides: vec![],
         }
     }
     fn plugboard_device(&self, boards: &Value, format: &str) -> &str {
@@ -1129,7 +1172,7 @@ fn read_contained_file(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> 
 }
 
 // An absent or empty file can be initialized. Never replace unreadable metadata
-// with defaults. The primary file takes precedence over the older dotted name.
+// with defaults. Prefer the runtime driver’s name when both files exist.
 fn read_device_json<T: serde::de::DeserializeOwned + Default>(
     root: &Path,
     primary: &str,
@@ -1153,10 +1196,12 @@ fn read_device_json<T: serde::de::DeserializeOwned + Default>(
 }
 
 fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
-    let legacy = (profile.config == "FOLDER_DEVICE_FOR_CONFIG"
-        && profile.cache == "metadata.calibre")
-        .then_some(".metadata.calibre");
-    read_device_json(root, &profile.cache, legacy)
+    let name = profile.mounted_cache();
+    read_device_json(
+        root,
+        name,
+        (name == ".metadata.calibre").then_some("metadata.calibre"),
+    )
 }
 
 fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
@@ -1206,16 +1251,57 @@ pub fn folder_books(root: &Path) -> io::Result<Vec<DeviceBook>> {
     mounted_books(root, &Profile::folder(), Storage::Main)
 }
 
+fn scan_book(path: &Path, root: &Path, model: &str, rel: String) -> DeviceBook {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut metadata = if crate::kindle::newer(model)
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
+    {
+        bindery_formats::kfx_metadata::on_reader(path, root)
+    } else {
+        bindery_formats::read_metadata(path).unwrap_or_default()
+    };
+    if model == "JETBOOK"
+        && (metadata.title.contains('#')
+            || metadata.title.is_empty()
+            || metadata.title == "Unknown")
+        && (metadata.authors.is_empty() || metadata.authors == ["Unknown"])
+        && let Some((author, title)) = stem.rsplit_once('#')
+        && !author.is_empty()
+        && !title.is_empty()
+    {
+        metadata.title = title.replace('_', " ");
+        metadata.authors = bindery_formats::split_authors(author)
+            .iter()
+            .map(|s| s.replace('_', " "))
+            .collect();
+    }
+    if metadata.title.is_empty() {
+        metadata.title = stem.to_string();
+    }
+    if model.starts_with("KINDLE") {
+        let title = bindery_formats::kfx_metadata::kindle_title(&stem, &metadata.title);
+        if title != metadata.title {
+            metadata.title = title.to_owned();
+        }
+    }
+    DeviceBook {
+        uuid: None,
+        application_id: None,
+        kobo: None,
+        collections: vec![],
+        title: metadata.title,
+        authors: metadata.authors,
+        path: rel,
+    }
+}
+
 pub fn mounted_books(
     root: &Path,
     profile: &Profile,
     storage: Storage,
 ) -> io::Result<Vec<DeviceBook>> {
-    if !profile.standalone() {
-        return Err(io::Error::other(
-            "This device requires a model-specific reader database or transfer routine",
-        ));
-    }
     let root = check_root(root)?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
@@ -1232,8 +1318,10 @@ pub fn mounted_books(
     };
     let cached: BTreeMap<_, _> = records
         .into_iter()
-        .filter_map(|v| DeviceBook::from_metadata(&v).ok())
-        .map(|b| (b.path.clone(), b))
+        .filter_map(|v| {
+            let b = DeviceBook::from_metadata(&v).ok()?;
+            Some((b.path.clone(), (b, v["size"].as_u64())))
+        })
         .collect();
     let mut books = if profile.kobo()
         && storage == Storage::CardA
@@ -1253,7 +1341,7 @@ pub fn mounted_books(
         Vec::new()
     };
     for b in &mut books {
-        if let Some(c) = cached.get(&b.path) {
+        if let Some((c, _)) = cached.get(&b.path) {
             if b.uuid.is_none() {
                 b.uuid.clone_from(&c.uuid);
             }
@@ -1282,7 +1370,18 @@ pub fn mounted_books(
             let entry = entry?;
             let path = entry.path();
             let typ = entry.file_type()?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
+            let filename = entry.file_name();
+            let filename = filename.to_string_lossy();
+            if filename.starts_with("._")
+                || filename.starts_with(".bindery-")
+                || filename.starts_with(".Trash-")
+                || matches!(
+                    &*filename,
+                    ".Trashes" | ".Trash" | ".Spotlight-V100" | ".fseventsd" | ".git"
+                )
+                || (filename.starts_with('.')
+                    && (profile.kobo() || profile.config.starts_with("KINDLE")))
+            {
                 continue;
             }
             if typ.is_dir() {
@@ -1318,43 +1417,14 @@ pub fn mounted_books(
             if indexed.contains(&rel) {
                 continue;
             }
-            books.push(cached.get(&rel).cloned().unwrap_or_else(|| {
-                let metadata = if crate::kindle::newer(&profile.config)
-                    && path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
-                {
-                    Ok(bindery_formats::kfx_metadata::on_reader(&path, &root))
-                } else {
-                    bindery_formats::read_metadata(&path)
-                };
-                if let Ok(metadata) = metadata
-                    && !metadata.title.is_empty()
-                {
-                    return DeviceBook {
-                        uuid: None,
-                        application_id: None,
-                        kobo: None,
-                        collections: vec![],
-                        title: metadata.title,
-                        authors: metadata.authors,
-                        path: rel,
-                    };
-                }
-                DeviceBook {
-                    uuid: None,
-                    application_id: None,
-                    kobo: None,
-                    collections: vec![],
-                    title: path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into(),
-                    authors: vec![],
-                    path: rel,
-                }
-            }));
+            let current = cached.get(&rel).filter(|(_, size)| {
+                size.is_none_or(|n| entry.metadata().is_ok_and(|m| m.len() == n))
+            });
+            books.push(
+                current
+                    .map(|(book, _)| book.clone())
+                    .unwrap_or_else(|| scan_book(&path, &root, &profile.config, rel)),
+            );
         }
     }
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
@@ -1370,25 +1440,15 @@ fn update_driveinfo(
     storage: Storage,
     library: Option<&Path>,
 ) -> io::Result<()> {
-    let path = root.join("driveinfo.calibre");
-    let mut info = Value::Object(read_device_json(
-        root,
-        "driveinfo.calibre",
-        Some(".driveinfo.calibre"),
-    )?);
+    let (name, fallback) = profile.drive_info_names();
+    let path = root.join(name);
+    let mut info = Value::Object(read_device_json(root, name, Some(fallback))?);
     if info["device_store_uuid"].as_str().is_none_or(str::is_empty) {
         info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
     }
     if info["device_name"].as_str().is_none_or(str::is_empty) {
-        let default_name = if matches!(
-            profile.config.as_str(),
-            "FOLDER_DEVICE" | "FOLDER_DEVICE_FOR_CONFIG"
-        ) {
-            "Folder Device"
-        } else {
-            profile.config.as_str()
-        };
-        info["device_name"] = json!(default_name);
+        info["device_name"] =
+            json!(profile.mounted_name((storage == Storage::Main).then_some(root)));
     }
     info["location_code"] = json!(match storage {
         Storage::Main => "main",
@@ -1404,9 +1464,10 @@ fn update_driveinfo(
     }
     info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
     info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
-    if !info["prefix"].is_string() {
-        info["prefix"] = json!("");
-    }
+    let prefix = root.to_string_lossy().replace('\\', "/");
+    // Windows canonical paths have a verbatim path prefix that calibre does not use.
+    let prefix = prefix.strip_prefix("//?/").unwrap_or(&prefix);
+    info["prefix"] = json!(format!("{}/", prefix.trim_end_matches('/')));
     save_json(&path, &info)
 }
 
@@ -1494,11 +1555,6 @@ pub fn update_mounted_metadata(
     _storage: Storage,
     book_ids: &[i64],
 ) -> io::Result<usize> {
-    if !profile.standalone() {
-        return Err(io::Error::other(
-            "This device requires a model-specific reader database or transfer routine",
-        ));
-    }
     if book_ids.is_empty() {
         return Ok(0);
     }
@@ -1657,7 +1713,7 @@ pub fn update_mounted_metadata(
         serde_json::to_writer_pretty(&mut cache, &records)?;
         cache.flush()?;
         cache.as_file().sync_all()?;
-        cache.persist(root.join(&profile.cache))?;
+        cache.persist(root.join(profile.mounted_cache()))?;
     }
     Ok(updated)
 }
@@ -1681,11 +1737,6 @@ pub fn remove_mounted(
     }
     let folder = Profile::folder();
     let profile = model.unwrap_or(&folder);
-    if !profile.can_remove() {
-        return Err(io::Error::other(
-            "This reader requires database-aware removal",
-        ));
-    }
     let root = check_root(root)?;
     let _lock = device_lock(&root)?;
     let rel = Path::new(&selected.path);
@@ -1746,7 +1797,7 @@ pub fn remove_mounted(
     }
     let plan = crate::model_removal::prepare(&root, profile, storage, &selected.path)
         .map_err(io::Error::other)?;
-    let cache_path = root.join(&profile.cache);
+    let cache_path = root.join(profile.mounted_cache());
     targets.insert(cache_path.clone());
     targets.extend(plan.files.iter().cloned());
     targets.extend(plan.rewrites.iter().map(|(p, _)| p.clone()));
@@ -1903,11 +1954,6 @@ pub fn send_mounted(
     profile: &Profile,
     storage: Storage,
 ) -> io::Result<DeviceBook> {
-    if !profile.standalone() {
-        return Err(io::Error::other(
-            "This device requires a model-specific reader database or transfer routine",
-        ));
-    }
     let root = check_root(root)?;
     let library = library.canonicalize()?;
     if root.starts_with(&library) || library.starts_with(&root) {
@@ -2108,7 +2154,7 @@ pub fn send_mounted(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let cache_path = root.join(&profile.cache);
+    let cache_path = root.join(profile.mounted_cache());
     let previous_cache = match fs::symlink_metadata(&cache_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(io::Error::new(
@@ -2323,6 +2369,40 @@ mod driver_prefs_tests {
     use std::process::Command;
 
     #[test]
+    fn kindle_wireless_filename_fallback_also_applies_to_mobi() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Harbour-asin_B012345678-type_EBOK-v_1.mobi";
+        let file = dir.path().join(name);
+        std::fs::write(&file, b"missing metadata").unwrap();
+        let scanned = scan_book(&file, dir.path(), "KINDLE2", name.into());
+        assert_eq!(scanned.title, "Harbour");
+        assert_eq!(scanned.path, name);
+        assert_ne!(
+            scan_book(&file, dir.path(), "ANDROID", name.into()).title,
+            "Harbour"
+        );
+    }
+
+    #[test]
+    fn usb_model_names_do_not_change_registry_defaults() {
+        for (model, vendor, product, expected) in [
+            ("WAYTEQ", 0x05e8, 0x0726, "SPC Dickens"),
+            ("TOLINO", 0, 0x6053, "tolino epos"),
+            ("TOLINO", 0, 0x8000, "tolino vision 6"),
+        ] {
+            let original = crate::DRIVERS
+                .iter()
+                .filter_map(|d| d.profile.as_ref())
+                .find(|p| p.config == model)
+                .unwrap();
+            let mut detected = original.clone();
+            detected.configure_usb(vendor, product, 0);
+            assert_eq!(detected.gui_name, expected);
+            assert_ne!(original.gui_name, expected);
+        }
+    }
+
+    #[test]
     fn android_card_b_uses_root_even_with_custom_card_a() {
         let android = crate::DRIVERS
             .iter()
@@ -2333,6 +2413,12 @@ mod driver_prefs_tests {
             android.configured(&serde_json::json!({"extra_customization":["Books","Card Books"]}));
         assert_eq!(profile.dirs(Storage::CardA), ["Card Books"]);
         assert_eq!(profile.dirs(Storage::CardB), [""]);
+        let profile = android.configured(
+            &serde_json::json!({"extra_customization":[["eBooks/import","Books"],["Card, Books"]]}),
+        );
+        assert_eq!(profile.main, ["eBooks/import", "Books"]);
+        assert_eq!(profile.scan_main, ["eBooks", "Books"]);
+        assert_eq!(profile.card_a, ["Card, Books"]);
     }
 
     #[test]

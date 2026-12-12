@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
     io::{self, Write},
     path::Path,
     sync::{Arc, Mutex},
@@ -130,7 +129,7 @@ pub(super) async fn transfer(
     storage: &Storage,
     handle: ObjectHandle,
     size: u64,
-    out: &mut File,
+    out: &mut impl Write,
 ) -> io::Result<()> {
     let mut stream = storage
         .download(handle, ByteRange::Full)

@@ -111,7 +111,7 @@ fn folder_send_list_reopen_and_remove_preserves_library_bytes() {
     assert_eq!(listed[0].path, sent.path);
 
     // Metadata cache persists on the device volume without leaving lock files behind.
-    assert!(device.join("metadata.calibre").is_file());
+    assert!(device.join(".metadata.calibre").is_file());
     assert!(!device.join(".bindery-device.lock").exists());
 
     let remaining = folder::remove_mounted(&device, None, folder::Storage::Main, &sent).unwrap();
@@ -510,11 +510,11 @@ fn send_mounted_rolls_back_file_when_metadata_cache_persist_fails() {
     let original_bytes = b"ORIGINAL READER BYTES";
     fs::write(device.join(&sent_first.path), original_bytes).unwrap();
     fs::rename(
-        device.join("metadata.calibre"),
         device.join(".metadata.calibre"),
+        device.join("metadata.calibre"),
     )
     .unwrap();
-    fs::create_dir(device.join("metadata.calibre")).unwrap();
+    fs::create_dir(device.join(".metadata.calibre")).unwrap();
 
     // Re-sending must fail cleanly AND restore original bytes on disk.
     assert!(send_to_folder(&device, &lib, id).is_err());
@@ -980,7 +980,7 @@ fn mounted_send_does_not_replace_a_different_edition_at_the_same_path() {
     );
     let target = device.join(&original.path);
     fs::write(&target, b"First edition").unwrap();
-    let cache = device.join("metadata.calibre");
+    let cache = device.join(".metadata.calibre");
     let before = fs::read(&cache).unwrap();
     let result = send_to_folder(&device, &other, other_id);
     assert_eq!(fs::read(&target).unwrap(), b"First edition");
@@ -1005,7 +1005,7 @@ fn damaged_reader_cache_allows_browsing_but_survives_writes() {
     fs::create_dir(&device).unwrap();
     let sent = send_to_folder(&device, &library, id).unwrap();
     let target = device.join(sent.path);
-    let cache = device.join("metadata.calibre");
+    let cache = device.join(".metadata.calibre");
     let damaged = br#"[{"title":"Existing","lpath":"existing.txt"},"#;
     fs::write(&cache, damaged).unwrap();
     fs::write(&target, b"Keep this").unwrap();
@@ -1054,7 +1054,7 @@ fn mounted_resend_after_case_only_rename_keeps_one_record_per_file() {
     let second = send_to_folder(&device, &library, id).unwrap();
     assert!(first.path.eq_ignore_ascii_case(&second.path));
     let records: Vec<serde_json::Value> =
-        serde_json::from_slice(&fs::read(device.join("metadata.calibre")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(device.join(".metadata.calibre")).unwrap()).unwrap();
     let files = folder_books(&device).unwrap();
     assert_eq!(records.len(), files.len());
     assert!(files.iter().any(|book| book.title == "SEA VOYAGE"));
@@ -1068,7 +1068,7 @@ fn mounted_resend_requires_an_identified_book_even_after_metadata_refresh() {
     let sent = send_to_folder(&device, &library, id).unwrap();
     let path = device.join(&sent.path);
     fs::write(&path, b"Reader copy").unwrap();
-    let cache = device.join("metadata.calibre");
+    let cache = device.join(".metadata.calibre");
     let records: Vec<serde_json::Value> =
         serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
     let refuse = || {

@@ -134,6 +134,11 @@ pub(super) async fn embedded(
     } else {
         &m.title
     };
+    let title = if kindle_parent.is_some() {
+        bindery_formats::kfx_metadata::kindle_title(stem, title)
+    } else {
+        title
+    };
     let authors = if m.authors.is_empty() || m.authors == ["Unknown"] {
         fallback_authors.split(" & ").map(str::to_owned).collect()
     } else {

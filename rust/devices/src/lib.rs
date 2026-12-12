@@ -7,6 +7,7 @@ mod covers;
 mod device_db;
 pub mod folder;
 mod kindle;
+pub use kindle::assets::stage_mounted;
 pub mod kobo_catalogue;
 pub mod kobo_covers;
 pub mod kobo_metadata;
@@ -130,7 +131,7 @@ fn contains(value: &Value, number: u16) -> bool {
 
 impl Driver {
     /// Apply `device_drivers_USER_DEFINED.py.json` USB IDs to a `USER_DEFINED` driver.
-    /// A blank or `0xffff` BCD acts as a wildcard (`Value::Null`).
+    /// Only an unspecified revision matches all revisions.
     pub fn apply_user_defined(&mut self, settings: &Value) {
         let extras = &settings["extra_customization"];
         let parse = |index: usize| {
@@ -149,10 +150,7 @@ impl Driver {
         if let (Some(vendor), Some(product)) = (parse(0), parse(1)) {
             self.vendor = vendor.into();
             self.product = product.into();
-            self.bcd = match parse(2) {
-                None | Some(0xffff) => Value::Null,
-                Some(bcd) => bcd.into(),
-            };
+            self.bcd = parse(2).into();
         }
     }
 
@@ -212,6 +210,7 @@ pub struct UsbReader {
     pub label: String,
     pub candidates: Vec<Driver>,
     pub mounts: Vec<std::path::PathBuf>,
+    pub slots: Vec<Option<folder::Storage>>,
 }
 
 /// Determine whether a USB device's interface descriptors identify an MTP
@@ -266,9 +265,15 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            #[cfg(target_os = "linux")]
+            candidates.retain(|driver| {
+                !driver.class.ends_with(".PRST1")
+                    || mounts::has_storage(d.sysfs_path(), std::path::Path::new("/sys/dev/block"))
+                        .unwrap_or(true)
+            });
             for driver in &mut candidates {
                 if let Some(profile) = &mut driver.profile {
-                    profile.apply_usb_revision(d.product_id(), d.device_version());
+                    profile.configure_usb(d.vendor_id(), d.product_id(), d.device_version());
                 }
             }
             let ifaces: Vec<_> = d
@@ -299,7 +304,25 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 mounts: vec![],
                 candidates,
+                slots: Vec::new(),
             };
+            if let [driver] = reader.candidates.as_mut_slice()
+                && let Some(p) = driver.profile.as_mut()
+            {
+                reader.slots = mounts::slots::detect(
+                    p,
+                    &reader.mounts,
+                    (d.vendor_id(), d.product_id(), d.device_version()),
+                );
+                if p.config == "PRS505"
+                    && let Some(i) = reader
+                        .slots
+                        .iter()
+                        .position(|slot| *slot == Some(folder::Storage::Main))
+                {
+                    p.main_storage = Some(reader.mounts[i].clone());
+                }
+            }
             if reader
                 .candidates
                 .iter()
@@ -312,6 +335,7 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                     .filter_map(|d| d.profile.as_mut())
                     .filter(|p| p.kobo())
                 {
+                    p.gui_name = p.mounted_name(main.as_deref()).to_owned();
                     p.main_storage.clone_from(&main);
                 }
             }

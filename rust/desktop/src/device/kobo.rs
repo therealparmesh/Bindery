@@ -530,9 +530,27 @@ mod tests {
                     },
                 });
                 rt.paste("epub, kepub, pdf".to_string());
-                click(&mut rt, "kobo-modify-css");
+                click(&mut rt, "kobo-affect-hyphenation");
+                click(&mut rt, "kobo-hyphen-word");
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Command('a'),
+                    mods: rune::Mods {
+                        cmd: true,
+                        ..Default::default()
+                    },
+                });
+                rt.paste("9".to_string());
                 click(&mut rt, "kobo-update-size");
+                click(&mut rt, "kobo-save-epub-settings");
+                drain(&mut rt);
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(saved["hyphenation_min_chars"], 9);
+                assert_eq!(saved["affect_hyphenation"], true);
+                click(&mut rt, "kobo-epub-settings");
+                drain(&mut rt);
                 click(&mut rt, "kobo-kepubify");
+                click(&mut rt, "kobo-modify-css");
                 click(&mut rt, "kobo-save-epub-settings");
                 drain(&mut rt);
                 assert!(rt.state.devices.kobo_epub.is_none());
