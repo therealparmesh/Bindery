@@ -190,54 +190,109 @@ fn valid_extensions_with_extras(settings: &Value) -> Vec<String> {
     exts
 }
 
+pub(super) type Collections = std::collections::BTreeMap<String, Vec<String>>;
+
 fn compute_collections<'a>(
     books: impl IntoIterator<Item = &'a Value>,
-) -> serde_json::Map<String, Value> {
+    uploaded: &[Value],
+) -> Option<Collections> {
     let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
-    let attrs: Vec<&str> = settings["extra_customization"][8]
+    let attrs = settings["extra_customization"][8]
         .as_str()
         .unwrap_or_default()
+        .to_lowercase();
+    let fields = attrs
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect();
-    if attrs.is_empty() {
-        return serde_json::Map::new();
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return None;
     }
-    let books: Vec<&Value> = books.into_iter().collect();
-    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for attr in attrs {
-        for book in &books {
-            let Some(lpath) = book["lpath"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
+    let global = folder::config_file("global.py.json").unwrap_or(Value::Null);
+    let mode = global["manage_device_metadata"]
+        .as_str()
+        .unwrap_or("manual");
+    let new = uploaded
+        .iter()
+        .filter_map(|m| m["lpath"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    // Each book contributes at most once to a given collection. A series
+    // index takes precedence over title order when two attributes overlap.
+    let mut groups = std::collections::BTreeMap::new();
+    for book in books {
+        let Some(path) = book["lpath"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let sent = new.contains(path);
+        let derive = mode == "on_connect" || sent;
+        let keep = mode == "manual" || (!sent && !derive);
+        let title = book["title_sort"]
+            .as_str()
+            .or_else(|| book["title"].as_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        let attrs = fields
+            .iter()
+            .copied()
+            .filter(|_| derive)
+            .chain(keep.then_some("device_collections"));
+        for attr in attrs {
+            let custom = &book["user_metadata"][attr];
             let val = if attr.starts_with('#') {
-                &book["user_metadata"][attr]["#value#"]
+                &custom["#value#"]
             } else {
                 &book[attr]
             };
-            let mut names = Vec::new();
-            match val {
-                Value::String(s) if !s.trim().is_empty() => names.push(s.trim().to_owned()),
-                Value::Array(arr) => {
-                    for item in arr {
-                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            names.push(s.to_owned());
-                        }
-                    }
+            let values = val
+                .as_array()
+                .map_or(std::slice::from_ref(val), Vec::as_slice);
+            for name in values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if (attr == "tags" || custom["datatype"] == "text")
+                    && name.starts_with('[')
+                    && name.ends_with(']')
+                {
+                    continue;
                 }
-                _ => {}
-            }
-            for name in names {
-                let entry = groups.entry(name).or_default();
-                if !entry.iter().any(|p| p == lpath) {
-                    entry.push(lpath.to_owned());
-                }
+                let index = if attr == "series" || book["series"] == name {
+                    book["series_index"].as_f64()
+                } else if custom["datatype"] == "series" {
+                    custom["#extra#"].as_f64()
+                } else {
+                    None
+                };
+                groups
+                    .entry(name)
+                    .or_insert_with(std::collections::BTreeMap::new)
+                    .entry(path)
+                    .and_modify(|(rank, _): &mut (f64, String)| {
+                        *rank = rank.min(index.unwrap_or(f64::INFINITY))
+                    })
+                    .or_insert_with(|| (index.unwrap_or(f64::INFINITY), title.clone()));
             }
         }
     }
-    groups.into_iter().map(|(k, v)| (k, json!(v))).collect()
+    Some(
+        groups
+            .into_iter()
+            .map(|(name, paths)| {
+                let mut entries = paths.into_iter().collect::<Vec<_>>();
+                entries.sort_by(|(_, (i, a)), (_, (j, b))| i.total_cmp(j).then_with(|| a.cmp(b)));
+                (
+                    name.to_owned(),
+                    entries
+                        .into_iter()
+                        .map(|(path, _)| path.to_owned())
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
 }
 
 impl Peer {
@@ -341,10 +396,15 @@ impl Peer {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
             .map(str::to_lowercase)
             .collect();
         if peer.formats.is_empty() {
-            peer.formats = valid_extensions;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The wireless reader did not report any supported book formats.",
+            ));
         }
         let mut drive = peer.call(3, json!({}))?["device_info"].clone();
         if !drive.is_object() {
@@ -394,8 +454,10 @@ impl Peer {
         Ok(peer)
     }
     fn write(&mut self, code: u8, body: Value) -> io::Result<()> {
+        Self::write_frame(self.input.get_mut(), code, body)
+    }
+    fn write_frame(dst: &mut TcpStream, code: u8, body: Value) -> io::Result<()> {
         let bytes = serde_json::to_vec(&(code, body))?;
-        let dst = self.input.get_mut();
         write!(dst, "{}", bytes.len())?;
         dst.write_all(&bytes)
     }
@@ -538,7 +600,7 @@ impl Peer {
             updates.push(item.clone());
         }
         if !updates.is_empty() {
-            self.send_metadata(&updates, metadata.iter())?;
+            self.send_metadata(&updates, metadata.iter(), false)?;
         }
         Ok(())
     }
@@ -611,8 +673,35 @@ impl Peer {
                 }
             }
             self.write(12, json!({"count":missing.len()}))?;
-            for key in missing {
-                metadata.push(self.call(12, json!({"priKey":key}))?);
+            // Stock clients can wait for every key before replying. Others
+            // stream large records immediately, so drain replies concurrently.
+            if !missing.is_empty() {
+                let mut output = self.input.get_ref().try_clone()?;
+                std::thread::scope(|scope| -> io::Result<()> {
+                    let writer = scope.spawn(|| {
+                        for key in &missing {
+                            if let Err(e) =
+                                Self::write_frame(&mut output, 12, json!({"priKey":key}))
+                            {
+                                let _ = output.shutdown(std::net::Shutdown::Both);
+                                return Err(e);
+                            }
+                        }
+                        Ok(())
+                    });
+                    for _ in &missing {
+                        match self.receive() {
+                            Ok(book) => metadata.push(book),
+                            Err(e) => {
+                                let _ = self.input.get_ref().shutdown(std::net::Shutdown::Both);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    writer
+                        .join()
+                        .map_err(|_| io::Error::other("Wireless cache request failed"))?
+                })?;
             }
         } else {
             for _ in 0..count {
@@ -656,6 +745,12 @@ impl Peer {
                 base64::engine::general_purpose::STANDARD.encode(&cover.jpeg)
             ]);
         }
+        metadata["_series_sort_"] = json!(
+            metadata["series"]
+                .as_str()
+                .map(bindery_catalogue::title_sort)
+                .unwrap_or_default()
+        );
         self.sync.apply_read_state(metadata);
     }
     pub(super) fn metadata(&self, book: &TransferBook) -> Value {
@@ -697,7 +792,7 @@ impl Peer {
         if updates.is_empty() {
             return Ok(None);
         }
-        self.send_metadata(&updates, cache.books.values())?;
+        self.send_metadata(&updates, cache.books.values(), false)?;
         let _ = cache.persist();
         Ok(Some(cache.device_books()))
     }
@@ -705,12 +800,13 @@ impl Peer {
         &mut self,
         books: &[Value],
         all_books: impl IntoIterator<Item = &'a Value>,
-    ) -> io::Result<()> {
+        newly_sent: bool,
+    ) -> io::Result<Option<Collections>> {
         let count = books.len();
-        let collections = compute_collections(all_books);
+        let collections = compute_collections(all_books, if newly_sent { books } else { &[] });
         self.write(
             7,
-            json!({"count":count,"collections":collections,"willStreamMetadata":true,"supportsSync":self.sync.read()}),
+            json!({"count":count,"collections":collections.as_ref().unwrap_or(&Collections::new()),"willStreamMetadata":true,"supportsSync":self.sync.read()}),
         )?;
         for (i, item) in books.iter().enumerate() {
             self.write(
@@ -718,7 +814,8 @@ impl Peer {
                 json!({"index":i,"count":count,"data":item,"supportsSync":self.sync.read()}),
             )?;
         }
-        self.keepalive()
+        self.keepalive()?;
+        Ok(collections)
     }
     fn resolve_upload_path(
         &self,
@@ -813,9 +910,16 @@ impl Peer {
         let mut refused = None;
         for (pos, (book, path, prepared, size)) in batch.into_iter().enumerate() {
             match self.send_payload(&book.file, prepared, path, &mut targets, size, (pos, total)) {
-                Ok(meta) => {
-                    if let Some(lpath) = meta["lpath"].as_str() {
-                        cache.books.insert(lpath.to_owned(), meta.clone());
+                Ok(mut meta) => {
+                    if let Some(path) = meta["lpath"].as_str().map(str::to_owned) {
+                        if let Some(existing) = cache
+                            .books
+                            .get(&path)
+                            .and_then(|b| b.get("device_collections"))
+                        {
+                            meta["device_collections"] = existing.clone();
+                        }
+                        cache.books.insert(path, meta.clone());
                     }
                     uploaded.push(meta);
                 }
@@ -830,7 +934,12 @@ impl Peer {
             }
         }
         if !uploaded.is_empty() {
-            self.send_metadata(&uploaded, cache.books.values())?;
+            let collections = self.send_metadata(&uploaded, cache.books.values(), true)?;
+            // Later batches treat these as existing books. Keep the memberships
+            // acknowledged by the reader, including any it already owned.
+            if let Some(collections) = collections {
+                cache.remember_collections(&uploaded, &collections);
+            }
             let _ = cache.persist();
         }
         if !skipped.is_empty() {
@@ -894,7 +1003,7 @@ impl Peer {
             }
         }
         if !refreshed.is_empty() {
-            self.send_metadata(&refreshed, inventory.iter())?;
+            self.send_metadata(&refreshed, inventory.iter(), false)?;
         }
         if let Some(err) = refused {
             return Err(err);

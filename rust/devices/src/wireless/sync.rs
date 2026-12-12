@@ -233,7 +233,7 @@ impl Peer {
             }
         }
         if !updates.is_empty() {
-            self.send_metadata(&updates, inventory.iter())?;
+            self.send_metadata(&updates, inventory.iter(), false)?;
         }
         let transfer_error = match self.refresh_formats(files, inventory) {
             Ok(()) => None,

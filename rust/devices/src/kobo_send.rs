@@ -257,9 +257,13 @@ pub(super) fn prepare(
     let prefs = Settings::from_config(settings)?;
     let can_convert =
         book.format == "epub" && prefs.kepubify && !kobo_covers::is_tolino(product, main);
-    let convert = can_convert
-        && (prefs.template_for_kepubify.is_empty()
-            || condition_matches(&prefs.template_for_kepubify, book)?);
+    if can_convert
+        && !prefs.template_for_kepubify.is_empty()
+        && !condition_matches(&prefs.template_for_kepubify, book)?
+    {
+        return Ok(None);
+    }
+    let convert = can_convert;
     let css = css_for(main, product, &prefs)?;
     if !convert && css.trim().is_empty() {
         return Ok(None);
@@ -326,9 +330,8 @@ pub(super) fn after_send(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(io::Error::other)?;
     let legacy = profile.config == "KOBO";
-    let max = if legacy { 170 } else { 222 };
-    let allow_newer = crate::kobo_shelves::allows_newer_firmware(config, legacy);
-    if ver < 53 || (!allow_newer && ver > max) {
+    let fw = crate::kobo_catalogue::firmware(&main);
+    if crate::kobo_catalogue::check_database(ver, &fw, config, legacy).is_err() {
         return Ok(());
     }
     let id = format!(
@@ -474,6 +477,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(size, 100, "unsupported dbversion must not be mutated");
+        conn.execute("UPDATE dbversion SET version=200", [])
+            .unwrap();
+        fs::write(dev.join(".kobo/version"), "N418,1.0,6.1.0,1,1,389").unwrap();
+        after_send(
+            &dev,
+            Path::new("Dune.epub"),
+            &profile,
+            Storage::Main,
+            999,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT ___FileSize FROM content", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            100
+        );
         drop(conn);
 
         let allow_config = serde_json::json!({

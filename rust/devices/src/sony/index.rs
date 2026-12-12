@@ -7,6 +7,24 @@ use std::{
     io,
 };
 
+// Sony uses AUTOINCREMENT. An ID left in sqlite_sequence can still be
+// referenced by annotations even when the corresponding book was deleted.
+pub(super) fn next_sql_id(db: &Connection, table: &str, min: i64) -> rusqlite::Result<i64> {
+    let mut next: i64 = db.query_row(
+        &format!("SELECT max(coalesce(max(_id),0)+1,?) FROM {table}"),
+        [min],
+        |r| r.get(0),
+    )?;
+    if db.table_exists(None, "sqlite_sequence")? {
+        next = db.query_row(
+            "SELECT max(?,coalesce(max(seq),0)+1) FROM sqlite_sequence WHERE name=?",
+            params![next, table],
+            |r| r.get(0),
+        )?;
+    }
+    Ok(next)
+}
+
 pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<()> {
     let mut q = db.prepare("SELECT file_path,_id FROM books WHERE typeof(file_path)='text'")?;
     let ids = q
@@ -33,11 +51,7 @@ pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<
             .collect::<Vec<_>>();
         if group.is_none() && !wanted.is_empty() {
             let min = if store == 0 { 1i64 } else { 4_294_967_297 };
-            let id = db.query_row(
-                "SELECT max(coalesce(max(_id),0)+1,?) FROM collection",
-                [min],
-                |r| r.get::<_, i64>(0),
-            )?;
+            let id = next_sql_id(db, "collection", min)?;
             db.execute(
                 "INSERT INTO collection(_id,title,source_id) VALUES(?,?,?)",
                 params![id, name, store],
@@ -198,5 +212,25 @@ impl Xml<'_> {
             }
         }
         Ok(extra)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sony_ids_remain_above_the_last_deleted_row_and_card_floor() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE books (_id INTEGER PRIMARY KEY AUTOINCREMENT);
+                          INSERT INTO books VALUES(10); DELETE FROM books;",
+        )
+        .unwrap();
+        assert_eq!(next_sql_id(&db, "books", 1).unwrap(), 11);
+        assert_eq!(
+            next_sql_id(&db, "books", 4_294_967_297).unwrap(),
+            4_294_967_297
+        );
     }
 }

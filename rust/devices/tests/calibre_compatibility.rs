@@ -315,6 +315,7 @@ fn built_in_device_drivers() {
             "-c",
             "import sys; exec(sys.argv[1], {})",
             r#"
+from datetime import datetime, timezone
 from calibre.customize.builtins import plugins
 from calibre.devices.interface import DevicePlugin
 from calibre.devices.usbms.driver import USBMS
@@ -370,15 +371,30 @@ def describe(c):
         # PRST1.can_handle actually enumerates Linux device nodes.
         if name != "PRST1":
             strings = [
-                ("", "", ""), ("", "", "1.00"), ("Other", "Product", "1.00"),
+                ("", "", ""),
+                ("", "", "1.00"),
+                ("Other", "Product", "1.00"),
                 ("Linux 2.6.28 with pxa3xx_u2d", "Seleucia Disk", ""),
-                ("philips", "Philips d", ""), ("", "ShineBook", ""), ("Elonex", "eBook", ""),
+                ("philips", "Philips d", ""),
+                ("", "ShineBook", ""),
+                ("Elonex", "eBook", ""),
                 ("Other", "Cybook Orizon", ""),
             ]
-            strings.extend(("Bookeen", product, "") for product in [
-                "Cybook Gen3", "Cybook Opus", "Cybook Orizon", "Cybook", "Lev",
-                "Nolimbook", "Letto", "Nolim", "Saga", "NolimbookXL",
-            ])
+            strings.extend(
+                ("Bookeen", product, "")
+                for product in [
+                    "Cybook Gen3",
+                    "Cybook Opus",
+                    "Cybook Orizon",
+                    "Cybook",
+                    "Lev",
+                    "Nolimbook",
+                    "Letto",
+                    "Nolim",
+                    "Saga",
+                    "NolimbookXL",
+                ]
+            )
             d["strings"] = [(m, p, s, a.can_handle((0, 0, 0, m, p, s))) for m, p, s in strings]
         d["usb"] = usb_cases(a)
     if name == "ANDROID":
@@ -399,14 +415,33 @@ def describe(c):
             key = ("" if upload else "scan_") + k.replace("card", "card_")
             p[key] = seq(getattr(a, "get_" + k + "_ebook_dir")(upload))
     d["paths"] = {}
-    for title in ["River Song", "Lumière: Tea & Échos?", "CON", "Book #1% (Original)"]:
+    for title in [
+        "River Song",
+        "Lumière: Tea & Échos?",
+        "CON",
+        "Book #1% (Original)",
+        "_A",
+        "Tagged",
+        "Periodical",
+        "Nested",
+        "Leading dot",
+    ]:
         mi = Metadata(title, ["Ada North", "John West"])
         mi.author_sort = "North, Ada & West, John"
         mi.application_id = mi.id = 42
-        mi.tags = []
-        d["paths"][title] = a.create_upload_path(
-            "/mnt", mi, "book.epub", create_dirs=False
-        ).removeprefix("/mnt/")
+        mi.tags = {
+            "Tagged": ["/Comics/Science"],
+            "Periodical": ["News"],
+            "Nested": ["/A & B/Vol. 1"],
+            "Leading dot": ["/.././Books"],
+        }.get(title, [])
+        mi.pubdate = datetime(2020, 5, 9, tzinfo=timezone.utc)
+        d["paths"][title] = [
+            mi.tags,
+            a.create_upload_path("/mnt", mi, "book.epub", create_dirs=False).removeprefix(
+                "/mnt/"
+            ),
+        ]
     return d
 
 
@@ -487,7 +522,7 @@ print(
         for (key, value) in reference["profile"].as_object().unwrap() {
             assert_eq!(&fields[key], value, "{class} {key}");
         }
-        for (title, expected_path) in reference["paths"].as_object().unwrap() {
+        for (title, case) in reference["paths"].as_object().unwrap() {
             let book = TransferBook {
                 file: "book.epub".into(),
                 stored: Default::default(),
@@ -495,11 +530,11 @@ print(
                 template_fields: Default::default(),
                 format: "epub".into(),
                 metadata: json!({"title":title,"authors":["Ada North","John West"],
-                    "author_sort":"North, Ada & West, John","application_id":42,"tags":[]}),
+                    "author_sort":"North, Ada & West, John","application_id":42,"tags":case[0],"pubdate":"2020-05-09T00:00:00Z"}),
             };
             assert_eq!(
                 profile.book_name(&book, &Value::Null).unwrap(),
-                *expected_path,
+                case[1],
                 "{class} {title}"
             );
         }

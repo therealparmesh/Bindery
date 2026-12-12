@@ -75,8 +75,8 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
     let height = match model {
         "PDNOVEL" | "PDNOVEL_KOBO" => 130,
         "LUMIREAD" => 200,
-        "CYBOOK" | "MUSE" | "DIVA" | "ORIZON" | "NOOK" | "NOOK_COLOR" => 144,
-        "ALEX" | "AZBOOKA" => 120,
+        "CYBOOK" | "MUSE" | "DIVA" | "ORIZON" | "NOOK" => 144,
+        "ALEX" => 120,
         "WEBOS" => 160,
         _ => return Ok(()),
     };
@@ -131,7 +131,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
                 }
             };
             match model {
-                "ALEX" | "AZBOOKA" => store(
+                "ALEX" => store(
                     &parent.join("covers"),
                     &format!("{stem}.png"),
                     &encode(&img, ImageFormat::Png)?,

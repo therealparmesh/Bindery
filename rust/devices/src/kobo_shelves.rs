@@ -36,6 +36,9 @@ fn protected(name: &str) -> bool {
             | "expired"
             | "preview"
             | "recommendation"
+            | "archived"
+            | "deleted"
+            | "overdrive"
     )
 }
 fn check_name(name: &str) -> Result<()> {
@@ -80,61 +83,62 @@ fn shelves_for_book(
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
     let mut selected = BTreeSet::new();
+    let mut add = |value: &str| {
+        let value = value.trim_matches([' ', ',']);
+        if !value.is_empty()
+            && !exclude.iter().any(|e| e.eq_ignore_ascii_case(value))
+            && !protected(value)
+        {
+            selected.insert(value.to_owned());
+        }
+    };
     if use_columns {
-        let columns = collection_columns(prefs, legacy);
+        let columns = collection_columns(prefs, legacy).to_lowercase();
         for field in columns.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let custom = &book_meta["user_metadata"][field];
             let val = if let Some(v) = book_meta.get(field) {
                 v
             } else if field.starts_with('#') {
-                &book_meta["user_metadata"][field]["#value#"]
+                &custom["#value#"]
             } else if strict_columns {
                 return Err(format!("No cached collection column named {field}").into());
             } else {
                 continue;
             };
-            let values = if let Some(list) = val.as_array() {
-                list.iter().filter_map(Value::as_str).collect()
-            } else {
-                val.as_str().into_iter().collect::<Vec<_>>()
-            };
-            for value in values {
-                let v = value.trim();
-                if !v.is_empty()
-                    && !exclude.iter().any(|e| e.eq_ignore_ascii_case(v))
-                    && !protected(v)
-                {
-                    selected.insert(v.to_owned());
+            if let Some(number) = val.as_f64() {
+                if number == 0.0 {
+                    continue;
                 }
+                if field == "rating" {
+                    add(&format!("{number:.1}"));
+                } else if custom["datatype"] == "rating" {
+                    add(&format!("{:.1}", number / 2.0));
+                }
+                continue;
+            }
+            let tags = field == "tags" || custom["datatype"] == "text";
+            let values = val
+                .as_array()
+                .map_or(std::slice::from_ref(val), Vec::as_slice);
+            for value in values.iter().filter_map(Value::as_str) {
+                if tags && value.starts_with('[') && value.ends_with(']') {
+                    continue;
+                }
+                add(value);
             }
         }
     }
-    if use_template {
-        let template = prefs["collections_template"].as_str().unwrap_or_default();
-        if !template.trim().is_empty() {
-            let rendered = kobo_metadata::render_template(template, book_meta, stored)?;
-            for value in rendered.split(',') {
-                let v = value.trim();
-                if !v.is_empty()
-                    && !exclude.iter().any(|e| e.eq_ignore_ascii_case(v))
-                    && !protected(v)
-                {
-                    selected.insert(v.to_owned());
-                }
-            }
+    if use_template
+        && let Some(template) = prefs["collections_template"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+    {
+        let rendered = kobo_metadata::render_template(template, book_meta, stored)?;
+        for value in rendered.split(":@:") {
+            add(value);
         }
     }
     Ok(selected)
-}
-
-pub(crate) fn allows_newer_firmware(prefs: &Value, legacy: bool) -> bool {
-    if legacy {
-        prefs["extra_customization"][6]
-            .as_bool()
-            .or_else(|| prefs["support_newer_firmware"].as_bool())
-            .unwrap_or(false)
-    } else {
-        prefs["support_newer_firmware"].as_bool().unwrap_or(false)
-    }
 }
 
 fn active_library_path(explicit: Option<&Path>) -> Option<std::path::PathBuf> {
@@ -342,10 +346,9 @@ pub fn delete_empty_bookshelves(
             || typ
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
-            || ignore_names.contains(&name)
-            || ignore_names
-                .iter()
-                .any(|ignored| ignored.eq_ignore_ascii_case(&name))
+            || ignore_names.iter().any(|ignored| {
+                ignored.eq_ignore_ascii_case(&name) || ignored.eq_ignore_ascii_case(&internal)
+            })
         {
             continue;
         }
@@ -558,13 +561,9 @@ pub fn edit_for_library(
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(|_| "Kobo firmware database version is unavailable")?;
-    let max = if legacy { 170 } else { 222 };
-    let allow_newer = allows_newer_firmware(&prefs, legacy);
-    if ver < 53 || (!allow_newer && ver > max) {
-        return Err(
-            format!("Unsupported Kobo shelf database version {ver} (expected 53–{max})").into(),
-        );
-    }
+    let fw = crate::kobo_catalogue::firmware(&main);
+    crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
+
     for (table, fields) in [
         ("content", &["ContentID", "BookID"][..]),
         (
@@ -713,6 +712,38 @@ pub(crate) fn sync_all_for_device_storage(
     device: &str,
     storage: Option<Storage>,
 ) -> Result<usize> {
+    sync(root, usb_product, library, books, device, storage, false)
+}
+
+// Nickel adds the content row only after eject. A successful transfer gives us
+// its exact future ID. Never infer IDs for unmatched books on a normal scan.
+pub(crate) fn after_send(
+    main: &Path,
+    product: u16,
+    library: &Path,
+    book: &DeviceBook,
+    storage: Storage,
+) -> Result<usize> {
+    sync(
+        main,
+        product,
+        library,
+        std::slice::from_ref(book),
+        "KOBOTOUCH",
+        Some(storage),
+        true,
+    )
+}
+
+fn sync(
+    root: &Path,
+    usb_product: u16,
+    library: &Path,
+    books: &[DeviceBook],
+    device: &str,
+    storage: Option<Storage>,
+    sending: bool,
+) -> Result<usize> {
     let root = root.canonicalize()?;
     let dbpath = root.join(".kobo/KoboReader.sqlite");
     match fs::symlink_metadata(&dbpath) {
@@ -747,9 +778,17 @@ pub(crate) fn sync_all_for_device_storage(
         return Ok(0);
     }
     let global = folder::config_file("global.py.json").unwrap_or(Value::Null);
-    let remove_stale = global["manage_device_metadata"].as_str() == Some("on_connect");
+    let mode = global["manage_device_metadata"].as_str();
+    let automatic = matches!(mode, Some("on_send" | "on_connect"));
+    if sending && !automatic {
+        return Ok(0);
+    }
+    let remove_stale = !sending && mode == Some("on_connect");
     let create = prefs["create_collections"].as_bool().unwrap_or(false);
-    let delete_empty = prefs["delete_empty_bookshelves"].as_bool().unwrap_or(false);
+    let delete_empty = prefs["delete_empty_collections"]
+        .as_bool()
+        .or_else(|| prefs["delete_empty_bookshelves"].as_bool())
+        .unwrap_or(false);
     let exclude = parse_ignore_names(&prefs);
 
     let mut db = crate::folder::open_sqlite(&dbpath, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -763,10 +802,8 @@ pub(crate) fn sync_all_for_device_storage(
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
-    let max = if legacy { 170 } else { 222 };
-    let allow_newer = allows_newer_firmware(&prefs, legacy);
-    if ver < 53
-        || (!allow_newer && ver > max)
+    let fw = crate::kobo_catalogue::firmware(&root);
+    if crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy).is_err()
         || !table_exists(&tx, "content")?
         || !table_exists(&tx, "Shelf")?
         || !table_exists(&tx, "ShelfContent")?
@@ -801,7 +838,16 @@ pub(crate) fn sync_all_for_device_storage(
         let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? else {
             continue;
         };
-        let Some(content_id) = kobo_metadata::find_content_id(&tx, book, storage)? else {
+        let content_id = if sending {
+            let volume = if storage == Some(Storage::Main) {
+                "onboard"
+            } else {
+                "sd"
+            };
+            format!("file:///mnt/{volume}/{}", book.path)
+        } else if let Some(id) = kobo_metadata::find_content_id(&tx, book, storage)? {
+            id
+        } else {
             continue;
         };
         let desired = shelves_for_book(&prefs, legacy, &meta, Some(&stored), &exclude, false)?;
@@ -842,10 +888,39 @@ pub(crate) fn sync_all_for_device_storage(
         }
     }
 
-    if delete_empty {
+    if automatic && delete_empty && !sending {
         changes += delete_empty_bookshelves(&tx, &exclude)?;
     }
 
     tx.commit()?;
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unrated_books_do_not_create_zero_star_collections() {
+        let prefs = json!({"collections_columns":"rating,#stars"});
+        let meta =
+            json!({"rating":0.0,"user_metadata":{"#stars":{"datatype":"rating","#value#":0}}});
+        assert!(
+            shelves_for_book(&prefs, false, &meta, None, &BTreeSet::new(), false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn collections_preserve_commas_and_exclude_private_and_system_tags() {
+        let prefs = json!({"collections_columns":"Tags,Rating,#stars,#private","use_collections_template":true,"collections_template":"Smith, Jane:@:Books"});
+        let meta = json!({"tags":["Visible","[Private]","OverDrive","Archived","Deleted"],"rating":4,"user_metadata":{"#stars":{"datatype":"rating","#value#":7},"#private":{"datatype":"text","#value#":"[Hidden]"}}});
+        let names = shelves_for_book(&prefs, false, &meta, None, &BTreeSet::new(), false).unwrap();
+        assert_eq!(
+            names,
+            BTreeSet::from(["Visible", "Smith, Jane", "Books", "4.0", "3.5"].map(String::from))
+        );
+    }
 }

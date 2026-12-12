@@ -194,7 +194,6 @@ impl Mobi {
             && let Some(exth) = first.get(pos..).filter(|v| v.starts_with(b"EXTH"))
         {
             let mut at = 12;
-            let mut asin_504 = String::new();
             for _ in 0..word(exth, 8).unwrap_or_default() {
                 let (Some(kind), Some(length)) = (word(exth, at), word(exth, at + 4)) else {
                     break;
@@ -209,22 +208,23 @@ impl Mobi {
                 if let Some(v) = std::str::from_utf8(value).ok().filter(|v| v.is_ascii()) {
                     match kind {
                         113 => book.asin = v.into(),
-                        504 if asin_504.is_empty() => asin_504 = v.into(),
                         501 => book.cde = v.into(),
                         _ => (),
                     }
                 }
                 at = end;
             }
-            if book.asin.is_empty() {
-                book.asin = asin_504;
-            }
         }
         Ok(Some(book))
     }
 
-    pub(crate) fn apnx(&self, book: &TransferBook, opts: &Value) -> io::Result<Vec<u8>> {
-        let pages = pages::offsets(book, opts, self.length)?;
+    pub(crate) fn apnx(
+        &self,
+        book: &TransferBook,
+        opts: &Value,
+        payload: &Path,
+    ) -> io::Result<Vec<u8>> {
+        let pages = pages::offsets(book, opts, self.length, payload)?;
         let count = u16::try_from(pages.len())
             .map_err(|_| io::Error::other("Kindle page count exceeds APNX capacity"))?;
         let guid = uuid::Uuid::new_v4().simple().to_string();
@@ -305,17 +305,21 @@ pub(crate) fn upload(
         return Ok(());
     }
     let mobi = Mobi::read(payload)?;
-    if model == "KINDLE2"
-        && let Some(name) = cover_for(book, mobi.as_ref())?
-        && let Some(dir) = subdir(root, Path::new("system/thumbnails"), false)?
-        && let Some(cover) = covers::thumbnail(&book.file, None, 500, 75)?
-    {
-        let cache = subdir(root, Path::new("amazon-cover-bug"), true)?.unwrap();
-        write_at(&cache.join(&name), &cover.jpeg)?;
-        write_at(&dir.join(&name), &cover.jpeg)?;
-    }
+    // Thumbnail caching is optional and independent of APNX generation.
+    let cover_result = (|| -> io::Result<()> {
+        if model == "KINDLE2"
+            && let Some(name) = cover_for(book, mobi.as_ref())?
+            && let Some(dir) = subdir(root, Path::new("system/thumbnails"), false)?
+            && let Some(cover) = covers::thumbnail(&book.file, None, 500, 75)?
+        {
+            write_at(&dir.join(&name), &cover.jpeg)?;
+            let cache = subdir(root, Path::new("amazon-cover-bug"), true)?.unwrap();
+            write_at(&cache.join(&name), &cover.jpeg)?;
+        }
+        Ok(())
+    })();
     let Some(mobi) = mobi else {
-        return Ok(());
+        return cover_result;
     };
     let opts = &settings["extra_customization"];
     let make_pages = opts[0].as_bool().unwrap_or(true) && mobi.length > 0;
@@ -324,7 +328,7 @@ pub(crate) fn upload(
         let stem = rel
             .file_stem()
             .ok_or_else(|| io::Error::other("Invalid Kindle filename"))?;
-        if product > 3 || (product == 0 && has_sidecars(root)) {
+        if (product > 3 || product == 0) && has_sidecars(root) {
             let mut name = stem.to_os_string();
             name.push(".sdr");
             dir.push(name);
@@ -334,10 +338,10 @@ pub(crate) fn upload(
             .join(stem)
             .with_added_extension("apnx");
         if opts[4].as_bool().unwrap_or(true) || !dest.exists() {
-            write_at(&dest, &mobi.apnx(book, opts)?)?;
+            write_at(&dest, &mobi.apnx(book, opts, payload)?)?;
         }
     }
-    Ok(())
+    cover_result
 }
 
 #[cfg(test)]
@@ -381,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn mobi_read_falls_back_to_exth_504_asin_and_prefers_113() {
+    fn kindle_thumbnail_identity_uses_exth_113_only() {
         let dir = tempfile::tempdir().unwrap();
         let only_504 = dir.path().join("only504.azw3");
         fs::write(
@@ -390,7 +394,7 @@ mod tests {
         )
         .unwrap();
         let m = Mobi::read(&only_504).unwrap().unwrap();
-        assert_eq!(m.asin, "B00ASIN504");
+        assert!(m.asin.is_empty());
         assert_eq!(m.cde, "EBOK");
 
         let both = dir.path().join("both.azw3");
@@ -401,5 +405,44 @@ mod tests {
         .unwrap();
         let m2 = Mobi::read(&both).unwrap().unwrap();
         assert_eq!(m2.asin, "B00PRIMARY");
+    }
+
+    #[test]
+    fn apnx_methods_match_stock_calibre_920_offsets() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.mobi");
+        let html = format!(
+            "<html><p>{}</p><mbp:pagebreak/><p>Hello</p><mbp:pagebreak/></html>",
+            "abc".repeat(800)
+        );
+        let mut data = build_mobi_with_exth(&[]);
+        let start = word(&data, 78).unwrap() as usize;
+        data[start..start + 2].copy_from_slice(&1u16.to_be_bytes());
+        data[start + 8..start + 10].copy_from_slice(&1u16.to_be_bytes());
+        data.truncate(word(&data, 86).unwrap() as usize);
+        data.extend_from_slice(html.as_bytes());
+        fs::write(&file, data).unwrap();
+        let mut book = TransferBook {
+            file: file.clone(),
+            format: "mobi".into(),
+            metadata: json!({"#method":"PAGEBREAK"}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let opts = json!([true, "accurate", "#count", "#method"]);
+        let len = html.len() as u32;
+        assert_eq!(
+            pages::offsets(&book, &opts, len, &file).unwrap(),
+            [2429, 2457]
+        );
+        book.metadata["#method"] = Value::Null;
+        assert_eq!(pages::offsets(&book, &opts, len, &file).unwrap(), [5, 2248]);
+        book.metadata["#count"] = json!(2);
+        assert_eq!(
+            pages::offsets(&book, &opts, len, &file).unwrap(),
+            [0, len / 2]
+        );
     }
 }

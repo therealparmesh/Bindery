@@ -44,10 +44,11 @@ pub(super) fn storage_key(info: &StorageInfo) -> Cow<'_, str> {
 // The Windows driver sorts writable storage by its native object ID, then makes
 // the first fixed storage the main one if a removable medium sorted ahead of it.
 pub(super) fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInfo) {
-    if !rows.iter().all(|r| info(r).wpd_object_id.is_some()) {
-        return;
+    if rows.iter().all(|r| info(r).wpd_object_id.is_some()) {
+        rows.sort_by(|a, b| info(a).wpd_object_id.cmp(&info(b).wpd_object_id));
+    } else {
+        rows.sort_by_key(|r| info(r).id.0);
     }
-    rows.sort_by(|a, b| info(a).wpd_object_id.cmp(&info(b).wpd_object_id));
     if rows.first().is_some_and(|r| {
         matches!(
             info(r).storage_type,
@@ -155,10 +156,7 @@ async fn json_file(
     parent: Option<ObjectHandle>,
     name: &str,
 ) -> io::Result<Value> {
-    let rows = storage
-        .list_objects(parent)
-        .await
-        .map_err(io::Error::other)?;
+    let rows = super::complete_listing(storage, parent).await?;
     let Some(obj) = rows.iter().find(|r| r.filename.eq_ignore_ascii_case(name)) else {
         return Ok(Value::Null);
     };
@@ -375,12 +373,14 @@ impl Reader {
         } else {
             json_file(storage, parent, "metadata.calibre").await?
         };
+        // Match the object lookup in kindle::directory_from and put. A reader
+        // may have distinct non-ASCII paths that Unicode folding would merge.
         let mut previous = BTreeMap::new();
         for row in cache.as_array().into_iter().flatten() {
             if let Some(path) = row["lpath"].as_str() {
                 // A refresh must never resolve conflicting identities by row order.
                 previous
-                    .entry(path.to_lowercase())
+                    .entry(path.to_ascii_lowercase())
                     .and_modify(|old: &mut Value| old["uuid"] = Value::Null)
                     .or_insert_with(|| row.clone());
             }
@@ -388,7 +388,7 @@ impl Reader {
         let settings = self.settings()?;
         let storage_key = storage_key(storage.info());
         let pattern = super::metadata::filename_pattern(settings["send_template"].as_str());
-        let sent = sent.map(|(path, b)| (path.to_lowercase(), b));
+        let sent = sent.map(|(path, b)| (path.to_ascii_lowercase(), b));
         let mut dirty = false;
         let mut records = Vec::new();
         let mut books = Vec::new();
@@ -397,11 +397,7 @@ impl Reader {
         while let Some(folders) = stack.pop() {
             let directory = folders.last().map(|(id, _)| ObjectHandle(*id));
             let names: Vec<_> = folders.iter().map(|(_, s)| s.clone()).collect();
-            for obj in storage
-                .list_objects(directory)
-                .await
-                .map_err(io::Error::other)?
-            {
+            for obj in super::complete_listing(storage, directory).await? {
                 if !filename(&obj.filename) {
                     continue;
                 }
@@ -434,6 +430,9 @@ impl Reader {
                         .unwrap_or("");
                     if obj.filename.starts_with("._")
                         || (names.is_empty() && ext.eq_ignore_ascii_case("txt"))
+                        || ["mbp", "tan", "rar", "zip", "xml"]
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(ext))
                         || !EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(ext))
                     {
                         continue;
@@ -442,7 +441,7 @@ impl Reader {
                 };
                 *path.last_mut().unwrap() = name.clone();
                 let lpath = path.join("/");
-                let key = lpath.to_lowercase();
+                let key = lpath.to_ascii_lowercase();
                 let entry = Entry {
                     id: obj.handle.0,
                     name: obj.filename,
@@ -458,10 +457,17 @@ impl Reader {
                 if let Some((_, book)) = sent.as_ref().filter(|(p, _)| p == &key) {
                     row = record();
                     update(&mut row, &book.metadata);
-                    row["lpath"] = json!(lpath);
+                    row["lpath"] = json!(key);
                     dirty = true;
                 } else if row["size"].as_u64() != Some(obj.size) {
-                    let metadata = embedded(storage, &entry, &name, &pattern).await?;
+                    let metadata = embedded(
+                        storage,
+                        &entry,
+                        &name,
+                        &pattern,
+                        self.is_kindle().then_some(directory),
+                    )
+                    .await?;
                     if row["size"].is_u64() {
                         // Re-scanning a changed file cannot establish its old identity.
                         row["uuid"] = Value::Null;
@@ -472,7 +478,7 @@ impl Reader {
                 }
                 row["size"] = json!(obj.size);
                 if row["lpath"].as_str().is_none_or(str::is_empty) {
-                    row["lpath"] = json!(lpath);
+                    row["lpath"] = json!(key);
                 }
                 books.push(CatalogueBook {
                     entry,
@@ -511,6 +517,21 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn usb_storage_ordering_promotes_fixed_flash_after_numeric_sort() {
+        let mut card = StorageInfo::default();
+        card.id = StorageId(5);
+        card.storage_type = StorageType::RemovableRam;
+        let mut main = StorageInfo::default();
+        main.id = StorageId(10);
+        main.storage_type = StorageType::FixedRam;
+        let mut card2 = card.clone();
+        card2.id = StorageId(1);
+        let mut volumes = [card, main, card2];
+        order_storages(&mut volumes, |v| v);
+        assert_eq!(volumes.map(|v| v.id.0), [10, 5, 1]);
+    }
+
     #[test]
     fn wpd_storage_ordering_and_identity_stamping() {
         let mut s_card = StorageInfo::default();

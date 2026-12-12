@@ -37,10 +37,7 @@ pub(super) async fn directory_from(
     create: bool,
 ) -> io::Result<Option<ObjectHandle>> {
     for name in parts {
-        let objects = storage
-            .list_objects(parent)
-            .await
-            .map_err(io::Error::other)?;
+        let objects = super::complete_listing(storage, parent).await?;
         if let Some(found) = objects
             .iter()
             .find(|e| e.filename.eq_ignore_ascii_case(name))
@@ -88,10 +85,7 @@ async fn put<S>(
 where
     S: Stream<Item = io::Result<Bytes>> + Unpin + Send,
 {
-    let objects = storage
-        .list_objects(parent)
-        .await
-        .map_err(io::Error::other)?;
+    let objects = super::complete_listing(storage, parent).await?;
     let mut same_name = objects
         .iter()
         .filter(|e| e.filename.eq_ignore_ascii_case(name));
@@ -261,13 +255,17 @@ pub(super) async fn default_path(
 ) -> io::Result<Vec<String>> {
     let mut prefix = None;
     if let Some(rule) = settings["rules"].as_array().and_then(|v| {
-        v.iter().find(|r| {
+        v.iter().rev().find(|r| {
             r[0].as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(&book.format))
         })
     }) && let Some(path) = rule[1].as_str()
     {
-        prefix = Some(components(path)?)
+        prefix = Some(if path.is_empty() {
+            Vec::new()
+        } else {
+            components(path)?
+        })
     }
     let send_to = list(&settings["send_to"])
         .unwrap_or_else(|| ["documents", "kindle", "books"].map(str::to_owned).into());
@@ -280,23 +278,31 @@ pub(super) async fn default_path(
             }
         }
     }
-    let mut prefix = match prefix {
-        Some(parts) => parts,
-        None => match send_to.first() {
-            Some(first) => components(first)?,
-            None => vec!["Books".into()],
-        },
-    };
-    let prefix_len: usize = prefix.iter().map(|p| p.chars().count()).sum::<usize>() + prefix.len();
-    let budget = 250usize.saturating_sub(prefix_len).max(32);
+    let mut prefix = prefix.unwrap_or_else(|| vec!["Books".into()]);
+    prefix.extend(upload_parts(book, settings, &prefix)?);
+    Ok(prefix)
+}
+
+pub(super) fn upload_parts(
+    book: &TransferBook,
+    settings: &Value,
+    parents: &[String],
+) -> io::Result<Vec<String>> {
+    let prefix_len: usize =
+        parents.iter().map(|p| p.chars().count()).sum::<usize>() + parents.len();
+    let budget = 230usize.saturating_sub(prefix_len);
+    if budget < 8 {
+        return Err(io::Error::other(
+            "The configured MTP folder leaves too little room for a book filename.",
+        ));
+    }
     let template = settings["send_template"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("{title} - {authors}");
     let rel_parts = components(&book.relative_name(template, template.contains('/'))?)?;
-    prefix.extend(folder::shorten_components_to(budget, &rel_parts, true));
-    Ok(prefix)
+    folder::fit_path(budget, &rel_parts)
 }
 pub(super) async fn send(
     storage: &Storage,
@@ -319,12 +325,7 @@ pub(super) async fn send(
         .ok_or_else(|| io::Error::other("Missing Kindle book name"))?;
     let prepared = book.prepared_for("MTP_DEVICE")?;
     let payload_len = prepared.path.metadata()?.len();
-    let free = storage.info().free_space;
-    if free > 0 && payload_len > free {
-        return Err(io::Error::other(
-            "There is insufficient free space on reader storage",
-        ));
-    }
+    reader.check_space(storage, payload_len).await?;
     let parent = directory(storage, parents, true).await?;
     put_book(
         reader,
@@ -388,7 +389,7 @@ async fn extras(
         && opts[0].as_bool().unwrap_or(true)
         && m.length > 0
     {
-        Some(m.apnx(book, opts)?)
+        Some(m.apnx(book, opts, prepared)?)
     } else {
         None
     };
@@ -401,10 +402,8 @@ async fn extras(
         let exists = if overwrite_apnx {
             false
         } else {
-            storage
-                .list_objects(dir)
-                .await
-                .map_err(io::Error::other)?
+            super::complete_listing(storage, dir)
+                .await?
                 .iter()
                 .any(|o| o.is_file() && o.filename.eq_ignore_ascii_case(&apnx_name))
         };
@@ -421,18 +420,10 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
     let cache = directory(storage, &["amazon-cover-bug".into()], false).await?;
     let mut index_files = Vec::new();
     if let Some(dir) = index_dir {
-        index_files.extend(
-            storage
-                .list_objects(Some(dir))
-                .await
-                .map_err(io::Error::other)?,
-        );
+        index_files.extend(super::complete_listing(storage, Some(dir)).await?);
     }
     let cache_files = if let Some(dir) = cache {
-        storage
-            .list_objects(Some(dir))
-            .await
-            .map_err(io::Error::other)?
+        super::complete_listing(storage, Some(dir)).await?
     } else {
         Vec::new()
     };
@@ -500,10 +491,8 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
         }
     }
     if let Some(sys) = directory(storage, &["system".into(), "thumbnails".into()], false).await?
-        && let Some(cover) = storage
-            .list_objects(Some(sys))
-            .await
-            .map_err(io::Error::other)?
+        && let Some(cover) = super::complete_listing(storage, Some(sys))
+            .await?
             .iter()
             .find(|f| f.is_file() && f.filename == key)
     {
@@ -532,15 +521,8 @@ pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Res
     let Some(cache) = directory(storage, &["amazon-cover-bug".into()], false).await? else {
         return Ok(());
     };
-    let current = storage
-        .list_objects(Some(sys))
-        .await
-        .map_err(io::Error::other)?;
-    for known in storage
-        .list_objects(Some(cache))
-        .await
-        .map_err(io::Error::other)?
-    {
+    let current = super::complete_listing(storage, Some(sys)).await?;
+    for known in super::complete_listing(storage, Some(cache)).await? {
         if known.is_folder()
             || !known.filename.starts_with("thumbnail_")
             || !known.filename.ends_with("_portrait.jpg")

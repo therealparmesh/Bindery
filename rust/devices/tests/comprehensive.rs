@@ -669,6 +669,14 @@ fn nook_color_path_and_unset_pubdate_not_embedded() {
     .unwrap();
     let mut nook = driver_by_config("NOOK_COLOR").profile.clone().unwrap();
     nook.apply_usb_revision(0x000e, 0x0100);
+    let mut book = bindery_devices::TransferBook::from_library(&lib, id, &["epub".into()]).unwrap();
+    let settings = serde_json::json!({"save_template":"News/{title}","use_subdirs":true});
+    assert_eq!(
+        nook.book_name(&book, &settings).unwrap(),
+        "News/Sea Voyage.epub"
+    );
+    book.metadata["tags"] = serde_json::json!(["/x".repeat(150)]);
+    assert!(nook.book_name(&book, &settings).is_err());
     let device = dir.path().join("Nook");
     fs::create_dir_all(device.join("NOOK/Books")).unwrap();
 
@@ -684,17 +692,12 @@ fn nook_color_path_and_unset_pubdate_not_embedded() {
         Some("None"),
         "unset pubdate must not embed literal 'None'"
     );
-    // NOOK_COLOR writes {stem}.jpg cover beside the book
-    let sent_rel = std::path::Path::new(&sent.path);
-    let cover_jpg = device.join(sent_rel.parent().unwrap()).join(format!(
-        "{}.jpg",
-        sent_rel.file_stem().unwrap().to_str().unwrap()
-    ));
-    assert!(
-        cover_jpg.is_file(),
-        "expected NOOK_COLOR cover at {}",
-        cover_jpg.display()
-    );
+    // NOOK_COLOR has a no-op upload_cover. Preserve a sibling JPEG.
+    let jpeg = device.join(&sent.path).with_extension("jpg");
+    assert!(!jpeg.exists());
+    fs::write(&jpeg, b"reader photo").unwrap();
+    folder::send_mounted(&device, &lib, id, &nook, folder::Storage::Main).unwrap();
+    assert_eq!(fs::read(jpeg).unwrap(), b"reader photo");
 }
 
 #[test]
@@ -852,7 +855,7 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     assert!(after.is_empty());
     assert!(!kindle_dev.join("documents/corrupt.mobi").exists());
 
-    // 7. AZBOOKA writes covers/{stem}.png on send_mounted
+    // 7. AZBOOKA disables the inherited ALEX thumbnail writer.
     let lib = dir.path().join("AzbookaLib");
     bindery_catalogue::create(&lib).unwrap();
     let txt = dir.path().join("az.txt");
@@ -882,11 +885,11 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
             "{}.png",
             az_rel.file_stem().unwrap().to_str().unwrap()
         ));
-    assert!(
-        az_cover.is_file(),
-        "expected AZBOOKA cover at {}",
-        az_cover.display()
-    );
+    assert!(!az_cover.exists());
+    fs::create_dir_all(az_cover.parent().unwrap()).unwrap();
+    fs::write(&az_cover, b"personal image").unwrap();
+    folder::remove_mounted(&az_dev, Some(az_prof), folder::Storage::Main, &az_sent).unwrap();
+    assert_eq!(fs::read(az_cover).unwrap(), b"personal image");
 
     // 8. Sony PRST1 send_mounted failure rolls back BOTH book file and metadata cache
     let sony_dev = dir.path().join("SonyRollback");

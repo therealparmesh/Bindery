@@ -418,7 +418,7 @@ pub(crate) fn write(
         .optional()?;
     let image = match row {
         Some(Some(id)) if !id.is_empty() => id,
-        _ if !legacy => image_id(&id, tolino, db_version),
+        None if !legacy => image_id(&id, tolino, db_version),
         _ => return Ok(()),
     };
     if image.contains(['/', '\\'])

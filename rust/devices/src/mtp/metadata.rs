@@ -42,11 +42,46 @@ pub(super) fn filename_pattern(template: Option<&str>) -> regex::Regex {
         .unwrap_or_else(|_| regex::Regex::new(r"(?P<title>.+?) - (?P<author>.+?)[_\d]*$").unwrap())
 }
 
+// A Kindle may keep the public metadata in a companion asset. Missing
+// or unusable assets are normal for personal documents and sideloads.
+async fn kindle_metadata(
+    storage: &Storage,
+    parent: Option<ObjectHandle>,
+    stem: &str,
+    path: &Path,
+) -> Option<bindery_formats::BookMetadata> {
+    let assets = super::kindle::directory_from(
+        storage,
+        parent,
+        &[format!("{stem}.sdr"), "assets".into()],
+        false,
+    )
+    .await
+    .ok()??;
+    let file = super::complete_listing(storage, Some(assets))
+        .await
+        .ok()?
+        .into_iter()
+        .find(|o| o.is_file() && o.filename.eq_ignore_ascii_case("metadata.kfx"))?;
+    transfer(
+        storage,
+        file.handle,
+        file.size,
+        &mut File::create(path).ok()?,
+    )
+    .await
+    .ok()?;
+    bindery_formats::kfx_metadata::read(path)
+        .ok()
+        .filter(|m| !matches!(m.title.as_str(), "" | "metadata" | "Unknown"))
+}
+
 pub(super) async fn embedded(
     storage: &Storage,
     entry: &Entry,
     name: &str,
     pattern: &regex::Regex,
+    kindle_parent: Option<Option<ObjectHandle>>,
 ) -> io::Result<Value> {
     let dir = tempfile::tempdir()?;
     // The reader supplies the name; only a recognized extension reaches the host filesystem.
@@ -59,17 +94,30 @@ pub(super) async fn embedded(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(name);
-    transfer(
-        storage,
-        ObjectHandle(entry.id),
-        entry.size,
-        &mut File::create(&path)?,
-    )
-    .await?;
-    let m = if extension.eq_ignore_ascii_case("kfx") {
-        bindery_formats::kfx_metadata::read(&path).unwrap_or_default()
+    let kfx = extension.eq_ignore_ascii_case("kfx");
+    let sidecar = if kfx
+        && name != "metadata.kfx"
+        && let Some(parent) = kindle_parent
+    {
+        kindle_metadata(storage, parent, stem, &path).await
     } else {
-        bindery_formats::read_metadata(&path).unwrap_or_default()
+        None
+    };
+    let m = if let Some(metadata) = sidecar {
+        metadata
+    } else {
+        transfer(
+            storage,
+            ObjectHandle(entry.id),
+            entry.size,
+            &mut File::create(&path)?,
+        )
+        .await?;
+        if kfx {
+            bindery_formats::kfx_metadata::read(&path).unwrap_or_default()
+        } else {
+            bindery_formats::read_metadata(&path).unwrap_or_default()
+        }
     };
     let filename_title = stem.replace('_', " ");
     let cap = pattern.captures(&filename_title);

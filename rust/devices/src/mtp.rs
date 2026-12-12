@@ -12,6 +12,24 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+// An unreadable handle can be the destination itself. Never infer absence
+// from a partial listing when writing files or rebuilding the catalogue.
+async fn complete_listing(
+    storage: &mtp_rs::Storage,
+    parent: Option<ObjectHandle>,
+) -> io::Result<Vec<mtp_rs::ObjectInfo>> {
+    let listing = storage
+        .collect_objects(parent)
+        .await
+        .map_err(io::Error::other)?;
+    if !listing.skipped.is_empty() {
+        return Err(io::Error::other(
+            "The reader could not list every file in this folder. Reconnect it before making changes.",
+        ));
+    }
+    Ok(listing.objects)
+}
+
 #[derive(Clone)]
 pub struct ReaderInfo {
     pub location: u64,
@@ -257,6 +275,20 @@ impl Reader {
     pub fn formats(&self) -> io::Result<Vec<String>> {
         serde_json::from_value(self.settings()?["format_map"].clone()).map_err(io::Error::other)
     }
+    async fn check_space(&self, storage: &mtp_rs::Storage, size: u64) -> io::Result<()> {
+        let mut volumes = self.device.storages().await.map_err(io::Error::other)?;
+        volumes.retain(|v| v.info().is_writable);
+        catalogue::order_storages(&mut volumes, |v| v.info());
+        let main = volumes.first().is_some_and(|v| v.id() == storage.id());
+        let reserve = if main { 2 * 1024 * 1024 } else { 1024 * 1024 };
+        if storage.info().free_space.saturating_sub(reserve) < size {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "There is insufficient free space on reader storage",
+            ));
+        }
+        Ok(())
+    }
     pub fn send_default(&self, volume: u64, book: &TransferBook) -> io::Result<()> {
         let settings = self.settings()?;
         if !self
@@ -391,23 +423,8 @@ impl Reader {
             let settings = self.settings()?;
             let prepared = book.prepared_for("MTP_DEVICE")?;
             let payload_len = prepared.path.metadata()?.len();
-            let free = storage.info().free_space;
-            if free > 0 && payload_len > free {
-                return Err(io::Error::other(
-                    "There is insufficient free space on reader storage",
-                ));
-            }
-            let template = settings["send_template"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("{title} - {authors}");
-            let rel = book.relative_name(template, template.contains('/'))?;
-            let parts: Vec<String> = rel
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+            self.check_space(&storage, payload_len).await?;
+            let parts = kindle::upload_parts(book, &settings, &path)?;
             let (name, subdirs) = parts
                 .split_last()
                 .ok_or_else(|| io::Error::other("Invalid MTP book name"))?;
@@ -474,18 +491,8 @@ impl Reader {
                 .await
                 .map_err(io::Error::other)?;
             let cover_err = if self.is_kindle() {
-                let stem = entry
-                    .name
-                    .rsplit_once('.')
-                    .map(|(s, _)| s)
-                    .unwrap_or(&entry.name);
-                let sdr_name = format!("{stem}.sdr");
-                if let Some(sdr) = rows
-                    .iter()
-                    .find(|r| r.is_folder() && r.filename.eq_ignore_ascii_case(&sdr_name))
-                {
-                    let _ = storage.delete(sdr.handle).await;
-                }
+                // A sibling .sdr directory may hold notes or other formats'
+                // assets. Only the selected object and its indexed cover belong here.
                 let path = folders
                     .iter()
                     .map(|(_, name)| name.as_str())
@@ -610,6 +617,62 @@ mod tests {
         assert_eq!(writable, 3);
     }
     #[test]
+    fn partial_mtp_listing_cannot_overwrite_an_unreadable_book_or_prune_its_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let books = dir.path().join("Books");
+        std::fs::create_dir(&books).unwrap();
+        let target = books.join("Hidden - Author.txt");
+        std::fs::write(&target, b"reader original").unwrap();
+        std::fs::write(books.join("Visible.epub"), b"another book").unwrap();
+        let cache = dir.path().join("metadata.calibre");
+        let before = br#"[{"lpath":"Books/Hidden - Author.txt","uuid":"original"}]"#;
+        std::fs::write(&cache, before).unwrap();
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Reader".into(),
+                capacity: 10_000_000,
+                backing_dir: dir.path().to_owned(),
+                read_only: false,
+            }],
+            undescribable_objects: vec!["Books/Hidden - Author.txt".into()],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let dev = Reader {
+            device,
+            vendor: 0,
+            product: 0,
+            catalogue: Default::default(),
+            cover_warning: None,
+        };
+        let volume = dev.volumes().unwrap()[0].id;
+        let folder = dev
+            .list(volume, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Books")
+            .unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let file = library.path().join("book.txt");
+        std::fs::write(&file, b"new upload").unwrap();
+        let book = TransferBook {
+            file,
+            format: "txt".into(),
+            metadata: serde_json::json!({"title":"Hidden","authors":["Author"],"uuid":"replacement"}),
+            stored: Default::default(),
+            template_fields: Default::default(),
+            plugboards: serde_json::Value::Null,
+        };
+        let err = dev.send(volume, Some(folder.id), &book).unwrap_err();
+        assert!(err.to_string().contains("list every file"), "{err}");
+        assert!(dev.refresh_catalogue(volume).is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"reader original");
+        assert_eq!(std::fs::read(cache).unwrap(), before);
+    }
+
+    #[test]
     fn virtual_reader_upload_list_and_download() {
         let dir = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir().unwrap();
@@ -647,6 +710,40 @@ mod tests {
             format: "txt".into(),
             metadata: serde_json::json!({"title":"MTP fixture","author_sort":"A","authors":["Author"],"uuid":"first-edition"}),
         };
+        let storage = block_on(dev.device.storage(StorageId(volume))).unwrap();
+        let cache = dir.path().join("metadata.calibre");
+        std::fs::write(
+            &cache,
+            serde_json::json!([{"lpath":"É/Book.txt","size":7,"uuid":"A"}]).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            block_on(dev.check_replacement(&storage, "é/Book.txt", Some("A"), 7))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        block_on(dev.check_replacement(&storage, "É/book.txt", Some("A"), 7)).unwrap();
+        std::fs::remove_file(cache).unwrap();
+        let settings = serde_json::json!({"send_to":["Missing"],"rules":[["epub","Unused"]]});
+        let route = block_on(kindle::default_path(&storage, &book, &settings)).unwrap();
+        assert_eq!(route[0], "Books");
+        let root = serde_json::json!({"rules":[["txt",""]]});
+        assert_eq!(
+            block_on(kindle::default_path(&storage, &book, &root)).unwrap(),
+            ["MTP fixture - Author.txt"]
+        );
+        let routes = serde_json::json!({"rules":[["txt","First"],["txt","Last"]]});
+        assert_eq!(
+            block_on(kindle::default_path(&storage, &book, &routes)).unwrap()[0],
+            "Last"
+        );
+        assert_eq!(
+            block_on(dev.check_space(&storage, storage.info().free_space - 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
         dev.send(volume, parent, &book).unwrap();
         // Re-sending an updated version to the same browsed folder overwrites cleanly.
         let updated_data = b"updated MTP book bytes".to_vec();
@@ -707,6 +804,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("Books")).unwrap();
+        for ext in ["mbp", "tan", "rar", "zip", "xml"] {
+            std::fs::write(dir.path().join(format!("Books/ignored.{ext}")), b"sidecar").unwrap();
+        }
         // Place a KFX file in Books to verify MTP catalogue KFX metadata path runs cleanly
         std::fs::write(dir.path().join("Books/Dune - Frank Herbert.kfx"), b"stub").unwrap();
         let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
@@ -766,6 +866,11 @@ mod tests {
             b"hello"
         );
         let books = dev.refresh_catalogue(volume).unwrap();
+        assert!(
+            !books
+                .iter()
+                .any(|book| book.filename.starts_with("ignored."))
+        );
         assert!(
             books
                 .iter()
@@ -938,6 +1043,20 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("documents")).unwrap();
         std::fs::create_dir_all(dir.path().join(".bindery-cover-index")).unwrap();
         std::fs::write(dir.path().join("documents/Book.mobi"), b"stub mobi").unwrap();
+        let notes = dir.path().join("documents/Book.sdr/notes");
+        std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        std::fs::write(&notes, b"personal annotations").unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let source = library.path().join("book.epub");
+        std::fs::write(
+            &source,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let assets = dir.path().join("documents/Book.sdr/assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        bindery_formats::convert(&source, &assets.join("metadata.kfx")).unwrap();
+        std::fs::write(dir.path().join("documents/Book.kfx"), b"stub kfx").unwrap();
         // Plant an invalid cover index so kindle::remove_cover returns Err
         let index_name = format!("{:x}", Sha1::digest(b"documents/book.mobi"));
         std::fs::write(
@@ -966,7 +1085,7 @@ mod tests {
             cover_warning: None,
         };
         let volume = dev.volumes().unwrap().remove(0).id;
-        assert_eq!(dev.catalogue(volume).unwrap().len(), 1);
+        assert_eq!(dev.catalogue(volume).unwrap().len(), 2);
 
         let docs = dev
             .list(volume, None)
@@ -974,15 +1093,20 @@ mod tests {
             .into_iter()
             .find(|e| e.name == "documents")
             .unwrap();
-        let entry = dev.list(volume, Some(docs.id)).unwrap().remove(0);
+        let entry = dev
+            .list(volume, Some(docs.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Book.mobi")
+            .unwrap();
 
         let err = dev
             .remove(volume, &[(docs.id, "documents".into())], &entry)
             .unwrap_err();
         assert!(err.to_string().contains("cover cleanup was incomplete"));
-        assert!(
-            dev.catalogue(volume).unwrap().is_empty(),
-            "catalogue must reflect removal even when cover cleanup fails"
-        );
+        assert_eq!(std::fs::read(&notes).unwrap(), b"personal annotations");
+        let remaining = dev.catalogue(volume).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "Harbour Ledger");
     }
 }

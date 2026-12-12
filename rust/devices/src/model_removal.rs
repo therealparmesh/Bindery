@@ -116,13 +116,9 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
     let legacy = profile.config == "KOBO";
     let prefs = crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))
         .unwrap_or(serde_json::Value::Null);
-    let max = if legacy { 170 } else { 222 };
-    let allow_newer = crate::kobo_shelves::allows_newer_firmware(&prefs, legacy);
-    if ver < 53 || (!allow_newer && ver > max) {
-        return Err(
-            format!("Unsupported Kobo removal database version {ver} (expected 53–{max})").into(),
-        );
-    }
+    let fw = crate::kobo_catalogue::firmware(&main);
+    crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
+
     let raw = format!(
         "/mnt/{}/{}",
         if slot == Storage::Main {

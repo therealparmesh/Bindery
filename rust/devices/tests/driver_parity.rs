@@ -287,7 +287,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 cfg.join("device_drivers_KOBOTOUCH.py.json"),
                 serde_json::to_vec(&json!({
                     "update_device_metadata": true,
-                    "update_series": true,
+                    "update_series": false,
                     "force_series_id": true,
                     "use_series_index_template": true,
                     "series_index_template": "{series_index}",
@@ -422,6 +422,12 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 vec![("[{series} {series_index}] {title}".into(), "title".into())],
             )
             .unwrap();
+            let prefs_path = cfg.join("device_drivers_KOBOTOUCH.py.json");
+            let mut prefs: serde_json::Value =
+                serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
+            prefs["subtitle_template"] = json!("{title}");
+            prefs["bookstats_pagecount_template"] = json!("");
+            fs::write(&prefs_path, prefs.to_string()).unwrap();
             let pb_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
             assert_eq!(pb_report.updated, 1);
             let conn = Connection::open(&db_path).unwrap();
@@ -433,6 +439,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 )
                 .unwrap();
             assert_eq!(pb_title, "[Dune Chronicles 2.5] Dune Messiah");
+            let pair:(String,Option<i64>)=conn.query_row("SELECT Subtitle,StorePages FROM content WHERE ContentID='file:///mnt/onboard/Herbert/Dune Messiah.epub'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(pair, ("Dune Messiah".into(), None));
             drop(conn);
 
             // Older Kobo DB schema without SeriesNumberFloat/Subtitle/StorePages must still work
@@ -498,6 +506,7 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
                    ('2025-01-01T00:00:00Z', 'StaleSynced', 'StaleSynced', '2025-01-01T00:00:00Z', 'StaleSynced', 'UserTag', 'false', 'true', 'true'),
                    ('2025-01-01T00:00:00Z', 'Shortlist', 'Shortlist', '2025-01-01T00:00:00Z', 'Shortlist', 'UserTag', 'false', 'true', 'false'),
                    ('2025-01-01T00:00:00Z', 'SysShelf', 'SysShelf', '2025-01-01T00:00:00Z', 'SysShelf', 'SystemTag', 'false', 'true', 'false'),
+                   ('2025-01-01T00:00:00Z', 'Ordinary', 'Ordinary', '2025-01-01T00:00:00Z', 'Ordinary', 'UserTag', 'false', 'true', 'false'),
                    ('2025-01-01T00:00:00Z', 'KeepEmpty', 'KeepEmpty', '2025-01-01T00:00:00Z', 'KeepEmpty', 'UserTag', 'false', 'true', 'false');
                  INSERT INTO ShelfContent (ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced) VALUES
                    ('StaleUnsynced', 'file:///mnt/onboard/Books/Foundation.epub', '2025-01-01T00:00:00Z', 'false', 'false'),
@@ -510,20 +519,15 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
             drop(conn);
 
             fs::write(
-                cfg.join("global.py.json"),
-                serde_json::to_vec(&json!({ "manage_device_metadata": "on_connect" })).unwrap(),
-            )
-            .unwrap();
-            fs::write(
                 cfg.join("device_drivers_KOBOTOUCH.py.json"),
                 serde_json::to_vec(&json!({
                     "manage_collections": true,
                     "use_collections_columns": true,
                     "collections_columns": "tags",
                     "use_collections_template": true,
-                    "collections_template": "{series}, TemplateShelf",
+                    "collections_template": "{series}:@:TemplateShelf",
                     "create_collections": true,
-                    "delete_empty_bookshelves": true,
+                    "delete_empty_collections": true,
                     "ignore_collections_names": "IgnoredShelf, KeepEmpty"
                 }))
                 .unwrap(),
@@ -540,8 +544,26 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
                 collections: vec![],
             }];
 
+            let ordinary_shelf_exists = || {
+                Connection::open(&db_path).unwrap().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM Shelf WHERE Name='Ordinary' AND _IsDeleted='false')",
+                    [], |r| r.get::<_,bool>(0),
+                ).unwrap()
+            };
+            for prefs in [json!({}), json!({"manage_device_metadata":"manual"})] {
+                fs::write(cfg.join("global.py.json"), prefs.to_string()).unwrap();
+                assert_eq!(kobo_shelves::sync_all(&dev, &lib, &[]).unwrap(), 0);
+                assert!(ordinary_shelf_exists());
+            }
+            fs::write(
+                cfg.join("global.py.json"),
+                br#"{"manage_device_metadata":"on_connect"}"#,
+            )
+            .unwrap();
+
             let changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
             assert!(changes > 0);
+            assert!(!ordinary_shelf_exists());
 
             let conn = Connection::open(&db_path).unwrap();
             let mut stmt = conn
@@ -629,6 +651,26 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
             .unwrap();
             let omitted_changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
             assert!(omitted_changes > 0);
+            fs::write(
+                cfg.join("global.py.json"),
+                br#"{"manage_device_metadata":"on_send"}"#,
+            )
+            .unwrap();
+            let sent =
+                folder::send_mounted(&dev, &lib, id, &kobo_profile(0x4232), folder::Storage::Main)
+                    .unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            let future_id = format!("file:///mnt/onboard/{}", sent.path);
+            assert!(
+                !conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM content WHERE ContentID=?)",
+                        [&future_id],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+            );
+            assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM ShelfContent WHERE ContentId=? AND ShelfName='SciFi')",[future_id],|r|r.get::<_,bool>(0)).unwrap());
         },
     );
 }
@@ -1535,7 +1577,7 @@ fn kindle_fresh_sdr_apnx_and_cover_restore_filters_non_thumbnails() {
             let id = bindery_catalogue::add(&lib, &mobi_src, &bindery_catalogue::Import::default())
                 .unwrap();
 
-            // 1. Fresh Kindle Paperwhite (product 0x000e > 3) with NO .sdr folders yet -> APNX inside .sdr/
+            // 1. A fresh Paperwhite uses flat APNX files until a .sdr directory is present.
             let fresh_pw = dir.path().join("FreshPW");
             fs::create_dir_all(fresh_pw.join("documents")).unwrap();
             let pw_profile = kindle_profile(0x000e);
@@ -1548,7 +1590,11 @@ fn kindle_fresh_sdr_apnx_and_cover_restore_filters_non_thumbnails() {
                 .join(sent_path.parent().unwrap())
                 .join(format!("{stem}.sdr"))
                 .join(format!("{stem}.apnx"));
-            assert!(sdr_apnx.is_file(), "fresh PW must place APNX in .sdr/");
+            assert!(!sdr_apnx.exists());
+            assert!(fresh_pw.join(sent_path).with_extension("apnx").is_file());
+            fs::create_dir_all(fresh_pw.join("documents/Another.sdr")).unwrap();
+            folder::send_mounted(&fresh_pw, &lib, id, &pw_profile, folder::Storage::Main).unwrap();
+            assert!(sdr_apnx.is_file());
 
             // 2. Legacy Kindle Keyboard (product 0x0003 <= 3) -> APNX beside book (not in .sdr/)
             let old_k3 = dir.path().join("Kindle3");
@@ -1673,7 +1719,22 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
                 .profile
                 .clone()
                 .unwrap();
+            bindery_catalogue::plugboard::save(
+                &lib,
+                "device_db",
+                "PRST1",
+                &serde_json::Value::Null,
+                vec![("Reader {title}".into(), "title".into())],
+            )
+            .unwrap();
             folder::send_mounted(&dev, &lib, id, &sony_prof, folder::Storage::Main).unwrap();
+            let db_title = || {
+                Connection::open(&sony_db)
+                    .unwrap()
+                    .query_row("SELECT title FROM books", [], |r| r.get::<_, String>(0))
+                    .unwrap()
+            };
+            assert_eq!(db_title(), "Reader Sony Title");
             assert!(!dev.join(".bindery-device.lock").exists());
 
             // Corrupt metadata.calibre entry with stale series/pubdate so reconnect refreshes from library
@@ -1687,10 +1748,16 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
             )
             .unwrap();
 
-            folder::open_mounted_for_library(&dev, &sony_prof, folder::Storage::Main, Some(&lib))
-                .unwrap();
+            let mounted = folder::open_mounted_for_library(
+                &dev,
+                &sony_prof,
+                folder::Storage::Main,
+                Some(&lib),
+            )
+            .unwrap();
             assert!(!dev.join(".bindery-device.lock").exists());
 
+            assert_eq!(db_title(), "Reader Sony Title");
             let refreshed: Vec<serde_json::Value> =
                 serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
             assert_eq!(refreshed[0]["pubdate"], "None");
@@ -1699,6 +1766,21 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
             assert!(refreshed[0]["series_index"].is_null());
             assert!(refreshed[0]["publisher"].is_null());
             assert!(refreshed[0]["comments"].is_null());
+
+            let db = Connection::open(&sony_db).unwrap();
+            db.execute_batch(
+                "CREATE TABLE dic_histories AS SELECT _id AS content_id FROM books;
+                              CREATE TABLE deleted_markups AS SELECT _id AS content_id FROM books;",
+            )
+            .unwrap();
+            folder::remove_mounted(&dev, Some(&sony_prof), folder::Storage::Main, &mounted[0])
+                .unwrap();
+            for (table, expected) in [("books", 0), ("dic_histories", 1), ("deleted_markups", 1)] {
+                let rows: i64 = db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows, expected, "{table}");
+            }
         },
     );
 }

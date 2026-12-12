@@ -282,6 +282,17 @@ pub(crate) fn plan(
     } else {
         None
     };
+    let boards = db
+        .as_ref()
+        .map(bindery_catalogue::plugboard::read)
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or_default();
+    let stored = db
+        .as_ref()
+        .map(bindery_catalogue::template::Stored::read)
+        .transpose()
+        .map_err(io::Error::other)?;
     let mut touched = BTreeSet::new();
     let mut ranked: BTreeMap<String, Vec<(String, Rank)>> = BTreeMap::new();
     let mut plan = Plan {
@@ -401,6 +412,14 @@ pub(crate) fn plan(
             m["_rune_sony_collections"] = json!(generated.keys().collect::<Vec<_>>());
             if rules.auto && new_path != Some(b.path.as_str()) {
                 let file = root.join(&b.path).metadata()?;
+                let m = bindery_catalogue::plugboard::apply_with_stored(
+                    &m,
+                    &boards,
+                    "device_db",
+                    &profile.config,
+                    stored.as_ref(),
+                )
+                .map_err(io::Error::other)?;
                 let title = m["title"].as_str().unwrap_or("Unknown");
                 plan.titles.insert(
                     b.path.clone(),

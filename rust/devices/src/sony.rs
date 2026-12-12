@@ -84,20 +84,13 @@ pub(crate) fn t1(
         .map_err(io::Error::other)?;
         id
     } else {
-        let id: i64 = tx
-            .query_row(
-                "SELECT max(coalesce(max(_id),0)+1,?) FROM books",
-                [first_id],
-                |r| r.get(0),
-            )
-            .map_err(io::Error::other)?;
+        let id = index::next_sql_id(&tx, "books", first_id).map_err(io::Error::other)?;
         tx.execute("INSERT INTO books (_id,title,author,source_id,added_date,modified_date,file_path,file_name,file_size,mime_type,corrupted,prevent_delete) VALUES(?,?,?,?,?,?,?,?,?,?,0,0)",params![id,title,author,store,now,now,lpath,rel.file_name().unwrap().to_string_lossy(),size,book.metadata["mime"].as_str()]).map_err(io::Error::other)?;
         id
     };
     index::sql(&tx, plan, store).map_err(io::Error::other)?;
     let opts = &settings["extra_customization"];
     if opts[1].as_bool().unwrap_or(true)
-        && (existing.is_none() || opts[2].as_bool().unwrap_or(false))
         && let Some(cover) = covers::thumbnail(
             &book.file,
             (!opts[3].as_bool().unwrap_or(true)).then_some(108),

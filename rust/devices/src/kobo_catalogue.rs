@@ -141,6 +141,40 @@ pub(super) fn firmware(main: &Path) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// All Kobo database writes must honor the model's schema and firmware limits.
+/// KoboTouch checks the major/minor pair only. The last number is a build.
+pub(crate) fn check_database(
+    ver: i64,
+    fw: &[u32],
+    prefs: &Value,
+    legacy: bool,
+) -> Result<(), String> {
+    let max = if legacy { 170 } else { 222 };
+    let allow_newer = if legacy {
+        prefs["extra_customization"][6]
+            .as_bool()
+            .or_else(|| prefs["support_newer_firmware"].as_bool())
+            .unwrap_or(false)
+    } else {
+        prefs["support_newer_firmware"].as_bool().unwrap_or(false)
+    };
+    if ver < 53 || (!allow_newer && ver > max) {
+        return Err(format!(
+            "Unsupported Kobo database version {ver} (expected 53–{max})"
+        ));
+    }
+    if !legacy
+        && !allow_newer
+        && let [major, minor, ..] = fw
+        && (*major, *minor) > (6, 0)
+    {
+        return Err(format!(
+            "Kobo firmware {major}.{minor} is newer than supported. Database editing is disabled."
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn supports_series_list(version: i64, fw: &[u32]) -> bool {
     version >= 136 && fw >= &[4, 20, 14601][..]
 }

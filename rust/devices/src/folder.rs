@@ -476,15 +476,70 @@ impl TransferBook {
     }
 
     pub(crate) fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
+        self.upload_name(template, use_subdirs, true)
+    }
+
+    fn upload_name(
+        &self,
+        template: &str,
+        use_subdirs: bool,
+        news_in_folder: bool,
+    ) -> io::Result<String> {
+        // calibre.devices.utils.create_upload_path gives News and explicit
+        // slash-prefixed tags precedence over template directories.
+        let tags = self.metadata["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let news_template;
+        let template = if tags.clone().any(|t| t == "News") {
+            let day = self.metadata["pubdate"]
+                .as_str()
+                .and_then(|date| date.get(..10))
+                .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or_else(|| chrono::Local::now().date_naive());
+            news_template = format!("{{title}}_{}", day.format("%Y-%-m-%-d"));
+            &news_template
+        } else {
+            template
+        };
         let mut parts = self.template_components(template, Some(160))?;
-        if !use_subdirs && let Some(last) = parts.pop() {
-            parts = vec![last];
+        let mut leaf = parts
+            .pop()
+            .ok_or_else(|| io::Error::other("Device template produced an empty path"))?;
+        if leaf.starts_with(['.', '_']) {
+            leaf.replace_range(..1, "x");
         }
+        if !use_subdirs {
+            parts.clear();
+        } else if let Some(tag) = tags
+            .into_iter()
+            .find(|t| t.starts_with('/') || t.starts_with("News"))
+        {
+            parts.clear();
+            if tag.starts_with("News") {
+                if news_in_folder {
+                    parts.push("News".into());
+                }
+            } else {
+                for component in tag.split('/').filter(|s| !s.is_empty()) {
+                    let part = match component {
+                        "." | ".." => "_".to_owned(),
+                        value => device_component(value),
+                    };
+                    if !part.is_empty() {
+                        parts.push(part);
+                    }
+                }
+            }
+        }
+        parts.push(leaf);
         let ext = format!(".{}", self.format);
         if let Some(last) = parts.last_mut() {
             last.push_str(&ext);
         }
-        let shortened = shorten_components_to(250, &parts, true);
+        let shortened = fit_path(250, &parts)?;
         Ok(shortened.join("/"))
     }
     pub(crate) fn template_components(
@@ -515,12 +570,7 @@ impl TransferBook {
             if maximum.is_none() {
                 return wireless_component(v);
             }
-            let cleaned = deunicode::deunicode(v)
-                .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
-                .replace(|c: char| c.is_control(), "")
-                .trim_matches([' ', '.'])
-                .to_string();
-            sanitize_windows_reserved(&cleaned)
+            device_component(v)
         };
         let lookup = |key: &str| {
             let key = key.to_lowercase();
@@ -581,6 +631,15 @@ impl TransferBook {
     }
 }
 
+fn device_component(v: &str) -> String {
+    let cleaned = deunicode::deunicode(v)
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+        .replace(|c: char| c.is_control(), "")
+        .trim_matches([' ', '.'])
+        .to_string();
+    sanitize_windows_reserved(&cleaned)
+}
+
 const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
 
 pub fn default_name(book: &TransferBook) -> io::Result<String> {
@@ -626,6 +685,26 @@ pub fn sanitize_windows_reserved(component: &str) -> String {
     } else {
         component.to_owned()
     }
+}
+
+// A deeply nested tag can exceed the limit even with one character per
+// component. Reject it before creating directories on the reader.
+pub(crate) fn fit_path(budget: usize, parts: &[String]) -> io::Result<Vec<String>> {
+    let too_long = || io::Error::other("The book path is too long for this reader.");
+    if parts.len() > budget.div_ceil(2) {
+        return Err(too_long());
+    }
+    let fitted = shorten_components_to(budget, parts, true);
+    if fitted
+        .iter()
+        .map(|part| part.chars().count())
+        .sum::<usize>()
+        + fitted.len().saturating_sub(1)
+        > budget
+    {
+        return Err(too_long());
+    }
+    Ok(fitted)
 }
 
 /// Faithful port of `calibre.utils.filenames.shorten_component`.
@@ -930,9 +1009,10 @@ impl Profile {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or(&self.template);
-        let name = book.relative_name(
+        let name = book.upload_name(
             template,
             self.supports_subdirs && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
+            self.config != "NOOK_COLOR",
         )?;
         if self.config == "PRS505"
             && let Some(id) = book.metadata["application_id"].as_i64()
@@ -1349,7 +1429,7 @@ pub fn open_mounted_for_library(
         crate::sony::reconnect(&checked, profile, storage, library)?;
     }
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
-        crate::kindle::restore(&checked)?;
+        let _ = crate::kindle::restore(&checked);
     }
     let _ = update_driveinfo(&checked, profile, storage, library);
     let books = mounted_books(root, profile, storage)?;
@@ -1623,7 +1703,7 @@ pub fn remove_mounted(
         return Err(io::Error::other("Select a file on the mounted reader"));
     }
     let mut targets = std::collections::BTreeSet::from([path.clone()]);
-    if matches!(profile.config.as_str(), "ALEX" | "AZBOOKA") {
+    if profile.config == "ALEX" {
         targets.insert(
             path.parent()
                 .unwrap()
@@ -1896,6 +1976,13 @@ pub fn send_mounted(
         prepared.metadata = pb.metadata;
         book.file = copy.file();
     }
+    // The Sony index has its own plugboard. Evaluate it against the original
+    // library metadata, independently of the embedded format's plugboard.
+    let sony_fields = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+        Some(book.plugboarded(&profile.config, "device_db")?)
+    } else {
+        None
+    };
     book.metadata = prepared.metadata;
     if !book.template_fields.is_empty() && !book.metadata["user_metadata"].is_object() {
         book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
@@ -1905,14 +1992,26 @@ pub fn send_mounted(
         .iter()
         .find(|d| root.join(d).is_dir())
         .or_else(|| choices.first());
-    let name = if let Some(directory) = directory.filter(|d| !d.is_empty()) {
-        let budget = 250usize.saturating_sub(directory.chars().count() + 1);
-        let parts: Vec<String> = name.split('/').map(str::to_owned).collect();
-        let fitted = shorten_components_to(budget.max(32), &parts, true).join("/");
-        format!("{directory}/{fitted}")
+    // Leave room for the firmware's derived cover and thumbnail paths.
+    let max: usize = match profile.config.as_str() {
+        "KOBOTOUCH" => 185,
+        "PRS505" => 201,
+        _ => 250,
+    };
+    let directory = directory.map(String::as_str).unwrap_or_default();
+    let prefix = directory.chars().count() + usize::from(!directory.is_empty());
+    let budget = max.saturating_sub(prefix);
+    if budget < 8 {
+        return Err(io::Error::other(
+            "The reader folder leaves too little room for a book filename.",
+        ));
+    }
+    let parts: Vec<String> = name.split('/').map(str::to_owned).collect();
+    let fitted = fit_path(budget, &parts)?.join("/");
+    let name = if directory.is_empty() {
+        fitted
     } else {
-        let parts: Vec<String> = name.split('/').map(str::to_owned).collect();
-        shorten_components_to(250, &parts, true).join("/")
+        format!("{directory}/{fitted}")
     };
     let rel = Path::new(&name);
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -2042,7 +2141,10 @@ pub fn send_mounted(
         rollback(previous, &target);
         return Err(e.error);
     }
-    if let Some(plan) = &sony_plan {
+    if let (Some(plan), Some(fields)) = (&sony_plan, sony_fields) {
+        for key in ["title", "title_sort", "authors", "author_sort"] {
+            book.metadata[key] = fields[key].clone();
+        }
         let index = if profile.config == "PRST1" {
             crate::sony::t1(&root, rel, storage, &book, &settings, plan)
         } else {
@@ -2090,6 +2192,19 @@ pub fn send_mounted(
         );
     }
     drop(converted);
+    if profile.config == "KOBOTOUCH" && settings["manage_collections"] != false {
+        let main = if storage == Storage::Main {
+            Some(root.as_path())
+        } else {
+            profile.main_storage.as_deref()
+        };
+        if let Some(main) = main {
+            crate::kobo_shelves::after_send(main, profile.usb_product, &library, &record, storage)
+                .map_err(|error| {
+                    io::Error::other(format!("Book sent. Kobo collection update failed. {error}"))
+                })?;
+        }
+    }
     Ok(record)
 }
 

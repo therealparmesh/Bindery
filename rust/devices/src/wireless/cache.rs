@@ -71,6 +71,29 @@ impl BookCache {
         books.sort_by(|a, b| a.path.cmp(&b.path));
         books
     }
+    pub(super) fn remember_collections(
+        &mut self,
+        uploaded: &[Value],
+        collections: &super::peer::Collections,
+    ) {
+        let mut memberships: HashMap<_, Vec<&str>> = uploaded
+            .iter()
+            .filter_map(|book| book["lpath"].as_str().map(|path| (path, Vec::new())))
+            .collect();
+        for (name, paths) in collections {
+            for path in paths {
+                if let Some(names) = memberships.get_mut(path.as_str()) {
+                    names.push(name);
+                }
+            }
+        }
+        for (path, names) in memberships {
+            if let Some(book) = self.books.get_mut(path) {
+                book["device_collections"] = serde_json::json!(names);
+            }
+        }
+    }
+
     pub(super) fn persist(&self) -> io::Result<()> {
         let Some(file) = self.file.as_ref() else {
             return Ok(());

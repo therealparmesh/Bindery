@@ -377,6 +377,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                         json!({
                             "lpath": "missing_on_reader.txt",
                             "title": "Kept Despite Fetch Error",
+                            "device_collections":["Favorites"], "tags":["Unrelated"],
                             "authors": ["Unknown"],
                             "_new_book_": true
                         }),
@@ -452,7 +453,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     unknown.metadata["uuid"] = Value::Null;
     let skipped = server
         .connection
-        .send_batch(vec![b1, conflict.clone(), b2])
+        .send_batch(vec![b1.clone(), conflict.clone(), b2])
         .unwrap_err();
     assert_eq!(skipped.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(skipped.to_string().contains("Skipped"));
@@ -484,6 +485,13 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         other => panic!("expected Books, got {other:?}"),
     };
 
+    // A later batch must retain the other book's derived collections.
+    server.connection.send(b1).unwrap();
+    assert!(matches!(
+        server.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Event::Books(_)
+    ));
+
     // Delete 1 book (updates cache in-memory without GET_BOOK_COUNT)
     server.connection.delete(uploaded_path).unwrap();
     let after_delete = server
@@ -509,6 +517,11 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         .iter()
         .find(|(c, b)| *c == 7 && b["count"] == 2)
         .expect("single batch SEND_BOOKLISTS for 2 books");
+    assert_eq!(
+        batch_booklist.1["collections"]["Favorites"],
+        json!(["missing_on_reader.txt"])
+    );
+    assert!(batch_booklist.1["collections"].get("Unrelated").is_none());
     let scifi = batch_booklist.1["collections"]["SciFi"]
         .as_array()
         .expect("SciFi collection");
@@ -517,6 +530,9 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         .as_array()
         .expect("Classics collection");
     assert_eq!(classics.len(), 1);
+    let (_, resend) = ops.iter().rev().find(|(op, _)| *op == 7).unwrap();
+    assert_eq!(resend["count"], 1);
+    assert_eq!(resend["collections"], batch_booklist.1["collections"]);
 
     // Verify ejecting NOOP was sent
     assert!(ops.iter().any(|(c, b)| *c == 12 && b["ejecting"] == true));
@@ -1679,7 +1695,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
     .unwrap();
     let port = server.port;
 
-    let run_session = |send_wrapped_z_dates: bool| -> usize {
+    let run_session = |send_wrapped_z_dates: bool, defer: bool| -> usize {
         let prikey_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let prikey_client = prikey_requests.clone();
         let client = thread::spawn(move || {
@@ -1689,6 +1705,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                 .unwrap();
             let mut reader = BufReader::new(stream);
             let mut pending_prikeys: usize = 0;
+            let mut replies = Vec::new();
             loop {
                 let (code, body) = read_wireless_frame(&mut reader);
                 match code {
@@ -1714,7 +1731,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                     3 => write_wireless_frame(
                         reader.get_mut(),
                         0,
-                        json!({"device_info": {"device_store_uuid": "koreader-uuid-1"}}),
+                        json!({"device_info": {"device_store_uuid": if defer {"koreader-uuid-2"} else {"koreader-uuid-1"}}}),
                     ),
                     1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
                     6 => {
@@ -1751,18 +1768,23 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                             assert!(pending_prikeys > 0);
                             pending_prikeys -= 1;
                             prikey_client.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            // Reply immediately for each priKey (interleaved 1-by-1)
-                            write_wireless_frame(
-                                reader.get_mut(),
-                                0,
-                                json!({
-                                    "lpath": format!("book_{key}.epub"),
-                                    "uuid": format!("uuid-{key}"),
-                                    "title": format!("Book {key}"),
-                                    "authors": ["Author"],
-                                    "last_modified": "2026-04-01T12:00:00+00:00"
-                                }),
-                            );
+                            replies.push(key);
+                            if defer && pending_prikeys > 0 {
+                                continue;
+                            }
+                            for key in replies.drain(..) {
+                                write_wireless_frame(
+                                    reader.get_mut(),
+                                    0,
+                                    json!({
+                                        "lpath": format!("book_{key}.epub"),
+                                        "uuid": format!("uuid-{key}"),
+                                        "title": format!("Book {key}"),
+                                        "authors": ["Author"],
+                                        "last_modified": "2026-04-01T12:00:00+00:00"
+                                    }),
+                                );
+                            }
                         } else {
                             write_wireless_frame(reader.get_mut(), 0, json!({}));
                         }
@@ -1789,7 +1811,8 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
     };
 
     // Session 1: cold cache -> all 40 fetched via interleaved priKey requests
-    assert_eq!(run_session(false), 40);
+    assert_eq!(run_session(false, false), 40);
     // Session 2: warm cache with wrapped {"__class__":"datetime.datetime","__value__":"...Z"} -> 0 misses!
-    assert_eq!(run_session(true), 0);
+    assert_eq!(run_session(true, false), 0);
+    assert_eq!(run_session(false, true), 40);
 }

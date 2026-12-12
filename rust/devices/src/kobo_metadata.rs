@@ -500,9 +500,8 @@ pub(crate) fn sync_for_device_storage(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
     let legacy = device == "KOBO";
-    let max = if legacy { 170 } else { 222 };
-    let allow_newer = crate::kobo_shelves::allows_newer_firmware(&raw_prefs, legacy);
-    if ver < 53 || (!allow_newer && ver > max) {
+    let fw = crate::kobo_catalogue::firmware(&root);
+    if crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, legacy).is_err() {
         return Ok(SyncReport::default());
     }
     let lib_db = folder::open_sqlite(
@@ -518,11 +517,8 @@ pub(crate) fn sync_for_device_storage(
     }
     let col = |name: &str| cols.get(&name.to_ascii_lowercase()).cloned();
 
-    let series_list = settings.update_series
-        && crate::kobo_catalogue::supports_series_list(
-            ver,
-            &crate::kobo_catalogue::firmware(&root),
-        );
+    let update_series = settings.update_core_metadata || settings.update_series;
+    let series_list = update_series && crate::kobo_catalogue::supports_series_list(ver, &fw);
     let store_ids = if series_list
         && !settings.force_series_id
         && col("SeriesID").is_some()
@@ -586,9 +582,7 @@ pub(crate) fn sync_for_device_storage(
         let mut updates: Vec<(String, Sql)> = Vec::new();
 
         // 1. Series metadata
-        if settings.update_series
-            && let Some(series_col) = col("Series")
-        {
+        if update_series && let Some(series_col) = col("Series") {
             let series = meta["series"]
                 .as_str()
                 .map(str::trim)
@@ -641,10 +635,12 @@ pub(crate) fn sync_for_device_storage(
         }
 
         // 2. Subtitle
-        if settings.update_subtitle
+        if settings.update_core_metadata
+            && settings.update_subtitle
+            && raw_prefs["subtitle_template"].is_string()
             && let Some(sub_col) = col("Subtitle")
         {
-            let rendered = render_template(&settings.subtitle_template, &meta, Some(&stored))?;
+            let rendered = render_template(&settings.subtitle_template, &raw_meta, Some(&stored))?;
             let trimmed = rendered.trim();
             updates.push((
                 sub_col,
@@ -657,24 +653,30 @@ pub(crate) fn sync_for_device_storage(
         }
 
         // 3. Book stats
-        if settings.update_bookstats {
-            for (name, template) in [
-                ("StorePages", &settings.bookstats_pagecount_template),
-                ("StoreWordCount", &settings.bookstats_wordcount_template),
+        if settings.update_core_metadata
+            && settings.update_bookstats
+            && ver >= 168
+            && fw.as_slice() >= &[4, 32, 19501][..]
+        {
+            for (name, key) in [
+                ("StorePages", "bookstats_pagecount_template"),
+                ("StoreWordCount", "bookstats_wordcount_template"),
                 (
                     "StoreTimeToReadLowerEstimate",
-                    &settings.bookstats_timetoread_lower_template,
+                    "bookstats_timetoread_lower_template",
                 ),
                 (
                     "StoreTimeToReadUpperEstimate",
-                    &settings.bookstats_timetoread_upper_template,
+                    "bookstats_timetoread_upper_template",
                 ),
             ] {
-                if !template.trim().is_empty()
+                if let Some(template) = raw_prefs[key].as_str()
                     && let Some(stat_col) = col(name)
                 {
-                    let rendered = render_template(template, &meta, Some(&stored))?;
-                    if let Some(val) = parse_stat_int(&rendered) {
+                    let rendered = render_template(template, &raw_meta, Some(&stored))?;
+                    if rendered.trim().is_empty() {
+                        updates.push((stat_col, Sql::Null));
+                    } else if let Some(val) = parse_stat_int(&rendered) {
                         updates.push((stat_col, Sql::Integer(val)));
                     }
                 }
