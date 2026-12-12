@@ -53,7 +53,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
 
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Import macOS signing certificate (optional)
         if: matrix.platform == 'macos'

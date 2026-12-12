@@ -35,7 +35,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
 
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Verify native Rust purity invariants
         run: |
@@ -89,27 +90,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
 
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
 
-      - name: Run crate test suites (Unix)
+      - name: Run library and packager test suites (Unix)
         if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          for crate in formats catalogue providers repair devices packager protected desktop; do
+          for crate in formats catalogue providers repair devices packager protected; do
             echo "=== Test $crate ==="
             (cd "rust/$crate" && cargo test --locked)
           done
 
-      - name: Verify zero Rune layout/key warnings (Unix)
+      - name: Test desktop and check Rune layout/key warnings (Unix)
         if: runner.os != 'Windows'
+        working-directory: rust/desktop
         env:
           RUNE_PERF_WARN: "0"
         run: |
           set -euo pipefail
-          warnings=$(cd rust/desktop && cargo test --locked -- --nocapture 2>&1 | grep -i 'rune:' || true)
-          if [ -n "$warnings" ]; then
-            echo "Unexpected Rune warnings:"
-            echo "$warnings"
+          log="$RUNNER_TEMP/desktop-tests.log"
+          cargo test --locked -- --nocapture 2>&1 | tee "$log"
+          if grep -i 'rune:' "$log"; then
+            echo "Unexpected Rune warnings"
             exit 1
           fi
 
@@ -146,7 +149,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
 
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Build and verify macOS Bindery.app
         if: runner.os == 'macOS'
