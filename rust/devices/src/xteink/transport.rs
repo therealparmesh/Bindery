@@ -398,7 +398,21 @@ impl Reader {
         }
         Ok(false)
     }
+    /// A raw file has no book identity and can only create a new destination.
     pub fn upload(&self, directory: &str, name: &str, source: &Path) -> io::Result<u64> {
+        self.upload_book(directory, name, source, None, None)
+    }
+
+    /// X4 firmware exposes names and sizes but no UUIDs. Only a matching
+    /// entry in this reader's catalogue can authorize an update.
+    pub fn upload_book(
+        &self,
+        directory: &str,
+        name: &str,
+        source: &Path,
+        incoming: Option<&str>,
+        cached: Option<&Value>,
+    ) -> io::Result<u64> {
         let dir = folder_path(directory)?;
         if !valid_name(name) || name.contains('"') {
             return Err(io::Error::other("Invalid destination filename."));
@@ -434,9 +448,21 @@ impl Reader {
                     format!("{path} already exists as a folder on the reader."),
                 ));
             }
-            if existing.name == name
-                && existing.size.is_none_or(|s| s == size)
-                && self.download(&path, None, &mut io::sink())? == digest
+            let existing_uuid = cached
+                .filter(|row| {
+                    existing
+                        .size
+                        .is_none_or(|size| row["size"].as_u64() == Some(size))
+                })
+                .and_then(|row| row["uuid"].as_str());
+            crate::require_same_book(&path, incoming, existing_uuid)?;
+            if existing.size.is_none_or(|s| s == size)
+                && self.download(
+                    &join(&dir, &existing.name),
+                    cached.and_then(|row| row["size"].as_u64()),
+                    &mut io::sink(),
+                )? == digest
+                && existing.name == name
             {
                 return Ok(size);
             }

@@ -70,13 +70,19 @@ pub(super) async fn directory(
     directory_from(storage, None, parts, create).await
 }
 
+struct BookTarget<'a> {
+    reader: &'a super::Reader,
+    path: &'a str,
+    uuid: Option<&'a str>,
+}
+
 async fn put<S>(
     storage: &Storage,
     parent: Option<ObjectHandle>,
     name: &str,
     len: u64,
     input: S,
-    replace: bool,
+    book: Option<BookTarget<'_>>,
     supports_rename: bool,
 ) -> io::Result<()>
 where
@@ -86,14 +92,28 @@ where
         .list_objects(parent)
         .await
         .map_err(io::Error::other)?;
-    let old = objects
+    let mut same_name = objects
         .iter()
-        .find(|e| e.filename.eq_ignore_ascii_case(name));
-    if old.is_some_and(|e| e.is_folder()) || (old.is_some() && !replace) {
+        .filter(|e| e.filename.eq_ignore_ascii_case(name));
+    let old = same_name.next();
+    if same_name.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Skipped {name}. Multiple files have this name on the reader."),
+        ));
+    }
+    if old.is_some_and(|e| e.is_folder()) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "An object with this name already exists in the selected reader folder",
         ));
+    }
+    if let Some(old) = old
+        && let Some(book) = book
+    {
+        book.reader
+            .check_replacement(storage, book.path, book.uuid, old.size)
+            .await?;
     }
     if let Some(old) = old
         && !supports_rename
@@ -175,14 +195,17 @@ where
     Ok(())
 }
 
-pub(super) async fn put_file(
+pub(super) async fn put_book(
+    reader: &super::Reader,
     storage: &Storage,
     parent: Option<ObjectHandle>,
-    name: &str,
+    destination: &[String],
     path: &Path,
-    replace: bool,
-    supports_rename: bool,
+    uuid: Option<&str>,
 ) -> io::Result<()> {
+    let name = destination
+        .last()
+        .ok_or_else(|| io::Error::other("Missing MTP book name"))?;
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let chunks = stream::iter(std::iter::from_fn(move || {
@@ -196,7 +219,21 @@ pub(super) async fn put_file(
             Err(e) => Some(Err(e)),
         }
     }));
-    put(storage, parent, name, len, chunks, replace, supports_rename).await
+    let target = BookTarget {
+        reader,
+        path: &destination.join("/"),
+        uuid,
+    };
+    put(
+        storage,
+        parent,
+        name,
+        len,
+        chunks,
+        Some(target),
+        reader.device.supports_rename(),
+    )
+    .await
 }
 pub(super) async fn put_bytes(
     storage: &Storage,
@@ -211,7 +248,7 @@ pub(super) async fn put_bytes(
         name,
         bytes.len() as u64,
         stream::iter([Ok(Bytes::from(bytes))]),
-        true,
+        None,
         supports_rename,
     )
     .await
@@ -265,9 +302,9 @@ pub(super) async fn send(
     storage: &Storage,
     book: &TransferBook,
     settings: &Value,
-    kindle: bool,
-    supports_rename: bool,
+    reader: &super::Reader,
 ) -> io::Result<(Vec<String>, Value, Option<io::Error>)> {
+    let kindle = reader.is_kindle();
     let path = default_path(storage, book, settings).await?;
     let storage_key = super::catalogue::storage_key(storage.info());
     let ignored = (1..path.len())
@@ -289,7 +326,15 @@ pub(super) async fn send(
         ));
     }
     let parent = directory(storage, parents, true).await?;
-    put_file(storage, parent, name, &prepared.path, true, supports_rename).await?;
+    put_book(
+        reader,
+        storage,
+        parent,
+        &path,
+        &prepared.path,
+        book.metadata["uuid"].as_str(),
+    )
+    .await?;
     if !kindle {
         return Ok((path, prepared.metadata, None));
     }
@@ -300,7 +345,7 @@ pub(super) async fn send(
         name,
         parents,
         &prepared.path,
-        supports_rename,
+        reader.device.supports_rename(),
     )
     .await
     .err()

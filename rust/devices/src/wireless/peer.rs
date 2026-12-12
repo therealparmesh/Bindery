@@ -50,6 +50,42 @@ impl std::fmt::Display for TransferRefused {
 impl std::error::Error for TransferRefused {}
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
+// A reader can change the destination in its SEND_BOOK acknowledgement.
+// Keep both requested and acknowledged names reserved until the batch ends.
+#[derive(Default)]
+struct UploadTargets(std::collections::HashMap<unicase::UniCase<String>, Option<String>>);
+
+impl UploadTargets {
+    fn from_inventory<'a>(books: impl Iterator<Item = &'a Value>) -> Self {
+        let mut targets = Self::default();
+        for book in books {
+            if let Some(path) = book["lpath"].as_str() {
+                targets
+                    .0
+                    .entry(unicase::UniCase::new(path.to_owned()))
+                    .and_modify(|uuid| *uuid = None)
+                    .or_insert_with(|| book["uuid"].as_str().map(str::to_owned));
+            }
+        }
+        targets
+    }
+
+    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<()> {
+        if path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The reader returned an invalid book path.",
+            ));
+        }
+        let key = unicase::UniCase::new(path.to_owned());
+        if let Some(existing) = self.0.get(&key) {
+            crate::require_same_book(path, incoming, existing.as_deref())?;
+        }
+        self.0.insert(key, incoming.map(str::to_owned));
+        Ok(())
+    }
+}
+
 pub(super) struct Peer {
     input: BufReader<TcpStream>,
     pub(super) sync: super::sync::Sync,
@@ -584,6 +620,15 @@ impl Peer {
             }
         }
         self.resolve_new_books(&mut metadata)?;
+        // Preserve ambiguity if repeated paths get collapsed into the cache.
+        let mut seen = std::collections::HashSet::new();
+        for row in &mut metadata {
+            if let Some(path) = row["lpath"].as_str()
+                && !seen.insert(path.to_owned())
+            {
+                row["uuid"] = Value::Null;
+            }
+        }
         self.synchronize(&mut metadata)?;
         let books = metadata
             .iter()
@@ -681,7 +726,9 @@ impl Peer {
         cache: &BookCache,
         settings: &Value,
     ) -> io::Result<String> {
-        let uuid = book.metadata["uuid"].as_str();
+        let uuid = book.metadata["uuid"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
         let mut existing = cache.books.iter().filter(|(path, m)| {
             uuid.is_some()
                 && m["uuid"].as_str() == uuid
@@ -740,8 +787,17 @@ impl Peer {
         let settings = folder::config_file(super::preferences::FILE)?;
         let mut batch = Vec::with_capacity(books.len());
         let mut total_bytes = 0u64;
+        // Check the live inventory and earlier destinations in this batch before
+        // announcing the transfer count. A local refusal leaves framing intact.
+        let mut targets = UploadTargets::from_inventory(cache.books.values());
+        let mut skipped = Vec::new();
         for book in books {
             let path = self.resolve_upload_path(&book, cache, &settings)?;
+            let incoming = book.metadata["uuid"].as_str();
+            if let Err(e) = targets.reserve(&path, incoming) {
+                skipped.push(e.to_string());
+                continue;
+            }
             let prepared = book.prepared_for("SMART_DEVICE_APP")?;
             let size = prepared.path.metadata()?.len();
             total_bytes = total_bytes
@@ -749,19 +805,14 @@ impl Peer {
                 .ok_or_else(|| io::Error::other("Wireless transfer batch is too large"))?;
             batch.push((book, path, prepared, size));
         }
-        self.check_space(total_bytes)?;
+        if !batch.is_empty() {
+            self.check_space(total_bytes)?;
+        }
         let total = batch.len();
         let mut uploaded = Vec::with_capacity(total);
         let mut refused = None;
         for (pos, (book, path, prepared, size)) in batch.into_iter().enumerate() {
-            match self.send_payload(
-                &book.file,
-                prepared.metadata,
-                path,
-                &prepared.path,
-                size,
-                (pos, total),
-            ) {
+            match self.send_payload(&book.file, prepared, path, &mut targets, size, (pos, total)) {
                 Ok(meta) => {
                     if let Some(lpath) = meta["lpath"].as_str() {
                         cache.books.insert(lpath.to_owned(), meta.clone());
@@ -781,6 +832,15 @@ impl Peer {
         if !uploaded.is_empty() {
             self.send_metadata(&uploaded, cache.books.values())?;
             let _ = cache.persist();
+        }
+        if !skipped.is_empty() {
+            if let Some(err) = refused {
+                skipped.push(err.to_string());
+            }
+            refused = Some(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                TransferRefused::new(skipped.join("\n")),
+            ));
         }
         if let Some(err) = refused {
             if !uploaded.is_empty() {
@@ -803,7 +863,9 @@ impl Peer {
         }
         let mut batch = Vec::with_capacity(books.len());
         let mut bytes = 0u64;
+        let mut targets = UploadTargets::from_inventory(inventory.iter());
         for (index, path, book) in books {
+            targets.reserve(&path, book.metadata["uuid"].as_str())?;
             let prepared = book.prepared_for("SMART_DEVICE_APP")?;
             let len = prepared.path.metadata()?.len();
             bytes = bytes
@@ -816,14 +878,7 @@ impl Peer {
         let mut refreshed = Vec::with_capacity(total);
         let mut refused = None;
         for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
-            match self.send_payload(
-                &book.file,
-                copy.metadata,
-                path,
-                &copy.path,
-                len,
-                (position, total),
-            ) {
+            match self.send_payload(&book.file, copy, path, &mut targets, len, (position, total)) {
                 Ok(meta) => {
                     inventory[index] = meta.clone();
                     refreshed.push(meta);
@@ -866,13 +921,14 @@ impl Peer {
     fn send_payload(
         &mut self,
         book_file: &Path,
-        mut metadata: Value,
+        prepared: folder::PreparedBook,
         mut path: String,
-        source: &Path,
+        targets: &mut UploadTargets,
         len: u64,
         position: (usize, usize),
     ) -> io::Result<Value> {
-        let mut file = File::open(source)?;
+        let mut file = File::open(&prepared.path)?;
+        let mut metadata = prepared.metadata;
         self.decorate_metadata(book_file, &mut metadata);
         if self.sync.formats() {
             metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
@@ -882,7 +938,14 @@ impl Peer {
         self.write(8,json!({"lpath":path,"length":len,"metadata":metadata,"thisBook":position.0,"totalBooks":position.1,"willStreamBooks":true,"willStreamBinary":true,"wantsSendOkToSendbook":self.ack,"canSupportLpathChanges":true}))?;
         if self.ack {
             let ack = self.read_reply(true)?;
-            if let Some(changed) = ack["lpath"].as_str() {
+            if let Some(changed) = ack["lpath"].as_str()
+                && changed != path
+            {
+                // A refusal here must end the connection. The peer expects
+                // raw bytes next and would treat any further frame as data.
+                if unicase::UniCase::new(changed) != unicase::UniCase::new(path.as_str()) {
+                    targets.reserve(changed, metadata["uuid"].as_str())?;
+                }
                 path = changed.to_string();
             }
         }

@@ -1915,3 +1915,40 @@ fn kobo_writes_match_calibre_920() {
         },
     );
 }
+
+#[test]
+fn scan_includes_default_formats_even_when_sends_are_restricted() {
+    run_in_isolated_config(
+        "scan_includes_default_formats_even_when_sends_are_restricted",
+        "BINDERY_TEST_SCAN_FORMATS",
+        |cfg| {
+            let root = tempfile::tempdir().unwrap();
+            let profile = folder::Profile::folder();
+            for ext in ["ppt", "pptx"] {
+                assert!(profile.send_formats().unwrap().iter().any(|f| f == ext));
+            }
+            fs::write(
+                cfg.join("device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json"),
+                r#"{"format_map":["epub","custom"]}"#,
+            )
+            .unwrap();
+            assert_eq!(profile.send_formats().unwrap(), ["epub", "custom"]);
+            for file in [
+                "Notes.txt",
+                "Slides.ppt",
+                "Deck.PPTX",
+                "Sample.custom",
+                "Other.invalid",
+            ] {
+                fs::write(root.path().join(file), b"test").unwrap();
+            }
+            let books =
+                folder::mounted_books(root.path(), &profile, folder::Storage::Main).unwrap();
+            let files: BTreeSet<_> = books.iter().map(|b| b.path.as_str()).collect();
+            assert_eq!(
+                files,
+                BTreeSet::from(["Notes.txt", "Slides.ppt", "Deck.PPTX", "Sample.custom"])
+            );
+        },
+    );
+}

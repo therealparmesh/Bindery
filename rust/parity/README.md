@@ -8,8 +8,9 @@ The [compatibility workflow](../../.github/workflows/compatibility.yml) runs in 
 2. Bindery opens the library, upgrades it to schema 28 if needed, renames the book and writes an OPF backup. The test copies only that OPF and the two book files to a separate folder before calibre reopens the library.
 3. Calibre 9.20 reads the edited library and rebuilds the separate copy. The tests compare book ID, UUID, metadata, custom column value and the exact bytes of both formats. The original calibre release reopens the edited library and changes the publisher. Bindery reads that change back.
 4. Bindery sends a book to a temporary folder. Calibre 9.20 decodes and rewrites the device cache. The test compares the metadata, path and identifiers, then checks that Bindery can reopen the rewritten cache.
-5. Mounted-folder tests check conflicting book UUIDs, case-only renames, damaged caches and unreadable drive information.
+5. Mounted storage, virtual MTP and loopback wireless tests exercise book replacement, missing and conflicting identities, partial batches and changed destinations. Mounted tests also cover case-only renames, damaged caches and unreadable drive information.
 6. The live template test compares 54 expressions and rejection cases with calibre 9.20. The native driver suite includes 15 recorded Kobo cases from calibre 9.20’s `KOBOTOUCH.set_core_metadata`. These check series display text, series IDs, numeric order and language in simulated Kobo databases.
+7. The live driver comparison checks all 106 built-in registrations, including platform declarations, default status and model settings keys. It checks the configured upload and scan defaults and four filenames for each of 104 storage profiles, plus numeric USB matches and rejections for 103 drivers. Synthetic manufacturer, product and serial strings exercise the additional model checks. The Linux Sony PRS-T1 device-node probe and the Windows MTP backend require separate platform testing.
 
 ## Running locally
 
@@ -24,11 +25,11 @@ Close other calibre processes first. The calibre command line uses a process loc
   trap 'rm -rf "$config"' EXIT
   export BINDERY_CONFIG_DIRECTORY="$config"
   cd rust/devices
-  cargo test --locked --test comprehensive --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1
+  cargo test --locked --lib --test transfer_and_wireless --test comprehensive --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1
 )
 ```
 
-Normal `cargo test` runs the recorded driver cases and skips the three tests that need external programs. The workflow explicitly runs all three and fails if an executable is missing. It checks each Linux archive against its pinned SHA-512 digest before extraction. When updating the reference version, verify the digest against the upstream release, review any changed output and retain a separate legacy migration case.
+Normal `cargo test` runs the recorded driver cases and skips the four tests that need external programs. The workflow explicitly runs all four and fails if an executable is missing. It checks each Linux archive against its pinned SHA-512 digest before extraction. When updating the reference version, verify the digest against the upstream release, review any changed output and retain a separate legacy migration case.
 
 ## Limits
 

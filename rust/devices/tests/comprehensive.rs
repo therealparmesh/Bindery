@@ -509,7 +509,11 @@ fn send_mounted_rolls_back_file_when_metadata_cache_persist_fails() {
     let sent_first = send_to_folder(&device, &lib, id).unwrap();
     let original_bytes = b"ORIGINAL READER BYTES";
     fs::write(device.join(&sent_first.path), original_bytes).unwrap();
-    fs::remove_file(device.join("metadata.calibre")).unwrap();
+    fs::rename(
+        device.join("metadata.calibre"),
+        device.join(".metadata.calibre"),
+    )
+    .unwrap();
     fs::create_dir(device.join("metadata.calibre")).unwrap();
 
     // Re-sending must fail cleanly AND restore original bytes on disk.
@@ -1051,4 +1055,52 @@ fn mounted_resend_after_case_only_rename_keeps_one_record_per_file() {
     let files = folder_books(&device).unwrap();
     assert_eq!(records.len(), files.len());
     assert!(files.iter().any(|book| book.title == "SEA VOYAGE"));
+}
+
+#[test]
+fn mounted_resend_requires_an_identified_book_even_after_metadata_refresh() {
+    let (dir, library, id) = setup_library();
+    let device = dir.path().join("Reader");
+    fs::create_dir(&device).unwrap();
+    let sent = send_to_folder(&device, &library, id).unwrap();
+    let path = device.join(&sent.path);
+    fs::write(&path, b"Reader copy").unwrap();
+    let cache = device.join("metadata.calibre");
+    let records: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    let refuse = || {
+        let before = fs::read(&cache).ok();
+        let error = send_to_folder(&device, &library, id).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains(&sent.path));
+        assert_eq!(fs::read(&path).unwrap(), b"Reader copy");
+        assert_eq!(fs::read(&cache).ok(), before);
+    };
+    fs::remove_file(&cache).unwrap();
+    refuse();
+    for uuid in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!("  ")),
+    ] {
+        let mut row = records[0].clone();
+        row.as_object_mut().unwrap().remove("uuid");
+        if let Some(value) = uuid {
+            row["uuid"] = value;
+        }
+        fs::write(&cache, serde_json::to_vec(&[row]).unwrap()).unwrap();
+        refuse();
+        assert_eq!(
+            folder::update_mounted_metadata(
+                &device,
+                &library,
+                &folder::Profile::folder(),
+                folder::Storage::Main,
+                &[id]
+            )
+            .unwrap(),
+            1
+        );
+        refuse();
+    }
 }

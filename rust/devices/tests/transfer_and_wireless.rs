@@ -446,7 +446,20 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     // Batch upload 2 books
     let b1 = TransferBook::from_wireless_library(&lib, id1, &["txt".into()]).unwrap();
     let b2 = TransferBook::from_wireless_library(&lib, id2, &["txt".into()]).unwrap();
-    server.connection.send_batch(vec![b1, b2]).unwrap();
+    let mut conflict = b1.clone();
+    conflict.metadata["uuid"] = json!("different-edition");
+    let mut unknown = b1.clone();
+    unknown.metadata["uuid"] = Value::Null;
+    let skipped = server
+        .connection
+        .send_batch(vec![b1, conflict.clone(), b2])
+        .unwrap_err();
+    assert_eq!(skipped.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(skipped.to_string().contains("Skipped"));
+    for book in [conflict, unknown] {
+        let err = server.connection.send(book).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
     let after_batch = server
         .events
         .recv_timeout(Duration::from_secs(5))
@@ -655,6 +668,15 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
 
     // Modify the file content on disk and re-send: should cleanly replace instead of AlreadyExists
     fs::write(&book1.file, "Version 2 updated content").unwrap();
+    for uuid in [Value::Null, json!("different-book")] {
+        let mut conflict = book1.clone();
+        conflict.metadata["uuid"] = uuid;
+        assert_eq!(
+            session.send("/", &conflict).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(files.lock().unwrap().get(&remote).unwrap(), b"Version 1");
+    }
     let remote2 = session.send("/", &book1).unwrap();
     assert_eq!(remote2, "/Field Notes - Jane.txt");
     assert_eq!(
@@ -740,6 +762,7 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
             .unwrap();
         let mut reader = BufReader::new(stream);
         let mut send_count = 0usize;
+        let mut first_path = Value::Null;
         loop {
             let (code, body) = read_wireless_frame(&mut reader);
             observed_client.lock().unwrap().push((code, body.clone()));
@@ -767,16 +790,26 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
                 8 => {
                     send_count += 1;
                     if send_count == 1 {
+                        first_path = body["lpath"].clone();
                         let len = body["length"].as_u64().unwrap() as usize;
                         write_wireless_frame(reader.get_mut(), 0, json!({}));
                         let mut payload = vec![0u8; len];
                         reader.read_exact(&mut payload).unwrap();
-                    } else {
+                    } else if send_count == 2 {
                         write_wireless_frame(
                             reader.get_mut(),
                             20,
                             json!({"message": "Disk full on second book"}),
                         );
+                    } else {
+                        // Redirect the retry onto the first book after preflight.
+                        write_wireless_frame(reader.get_mut(), 0, json!({"lpath":first_path}));
+                        assert_eq!(
+                            reader.read(&mut [0]).unwrap(),
+                            0,
+                            "received book bytes after a conflicting redirect"
+                        );
+                        break;
                     }
                 }
                 7 | 16 => {}
@@ -798,7 +831,10 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
 
     let b1 = TransferBook::from_wireless_library(&lib, id1, &["txt".into()]).unwrap();
     let b2 = TransferBook::from_wireless_library(&lib, id2, &["txt".into()]).unwrap();
-    let err = server.connection.send_batch(vec![b1, b2]).unwrap_err();
+    let err = server
+        .connection
+        .send_batch(vec![b1, b2.clone()])
+        .unwrap_err();
     assert!(err.to_string().contains("Disk full"), "{err}");
 
     match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -809,7 +845,8 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
         other => panic!("expected Event::Books for partial batch, got {other:?}"),
     }
 
-    server.connection.eject().unwrap();
+    let error = server.connection.send(b2).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     client.join().unwrap();
 
     let ops = observed_opcodes.lock().unwrap();
@@ -964,6 +1001,21 @@ fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_nul
         stored: Default::default(),
         template_fields: Default::default(),
     };
+    assert_eq!(
+        session.send("/", &book).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        files.lock().unwrap().get("/Untitled Note.txt").unwrap(),
+        b"ORIGINAL SAFE CONTENT"
+    );
+    // Establish an identified original, then exercise the actual failed POST.
+    files.lock().unwrap().clear();
+    fail_post.store(false, std::sync::atomic::Ordering::Release);
+    fs::write(&book.file, "ORIGINAL SAFE CONTENT").unwrap();
+    session.send("/", &book).unwrap();
+    fs::write(&book.file, "NEW REPLACEMENT CONTENT").unwrap();
+    fail_post.store(true, std::sync::atomic::Ordering::Release);
     assert!(session.send("/", &book).is_err());
     assert_eq!(
         files.lock().unwrap().get("/Untitled Note.txt").unwrap(),
@@ -1129,7 +1181,22 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
     let src = dir.path().join("dune.epub");
     fs::write(&src, b"NEW FAT32 CONTENT 123").unwrap();
 
-    let size = reader.upload("/", "dune.epub", &src).unwrap();
+    assert_eq!(
+        reader.upload("/", "dune.epub", &src).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let upload = |old: &[u8]| {
+        reader
+            .upload_book(
+                "/",
+                "dune.epub",
+                &src,
+                Some("dune"),
+                Some(&json!({"uuid":"dune", "size":old.len()})),
+            )
+            .unwrap()
+    };
+    let size = upload(b"OLD FAT32 BYTES");
     assert_eq!(size, b"NEW FAT32 CONTENT 123".len() as u64);
     assert_eq!(
         delete_count.load(Ordering::Acquire),
@@ -1149,7 +1216,7 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
         map.clear();
         map.insert("/Dune.epub".into(), b"OLD CASE SENSITIVE".to_vec());
     }
-    let size2 = reader.upload("/", "dune.epub", &src).unwrap();
+    let size2 = upload(b"OLD CASE SENSITIVE");
     assert_eq!(size2, b"NEW FAT32 CONTENT 123".len() as u64);
     assert_eq!(delete_count.load(Ordering::Acquire), 1);
     let final_files = files.lock().unwrap();
@@ -1311,7 +1378,18 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     //    Incomplete read error; it must return Ok(false) so delete-and-reupload runs.
     let append_src = dir.path().join("Append.txt");
     fs::write(&append_src, b"NEW!").unwrap();
-    assert_eq!(reader.upload("/", "Append.txt", &append_src).unwrap(), 4);
+    assert_eq!(
+        reader
+            .upload_book(
+                "/",
+                "Append.txt",
+                &append_src,
+                Some("append"),
+                Some(&json!({"uuid":"append", "size":3}))
+            )
+            .unwrap(),
+        4
+    );
     assert_eq!(append_delete_count.load(Ordering::Acquire), 1);
     assert_eq!(
         files.lock().unwrap().get("/Append.txt").map(Vec::as_slice),
@@ -1322,7 +1400,18 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     //    300ms and succeed without deleting/re-uploading.
     let flush_src = dir.path().join("Flush.txt");
     fs::write(&flush_src, b"BBBB").unwrap();
-    assert_eq!(reader.upload("/", "Flush.txt", &flush_src).unwrap(), 4);
+    assert_eq!(
+        reader
+            .upload_book(
+                "/",
+                "Flush.txt",
+                &flush_src,
+                Some("flush"),
+                Some(&json!({"uuid":"flush", "size":4}))
+            )
+            .unwrap(),
+        4
+    );
     assert_eq!(
         flush_delete_count.load(Ordering::Acquire),
         0,

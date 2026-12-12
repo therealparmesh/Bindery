@@ -136,6 +136,15 @@ impl Peer {
             }
             if decision.format.is_some() {
                 let mut book = candidate?;
+                if crate::require_same_book(
+                    &path,
+                    book.metadata["uuid"].as_str(),
+                    item["uuid"].as_str(),
+                )
+                .is_err()
+                {
+                    continue;
+                }
                 book.metadata["user_metadata"] = user_metadata;
                 self.sync.apply_read_state(&mut book.metadata);
                 files.push((index, path, book));

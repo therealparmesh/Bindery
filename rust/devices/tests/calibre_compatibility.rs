@@ -296,3 +296,213 @@ print(json.dumps([fmt.safe_format(t, {}, 'ERROR', None) for t in sys.argv[1].spl
         }
     }
 }
+
+/// Compare every built-in driver with a clean stock installation. The USB
+/// cases use synthetic descriptors and strings. Sony's Linux node probe
+/// requires real hardware and is deliberately kept out of the string tests.
+#[test]
+#[ignore = "requires stock calibre 9.20"]
+fn built_in_device_drivers() {
+    use bindery_devices::{DRIVERS, TransferBook, folder::Profile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let stock = Calibre::new("CALIBRE_CURRENT_BIN", dir.path().join("drivers"));
+    // calibre-debug -c executes in a function. Share one namespace between
+    // the reference helpers and their imports.
+    let results = stock.run(
+        "calibre-debug",
+        &[
+            "-c",
+            "import sys; exec(sys.argv[1], {})",
+            r#"
+from calibre.customize.builtins import plugins
+from calibre.devices.interface import DevicePlugin
+from calibre.devices.usbms.driver import USBMS
+from calibre.ebooks.metadata.book.base import Metadata
+from calibre.customize.ui import is_disabled
+import json
+
+
+def seq(x):
+    return list(x) if isinstance(x, (list, tuple)) else [x]
+
+
+def usb_cases(a):
+    # Exercise calibre's descriptor filter independently of live hardware.
+    a.can_handle = a.can_handle_windows = lambda *args, **kwargs: True
+    vendors = a.VENDOR_ID
+    if not isinstance(vendors, dict):
+        vendors = {v: {p: a.BCD for p in seq(a.PRODUCT_ID)} for v in seq(vendors)}
+    cases = set()
+    for v, products in vendors.items():
+        for p, revisions in products.items():
+            for b in [0, 65535, *(revisions or [])]:
+                cases.add((v, p, b))
+            b = next(iter(revisions or [0]))
+            cases.update([(65535, p, b), (v, 65535, b)])
+    return [
+        (v, p, b, DevicePlugin.is_usb_connected(a, [(v, p, b, "", "", "")])[0])
+        for v, p, b in sorted(cases)
+    ]
+
+
+def describe(c):
+    a = c(None)
+    name = c.__name__
+    d = dict(
+        name=c.name,
+        platforms=c.supported_platforms,
+        vendor=c.VENDOR_ID,
+        product=c.PRODUCT_ID,
+        bcd=c.BCD,
+        enabled=not is_disabled(c),
+    )
+    d["class"] = c.__module__ + "." + name
+    d["models"] = [x.settings_key for x in c.model_metadata()]
+    d["transport"] = {
+        "FOLDER_DEVICE_FOR_CONFIG": "folder",
+        "SMART_DEVICE_APP": "wireless",
+        "MTP_DEVICE": "MTP",
+    }.get(name, "USB mass storage")
+    if not issubclass(c, USBMS):
+        return d
+    if name != "FOLDER_DEVICE_FOR_CONFIG":
+        # PRST1.can_handle actually enumerates Linux device nodes.
+        if name != "PRST1":
+            strings = [
+                ("", "", ""), ("", "", "1.00"), ("Other", "Product", "1.00"),
+                ("Linux 2.6.28 with pxa3xx_u2d", "Seleucia Disk", ""),
+                ("philips", "Philips d", ""), ("", "ShineBook", ""), ("Elonex", "eBook", ""),
+                ("Other", "Cybook Orizon", ""),
+            ]
+            strings.extend(("Bookeen", product, "") for product in [
+                "Cybook Gen3", "Cybook Opus", "Cybook Orizon", "Cybook", "Lev",
+                "Nolimbook", "Letto", "Nolim", "Saga", "NolimbookXL",
+            ])
+            d["strings"] = [(m, p, s, a.can_handle((0, 0, 0, m, p, s))) for m, p, s in strings]
+        d["usb"] = usb_cases(a)
+    if name == "ANDROID":
+        a.post_open_callback()
+    p = d["profile"] = dict(
+        formats=c.FORMATS,
+        cache=c.METADATA_CACHE,
+        delete_exts=c.DELETE_EXTS,
+        subdirs=bool(c.SUPPORTS_SUB_DIRS and c.SUPPORTS_SUB_DIRS_DEFAULT),
+        supports_subdirs=c.SUPPORTS_SUB_DIRS,
+        recursive=bool(c.SUPPORTS_SUB_DIRS or c.SUPPORTS_SUB_DIRS_FOR_SCAN),
+        scan_root=c.SCAN_FROM_ROOT,
+        template=a.save_template(),
+        config=name,
+    )
+    for k in ["main", "carda", "cardb"]:
+        for upload in [True, False]:
+            key = ("" if upload else "scan_") + k.replace("card", "card_")
+            p[key] = seq(getattr(a, "get_" + k + "_ebook_dir")(upload))
+    d["paths"] = {}
+    for title in ["River Song", "Lumière: Tea & Échos?", "CON", "Book #1% (Original)"]:
+        mi = Metadata(title, ["Ada North", "John West"])
+        mi.author_sort = "North, Ada & West, John"
+        mi.application_id = mi.id = 42
+        mi.tags = []
+        d["paths"][title] = a.create_upload_path(
+            "/mnt", mi, "book.epub", create_dirs=False
+        ).removeprefix("/mnt/")
+    return d
+
+
+print(
+    json.dumps(
+        {c.__name__: describe(c) for c in plugins if issubclass(c, DevicePlugin)},
+        sort_keys=True,
+    )
+)
+"#,
+        ],
+    );
+    let mut expected: std::collections::BTreeMap<String, Value> =
+        serde_json::from_str(results.trim()).unwrap();
+    let folder = Profile::folder();
+    for driver in DRIVERS.iter() {
+        let class = driver.class.rsplit('.').next().unwrap();
+        let mut reference = expected
+            .remove(class)
+            .unwrap_or_else(|| panic!("Unexpected driver {class}"));
+        // Linux calibre loads the Unix backend. The Rust registry also
+        // includes calibre.devices.mtp.windows.driver's platform.
+        if class == "MTP_DEVICE" {
+            reference["platforms"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("windows"));
+        }
+        let actual = serde_json::to_value(driver).unwrap();
+        for key in [
+            "class",
+            "name",
+            "platforms",
+            "models",
+            "enabled",
+            "vendor",
+            "product",
+            "bcd",
+            "transport",
+        ] {
+            assert_eq!(actual[key], reference[key], "{class} {key}");
+        }
+        if driver.transport == "USB mass storage" {
+            if class != "PRST1" {
+                let strings: Vec<(String, String, String, bool)> =
+                    serde_json::from_value(reference["strings"].take()).unwrap();
+                for (maker, product, serial, matches) in strings {
+                    assert_eq!(
+                        driver.matches_usb_strings(&maker, &product, &serial),
+                        matches,
+                        "{class} {maker:?} {product:?} {serial:?}"
+                    );
+                }
+            }
+            let cases: Vec<(u16, u16, u16, bool)> =
+                serde_json::from_value(reference["usb"].take()).unwrap();
+            assert!(!cases.is_empty(), "{class}");
+            for (vendor, product, revision, matches) in cases {
+                assert_eq!(
+                    driver.candidate(vendor, product, revision),
+                    matches,
+                    "{class} {vendor:04x}:{product:04x} rev {revision:04x}"
+                );
+            }
+        }
+        let profile = if driver.transport == "folder" {
+            Some(&folder)
+        } else {
+            driver.profile.as_ref()
+        };
+        assert_eq!(
+            profile.is_some(),
+            reference["profile"].is_object(),
+            "{class}"
+        );
+        let Some(profile) = profile else { continue };
+        let fields = serde_json::to_value(profile).unwrap();
+        for (key, value) in reference["profile"].as_object().unwrap() {
+            assert_eq!(&fields[key], value, "{class} {key}");
+        }
+        for (title, expected_path) in reference["paths"].as_object().unwrap() {
+            let book = TransferBook {
+                file: "book.epub".into(),
+                stored: Default::default(),
+                plugboards: Value::Null,
+                template_fields: Default::default(),
+                format: "epub".into(),
+                metadata: json!({"title":title,"authors":["Ada North","John West"],
+                    "author_sort":"North, Ada & West, John","application_id":42,"tags":[]}),
+            };
+            assert_eq!(
+                profile.book_name(&book, &Value::Null).unwrap(),
+                *expected_path,
+                "{class} {title}"
+            );
+        }
+    }
+    assert!(expected.is_empty(), "Missing drivers {:?}", expected.keys());
+}

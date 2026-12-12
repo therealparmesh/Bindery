@@ -877,7 +877,7 @@ impl Profile {
                 }
                 if let Some(v) = settings["extra_customization"][1].as_str() {
                     profile.card_a = csv(v);
-                    profile.card_b = profile.card_a.clone();
+                    // calibre's Android Card B uploads always use the root.
                 }
             }
             "PRS505" => {
@@ -986,19 +986,23 @@ impl Profile {
             usb_product: 0,
             main_storage: None,
             main: vec![String::new()],
-            card_a: vec![],
-            card_b: vec![],
+            card_a: vec![String::new()],
+            card_b: vec![String::new()],
             scan_main: vec![String::new()],
-            scan_card_a: vec![],
-            scan_card_b: vec![],
+            scan_card_a: vec![String::new()],
+            scan_card_b: vec![String::new()],
             model_rules: false,
-            formats: EXTENSIONS.clone(),
+            formats: EXTENSIONS
+                .iter()
+                .cloned()
+                .chain(["ppt".into(), "pptx".into()])
+                .collect(),
             cache: "metadata.calibre".into(),
             delete_exts: vec![],
             subdirs: true,
             supports_subdirs: true,
             recursive: true,
-            scan_root: true,
+            scan_root: false,
             template: TEMPLATE.into(),
             config: "FOLDER_DEVICE_FOR_CONFIG".into(),
             overrides: vec![],
@@ -1135,7 +1139,11 @@ pub fn mounted_books(
     let root = check_root(root)?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
-    let allowed = profile.formats_from(&settings);
+    // USBMS.formats_to_scan_for includes built-ins even when send preferences
+    // have been narrowed to a single format.
+    let extra: Vec<String> =
+        serde_json::from_value(settings["format_map"].clone()).unwrap_or_default();
+    let allowed = || profile.formats.iter().chain(&extra);
     // Browsing can fall back to scanning files. Writes must preserve a cache
     // that we cannot decode instead of silently replacing it with an empty one.
     let records = match metadata_cache_for(&root, &profile) {
@@ -1213,11 +1221,11 @@ pub fn mounted_books(
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"));
             if !typ.is_file()
-                || !((is_kepub_epub && allowed.iter().any(|ext| ext.eq_ignore_ascii_case("kepub")))
+                || !((is_kepub_epub && allowed().any(|ext| ext.eq_ignore_ascii_case("kepub")))
                     || path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
                         (crate::kindle::newer(&profile.config)
                             && (s.eq_ignore_ascii_case("azw3") || s.eq_ignore_ascii_case("kfx")))
-                            || allowed.iter().any(|ext| ext.eq_ignore_ascii_case(s))
+                            || allowed().any(|ext| ext.eq_ignore_ascii_case(s))
                     }))
             {
                 continue;
@@ -1554,7 +1562,8 @@ pub fn update_mounted_metadata(
                 for (k, v) in src {
                     if !matches!(
                         k.as_str(),
-                        "lpath" | "size" | "device_collections" | "path" | "mime"
+                        // A title or library-local ID match cannot establish identity.
+                        "uuid" | "lpath" | "size" | "device_collections" | "path" | "mime"
                     ) {
                         dst.insert(k.clone(), v.clone());
                     }
@@ -1770,19 +1779,18 @@ pub fn send_to_folder(root: &Path, library: &Path, id: i64) -> io::Result<Device
     send_mounted(root, library, id, &Profile::folder(), Storage::Main)
 }
 
-// Templates can map distinct editions to one filename. Numeric book IDs are
-// local to a library, so only a known UUID conflict rules out a re-send.
+// Return whether an existing file is authorized for replacement.
 fn resolve_send_name(
     root: &Path,
     mut name: String,
     uuid: Option<&str>,
     records: &[Value],
-) -> io::Result<String> {
+) -> io::Result<(String, bool)> {
     let target = root.join(&name);
     if !target.try_exists()? {
-        return Ok(name);
+        return Ok((name, false));
     }
-    let uuid = uuid.map(str::trim).filter(|s| !s.is_empty());
+    let mut matched = false;
     for record in records {
         let Some(path) = record["lpath"].as_str() else {
             continue;
@@ -1799,19 +1807,13 @@ fn resolve_send_name(
             }
             name = path.to_owned();
         }
-        if let (Some(incoming), Some(existing)) = (uuid, record["uuid"].as_str())
-            && !existing.trim().is_empty()
-            && !existing.trim().eq_ignore_ascii_case(incoming)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "Another book already uses {name} on the reader. Choose a different filename template or remove that book first."
-                ),
-            ));
-        }
+        crate::require_same_book(&name, uuid, record["uuid"].as_str())?;
+        matched = true;
     }
-    Ok(name)
+    if !matched {
+        crate::require_same_book(&name, uuid, None)?;
+    }
+    Ok((name, true))
 }
 
 pub fn send_mounted(
@@ -1933,7 +1935,7 @@ pub fn send_mounted(
             ));
         }
     }
-    let name = resolve_send_name(&root, name, book.metadata["uuid"].as_str(), &records)?;
+    let (name, replace) = resolve_send_name(&root, name, book.metadata["uuid"].as_str(), &records)?;
     let rel = Path::new(&name);
     let mut file = NamedTempFile::new_in(&dest)?;
     let payload = if converted.is_some() {
@@ -1987,6 +1989,12 @@ pub fn send_mounted(
     cache.as_file().sync_all()?;
     let target = root.join(rel);
     let previous = match fs::symlink_metadata(&target) {
+        Ok(_) if !replace => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Skipped {name}. A file appeared on the reader during the transfer."),
+            ));
+        }
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(io::Error::new(
@@ -2018,7 +2026,11 @@ pub fn send_mounted(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    file.persist(&target)?;
+    if previous.is_some() {
+        file.persist(&target)?;
+    } else {
+        file.persist_noclobber(&target)?;
+    }
     let rollback = |prev: Option<NamedTempFile>, target: &Path| {
         if let Some(backup) = prev {
             let _ = backup.persist(target);
@@ -2194,6 +2206,19 @@ pub fn config_file(name: &str) -> io::Result<Value> {
 mod driver_prefs_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn android_card_b_uses_root_even_with_custom_card_a() {
+        let android = crate::DRIVERS
+            .iter()
+            .filter_map(|d| d.profile.as_ref())
+            .find(|p| p.config == "ANDROID")
+            .unwrap();
+        let profile =
+            android.configured(&serde_json::json!({"extra_customization":["Books","Card Books"]}));
+        assert_eq!(profile.dirs(Storage::CardA), ["Card Books"]);
+        assert_eq!(profile.dirs(Storage::CardB), [""]);
+    }
 
     #[test]
     fn driver_preferences_roundtrip_preserves_extra_customization() {

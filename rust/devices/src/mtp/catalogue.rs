@@ -209,6 +209,29 @@ impl Reader {
         kindle::directory(storage, &[name.into()], storage.info().is_writable).await
     }
 
+    // Read the current volume's catalogue only when an object already exists.
+    pub(super) async fn check_replacement(
+        &self,
+        storage: &Storage,
+        path: &str,
+        incoming: Option<&str>,
+        size: u64,
+    ) -> io::Result<()> {
+        let parent = self.cache_parent(storage).await?;
+        let rows = json_file(storage, parent, "metadata.calibre").await?;
+        let mut matches = rows.as_array().into_iter().flatten().filter(|row| {
+            row["lpath"]
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case(path))
+        });
+        let existing = matches
+            .next()
+            .filter(|row| row["size"].as_u64().is_none_or(|n| n == size))
+            .and_then(|row| row["uuid"].as_str())
+            .filter(|_| matches.next().is_none());
+        crate::require_same_book(path, incoming, existing)
+    }
+
     async fn put_catalogue_file(
         &self,
         storage: &Storage,
@@ -352,12 +375,16 @@ impl Reader {
         } else {
             json_file(storage, parent, "metadata.calibre").await?
         };
-        let mut previous: BTreeMap<_, _> = cache
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| Some((v["lpath"].as_str()?.to_lowercase(), v.clone())))
-            .collect();
+        let mut previous = BTreeMap::new();
+        for row in cache.as_array().into_iter().flatten() {
+            if let Some(path) = row["lpath"].as_str() {
+                // A refresh must never resolve conflicting identities by row order.
+                previous
+                    .entry(path.to_lowercase())
+                    .and_modify(|old: &mut Value| old["uuid"] = Value::Null)
+                    .or_insert_with(|| row.clone());
+            }
+        }
         let settings = self.settings()?;
         let storage_key = storage_key(storage.info());
         let pattern = super::metadata::filename_pattern(settings["send_template"].as_str());
@@ -435,6 +462,11 @@ impl Reader {
                     dirty = true;
                 } else if row["size"].as_u64() != Some(obj.size) {
                     let metadata = embedded(storage, &entry, &name, &pattern).await?;
+                    if row["size"].is_u64() {
+                        // Re-scanning a changed file cannot establish its old identity.
+                        row["uuid"] = Value::Null;
+                        row["application_id"] = Value::Null;
+                    }
                     merge_embedded(&mut row, metadata);
                     dirty = true;
                 }

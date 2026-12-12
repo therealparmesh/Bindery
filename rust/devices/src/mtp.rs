@@ -278,14 +278,7 @@ impl Reader {
             if !storage.info().is_writable {
                 return Err(io::Error::other("Reader storage is read-only"));
             }
-            let (path, meta, extras_err) = kindle::send(
-                &storage,
-                book,
-                &settings,
-                self.is_kindle(),
-                self.device.supports_rename(),
-            )
-            .await?;
+            let (path, meta, extras_err) = kindle::send(&storage, book, &settings, self).await?;
             let mut sent_book = book.clone();
             sent_book.metadata = meta;
             self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
@@ -420,17 +413,17 @@ impl Reader {
                 .ok_or_else(|| io::Error::other("Invalid MTP book name"))?;
             let target_parent =
                 kindle::directory_from(&storage, parent.map(ObjectHandle), subdirs, true).await?;
-            kindle::put_file(
-                &storage,
-                target_parent,
-                name,
-                &prepared.path,
-                true,
-                self.device.supports_rename(),
-            )
-            .await?;
             path.extend(subdirs.iter().cloned());
             path.push(name.clone());
+            kindle::put_book(
+                self,
+                &storage,
+                target_parent,
+                &path,
+                &prepared.path,
+                book.metadata["uuid"].as_str(),
+            )
+            .await?;
             let mut sent_book = book.clone();
             sent_book.metadata = prepared.metadata;
             self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
@@ -652,12 +645,24 @@ mod tests {
             template_fields: Default::default(),
             file: source,
             format: "txt".into(),
-            metadata: serde_json::json!({"title":"MTP fixture","author_sort":"A","authors":["Author"]}),
+            metadata: serde_json::json!({"title":"MTP fixture","author_sort":"A","authors":["Author"],"uuid":"first-edition"}),
         };
         dev.send(volume, parent, &book).unwrap();
         // Re-sending an updated version to the same browsed folder overwrites cleanly.
         let updated_data = b"updated MTP book bytes".to_vec();
         std::fs::write(&book.file, &updated_data).unwrap();
+        for uuid in [serde_json::Value::Null, serde_json::json!("second-edition")] {
+            let mut other = book.clone();
+            other.metadata["uuid"] = uuid;
+            assert_eq!(
+                dev.send(volume, parent, &other).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("Books/MTP fixture - Author.txt")).unwrap(),
+            data
+        );
         dev.send(volume, parent, &book).unwrap();
         let entry = dev.list(volume, parent).unwrap().remove(0);
         let output = library.path().join("received.txt");
@@ -693,6 +698,7 @@ mod tests {
         std::fs::write(
             cfg.join("mtp_devices.json"),
             serde_json::to_vec(&serde_json::json!({
+                "format_map": ["txt"], "send_to": ["Books"],
                 "send_template": "{author_sort}/{title} - {authors}"
             }))
             .unwrap(),
@@ -743,6 +749,21 @@ mod tests {
             dir.path()
                 .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
                 .is_file()
+        );
+        // The original has no UUID. A default send targeting this browsed
+        // folder must refuse replacement even when the incoming UUID is set.
+        let mut replacement = book;
+        replacement.metadata["uuid"] = serde_json::json!("other");
+        std::fs::write(&replacement.file, b"different").unwrap();
+        let err = dev.send_default(volume, &replacement).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(
+            std::fs::read(
+                dir.path()
+                    .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
+            )
+            .unwrap(),
+            b"hello"
         );
         let books = dev.refresh_catalogue(volume).unwrap();
         assert!(

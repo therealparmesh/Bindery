@@ -29,6 +29,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{io, sync::LazyLock};
 
+/// A filename, title or library-local numeric ID cannot authorize a replacement.
+fn require_same_book(path: &str, incoming: Option<&str>, existing: Option<&str>) -> io::Result<()> {
+    let incoming = incoming.unwrap_or_default().trim();
+    let existing = existing.unwrap_or_default().trim();
+    if !incoming.is_empty() && incoming.eq_ignore_ascii_case(existing) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "Skipped {path}. The book UUIDs are missing or different. Choose a different filename or remove the existing book first."
+        ),
+    ))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Driver {
     pub name: String,
@@ -141,6 +156,35 @@ impl Driver {
         }
     }
 
+    /// calibre's can_handle checks for readers that share numeric USB IDs.
+    /// Run after candidate(), using the strings from the same USB device.
+    pub fn matches_usb_strings(&self, manufacturer: &str, product: &str, serial: &str) -> bool {
+        let model = self.class.rsplit('.').next().unwrap_or_default();
+        let alex = manufacturer == "Linux 2.6.28 with pxa3xx_u2d" && product == "Seleucia Disk";
+        let philips = manufacturer == "philips" && product == "Philips d";
+        match model {
+            "CYBOOK" if cfg!(unix) => {
+                manufacturer == "Bookeen" && matches!(product, "Cybook Gen3" | "Cybook Opus")
+            }
+            "ORIZON" if cfg!(unix) => manufacturer == "Bookeen" && product == "Cybook Orizon",
+            "MUSE" if cfg!(unix) => {
+                manufacturer == "Bookeen"
+                    && matches!(
+                        product,
+                        "Cybook" | "Lev" | "Nolimbook" | "Letto" | "Nolim" | "Saga" | "NolimbookXL"
+                    )
+            }
+            "ALEX" => alex,
+            "N516" | "KIBANO" | "THEBOOK" | "LIBREAIR" | "AZBOOKA" | "ODYSSEY" => !alex,
+            "EBK52" => philips,
+            "ESLICK" => !philips,
+            "SHINEBOOK" => product == "ShineBook",
+            "POCKETBOOK360" => serial == "1.00" && manufacturer.is_empty() && product.is_empty(),
+            "ELONEX" => manufacturer == "Elonex" && product == "eBook",
+            _ => true,
+        }
+    }
+
     /// A descriptor match is a candidate. Model probes and device-specific hooks
     /// still determine the actual physical driver in calibre.
     pub fn candidate(&self, vendor: u16, product: u16, revision: u16) -> bool {
@@ -214,6 +258,11 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                 .iter()
                 .filter(|driver| {
                     driver.candidate(d.vendor_id(), d.product_id(), d.device_version())
+                        && driver.matches_usb_strings(
+                            d.manufacturer_string().unwrap_or_default(),
+                            d.product_string().unwrap_or_default(),
+                            d.serial_number().unwrap_or_default(),
+                        )
                 })
                 .cloned()
                 .collect::<Vec<_>>();
