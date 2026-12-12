@@ -48,6 +48,7 @@ Bindery saves each book and its companion files together. A failed replacement r
 | Guide | What it covers |
 | --- | --- |
 | [Format Support](formats/README.md) | 42 inputs, 29 outputs (including PDF) via `ebook-rs`, embedded metadata (18 extensions), and cover generation |
+| [Calibre backwards compatibility](parity/README.md) | Release checks for library migration, OPF recovery, templates and device metadata |
 | [Reader & Device Compatibility](devices/README.md) | Wireless SmartDevice, USB Mass Storage, MTP, Kobo, Kindle, Sony PRS, and XTEINK support |
 | [Metadata & Cover Providers](providers/README.md) | Amazon, Google Books, Open Library, Edelweiss, Barnes & Noble, Kindle hi-res covers, and caching |
 | [Ebook Metadata Repair](repair/README.md) | Edition verification, Merge vs. Wipe & rebuild modes, artwork checks, and Google Books API key |

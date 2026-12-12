@@ -1,0 +1,298 @@
+//! Release-only integration tests. All writes target disposable libraries.
+//! See rust/parity/README.md for the two stock calibre installations.
+use bindery_catalogue as catalogue;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct Calibre {
+    bin: PathBuf,
+    config: PathBuf,
+}
+
+impl Calibre {
+    fn new(variable: &str, config: PathBuf) -> Self {
+        let bin = env::var_os(variable)
+            .unwrap_or_else(|| panic!("Set {variable} to the directory containing calibredb"));
+        fs::create_dir(&config).unwrap();
+        Self {
+            bin: bin.into(),
+            config,
+        }
+    }
+
+    fn run(&self, tool: &str, args: &[&str]) -> String {
+        let command = self.bin.join(tool);
+        let output = Command::new(&command)
+            .env("CALIBRE_CONFIG_DIRECTORY", &self.config)
+            .env("CALIBRE_OVERRIDE_LANG", "en")
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", command.display()));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{} {args:?} failed: {stdout}\n{}",
+            command.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout.into_owned()
+    }
+
+    fn db(&self, library: &Path, args: &[&str]) -> String {
+        let mut command = args.to_vec();
+        command.extend(["--with-library", library.to_str().unwrap()]);
+        self.run("calibredb", &command)
+    }
+
+    fn record(&self, library: &Path) -> Value {
+        let data = self.db(
+            library,
+            &[
+                "list",
+                "--for-machine",
+                "--fields",
+                "title,authors,series,series_index,languages,tags,identifiers,uuid,formats,*shelf",
+            ],
+        );
+        let mut books: Vec<Value> = serde_json::from_str(&data).unwrap();
+        assert_eq!(books.len(), 1, "{data}");
+        let mut book = books.pop().unwrap();
+        // Paths change on title edits and rebuilds. Check the files themselves.
+        let mut formats = Vec::new();
+        for path in book["formats"].as_array().unwrap() {
+            let file = Path::new(path.as_str().unwrap());
+            assert!(file.starts_with(library));
+            assert!(
+                fs::read(file).unwrap() == contents(file),
+                "Changed book file {}",
+                file.display()
+            );
+            formats.push(file.extension().unwrap().to_str().unwrap());
+        }
+        formats.sort_unstable();
+        assert_eq!(formats, ["epub", "txt"]);
+        book.as_object_mut().unwrap().remove("formats");
+        book["tags"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(Value::to_string);
+        book
+    }
+}
+
+fn contents(file: &Path) -> &'static [u8] {
+    match file.extension().and_then(|s| s.to_str()) {
+        Some("txt") => b"Original text\n",
+        Some("epub") => include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        other => panic!("Unexpected format {other:?}"),
+    }
+}
+
+fn schema(library: &Path) -> i64 {
+    Connection::open_with_flags(
+        library.join("metadata.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .pragma_query_value(None, "user_version", |row| row.get(0))
+    .unwrap()
+}
+
+fn seed(source: &Calibre, root: &Path, library: &Path) -> Value {
+    let txt = root.join("sample.txt");
+    let epub = root.join("sample.epub");
+    for file in [&txt, &epub] {
+        fs::write(file, contents(file)).unwrap();
+    }
+    source.db(
+        library,
+        &[
+            "add",
+            "-t",
+            "First title",
+            "-a",
+            "Ada North & 李 明",
+            "-i",
+            "9780306406157",
+            "-s",
+            "Saga",
+            "-S",
+            "2.125",
+            "-l",
+            "spa",
+            "-T",
+            "Solar,Light",
+            txt.to_str().unwrap(),
+        ],
+    );
+    source.db(library, &["add_format", "1", epub.to_str().unwrap()]);
+    source.db(library, &["add_custom_column", "shelf", "Shelf", "text"]);
+    source.db(library, &["set_custom", "shelf", "1", "Libro"]);
+    let original = source.record(library);
+    assert_eq!(original["*shelf"], "Libro");
+    assert_eq!(original["series_index"], 2.125);
+    assert!(uuid::Uuid::parse_str(original["uuid"].as_str().unwrap()).is_ok());
+    original
+}
+
+// Only copy OPF and format files. calibre must reconstruct the custom column
+// without access to the source database, preferences or its own backup writer.
+fn recovery_copy(library: &Path, restored: &Path) {
+    let books = catalogue::library::Library::open(library).unwrap().books;
+    let book = &books[0];
+    let dest = restored.join(&book.directory);
+    fs::create_dir_all(&dest).unwrap();
+    fs::copy(
+        library.join(&book.directory).join("metadata.opf"),
+        dest.join("metadata.opf"),
+    )
+    .unwrap();
+    for format in &book.formats {
+        let src = book.file(library, format).unwrap();
+        fs::copy(&src, dest.join(src.file_name().unwrap())).unwrap();
+    }
+}
+
+fn check_device(stock: &Calibre, library: &Path, device: &Path, uuid: &Value) {
+    fs::create_dir(device).unwrap();
+    let sent = bindery_devices::send_to_folder(device, library, 1).unwrap();
+    // The device codec has no calibredb subcommand. Ask stock calibre to
+    // decode and rewrite the actual cache, then reopen it through Bindery.
+    let result = stock.run(
+        "calibre-debug",
+        &[
+            "-c",
+            r#"
+import json, os, sys
+from calibre.devices.usbms.books import Book
+from calibre.ebooks.metadata.book.json_codec import JsonCodec
+cache = os.path.join(sys.argv[1], 'metadata.calibre')
+codec, books = JsonCodec(), []
+with open(cache, 'rb') as f:
+    codec.decode_from_file(f, books, Book, sys.argv[1] + os.sep)
+book, = books
+print(json.dumps([book.title, book.authors, book.languages, book.series, book.series_index,
+                  sorted(book.tags), book.isbn, book.uuid, book.application_id, book.lpath]))
+with open(cache, 'wb') as f:
+    codec.encode_to_file(f, books)
+"#,
+            device.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap(),
+        json!([
+            "El año de la luz",
+            ["Ada North", "李 明"],
+            ["spa"],
+            "Saga",
+            2.125,
+            ["Light", "Solar"],
+            "9780306406157",
+            uuid,
+            1,
+            sent.path
+        ])
+    );
+    assert!(device.join(&sent.path).is_file());
+    let books = bindery_devices::folder_books(device).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].uuid.as_deref(), uuid.as_str());
+    assert_eq!(books[0].application_id, Some(1));
+    assert_eq!(books[0].authors, ["Ada North", "李 明"]);
+    assert_eq!(books[0].title, "El año de la luz");
+}
+
+fn round_trip(source_bin: &str, version: i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let library = root.join("Source library");
+    let restored = root.join("Recovered library");
+    let source = Calibre::new(source_bin, root.join("writer"));
+    let mut expected = seed(&source, root, &library);
+    assert_eq!(schema(&library), version);
+    let stock = Calibre::new("CALIBRE_CURRENT_BIN", root.join("reader"));
+    let before = catalogue::metadata(&library, 1).unwrap();
+    assert_eq!(schema(&library), 28);
+    assert_eq!(before["uuid"], expected["uuid"]);
+    assert_eq!(before["title"], "First title");
+    expected["title"] = json!("El año de la luz");
+    let fields = [("title".to_owned(), "El año de la luz".to_owned())].into();
+    catalogue::edit(&library, 1, &fields, None).unwrap();
+    assert_eq!(catalogue::backup_metadata(&library, true).unwrap().len(), 1);
+    recovery_copy(&library, &restored);
+    assert_eq!(stock.record(&library), expected);
+    stock.db(&restored, &["restore_database", "--really-do-it"]);
+    assert_eq!(stock.record(&restored), expected);
+    if version == 26 {
+        // The release that created this library must still be able to read it.
+        assert_eq!(source.record(&library), expected);
+        assert_eq!(schema(&library), 28);
+    }
+    check_device(&stock, &library, &root.join("Device"), &expected["uuid"]);
+    source.db(
+        &library,
+        &["set_metadata", "1", "--field", "publisher:Back in calibre"],
+    );
+    assert_eq!(
+        catalogue::metadata(&library, 1).unwrap()["publisher"],
+        "Back in calibre"
+    );
+    assert_eq!(stock.record(&library), expected);
+}
+
+#[test]
+#[ignore = "requires stock calibre 8.16.2 and 9.20"]
+fn legacy_library() {
+    round_trip("CALIBRE_LEGACY_BIN", 26);
+}
+
+#[test]
+#[ignore = "requires stock calibre 9.20"]
+fn current_library() {
+    round_trip("CALIBRE_CURRENT_BIN", 28);
+}
+
+#[test]
+#[ignore = "requires stock calibre 9.20"]
+fn template_results_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let stock = Calibre::new("CALIBRE_CURRENT_BIN", dir.path().join("templates"));
+    let templates = include_str!("fixtures/calibre-templates.txt");
+    let results = stock.run(
+        "calibre-debug",
+        &[
+            "-c",
+            r#"
+import json, sys
+from calibre.utils.formatter import EvalFormatter
+fmt = EvalFormatter()
+print(json.dumps([fmt.safe_format(t, {}, 'ERROR', None) for t in sys.argv[1].splitlines()]))
+"#,
+            templates,
+        ],
+    );
+    let expected: Vec<String> = serde_json::from_str(&results).unwrap();
+    assert_eq!(expected.len(), 54);
+    let ctx = catalogue::template::Context {
+        metadata: &Value::Null,
+        field: &|_| Ok(String::new()),
+        stored: None,
+    };
+    for (template, reference) in templates.lines().zip(expected) {
+        let actual = ctx.render(template);
+        if reference.starts_with("ERROR") {
+            assert!(
+                actual.is_err(),
+                "{template}: expected rejection, got {actual:?}"
+            );
+        } else {
+            assert_eq!(actual.unwrap(), reference, "{template}");
+        }
+    }
+}

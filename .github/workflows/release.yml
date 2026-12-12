@@ -12,7 +12,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+    permissions:
+      contents: read
+
   build:
+    needs: compatibility
     name: Build (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     strategy:

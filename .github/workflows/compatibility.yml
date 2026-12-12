@@ -1,0 +1,48 @@
+name: Calibre compatibility
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  round-trip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+      - name: Install isolated stock calibre releases
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libfontconfig1 \
+            libdbus-1-3 libnss3 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 libxtst6 \
+            libasound2t64 libxkbfile1 libxi6 tzdata
+          install_calibre() {
+            local version="$1" digest="$2" dir="$RUNNER_TEMP/calibre-$1"
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 "https://download.calibre-ebook.com/$version/calibre-$version-x86_64.txz" -o "$dir.txz"
+            echo "$digest  $dir.txz" | sha512sum --check
+            tar -xJf "$dir.txz" -C "$dir"
+            "$dir/calibredb" --version
+          }
+          install_calibre 8.16.2 319cf6c085dbe612bf460f6a60e6f226359864fef5f07051adc96d3e07380dc0b3cd98f86c261b68492e37eb93d06aaf4209b0ae40281e972f3fb678af4b1d88
+          install_calibre 9.20.0 0768f5651f00e47d5531cbc8d3365194d95a39dbc1d07e319610c9d9ed45d6383b8c179a4e8aec79c03b7b0ed5eff6ca0d456eeecf4faffa9e27e8661224f197
+
+      - name: Check library upgrades, OPF recovery and device metadata
+        env:
+          CALIBRE_LEGACY_BIN: ${{ runner.temp }}/calibre-8.16.2
+          CALIBRE_CURRENT_BIN: ${{ runner.temp }}/calibre-9.20.0
+          BINDERY_CONFIG_DIRECTORY: ${{ runner.temp }}/bindery-test
+          QT_QPA_PLATFORM: offscreen
+        working-directory: rust/devices
+        run: |
+          set -euo pipefail
+          mkdir -p "$BINDERY_CONFIG_DIRECTORY"
+          cargo test --locked --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1

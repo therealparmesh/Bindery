@@ -1793,3 +1793,125 @@ fn kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules() {
         },
     );
 }
+
+#[test]
+fn kobo_writes_match_calibre_920() {
+    run_in_isolated_config(
+        "kobo_writes_match_calibre_920",
+        "BINDERY_KOBO_920_CHILD",
+        |cfg| {
+            let lib = cfg.join("Library");
+            let dev = cfg.join("Reader");
+            bindery_catalogue::create(&lib).unwrap();
+            let src = cfg.join("book.txt");
+            fs::write(&src, "text").unwrap();
+            let id =
+                bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+            let db = Connection::open(create_kobo_db(&dev, true)).unwrap();
+            let book = DeviceBook {
+                title: "Title".into(),
+                authors: vec!["Writer".into()],
+                path: "book.epub".into(),
+                uuid: None,
+                application_id: Some(id),
+                kobo: None,
+                collections: vec![],
+            };
+            // Recorded from calibre 9.20 KOBOTOUCH.set_core_metadata. Input is
+            // index, template, store mode, previous language and library language.
+            // Output is SeriesNumber, SeriesID and Language. The float keeps full precision.
+            let cases = [
+                (("2.5", "-", "-", "fr", "eng"), ("2.5", "Saga", "en")),
+                (
+                    ("2.12345", "-", "-", "de", "deu"),
+                    ("2.12345", "Saga", "de"),
+                ),
+                (
+                    ("1.23456789", "-", "-", "en", "eng"),
+                    ("1.23457", "Saga", "en"),
+                ),
+                (
+                    ("0.00001234", "-", "-", "pt", "por"),
+                    ("1.234e-05", "Saga", "pt"),
+                ),
+                (
+                    ("1234567", "-", "-", "en", "eng"),
+                    ("1.23457e+06", "Saga", "en"),
+                ),
+                (("2.5", "99", "-", "en", "eng"), ("99", "Saga", "en")),
+                (
+                    ("2.5", "{series_index}", "store", "en", "eng"),
+                    ("2.5", "store-id", "en"),
+                ),
+                (
+                    ("2.5", "-", "force", "pt-BR", "por"),
+                    ("2.5", "Saga", "pt-BR"),
+                ),
+                (
+                    ("3", "-", "store", "fr-FR", "fra"),
+                    ("3", "store-id", "fr-FR"),
+                ),
+                (("1.5", "-", "-", "en-GB", "eng"), ("1.5", "Saga", "en-GB")),
+                (("3.5", "-", "-", "de-AT", "eng"), ("3.5", "Saga", "en")),
+                (("2.5", "-", "-", "ja", "jpn"), ("2.5", "Saga", "ja")),
+                (("0", "-", "-", "fr", "fra"), ("0", "Saga", "fr")),
+                (
+                    ("2.5", "Volume", "-", "it", "ita"),
+                    ("Volume", "Saga", "it"),
+                ),
+                (
+                    ("2.5", "42", "store", "en-GB", "eng"),
+                    ("42", "store-id", "en-GB"),
+                ),
+            ];
+            for ((index, template, store, old, lang), expected) in cases {
+                let fields = [
+                    ("series", "Saga"),
+                    ("series_index", index),
+                    ("languages", lang),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into();
+                bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+                db.execute("DELETE FROM content", []).unwrap();
+                db.execute(
+                    "INSERT INTO content(ContentID, Language) VALUES ('file:///mnt/onboard/book.epub', ?)",
+                    [old],
+                ).unwrap();
+                if store != "-" {
+                    db.execute(
+                        "INSERT INTO content(ContentID, Series, SeriesID) VALUES ('store-uuid', 'Saga', 'store-id')",
+                        [],
+                    ).unwrap();
+                }
+                let settings = json!({
+                    "update_core_metadata": true,
+                    "force_series_id": store == "force",
+                    "use_series_index_template": template != "-",
+                    "series_index_template": template
+                });
+                fs::write(
+                    cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                    settings.to_string(),
+                )
+                .unwrap();
+                let report = kobo_metadata::sync(&dev, &lib, std::slice::from_ref(&book)).unwrap();
+                assert_eq!(report.updated, 1);
+                let (display, sid, language, number): (String, String, String, f64) = db
+                    .query_row(
+                        "SELECT SeriesNumber, SeriesID, Language, SeriesNumberFloat
+                         FROM content WHERE ContentID = 'file:///mnt/onboard/book.epub'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (display.as_str(), sid.as_str(), language.as_str()),
+                    expected,
+                    "index {index}, template {template}, store {store}"
+                );
+                assert_eq!(number, index.parse::<f64>().unwrap());
+            }
+        },
+    );
+}

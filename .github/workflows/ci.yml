@@ -18,6 +18,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+    permissions:
+      contents: read
+
   lint-and-purity:
     name: Format, Clippy & Purity
     runs-on: ubuntu-latest
