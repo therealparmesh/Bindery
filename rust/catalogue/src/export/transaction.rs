@@ -7,9 +7,11 @@ use crate::{
     preferences,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -20,6 +22,21 @@ struct Output {
     replacing: bool,
     size: u64,
     modified: SystemTime,
+    // Older pending exports only recorded size and modification time.
+    sha256: Option<[u8; 32]>,
+}
+
+fn checksum(path: &Path) -> Result<[u8; 32]> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hash.finalize().into());
+        }
+        hash.update(&buf[..n]);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +81,7 @@ impl<'a> Folder<'a> {
                 replacing: target.try_exists()?,
                 size: stat.len(),
                 modified: stat.modified()?,
+                sha256: Some(checksum(&source)?),
             });
         }
         let pending = Pending {
@@ -149,7 +167,11 @@ impl<'a> Folder<'a> {
         let target = self.target(file)?;
         if !source.try_exists()? && target.try_exists()? {
             let stat = fs::metadata(&target)?;
-            if !stat.is_file() || stat.len() != file.size || stat.modified()? != file.modified {
+            if !stat.is_file()
+                || stat.len() != file.size
+                || stat.modified()? != file.modified
+                || matches!(file.sha256, Some(expected) if checksum(&target)? != expected)
+            {
                 return Err(format!("File changed since export: {}", target.display()).into());
             }
             fs::rename(&target, source)?;
@@ -284,23 +306,33 @@ mod tests {
 
     #[test]
     fn recovery_preserves_later_edits_and_retains_backups_for_retry() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
-        let library = dir.join("Library");
-        let folder = Folder::open(&dir, &library).unwrap();
-        let (stage, files) = setup(&dir);
-        let stage_dir = stage.path().to_owned();
-        folder.prepare(stage, files).unwrap();
-        let opf = dir.join("Book.opf");
-        fs::rename(&opf, stage_dir.join("0")).unwrap();
-        fs::rename(stage_dir.join("Book.opf"), &opf).unwrap();
-        fs::write(&opf, "manual changes").unwrap();
-        drop(folder);
-        assert!(Folder::open(&dir, &library).is_err());
-        assert_eq!(fs::read(&opf).unwrap(), b"manual changes");
-        assert_eq!(fs::read(stage_dir.join("0")).unwrap(), b"old opf");
-        fs::rename(&opf, dir.join("manual")).unwrap();
-        Folder::open(&dir, &library).unwrap();
-        check_original(&dir);
+        // "fix" has the same length as "new". FAT can report the same
+        // modification time for both writes.
+        for edit in ["manual changes", "fix"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            let library = dir.join("Library");
+            let folder = Folder::open(&dir, &library).unwrap();
+            let (stage, files) = setup(&dir);
+            let stage_dir = stage.path().to_owned();
+            let pending = folder.prepare(stage, files).unwrap();
+            let opf = dir.join("Book.opf");
+            fs::rename(&opf, stage_dir.join("0")).unwrap();
+            fs::rename(stage_dir.join("Book.opf"), &opf).unwrap();
+            fs::write(&opf, edit).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&opf)
+                .unwrap()
+                .set_modified(pending.files[0].modified)
+                .unwrap();
+            drop(folder);
+            assert!(Folder::open(&dir, &library).is_err());
+            assert_eq!(fs::read(&opf).unwrap(), edit.as_bytes());
+            assert_eq!(fs::read(stage_dir.join("0")).unwrap(), b"old opf");
+            fs::rename(&opf, dir.join("manual")).unwrap();
+            Folder::open(&dir, &library).unwrap();
+            check_original(&dir);
+        }
     }
 }
