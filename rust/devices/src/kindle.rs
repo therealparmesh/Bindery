@@ -151,9 +151,13 @@ fn cover_filename(id: &str, cde: &str) -> Option<String> {
         .then(|| format!("thumbnail_{id}_{cde}_portrait.jpg"))
 }
 
-pub(crate) fn cover_for(book: &TransferBook, mobi: Option<&Mobi>) -> io::Result<Option<String>> {
-    if book.format.eq_ignore_ascii_case("kfx") {
-        return kfx::cover(&book.file);
+pub(crate) fn cover_for(
+    file: &Path,
+    format: &str,
+    mobi: Option<&Mobi>,
+) -> io::Result<Option<String>> {
+    if format.eq_ignore_ascii_case("kfx") {
+        return kfx::cover(file);
     }
     Ok(mobi.and_then(|m| cover_filename(&m.asin, &m.cde)))
 }
@@ -302,7 +306,7 @@ pub(crate) fn upload(
     // Thumbnail caching is optional and independent of APNX generation.
     let cover_result = (|| -> io::Result<()> {
         if model == "KINDLE2"
-            && let Some(name) = cover_for(book, mobi.as_ref())?
+            && let Some(name) = cover_for(&book.file, &book.format, mobi.as_ref())?
             && let Some(dir) = subdir(root, Path::new("system/thumbnails"), false)?
             && let Some(cover) = covers::thumbnail(&book.file, None, 500, 75)?
         {

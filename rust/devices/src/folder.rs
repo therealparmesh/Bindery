@@ -1390,7 +1390,6 @@ fn scan_mounted(
             .scan_dirs(storage)
             .iter()
             .map(|d| root.join(d))
-            .filter(|p| p.is_dir())
             .collect()
     };
     // Flat readers such as COBY and EX124G scan the card root but send to
@@ -1398,12 +1397,12 @@ fn scan_mounted(
     if !profile.recursive {
         for d in profile.dirs(storage) {
             let dir = root.join(d);
-            if !stack.contains(&dir) && dir.is_dir() {
+            if !stack.contains(&dir) {
                 stack.push(dir);
             }
         }
     }
-    stack.retain(|p| p.canonicalize().is_ok_and(|c| c.starts_with(&root)));
+    stack.retain(|p| verify_no_symlinks_within(&root, p).is_ok() && p.is_dir());
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -1448,11 +1447,15 @@ fn scan_mounted(
             {
                 continue;
             }
-            let rel = path
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            // A device path must round-trip through the slash-separated UTF-8
+            // cache. Lossy conversion could select a different file on removal.
+            let Some(rel) = path.strip_prefix(&root).unwrap().to_str() else {
+                continue;
+            };
+            if cfg!(unix) && rel.contains('\\') {
+                continue;
+            }
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
             if !indexed.insert(rel.clone()) {
                 continue;
             }
@@ -1844,9 +1847,8 @@ pub fn remove_mounted(
     let root = check_root(root)?;
     let _lock = device_lock(&root)?;
     let rel = Path::new(&selected.path);
-    if !rel.components().all(|c| matches!(c, Component::Normal(_)))
-        || !mounted_books(&root, profile, storage)?.contains(selected)
-    {
+    let books = mounted_books(&root, profile, storage)?;
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) || !books.contains(selected) {
         return Err(io::Error::other(
             "The selected book is no longer on this reader",
         ));
@@ -1858,42 +1860,42 @@ pub fn remove_mounted(
         return Err(io::Error::other("Select a file on the mounted reader"));
     }
     let mut targets = std::collections::BTreeSet::from([path.clone()]);
-    if profile.config == "ALEX" {
+    // Book.mobi and Book.azw3 share Book.sdr and Book.apnx, but only
+    // Book.mobi owns Book.mobi.apnx. Reuse the listing checked above.
+    let stem = rel.file_stem().unwrap();
+    let shared_stem = books.iter().any(|book| {
+        let other = Path::new(&book.path);
+        other != rel
+            && other.parent() == rel.parent()
+            && other
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case(stem))
+    });
+    if profile.config == "ALEX" && !shared_stem {
         targets.insert(
             path.parent()
                 .unwrap()
                 .join("covers")
-                .join(path.file_stem().unwrap())
+                .join(stem)
                 .with_added_extension("png"),
         );
-    } else {
+    } else if profile.config != "ALEX" {
         let base = path.with_extension("");
-        for ext in &profile.delete_exts {
-            for p in [&base, &path] {
+        for p in std::iter::once(&path).chain((!shared_stem).then_some(&base)) {
+            for ext in &profile.delete_exts {
                 let mut name = p.as_os_str().to_owned();
                 name.push(ext);
                 targets.insert(name.into());
             }
         }
     }
-    if profile.config == "KINDLE2" && storage == Storage::Main {
+    if profile.config == "KINDLE2" && storage == Storage::Main && !shared_stem {
         let mobi = crate::kindle::Mobi::read(&path).ok().flatten();
-        let book = TransferBook {
-            stored: Default::default(),
-            plugboards: Value::Null,
-            template_fields: Default::default(),
-            file: path.clone(),
-            metadata: Value::Null,
-            format: path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase(),
-        };
-        if let Some(name) = crate::kindle::cover_for(&book, mobi.as_ref())
-            .ok()
-            .flatten()
-        {
+        let format = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if let Ok(Some(name)) = crate::kindle::cover_for(&path, format, mobi.as_ref()) {
             for dir in ["amazon-cover-bug", "system/thumbnails"] {
                 targets.insert(root.join(dir).join(&name));
             }

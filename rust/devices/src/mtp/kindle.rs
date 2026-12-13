@@ -367,7 +367,7 @@ async fn extras(
     supports_rename: bool,
 ) -> io::Result<()> {
     let mobi = Mobi::read(prepared)?;
-    if let Some(key) = crate::kindle::cover_for(book, mobi.as_ref())?
+    if let Some(key) = crate::kindle::cover_for(&book.file, &book.format, mobi.as_ref())?
         && let Some(t) = covers::thumbnail(&book.file, None, 500, 75)?
     {
         let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;

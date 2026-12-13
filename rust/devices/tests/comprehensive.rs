@@ -1210,3 +1210,72 @@ fn mounted_open_reconciles_external_files_without_trusting_replaced_ids() {
     assert_eq!(open().len(), 1);
     assert_eq!(fs::read(&cache).unwrap(), b"[broken");
 }
+
+#[test]
+fn kindle_removal_keeps_shared_sidecars_until_the_last_format_is_removed() {
+    let reader = tempfile::tempdir().unwrap();
+    let root = reader.path();
+    let docs = root.join("documents");
+    fs::create_dir_all(docs.join("Book.sdr")).unwrap();
+    for file in [
+        "Book.mobi",
+        "Book.azw3",
+        "Book.mobi.apnx",
+        "Book.sdr/notes",
+        "Book.apnx",
+    ] {
+        fs::write(docs.join(file), b"saved data").unwrap();
+    }
+    let profile = driver_by_config("KINDLE2").profile.as_ref().unwrap();
+    let slot = folder::Storage::Main;
+    let books = folder::mounted_books(root, profile, slot).unwrap();
+    let mobi = books
+        .iter()
+        .find(|b| b.path == "documents/Book.mobi")
+        .unwrap();
+    let remaining = folder::remove_mounted(root, Some(profile), slot, mobi).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].path, "documents/Book.azw3");
+    assert!(!docs.join("Book.mobi.apnx").exists());
+    for file in ["Book.sdr/notes", "Book.apnx"] {
+        assert_eq!(fs::read(docs.join(file)).unwrap(), b"saved data");
+    }
+    folder::remove_mounted(root, Some(profile), slot, &remaining[0]).unwrap();
+    assert!(!docs.join("Book.sdr").exists());
+    assert!(!docs.join("Book.apnx").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn mounted_listing_never_aliases_an_unrepresentable_path_to_another_book() {
+    let reader = tempfile::tempdir().unwrap();
+    let root = reader.path();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(
+            root.join(std::ffi::OsStr::from_bytes(b"unreadable-\xff.txt")),
+            b"one",
+        )
+        .unwrap();
+    }
+    fs::write(root.join(r"nested\book.txt"), b"two").unwrap();
+    fs::write(root.join("normal.txt"), b"three").unwrap();
+    let books = folder_books(root).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].path, "normal.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_scan_dirs_obey_the_same_rules_as_nested_directories() {
+    let reader = tempfile::tempdir().unwrap();
+    let root = reader.path();
+    fs::create_dir(root.join("private")).unwrap();
+    fs::write(root.join("private/notes.txt"), b"private").unwrap();
+    std::os::unix::fs::symlink("private", root.join("alias")).unwrap();
+    let mut profile = driver_by_config("KINDLE2").profile.clone().unwrap();
+    profile.scan_main = vec!["alias".into(), "private/../private".into()];
+    let books = folder::mounted_books(root, &profile, folder::Storage::Main).unwrap();
+    assert!(books.is_empty(), "{books:?}");
+}
