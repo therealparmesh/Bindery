@@ -39,6 +39,11 @@ use std::{
 const PAGE_SIZE: usize = 40;
 enum Update {
     FullText(bindery_catalogue::full_text::Results),
+    ReaderAnnotations(
+        Library,
+        Vec<bindery_catalogue::annotations::Annotation>,
+        String,
+    ),
     Annotations(
         Vec<bindery_catalogue::annotations::Annotation>,
         Option<String>,
@@ -871,6 +876,12 @@ impl State {
                 self.set_info(msg);
             }
             Update::FullText(results) => self.text_results(results),
+            Update::ReaderAnnotations(library, items, notice) => {
+                if self.root().as_deref() == Some(library.root.as_path()) {
+                    self.set_library(library);
+                    self.annotations_loaded(items, Some(notice), false);
+                }
+            }
             Update::Annotations(items, notice, clear_draft) => {
                 self.annotations_loaded(items, notice, clear_draft)
             }

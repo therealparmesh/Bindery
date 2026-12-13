@@ -1,6 +1,8 @@
-//! Older Kindle readers store MOBI annotations in MBP and PDF bookmarks in PDR.
+//! Kindle bookmark imports for MOBI (MBP), PDF (PDR) and Topaz (TAN).
+mod topaz;
 use super::{AnnotationKind, DeviceAnnotation};
 use crate::{DeviceBook, folder};
+use bindery_catalogue::{self as catalogue, library::Library};
 use std::{
     collections::BTreeMap,
     fs,
@@ -15,21 +17,23 @@ fn word(data: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
-fn pdf(data: &[u8]) -> Option<Entries> {
+fn pdf(data: &[u8]) -> Option<(Entries, i64)> {
+    let mut offset = 0;
     let mut marks = Entries::new();
     let mut rest = data.get(13..)?;
     for _ in 0..word(data, 9)? {
         let size = usize::from(u16::from_be_bytes(rest.get(5..7)?.try_into().ok()?));
         let label = std::str::from_utf8(rest.get(7..7 + size)?).ok()?;
         if let Ok(page) = label.parse::<u32>() {
+            offset = i64::from(word(rest, 1)?) - i64::from(page);
             marks.insert(page, (AnnotationKind::Bookmark, format!("Page {page}")));
         }
         rest = rest.get(7 + size..)?;
     }
-    Some(marks)
+    Some((marks, i64::from(word(data, 5)?) - offset))
 }
 
-fn mobi(data: &[u8]) -> Option<Entries> {
+fn mobi(data: &[u8]) -> Option<(Entries, u32)> {
     let header = data.get(word(data, 0x4e)? as usize..)?;
     let last = word(header, 12)?;
     let mut rest = header.get(8..)?.get(word(header, 4)? as usize..)?;
@@ -69,12 +73,31 @@ fn mobi(data: &[u8]) -> Option<Entries> {
             }
         }
     }
-    Some(marks)
+    Some((marks, last))
 }
 
-pub(super) fn read(root: &Path, files: Vec<PathBuf>, out: &mut Vec<DeviceAnnotation>) {
+fn companion<'a>(path: &Path, formats: &[&'a str]) -> Option<(&'a str, PathBuf)> {
+    formats.iter().find_map(|&ext| {
+        [ext.to_owned(), ext.to_ascii_uppercase()]
+            .into_iter()
+            .find_map(|suffix| {
+                let file = path.with_extension(suffix);
+                file.symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+                    .then_some((ext, file))
+            })
+    })
+}
+
+pub(super) fn read(
+    root: &Path,
+    files: Vec<PathBuf>,
+    clippings: &[DeviceAnnotation],
+    out: &mut Vec<DeviceAnnotation>,
+) -> Vec<Report> {
+    let mut reports = Vec::new();
     if files.is_empty() {
-        return;
+        return reports;
     }
     let cache = folder::read_device_json::<Vec<serde_json::Value>>(root, "metadata.calibre", None)
         .unwrap_or_default()
@@ -86,21 +109,17 @@ pub(super) fn read(root: &Path, files: Vec<PathBuf>, out: &mut Vec<DeviceAnnotat
         let is_pdf = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pdr"));
-        let formats: &[&str] = if is_pdf {
+        let is_topaz = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tan"));
+        let formats: &[&str] = if is_topaz {
+            &["tpz", "azw1"]
+        } else if is_pdf {
             &["pdf"]
         } else {
             &["azw", "mobi", "prc", "txt"]
         };
-        let Some((format, source)) = formats.iter().find_map(|ext| {
-            [ext.to_string(), ext.to_uppercase()]
-                .into_iter()
-                .find_map(|suffix| {
-                    let file = path.with_extension(suffix);
-                    fs::symlink_metadata(&file)
-                        .is_ok_and(|m| m.is_file())
-                        .then_some((*ext, file))
-                })
-        }) else {
+        let Some((format, source)) = companion(&path, formats) else {
             continue;
         };
         let Ok(meta) = path.symlink_metadata() else {
@@ -110,18 +129,6 @@ pub(super) fn read(root: &Path, files: Vec<PathBuf>, out: &mut Vec<DeviceAnnotat
             continue;
         }
         let Ok(data) = fs::read(&path) else { continue };
-        let (entries, timestamp) = if is_pdf {
-            (
-                pdf(&data),
-                meta.modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs_f64()),
-            )
-        } else {
-            (mobi(&data), word(&data, 0x24).map(f64::from))
-        };
-        let Some(entries) = entries else { continue };
         let Ok(rel) = source.strip_prefix(root) else {
             continue;
         };
@@ -130,11 +137,55 @@ pub(super) fn read(root: &Path, files: Vec<PathBuf>, out: &mut Vec<DeviceAnnotat
             .get(&rel)
             .cloned()
             .unwrap_or_else(|| folder::scan_book(&source, root, "KINDLE", rel));
+        let location = |pos| {
+            if is_topaz {
+                topaz::location(pos)
+            } else {
+                pos / 150 + 1
+            }
+        };
+        let (entries, position, percent, timestamp) = if is_pdf {
+            let Some((entries, page)) = pdf(&data) else {
+                continue;
+            };
+            (entries, page.to_string(), 0, modified(&meta))
+        } else {
+            let (parsed, len, timestamp) = if is_topaz {
+                (
+                    topaz::marks(&data, &book.title, clippings),
+                    topaz::length(&source).unwrap_or(0),
+                    modified(&meta),
+                )
+            } else {
+                (
+                    mobi(&data),
+                    crate::kindle::Mobi::read(&source)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |b| b.length),
+                    word(&data, 0x24).map(f64::from),
+                )
+            };
+            let Some((entries, last)) = parsed else {
+                continue;
+            };
+            let percent = (100 * u64::from(last))
+                .checked_div(u64::from(len))
+                .unwrap_or(0)
+                .min(100);
+            (
+                entries,
+                format!("Location {}", location(last)),
+                percent,
+                timestamp,
+            )
+        };
+        let start = out.len();
         for (pos, (kind, text)) in entries {
             let location = if is_pdf {
                 format!("Page {pos}")
             } else {
-                format!("Location {}", pos / 150 + 1)
+                format!("Location {}", location(pos))
             };
             let (text, note) = if kind == AnnotationKind::Note {
                 (String::new(), text)
@@ -142,6 +193,7 @@ pub(super) fn read(root: &Path, files: Vec<PathBuf>, out: &mut Vec<DeviceAnnotat
                 (text, String::new())
             };
             out.push(DeviceAnnotation {
+                book_uuid: book.uuid.clone(),
                 book_title: book.title.clone(),
                 book_author: (!book.authors.is_empty()).then(|| book.authors.join(" & ")),
                 format: format.to_ascii_uppercase(),
@@ -155,7 +207,147 @@ pub(super) fn read(root: &Path, files: Vec<PathBuf>, out: &mut Vec<DeviceAnnotat
                 timestamp,
             });
         }
+        let html = summary_html(&out[start..], timestamp, &position, percent);
+        reports.push(Report { book, path, html });
     }
+    reports
+}
+
+fn summary_html(
+    items: &[DeviceAnnotation],
+    timestamp: Option<f64>,
+    position: &str,
+    percent: u64,
+) -> String {
+    let date = date_string(timestamp, "%x");
+    let mut html = format!(
+        r#"<div class="user_annotations"><span style="font-weight:bold">{date}<br />Last page read: {position} ({percent}%)</span><br />"#
+    );
+    for item in items {
+        let (label, body) = match item.kind {
+            AnnotationKind::Highlight | AnnotationKind::Underline => (
+                "Highlight",
+                format!("<i>{}</i>", bindery_formats::escape_xml_text(&item.text)),
+            ),
+            AnnotationKind::Note => ("Note", bindery_formats::escape_xml_text(&item.note)),
+            AnnotationKind::Bookmark => ("Bookmark", String::new()),
+        };
+        html.push_str(&format!("<b>{} &bull; {label}</b><br />", item.location));
+        if !body.is_empty() {
+            html.push_str(&body);
+            html.push_str("<br />");
+        }
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn modified(meta: &fs::Metadata) -> Option<f64> {
+    Some(
+        meta.modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64(),
+    )
+}
+
+fn date_string(time: Option<f64>, pattern: &str) -> String {
+    time.and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+        .map(|t| t.format(pattern).to_string())
+        .unwrap_or_default()
+}
+
+pub(super) struct Report {
+    book: DeviceBook,
+    path: PathBuf,
+    html: String,
+}
+
+impl Report {
+    fn comments(&self, original: &str) -> String {
+        const START: &str = r#"<div class="user_annotations">"#;
+        if let Some((prefix, rest)) = original.split_once(START)
+            && let Some((_, suffix)) = rest.split_once("</div>")
+        {
+            return format!("{prefix}{}{suffix}", self.html);
+        }
+        if original.is_empty() {
+            return self.html.clone();
+        }
+        format!(
+            r#"{original}<hr class="annotations_divider" />{}"#,
+            self.html
+        )
+    }
+
+    pub(super) fn save(self, root: &Path, lib: &Library) -> catalogue::Result<()> {
+        // Fuzzy annotation matches aren't sufficient to replace a library file.
+        let mut matches = lib.books.iter().filter(|b| match &self.book.uuid {
+            Some(uuid) => b.extra.get("uuid").is_some_and(|ids| ids.contains(uuid)),
+            None => b.title == self.book.title && b.authors == self.book.authors,
+        });
+        let Some(book) = matches.next() else {
+            return Ok(());
+        };
+        if matches.next().is_some()
+            || book
+                .tags
+                .iter()
+                .any(|t| matches!(t.as_str(), "Catalog" | "Clippings"))
+        {
+            return Ok(());
+        }
+        let meta = catalogue::metadata(root, book.id)?;
+        let old = meta["comments"].as_str().unwrap_or_default();
+        let comments = self.comments(old);
+        catalogue::attach_format(root, book.id, &self.path, true)?;
+        if comments != old {
+            catalogue::edit_checked(
+                root,
+                book.id,
+                &[("comments".into(), comments)].into(),
+                None,
+                |current, _| {
+                    if current["comments"] != meta["comments"] {
+                        return Err("Book comments changed during annotation import".into());
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn save_clippings(root: &Path, lib: &Library, path: &Path) -> catalogue::Result<()> {
+    let date = date_string(modified(&path.metadata()?), "%x %X");
+    let mut fields = BTreeMap::from([("comments".into(), format!("Last modified {date}"))]);
+    let mut matches = lib.books.iter().filter(|b| {
+        b.title == "My Clippings"
+            && b.authors == ["Kindle"]
+            && b.tags.iter().any(|t| t == "Clippings")
+    });
+    if let Some(book) = matches.next() {
+        if matches.next().is_some() {
+            return Err("Multiple Kindle clippings books match this reader".into());
+        }
+        catalogue::attach_format(root, book.id, path, true)?;
+        catalogue::edit(root, book.id, &fields, None)?;
+    } else {
+        fields.insert("tags".into(), "Clippings".into());
+        catalogue::add(
+            root,
+            path,
+            &catalogue::Import {
+                title: "My Clippings".into(),
+                authors: vec!["Kindle".into()],
+                fields,
+                cover: None,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -215,7 +407,64 @@ mod tests {
         pdr.extend(20u32.to_be_bytes());
         pdr.extend(b"\x00\x0212");
         fs::write(docs.join("B.pdr"), &pdr).unwrap();
-        let mut entries = super::super::read_sidecars(dir.path());
+        let (mut entries, reports) = super::super::read_sidecars(dir.path(), &[]);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.html.contains("Last page read: 9 (0%)"))
+        );
+        let report = reports
+            .into_iter()
+            .find(|r| r.book.title == "Book A")
+            .unwrap();
+        assert!(report.html.contains("Last page read: Location 5 (0%)"));
+        assert!(report.html.contains("<i>Hello</i>"));
+        let library = tempfile::tempdir().unwrap();
+        let root = library.path();
+        catalogue::create(root).unwrap();
+        let id = catalogue::add(
+            root,
+            &docs.join("A.mobi"),
+            &catalogue::Import {
+                title: "Book A".into(),
+                authors: vec!["Ada".into()],
+                fields: [("comments".into(), "Keep this".into())].into(),
+                cover: None,
+            },
+        )
+        .unwrap();
+        let uuid = catalogue::metadata(root, id).unwrap()["uuid"].clone();
+        fs::write(dir.path().join("metadata.calibre"), serde_json::json!([
+            {"lpath":"documents/A.mobi","title":"Old title","uuid":uuid},
+            {"lpath":"documents/B.pdf","title":"Book A","authors":["Ada"],"uuid":"other-library"}
+        ]).to_string()).unwrap();
+        for _ in 0..2 {
+            super::super::import_from_mounted(dir.path(), root).unwrap();
+            let meta = catalogue::metadata(root, id).unwrap();
+            let comments = meta["comments"].as_str().unwrap();
+            assert!(comments.starts_with("Keep this"));
+            assert_eq!(
+                comments.matches("user_annotations").count(),
+                1,
+                "{comments}"
+            );
+            let lib = Library::open(root).unwrap();
+            let book = &lib.books[0];
+            assert!(
+                !book
+                    .formats
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case("pdr"))
+            );
+            let annotations = catalogue::annotations::list(root, Some(id), None, None).unwrap();
+            assert_eq!(annotations.len(), 3);
+            let fmt = book
+                .formats
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case("mbp"))
+                .unwrap();
+            assert_eq!(fs::read(book.file(root, fmt).unwrap()).unwrap(), mbp);
+        }
         entries.sort_by_key(|e| e.location.clone());
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].book_title, "Book A");

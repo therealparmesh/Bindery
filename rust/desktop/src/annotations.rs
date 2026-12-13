@@ -318,7 +318,11 @@ impl State {
                     theme::plural(imported, "annotation", "annotations")
                 )
             };
-            Ok(Update::Annotations(items, Some(msg), false))
+            Ok(Update::ReaderAnnotations(
+                bindery_catalogue::library::Library::open(&root)?,
+                items,
+                msg,
+            ))
         });
     }
 

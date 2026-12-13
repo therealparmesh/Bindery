@@ -17,6 +17,7 @@ use std::{
 
 #[derive(Debug, Clone, PartialEq)]
 struct DeviceAnnotation {
+    book_uuid: Option<String>,
     book_title: String,
     book_author: Option<String>,
     format: String,
@@ -206,6 +207,7 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
             title.trim().to_owned()
         };
         out.push(DeviceAnnotation {
+            book_uuid: None,
             book_title: resolved_title,
             book_author: author.filter(|a| !a.trim().is_empty()),
             format: format_from_volume_id(&volume_id),
@@ -223,7 +225,7 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
 }
 
 /// Read highlights, notes, and bookmarks from a mounted Kindle's `documents/My Clippings.txt`.
-fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
+fn clippings_path(device_root: &Path) -> io::Result<Option<std::path::PathBuf>> {
     let root = device_root.canonicalize()?;
     let candidates = [
         root.join("documents").join("My Clippings.txt"),
@@ -246,9 +248,10 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
             Err(e) => return Err(e),
         }
     }
-    let Some(path) = resolved else {
-        return Ok(Vec::new());
-    };
+    Ok(resolved)
+}
+
+fn read_kindle_clippings(path: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     let raw_bytes = fs::read(path)?;
     let raw = String::from_utf8_lossy(&raw_bytes);
     let items: Vec<ExtractedAnnotation> = parse_kindle_clippings(&raw);
@@ -265,6 +268,7 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
             );
             let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
             Some(DeviceAnnotation {
+                book_uuid: None,
                 book_title: title,
                 book_author: item.book_author,
                 format: "AZW3".to_owned(),
@@ -282,7 +286,10 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
 }
 
 /// Scan Kindle and KOReader sidecars on a mounted reader (bounded depth).
-fn read_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
+fn read_sidecars(
+    device_root: &Path,
+    clippings: &[DeviceAnnotation],
+) -> (Vec<DeviceAnnotation>, Vec<kindle::Report>) {
     let mut out = Vec::new();
     let mut kindle_files = Vec::new();
     let mut stack = vec![(device_root.to_path_buf(), 0usize)];
@@ -304,9 +311,11 @@ fn read_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
             if ft.is_dir() {
                 stack.push((path, depth + 1));
             } else if ft.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("mbp") || e.eq_ignore_ascii_case("pdr"))
+                && path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("mbp")
+                        || e.eq_ignore_ascii_case("pdr")
+                        || e.eq_ignore_ascii_case("tan")
+                })
             {
                 kindle_files.push(path);
             } else if ft.is_file()
@@ -341,6 +350,7 @@ fn read_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
                     let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
                     let book_title = item.book_title.unwrap_or_else(|| stem.clone());
                     out.push(DeviceAnnotation {
+                        book_uuid: None,
                         book_title,
                         book_author: item.book_author,
                         format: fmt.clone(),
@@ -357,8 +367,8 @@ fn read_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
             }
         }
     }
-    kindle::read(device_root, kindle_files, &mut out);
-    out
+    let reports = kindle::read(device_root, kindle_files, clippings, &mut out);
+    (out, reports)
 }
 
 fn normalize_match(s: &str) -> String {
@@ -415,9 +425,13 @@ pub fn import_from_mounted(
     library_root: &Path,
 ) -> bindery_catalogue::Result<(usize, usize)> {
     let mut all = read_kobo(device_root)?;
-    all.extend(read_kindle_clippings(device_root)?);
-    all.extend(read_sidecars(device_root));
-    if all.is_empty() {
+    let clippings = clippings_path(device_root)?;
+    if let Some(path) = &clippings {
+        all.extend(read_kindle_clippings(path)?);
+    }
+    let (sidecars, reports) = read_sidecars(device_root, &all);
+    all.extend(sidecars);
+    if all.is_empty() && reports.is_empty() && clippings.is_none() {
         return Ok((0, 0));
     }
     let lib = bindery_catalogue::library::Library::open(library_root)?;
@@ -474,19 +488,24 @@ pub fn import_from_mounted(
             }
             !any_candidate
         };
-        let matched = lib
-            .books
-            .iter()
-            .find(|b| normalize_match(&b.title) == needle && author_matches(b))
-            .or_else(|| {
-                lib.books
-                    .iter()
-                    .filter(|b| {
-                        let bt = normalize_match(&b.title);
-                        bt.len() >= 4 && needle.contains(&bt) && author_matches(b)
-                    })
-                    .max_by_key(|b| normalize_match(&b.title).len())
-            });
+        let matched = if let Some(uuid) = &ann.book_uuid {
+            lib.books
+                .iter()
+                .find(|b| b.extra.get("uuid").is_some_and(|ids| ids.contains(uuid)))
+        } else {
+            lib.books
+                .iter()
+                .find(|b| normalize_match(&b.title) == needle && author_matches(b))
+                .or_else(|| {
+                    lib.books
+                        .iter()
+                        .filter(|b| {
+                            let bt = normalize_match(&b.title);
+                            bt.len() >= 4 && needle.contains(&bt) && author_matches(b)
+                        })
+                        .max_by_key(|b| normalize_match(&b.title).len())
+                })
+        };
         let Some(book) = matched else {
             unmatched += 1;
             continue;
@@ -562,6 +581,12 @@ pub fn import_from_mounted(
         });
     }
     let imported = add_many(library_root, &batch)?;
+    for report in reports {
+        report.save(library_root, &lib)?;
+    }
+    if let Some(path) = clippings {
+        kindle::save_clippings(library_root, &lib, &path)?;
+    }
     Ok((imported, unmatched))
 }
 
@@ -608,6 +633,16 @@ mod tests {
         .unwrap();
 
         let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        import_from_mounted(&dev, &lib).unwrap();
+        let books = bindery_catalogue::library::Library::open(&lib).unwrap();
+        let clippings: Vec<_> = books
+            .books
+            .iter()
+            .filter(|b| b.title == "My Clippings")
+            .collect();
+        assert_eq!(clippings.len(), 1);
+        assert_eq!(clippings[0].authors, ["Kindle"]);
+        assert_eq!(clippings[0].tags, ["Clippings"]);
         assert_eq!(imported, 3);
         assert_eq!(unmatched, 0);
         let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
