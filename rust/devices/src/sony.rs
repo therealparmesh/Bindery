@@ -22,7 +22,9 @@ const EXT_TEMPLATE: &str =
 
 mod collections;
 mod index;
+mod volumes;
 pub(crate) use collections::{Plan, plan};
+pub(crate) use volumes::coordinate_ids;
 fn author(metadata: &Value, settings: &Value, t1: bool) -> String {
     if settings["use_author_sort"].as_bool() == Some(true) {
         return metadata["author_sort"].as_str().unwrap_or("Unknown").into();

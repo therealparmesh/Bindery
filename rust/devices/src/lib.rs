@@ -326,13 +326,23 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                     &reader.mounts,
                     (d.vendor_id(), d.product_id(), d.device_version()),
                 );
-                if p.config == "PRS505"
+                if (p.config == "PRS505" || kindle::newer(&p.config))
                     && let Some(i) = reader
                         .slots
                         .iter()
                         .position(|slot| *slot == Some(folder::Storage::Main))
                 {
                     p.main_storage = Some(reader.mounts[i].clone());
+                    if p.config == "PRS505" {
+                        p.card_storage =
+                            [folder::Storage::CardA, folder::Storage::CardB].map(|slot| {
+                                reader
+                                    .slots
+                                    .iter()
+                                    .position(|s| *s == Some(slot))
+                                    .map(|i| reader.mounts[i].clone())
+                            });
+                    }
                 }
             }
             if reader

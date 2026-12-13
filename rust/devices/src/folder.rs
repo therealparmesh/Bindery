@@ -862,6 +862,8 @@ pub struct Profile {
     pub usb_product: u16,
     #[serde(skip)]
     pub main_storage: Option<PathBuf>,
+    #[serde(skip)]
+    pub card_storage: [Option<PathBuf>; 2],
     pub main: Vec<String>,
     pub card_a: Vec<String>,
     pub card_b: Vec<String>,
@@ -1120,6 +1122,7 @@ impl Profile {
             gui_name: "Folder Device".into(),
             usb_product: 0,
             main_storage: None,
+            card_storage: [None, None],
             main: vec![String::new()],
             card_a: vec![String::new()],
             card_b: vec![String::new()],
@@ -1513,6 +1516,7 @@ pub fn open_mounted_for_library(
 ) -> io::Result<Vec<DeviceBook>> {
     let checked = check_root(root)?;
     if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+        crate::sony::coordinate_ids(&checked, profile, storage)?;
         crate::sony::reconnect(&checked, profile, storage, library)?;
     }
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
@@ -2100,6 +2104,9 @@ pub fn send_mounted(
     let rel = Path::new(&name);
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(io::Error::other("Invalid relative device path"));
+    }
+    if profile.config == "PRS505" {
+        crate::sony::coordinate_ids(&root, &profile, storage)?;
     }
     let _lock = device_lock(&root)?;
     let mut records = metadata_cache_for(&root, &profile)?;
