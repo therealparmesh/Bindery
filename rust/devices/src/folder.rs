@@ -1447,8 +1447,14 @@ pub fn mounted_books(
             );
         }
     }
-    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
-        crate::kindle::collections(&root, &mut books);
+    if crate::kindle::newer(&profile.config) {
+        let main = match storage {
+            Storage::Main => Some(root.as_path()),
+            Storage::CardA | Storage::CardB => profile.main_storage.as_deref(),
+        };
+        if let Some(main) = main {
+            crate::kindle::collections(main, &mut books);
+        }
     }
     books.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(books)

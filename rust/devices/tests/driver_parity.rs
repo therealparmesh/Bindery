@@ -2538,3 +2538,32 @@ fn reading_app_presets_preserve_overrides_and_restore_defaults() {
         },
     );
 }
+
+#[test]
+fn kindle_card_uses_main_collection_index() {
+    use sha1::{Digest, Sha1};
+    run_in_isolated_config(
+        "kindle_card_uses_main_collection_index",
+        "BINDERY_KINDLE_CARD",
+        |cfg| {
+            let main = cfg.join("main");
+            let card = cfg.join("card");
+            let mut profile = kindle_profile(0x0003);
+            profile.main_storage = Some(main.clone());
+            fs::create_dir_all(card.join("documents")).unwrap();
+            fs::write(card.join("documents/story.txt"), b"story").unwrap();
+            let hash = format!("{:x}", Sha1::digest(b"/mnt/us/documents/story.txt"));
+            for (root, name) in [(&main, "Stories@en-US"), (&card, "Wrong@en-US")] {
+                fs::create_dir_all(root.join("system")).unwrap();
+                fs::write(
+                    root.join("system/collections.json"),
+                    json!({(name): {"items":[format!("*{hash}")]}}).to_string(),
+                )
+                .unwrap();
+            }
+            let books = folder::open_mounted(&card, &profile, folder::Storage::CardA).unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].collections, ["Stories"]);
+        },
+    );
+}

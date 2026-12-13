@@ -117,9 +117,11 @@ pub(crate) fn collections(root: &Path, books: &mut [DeviceBook]) {
     }
     for b in books {
         let hash = format!("{:x}", Sha1::digest(format!("/mnt/us/{}", b.path)));
-        b.collections = items.remove(&hash).unwrap_or_default();
-        b.collections.sort();
-        b.collections.dedup();
+        if let Some(mut names) = items.remove(&hash) {
+            names.sort();
+            names.dedup();
+            b.collections = names;
+        }
     }
 }
 
