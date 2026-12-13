@@ -37,11 +37,7 @@ pub(super) async fn directory_from(
     create: bool,
 ) -> io::Result<Option<ObjectHandle>> {
     for name in parts {
-        let objects = super::complete_listing(storage, parent).await?;
-        if let Some(found) = objects
-            .iter()
-            .find(|e| e.filename.eq_ignore_ascii_case(name))
-        {
+        if let Some(found) = super::named_object(storage, parent, name).await? {
             if !found.is_folder() {
                 return Err(io::Error::other("The MTP destination is not a folder"));
             }
@@ -99,17 +95,8 @@ async fn put<S>(
 where
     S: Stream<Item = io::Result<Bytes>> + Unpin + Send,
 {
-    let objects = super::complete_listing(storage, parent).await?;
-    let mut same_name = objects
-        .iter()
-        .filter(|e| e.filename.eq_ignore_ascii_case(name));
-    let old = same_name.next();
-    if same_name.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("Skipped {name}. Multiple files have this name on the reader."),
-        ));
-    }
+    let existing = super::named_object(storage, parent, name).await?;
+    let old = existing.as_ref();
     if old.is_some_and(|e| e.is_folder()) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::{io, path::Path, process::Command};
 pub(super) mod slots;
 
-/// Safely eject or unmount a USB mass-storage device volume.
+/// Eject all mounted volumes belonging to the selected USB reader.
 pub fn eject_mounted(root: &Path) -> io::Result<()> {
     if root.as_os_str().is_empty() || !root.exists() {
         return Err(io::Error::new(
@@ -15,6 +15,39 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
             "Mounted device path does not exist",
         ));
     }
+    let readers = crate::connected_usb()?;
+    eject_volumes(root, &readers, eject_volume)
+}
+
+fn eject_volumes(
+    root: &Path,
+    readers: &[crate::UsbReader],
+    mut eject: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut matches = readers
+        .iter()
+        .filter(|r| r.mounts.iter().any(|p| p == root));
+    let Some(reader) = matches.next().filter(|_| matches.next().is_none()) else {
+        return Err(io::Error::other(
+            "Could not identify a unique USB reader for this folder. Use the system eject command.",
+        ));
+    };
+    // Ejecting one volume can remove its siblings on the same disk.
+    for path in reader
+        .mounts
+        .iter()
+        .filter(|p| *p != root)
+        .map(|p| p.as_path())
+        .chain(std::iter::once(root))
+    {
+        if path.try_exists()? {
+            eject(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn eject_volume(root: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let output = Command::new("diskutil").arg("eject").arg(root).output()?;
@@ -39,7 +72,7 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
             return Ok(());
         }
         let udisks = Command::new("findmnt")
-            .args(["-n", "-o", "SOURCE", "--target"])
+            .args(["-n", "-o", "SOURCE", "--mountpoint"])
             .arg(root)
             .output()
             .ok()
@@ -295,6 +328,51 @@ pub(super) fn mounted(usb: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn eject_only_the_selected_reader_and_stop_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let [main, a, b, other] = ["main", "card-a", "card-b", "other"].map(|name| {
+            let path = temp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        });
+        let reader = |mounts| crate::UsbReader {
+            label: String::new(),
+            candidates: vec![],
+            mounts,
+            slots: vec![],
+        };
+        let mut readers = vec![
+            reader(vec![other]),
+            reader(vec![main.clone(), a.clone(), b.clone()]),
+        ];
+        let mut seen = Vec::new();
+        eject_volumes(&a, &readers, |p| {
+            seen.push(p.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [&main, &b, &a].map(PathBuf::from));
+        assert!(eject_volumes(temp.path(), &readers, |_| panic!()).is_err());
+        assert!(
+            eject_volumes(&main, &readers, |p| {
+                assert_eq!(p, a);
+                Err(io::Error::other("busy"))
+            })
+            .is_err()
+        );
+        eject_volumes(&main, &readers, |p| {
+            assert_ne!(p, b);
+            if p == a {
+                fs::remove_dir(&b)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        readers.push(reader(vec![main.clone()]));
+        assert!(eject_volumes(&main, &readers, |_| panic!()).is_err());
+    }
+
     #[test]
     fn sony_data_mode_requires_nonempty_storage_on_the_same_usb_device() {
         let temp = tempfile::tempdir().unwrap();

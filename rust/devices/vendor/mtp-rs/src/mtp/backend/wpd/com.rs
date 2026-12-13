@@ -646,23 +646,39 @@ impl WpdDevice {
         })
     }
 
-    /// Delete an object (recursively for folders).
-    ///
-    /// # Safety
-    /// COM thread only.
-    pub(crate) unsafe fn delete(&mut self, obj: ObjectHandle) -> Result<(), Error> {
-        let wpd_id = self
+    // Bindery renames the old book before replacing it. Check its protection
+    // before that first mutation as well as before direct deletion.
+    unsafe fn replaceable_id(&self, obj: ObjectHandle) -> Result<String, Error> {
+        let id = self
             .ids
             .lock()
             .expect("idmap poisoned")
             .object_id(obj)
             .ok_or(Error::StaleHandle)?
             .to_string();
+        let w = wide(&id);
+        let values = self.props.GetValues(PCWSTR(w.as_ptr()), None).map_err(map_hresult)?;
+        if values.GetBoolValue(&WPD_OBJECT_ISSYSTEM).is_ok_and(|v| v.as_bool())
+            || values.GetBoolValue(&WPD_OBJECT_CAN_DELETE).is_ok_and(|v| !v.as_bool())
+        {
+            return Err(Error::Other {
+                detail: "The reader marked this object as protected".into(),
+            });
+        }
+        Ok(id)
+    }
+
+    /// Delete a file or empty folder.
+    ///
+    /// # Safety
+    /// COM thread only.
+    pub(crate) unsafe fn delete(&mut self, obj: ObjectHandle) -> Result<(), Error> {
+        let wpd_id = self.replaceable_id(obj)?;
         let ids = objid_collection(&wpd_id)?;
         let mut results: Option<IPortableDevicePropVariantCollection> = None;
         self.content
             .Delete(
-                PORTABLE_DEVICE_DELETE_WITH_RECURSION.0 as u32,
+                PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
                 &ids,
                 &mut results,
             )
@@ -675,13 +691,7 @@ impl WpdDevice {
     /// # Safety
     /// COM thread only.
     pub(crate) unsafe fn rename(&mut self, obj: ObjectHandle, new_name: &str) -> Result<(), Error> {
-        let wpd_id = self
-            .ids
-            .lock()
-            .expect("idmap poisoned")
-            .object_id(obj)
-            .ok_or(Error::StaleHandle)?
-            .to_string();
+        let wpd_id = self.replaceable_id(obj)?;
         let values: IPortableDeviceValues =
             CoCreateInstance(&PortableDeviceValues, None, CLSCTX_ALL).map_err(map_hresult)?;
         let name_w = wide(new_name);
@@ -1059,7 +1069,7 @@ unsafe fn read_storage_info(
     let mut info = StorageInfo {
         id,
         wpd_object_id: Some(wpd_id.to_owned()),
-        is_writable: true,
+        is_writable: false,
         filesystem_type: FilesystemType::Hierarchical,
         ..Default::default()
     };
@@ -1088,10 +1098,15 @@ unsafe fn read_storage_info(
         info.free_space = v
             .GetUnsignedLargeIntegerValue(&WPD_STORAGE_FREE_SPACE_IN_BYTES)
             .unwrap_or(0);
-        // WPD_STORAGE_ACCESS_CAPABILITY: 0 == READ_WRITE; anything else is some read-only variant.
-        if let Ok(access) = v.GetUnsignedIntegerValue(&WPD_STORAGE_ACCESS_CAPABILITY) {
-            info.is_writable = access == 0;
+        if let Ok(fs) = v.GetStringValue(&WPD_STORAGE_FILE_SYSTEM_TYPE) {
+            if take_pwstr(fs).eq_ignore_ascii_case("DCF") {
+                info.filesystem_type = FilesystemType::Dcf;
+            }
         }
+        info.is_writable = info.filesystem_type != FilesystemType::Dcf
+            && !matches!(info.storage_type, StorageType::FixedRom | StorageType::RemovableRom)
+            && v.GetUnsignedIntegerValue(&WPD_STORAGE_ACCESS_CAPABILITY)
+                .is_ok_and(|access| access == WPD_STORAGE_ACCESS_CAPABILITY_READWRITE.0 as u32);
     }
     info
 }

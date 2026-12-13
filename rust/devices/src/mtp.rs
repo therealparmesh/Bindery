@@ -45,6 +45,32 @@ async fn complete_listing(
     Ok(listing.objects)
 }
 
+// Never choose a parent, book or cache by enumeration order.
+async fn named_object(
+    storage: &mtp_rs::Storage,
+    parent: Option<ObjectHandle>,
+    name: &str,
+) -> io::Result<Option<mtp_rs::ObjectInfo>> {
+    unique_object(complete_listing(storage, parent).await?, name)
+}
+
+fn unique_object(
+    objects: Vec<mtp_rs::ObjectInfo>,
+    name: &str,
+) -> io::Result<Option<mtp_rs::ObjectInfo>> {
+    let mut matches = objects
+        .into_iter()
+        .filter(|e| e.filename.eq_ignore_ascii_case(name));
+    let found = matches.next();
+    if matches.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Skipped {name}. Multiple objects have this name on the reader."),
+        ));
+    }
+    Ok(found)
+}
+
 #[derive(Clone)]
 pub struct ReaderInfo {
     pub location: u64,
@@ -291,18 +317,13 @@ impl Reader {
         serde_json::from_value(self.settings()?["format_map"].clone()).map_err(io::Error::other)
     }
     async fn check_space(&self, storage: &mtp_rs::Storage, size: u64) -> io::Result<()> {
-        let mut volumes = self.device.storages().await.map_err(io::Error::other)?;
-        volumes.retain(|v| v.info().is_writable);
-        catalogue::order_storages(&mut volumes, |v| v.info());
-        let main = volumes.first().is_some_and(|v| v.id() == storage.id());
-        let reserve = if main { 2 * 1024 * 1024 } else { 1024 * 1024 };
-        if storage.info().free_space.saturating_sub(reserve) < size {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "There is insufficient free space on reader storage",
-            ));
-        }
-        Ok(())
+        let volumes = self.writable_storages().await?;
+        let (index, current) = volumes
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.id() == storage.id())
+            .ok_or_else(|| io::Error::other("Reader storage is read-only or unavailable"))?;
+        folder::check_space(current.info().free_space, size, index == 0)
     }
     pub fn send_default(&self, volume: u64, book: &TransferBook) -> io::Result<()> {
         let settings = self.settings()?;
@@ -694,6 +715,8 @@ mod tests {
                         && !flash.join("metadata.calibre").exists()
                 );
                 assert!(device.rename_storage(v.id, "New").is_err());
+                let storage = block_on(device.device.storage(StorageId(v.id))).unwrap();
+                assert!(block_on(device.check_space(&storage, 0)).is_err());
                 continue;
             }
             let info = || {
@@ -808,6 +831,14 @@ mod tests {
             metadata: serde_json::json!({"title":"MTP fixture","author_sort":"A","authors":["Author"],"uuid":"first-edition"}),
         };
         let storage = block_on(dev.device.storage(StorageId(volume))).unwrap();
+        let mut duplicate = block_on(complete_listing(&storage, None)).unwrap();
+        let mut alias = duplicate[0].clone();
+        alias.filename = "BOOKS".into();
+        duplicate.push(alias);
+        assert_eq!(
+            unique_object(duplicate, "Books").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         let cache = dir.path().join("metadata.calibre");
         std::fs::write(
             &cache,

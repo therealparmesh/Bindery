@@ -96,6 +96,12 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert_eq!(driveinfo2["device_name"], "Ada's Reader");
     assert_eq!(driveinfo2["prefix"], driveinfo["prefix"]);
 
+    folder::open_mounted(&dev, &folder::Profile::folder(), folder::Storage::Main).unwrap();
+    let detached: Value =
+        serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
+    assert_eq!(detached["device_store_uuid"], store_uuid);
+    assert_eq!(detached.get("last_library_uuid"), Some(&Value::Null));
+
     // Check metadata.calibre schema
     let cache: Vec<Value> =
         serde_json::from_slice(&fs::read(dev.join(".metadata.calibre")).unwrap()).unwrap();

@@ -22,6 +22,9 @@
 
 ## Key Behaviors
 
+- **Eject reader** — Bindery checks the current USB connection and ejects the reader’s other mounted volumes before the selected volume. If Bindery cannot associate the folder with a single reader, use the operating system to eject it. **Disconnect without ejecting** only closes the folder in Bindery.
+- **Windows MTP** — Writes require explicit read-write access. Camera (DCF) and ROM storage remain read-only. Bindery checks Windows protection flags before replacement and deletion and requests nonrecursive deletion.
+
 - **MTP history** — For readers with a serial number, Bindery remembers the reader name and connection time in `mtp_devices.json`. You can ignore a connected reader and restore it later from the MTP panel.
 - **Transfer names** — Mounted storage, MTP and wireless readers share filename cleanup and shortening. Each transport accounts for its own path budget. Bindery protects Windows reserved names even when Calibre would write them unchanged.
 

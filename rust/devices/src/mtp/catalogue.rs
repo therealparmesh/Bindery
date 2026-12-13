@@ -152,8 +152,7 @@ async fn json_file(
     parent: Option<ObjectHandle>,
     name: &str,
 ) -> io::Result<Value> {
-    let rows = super::complete_listing(storage, parent).await?;
-    let Some(obj) = rows.iter().find(|r| r.filename.eq_ignore_ascii_case(name)) else {
+    let Some(obj) = super::named_object(storage, parent, name).await? else {
         return Ok(Value::Null);
     };
     let mut file = tempfile::tempfile()?;
@@ -239,7 +238,7 @@ impl Reader {
         self.catalogue.names.lock().ok()?.get(&volume).cloned()
     }
 
-    async fn writable_storages(&self) -> io::Result<Vec<Storage>> {
+    pub(super) async fn writable_storages(&self) -> io::Result<Vec<Storage>> {
         let mut storages = self.device.storages().await.map_err(io::Error::other)?;
         storages.retain(|s| s.info().is_writable);
         order_storages(&mut storages, Storage::info);

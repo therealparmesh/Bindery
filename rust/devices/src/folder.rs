@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -1562,13 +1562,7 @@ fn update_driveinfo(
         Storage::CardA => "A",
         Storage::CardB => "B",
     });
-    if let Some(lib) = library
-        && let Ok(uuid) = library_uuid(lib)
-    {
-        info["last_library_uuid"] = json!(uuid);
-    } else if info.get("last_library_uuid").is_none() {
-        info["last_library_uuid"] = Value::Null;
-    }
+    info["last_library_uuid"] = json!(library.map(library_uuid).transpose()?);
     info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
     info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
     let prefix = root.to_string_lossy().replace('\\', "/");
@@ -2058,8 +2052,8 @@ fn resolve_send_name(
 }
 
 // Keep calibre's free-space reserve even while staging a replacement.
-fn check_space(available: u64, needed: u64, storage: Storage) -> io::Result<()> {
-    let reserve = if storage == Storage::Main { 2 } else { 1 } * 1024 * 1024;
+pub(super) fn check_space(available: u64, needed: u64, main: bool) -> io::Result<()> {
+    let reserve = if main { 2 } else { 1 } * 1024 * 1024;
     if available < reserve || needed > available - reserve {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
@@ -2067,6 +2061,20 @@ fn check_space(available: u64, needed: u64, storage: Storage) -> io::Result<()> 
         ));
     }
     Ok(())
+}
+
+// Like USBMS.put_file, restart a failed copy once. Only truncate our staging file.
+fn copy_payload(source: &mut (impl io::Read + Seek), target: &mut File) -> io::Result<u64> {
+    match io::copy(source, target) {
+        Ok(size) => Ok(size),
+        Err(_) => {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            source.rewind()?;
+            target.rewind()?;
+            target.set_len(0)?;
+            io::copy(source, target)
+        }
+    }
 }
 
 pub fn send_mounted(
@@ -2214,10 +2222,10 @@ pub fn send_mounted(
     check_space(
         fs2::available_space(&dest)?,
         size.saturating_add(backup),
-        storage,
+        storage == Storage::Main,
     )?;
     book.metadata["size"] = json!(size);
-    if io::copy(&mut source, &mut file)? != size {
+    if copy_payload(&mut source, file.as_file_mut())? != size {
         return Err(io::Error::other("Book size changed during transfer"));
     }
     file.as_file().sync_all()?;
@@ -2518,6 +2526,30 @@ mod driver_prefs_tests {
     use std::process::Command;
 
     #[test]
+    fn failed_copy_restarts_without_a_partial_prefix_or_tail() {
+        struct InterruptedSource(bool);
+        impl io::Read for InterruptedSource {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::other("reader disconnected"));
+                }
+                self.0 = true;
+                out[0] = b'x';
+                Ok(1)
+            }
+        }
+        impl Seek for InterruptedSource {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                assert_eq!(pos, io::SeekFrom::Start(0));
+                Ok(0)
+            }
+        }
+        let mut target = tempfile::tempfile().unwrap();
+        assert!(copy_payload(&mut InterruptedSource(false), &mut target).is_err());
+        assert_eq!(target.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
     fn flat_card_scans_include_the_upload_folder_but_skip_unrelated_directories() {
         for (model, ext) in [("COBY", "epub"), ("EX124G", "mobi")] {
             let profile = crate::DRIVERS
@@ -2557,12 +2589,13 @@ mod driver_prefs_tests {
             (Storage::CardA, 1 << 20),
             (Storage::CardB, 1 << 20),
         ] {
-            assert!(check_space(reserve + 100, 100, slot).is_ok());
+            let main = slot == Storage::Main;
+            assert!(check_space(reserve + 100, 100, main).is_ok());
             assert_eq!(
-                check_space(reserve + 99, 100, slot).unwrap_err().kind(),
+                check_space(reserve + 99, 100, main).unwrap_err().kind(),
                 io::ErrorKind::StorageFull
             );
-            assert!(check_space(0, u64::MAX, slot).is_err());
+            assert!(check_space(0, u64::MAX, main).is_err());
         }
     }
 

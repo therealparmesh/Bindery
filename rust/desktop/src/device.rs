@@ -1687,19 +1687,22 @@ fn folder_card(s: &State, p: Palette) -> El {
             !s.busy,
             |s, _| s.eject_mounted_folder(),
         ));
-    } else {
-        device_actions = device_actions.child(button(
-            "mounted-disconnect",
-            "Disconnect folder",
-            p,
-            !s.busy,
-            |s, _| {
-                s.devices.disconnect_folder();
-                s.sync_on_device_filter();
-                s.set_info("Disconnected folder.");
-            },
-        ));
     }
+    device_actions = device_actions.child(button(
+        "mounted-disconnect",
+        if d.model.is_some() {
+            "Disconnect without ejecting"
+        } else {
+            "Disconnect folder"
+        },
+        p,
+        !s.busy,
+        |s, _| {
+            s.devices.disconnect_folder();
+            s.sync_on_device_filter();
+            s.set_info("Disconnected folder.");
+        },
+    ));
     card_el = card_el.child(device_actions);
     let mut send_row = row().w_full().gap(6.).flex_wrap();
     if let Some(b) = s.book() {
