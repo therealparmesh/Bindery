@@ -23,6 +23,7 @@ pub(super) struct FirmwareBook {
 #[derive(Default)]
 pub(crate) struct Plan {
     pub(super) time_offset: i64,
+    pub(super) clock: super::XmlClock,
     pub(super) covers: BTreeMap<String, super::Artwork>,
     pub order: BTreeMap<String, Vec<String>>,
     pub remove: BTreeMap<String, Vec<String>>,
@@ -291,10 +292,12 @@ pub(crate) fn plan(
         auto: mode == "on_connect",
         tweaks,
     };
-    let (mut actual, time_offset) = if profile.config == "PRS505" {
-        (super::xml_books(root, storage)?, 0)
+    let (mut actual, time_offset, clock) = if profile.config == "PRS505" {
+        let (books, clock) = super::xml_inventory(root, storage)?;
+        (books, 0, clock)
     } else {
-        crate::device_db::sony_books(root)?
+        let (books, offset) = crate::device_db::sony_books(root)?;
+        (books, offset, super::XmlClock::default())
     };
     let new_path = incoming.and_then(|v| v["lpath"].as_str());
     if let (Some(path), Some(meta)) = (new_path, incoming)
@@ -330,6 +333,7 @@ pub(crate) fn plan(
     let mut touched = BTreeSet::new();
     let mut ranked: BTreeMap<String, Vec<(String, Rank)>> = BTreeMap::new();
     let mut plan = Plan {
+        clock,
         time_offset,
         ..Plan::default()
     };
@@ -343,6 +347,24 @@ pub(crate) fn plan(
     {
         by_path.insert(path.into(), cache.len());
         cache.push(json!({"lpath":path}));
+    }
+    // A rebuilt PRS-505 index can omit files still present in metadata.calibre.
+    if profile.config == "PRS505" && rules.auto && incoming.is_none() {
+        let indexed: BTreeSet<_> = actual.iter().map(|b| b.path.clone()).collect();
+        for (path, &i) in &by_path {
+            if !indexed.contains(path)
+                && cache[i]["uuid"].as_str().is_some_and(|id| !id.is_empty())
+                && Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && let Ok(file) = folder::verify_no_symlinks_within(root, &root.join(path))
+                && let Ok(meta) = file.metadata()
+                && meta.is_file()
+                && cache[i]["size"].as_u64() == Some(meta.len())
+            {
+                actual.push(DeviceBook::from_metadata(&cache[i])?);
+            }
+        }
     }
     for b in actual {
         let index = by_path.get(&b.path).copied();

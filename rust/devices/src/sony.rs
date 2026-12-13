@@ -213,7 +213,34 @@ fn records<'a>(doc: &'a Document<'a>, storage: Storage) -> io::Result<Node<'a, '
         .find(|n| firmware_named(n, "records"))
         .ok_or_else(|| io::Error::other("Sony media.xml lacks records"))
 }
+const SONY_DATE: &str = "%a, %d %b %Y %H:%M:%S GMT";
+
+// Firmware labels local wall time as GMT on some models. Follow the existing
+// records, preferring local time on a tie or when the reader writes a tz field.
+#[derive(Default)]
+struct XmlClock {
+    utc_votes: i64,
+    tz_field: bool,
+}
+
+impl XmlClock {
+    fn date(&self, time: chrono::DateTime<chrono::Utc>) -> String {
+        if self.tz_field || self.utc_votes <= 0 {
+            time.with_timezone(&chrono::Local)
+                .format(SONY_DATE)
+                .to_string()
+        } else {
+            time.format(SONY_DATE).to_string()
+        }
+    }
+}
+
 pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceBook>> {
+    Ok(xml_inventory(root, storage)?.0)
+}
+
+fn xml_inventory(root: &Path, storage: Storage) -> io::Result<(Vec<DeviceBook>, XmlClock)> {
+    let mut clock = XmlClock::default();
     let (_, raw) = source(root, storage)?;
     let doc = Document::parse(&raw).map_err(io::Error::other)?;
     let records = records(&doc, storage)?;
@@ -230,13 +257,31 @@ pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceB
         let Some(path) = text.attribute("path") else {
             continue;
         };
-        if Path::new(path).is_absolute()
-            || !root
-                .join(path)
-                .canonicalize()
-                .is_ok_and(|p| p.starts_with(root) && p.is_file())
-        {
+        let Ok(file) = root.join(path).canonicalize() else {
             continue;
+        };
+        if Path::new(path).is_absolute() || !file.starts_with(root) {
+            continue;
+        }
+        let Ok(meta) = file.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        clock.tz_field |= text.has_attribute("tz");
+        if !clock.tz_field
+            && let (Some(date), Ok(mtime)) = (text.attribute("date"), meta.modified())
+        {
+            let stamp = chrono::DateTime::<chrono::Utc>::from(mtime);
+            if date == stamp.format(SONY_DATE).to_string() {
+                clock.utc_votes += 1;
+            } else if date
+                == stamp
+                    .with_timezone(&chrono::Local)
+                    .format(SONY_DATE)
+                    .to_string()
+            {
+                clock.utc_votes -= 1;
+            }
         }
         books.push(DeviceBook {
             uuid: None,
@@ -255,7 +300,7 @@ pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceB
                 .unwrap_or_default(),
         });
     }
-    Ok(books)
+    Ok((books, clock))
 }
 type Edits = Vec<(Range<usize>, String)>;
 fn qname<'a>(src: &'a str, node: Node<'_, '_>) -> &'a str {
@@ -392,9 +437,9 @@ pub(crate) fn xml_send(
     };
     let title = book.metadata["title"].as_str().unwrap_or("Unknown");
     let author = author(&book.metadata, settings, false);
-    let date = chrono::Utc::now()
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
+    let date = plan
+        .clock
+        .date(root.join(rel).metadata()?.modified()?.into());
     let size = book.metadata["size"]
         .as_u64()
         .unwrap_or_default()
@@ -410,7 +455,7 @@ pub(crate) fn xml_send(
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| bindery_catalogue::title_sort(title));
-    let attrs = [
+    let mut attrs = vec![
         ("title", title),
         ("titleSorter", &sort),
         ("author", &author),
@@ -418,6 +463,9 @@ pub(crate) fn xml_send(
         ("size", &size),
         ("date", &date),
     ];
+    if plan.clock.tz_field {
+        attrs.push(("tz", "0"));
+    }
     let mut edits = Edits::new();
     let mut added = String::new();
     if let Some(node) = existing {
@@ -425,14 +473,7 @@ pub(crate) fn xml_send(
             set_attr(&raw, &mut edits, node, k, v)
         }
     } else {
-        added = format!(
-            "<text xmlns=\"{ns}\" id=\"{id}\" sourceid=\"{sid}\" path=\"{}\" page=\"0\" part=\"0\" pageOffset=\"0\" scale=\"0\"",
-            xml_escape(&path)
-        );
-        for (k, v) in attrs {
-            added.push_str(&format!(" {k}=\"{}\"", xml_escape(v)))
-        }
-        added.push_str("/>");
+        added = index::text_record(&ns, &id, sid, &path, &attrs);
     }
     let mut lists = index::Xml {
         raw: &raw,

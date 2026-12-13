@@ -182,6 +182,24 @@ pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<
     Ok(())
 }
 
+pub(super) fn text_record(
+    ns: &str,
+    id: &str,
+    source: u64,
+    path: &str,
+    attrs: &[(&str, &str)],
+) -> String {
+    let mut text = format!(
+        r#"<text xmlns="{ns}" id="{id}" sourceid="{source}" path="{}" page="0" part="0" pageOffset="0" scale="0""#,
+        xml_escape(path)
+    );
+    for (key, value) in attrs {
+        text.push_str(&format!(r#" {key}="{}""#, xml_escape(value)));
+    }
+    text.push_str("/>");
+    text
+}
+
 pub(super) struct Xml<'a> {
     pub raw: &'a str,
     pub parent: Node<'a, 'a>,
@@ -204,9 +222,15 @@ impl Xml<'_> {
             .filter(|n| super::is_firmware_node(*n))
         {
             if node.tag_name().name() == "text"
-                && let (Some(path), Some(id)) = (node.attribute("path"), node.attribute("id"))
+                && let Some(path) = node.attribute("path")
             {
-                ids.insert(path, id);
+                let Some(id) = node.attribute("id") else {
+                    if plan.titles.contains_key(path) {
+                        return Err(io::Error::other("Sony book lacks a record ID"));
+                    }
+                    continue;
+                };
+                ids.insert(path, id.to_owned());
                 if new_book.is_none_or(|(current, _)| current != path)
                     && let Some(b) = plan.titles.get(path)
                 {
@@ -229,17 +253,52 @@ impl Xml<'_> {
             }
         }
         if let Some((path, id)) = new_book {
-            ids.insert(path, id);
+            ids.insert(path, id.to_owned());
         }
         let names: BTreeSet<_> = plan.order.keys().chain(plan.remove.keys()).collect();
         let mut extra = String::new();
+        for (path, book) in &plan.titles {
+            if ids.contains_key(path.as_str()) {
+                continue;
+            }
+            let id = reserve(self.next)?.to_string();
+            let guessed = mime_guess::from_path(path).first_or_octet_stream();
+            let mime = match path
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "lrf" | "lrx" => "application/x-sony-bbeb",
+                _ => guessed.essence_str(),
+            };
+            let date = chrono::DateTime::from_timestamp_millis(book.modified)
+                .ok_or_else(|| io::Error::other("Sony book date is out of range"))?;
+            let date = plan.clock.date(date);
+            extra.push_str(&text_record(
+                self.ns,
+                &id,
+                self.source.max(1),
+                path,
+                &[
+                    ("title", &book.title),
+                    ("titleSorter", &book.sort),
+                    ("author", &book.author),
+                    ("mime", mime),
+                    ("size", &book.size.to_string()),
+                    ("date", &date),
+                ],
+            ));
+            ids.insert(path, id);
+        }
         for name in names {
             let mut desired: Vec<&str> = plan
                 .order
                 .get(name)
                 .into_iter()
                 .flatten()
-                .filter_map(|p| ids.get(p.as_str()).copied())
+                .filter_map(|p| ids.get(p.as_str()).map(String::as_str))
                 .collect();
             let item =
                 |id: &str| format!("<item xmlns=\"{}\" id=\"{}\"/>", self.ns, xml_escape(id));
@@ -253,7 +312,7 @@ impl Xml<'_> {
                     .get(name)
                     .into_iter()
                     .flatten()
-                    .filter_map(|p| ids.get(p.as_str()).copied())
+                    .filter_map(|p| ids.get(p.as_str()).map(String::as_str))
                     .collect();
                 let mut listed: BTreeSet<_> = desired.iter().copied().collect();
                 // Firmware can keep references to protected content outside calibre's inventory.

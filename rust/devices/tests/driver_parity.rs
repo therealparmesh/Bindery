@@ -2209,9 +2209,10 @@ fn sony_505_refreshes_only_managed_artwork_and_keeps_library_comments() {
             let library = cfg.join("library");
             bindery_catalogue::create(&library).unwrap();
             fs::create_dir_all(device.join("database/cache")).unwrap();
+            fs::write(device.join("older.txt"), b"older").unwrap();
             fs::write(
                 device.join("database/cache/media.xml"),
-                r#"<cache xmlns="http://www.kinoma.com/FskCache/1" nextID="2"><records/></cache>"#,
+                r#"<cache xmlns="http://www.kinoma.com/FskCache/1" nextID="3"><records><text id="2" path="older.txt" tz="0"/></records></cache>"#,
             )
             .unwrap();
             let source = cfg.join("book.epub");
@@ -2243,6 +2244,25 @@ fn sony_505_refreshes_only_managed_artwork_and_keeps_library_comments() {
             .unwrap();
             let sent =
                 folder::send_mounted(&device, &library, id, p, folder::Storage::Main).unwrap();
+            let raw = fs::read_to_string(device.join("database/cache/media.xml")).unwrap();
+            let doc = bindery_formats::xml::Document::parse(&raw).unwrap();
+            let entry = doc
+                .descendants()
+                .find(|n| n.attribute("path") == Some(&sent.path))
+                .unwrap();
+            let stamp = chrono::DateTime::<chrono::Local>::from(
+                device
+                    .join(&sent.path)
+                    .metadata()
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+            );
+            assert_eq!(entry.attribute("tz"), Some("0"));
+            assert_eq!(
+                entry.attribute("date").unwrap(),
+                stamp.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+            );
             let meta = bindery_formats::read_metadata(&device.join(&sent.path)).unwrap();
             assert!(meta.comments.unwrap_or_default().contains("SONY reader"));
             let fields = bindery_catalogue::metadata(&library, id).unwrap();
@@ -2277,6 +2297,33 @@ fn sony_505_refreshes_only_managed_artwork_and_keeps_library_comments() {
             assert_ne!(fs::read(&thumb).unwrap(), prior);
             let xml = fs::read_to_string(device.join("database/cache/cacheExt.xml")).unwrap();
             assert_eq!(xml.matches("<thumbnail ").count(), 1);
+            // A firmware rebuild can drop an entry while leaving the book intact.
+            let index = device.join("database/cache/media.xml");
+            let damaged = r#"<cache xmlns="http://www.kinoma.com/FskCache/1" nextID="42"><records><text id="30" sourceid="1" path="protected.pdf" page="17"/></records></cache>"#;
+            fs::write(&index, damaged).unwrap();
+            connect("manual");
+            assert_eq!(fs::read_to_string(&index).unwrap(), damaged);
+            let book = device.join(&sent.path);
+            let original = fs::read(&book).unwrap();
+            fs::write(&book, b"replacement").unwrap();
+            connect("on_connect");
+            assert_eq!(fs::read_to_string(&index).unwrap(), damaged);
+            fs::write(&book, original).unwrap();
+            for _ in 0..2 {
+                connect("on_connect");
+                let raw = fs::read_to_string(&index).unwrap();
+                let doc = bindery_formats::xml::Document::parse(&raw).unwrap();
+                let books: Vec<_> = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("text"))
+                    .collect();
+                assert_eq!(books.len(), 2, "{raw}");
+                assert_eq!(books[0].attribute("page"), Some("17"));
+                assert_eq!(books[1].attribute("id"), Some("42"));
+                assert_eq!(books[1].attribute("path"), Some(sent.path.as_str()));
+                assert_eq!(books[1].attribute("mime"), Some("application/epub+zip"));
+                assert_eq!(doc.root_element().attribute("nextID"), Some("43"));
+            }
         },
     );
 }
