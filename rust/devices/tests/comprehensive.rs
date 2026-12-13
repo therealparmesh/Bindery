@@ -1279,3 +1279,32 @@ fn configured_scan_dirs_obey_the_same_rules_as_nested_directories() {
     let books = folder::mounted_books(root, &profile, folder::Storage::Main).unwrap();
     assert!(books.is_empty(), "{books:?}");
 }
+
+#[test]
+fn kindle_companions_can_match_another_books_full_filename() {
+    let reader = tempfile::tempdir().unwrap();
+    let root = reader.path();
+    let docs = root.join("documents");
+    fs::create_dir_all(docs.join("Book.mobi.sdr")).unwrap();
+    for name in [
+        "Book.mobi",
+        "Book.mobi.azw3",
+        "Book.mobi.sdr/notes",
+        "Book.mobi.apnx",
+    ] {
+        fs::write(docs.join(name), b"saved data").unwrap();
+    }
+    let profile = driver_by_config("KINDLE2").profile.as_ref().unwrap();
+    let slot = folder::Storage::Main;
+    for name in ["Book.mobi", "Book.mobi.azw3"] {
+        let books = folder::mounted_books(root, profile, slot).unwrap();
+        let selected = books
+            .iter()
+            .find(|book| book.path == format!("documents/{name}"))
+            .unwrap();
+        folder::remove_mounted(root, Some(profile), slot, selected).unwrap();
+        assert!(docs.join("Book.mobi.sdr/notes").is_file());
+        assert!(docs.join("Book.mobi.apnx").is_file());
+        fs::write(docs.join(name), b"saved data").unwrap();
+    }
+}

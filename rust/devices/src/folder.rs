@@ -1860,32 +1860,41 @@ pub fn remove_mounted(
         return Err(io::Error::other("Select a file on the mounted reader"));
     }
     let mut targets = std::collections::BTreeSet::from([path.clone()]);
-    // Book.mobi and Book.azw3 share Book.sdr and Book.apnx, but only
-    // Book.mobi owns Book.mobi.apnx. Reuse the listing checked above.
+    // Drivers append companion extensions to both names. Book.mobi.apnx
+    // can belong to Book.mobi or to Book.mobi.azw3 in the same directory.
+    let shared = |prefix: &std::ffi::OsStr| {
+        books.iter().any(|book| {
+            let other = Path::new(&book.path);
+            other != rel
+                && other.parent() == rel.parent()
+                && [other.file_stem(), other.file_name()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name.eq_ignore_ascii_case(prefix))
+        })
+    };
     let stem = rel.file_stem().unwrap();
-    let shared_stem = books.iter().any(|book| {
-        let other = Path::new(&book.path);
-        other != rel
-            && other.parent() == rel.parent()
-            && other
-                .file_stem()
-                .is_some_and(|name| name.eq_ignore_ascii_case(stem))
-    });
-    if profile.config == "ALEX" && !shared_stem {
-        targets.insert(
-            path.parent()
-                .unwrap()
-                .join("covers")
-                .join(stem)
-                .with_added_extension("png"),
-        );
-    } else if profile.config != "ALEX" {
-        let base = path.with_extension("");
-        for p in std::iter::once(&path).chain((!shared_stem).then_some(&base)) {
+    let shared_stem = shared(stem);
+    if profile.config == "ALEX" {
+        if !shared_stem {
+            targets.insert(
+                path.parent()
+                    .unwrap()
+                    .join("covers")
+                    .join(stem)
+                    .with_added_extension("png"),
+            );
+        }
+    } else if !profile.delete_exts.is_empty() {
+        let filename = rel.file_name().unwrap();
+        for (prefix, in_use) in [(stem, shared_stem), (filename, shared(filename))] {
+            if in_use {
+                continue;
+            }
             for ext in &profile.delete_exts {
-                let mut name = p.as_os_str().to_owned();
+                let mut name = prefix.to_owned();
                 name.push(ext);
-                targets.insert(name.into());
+                targets.insert(path.with_file_name(name));
             }
         }
     }
