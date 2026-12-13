@@ -1093,14 +1093,14 @@ impl Profile {
         }
         if self.config == "NOOK_COLOR" {
             let clean = name.replace(['#', '%'], "_");
-            if self.usb_product >= 0x0d {
-                return Ok(clean);
-            }
             let section = if book.metadata["tags"]
                 .as_array()
                 .is_some_and(|tags| tags.iter().any(|t| t == "News"))
             {
                 "Magazines"
+            } else if self.usb_product >= 0x0d {
+                // Recent GlowLights already use NOOK/Books as the upload root.
+                return Ok(clean);
             } else {
                 "Books"
             };

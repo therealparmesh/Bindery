@@ -698,6 +698,25 @@ fn nook_color_path_and_unset_pubdate_not_embedded() {
     fs::write(&jpeg, b"reader photo").unwrap();
     folder::send_mounted(&device, &lib, id, &nook, folder::Storage::Main).unwrap();
     assert_eq!(fs::read(jpeg).unwrap(), b"reader photo");
+
+    let fields = [("tags".into(), "News".into())].into();
+    bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+    for (product, prefix) in [
+        (0x0b, "NOOK/My Files"),
+        (0x0d, "NOOK/Books"),
+        (0x0e, "NOOK/Books"),
+    ] {
+        nook.apply_usb_revision(product, 0x0100);
+        let volume = tempfile::tempdir().unwrap();
+        let issue =
+            folder::send_mounted(volume.path(), &lib, id, &nook, folder::Storage::Main).unwrap();
+        assert!(
+            issue.path.starts_with(&format!("{prefix}/Magazines/")),
+            "{}",
+            issue.path
+        );
+        assert!(volume.path().join(issue.path).is_file());
+    }
 }
 
 #[test]

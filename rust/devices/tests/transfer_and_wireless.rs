@@ -1820,6 +1820,9 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
             Event::Connected { name, books, .. } => {
                 assert_eq!(name, "KOReader Mock");
                 assert_eq!(books.len(), 40);
+                // A local refusal must leave the cache and connection usable for eject.
+                let err = server.connection.delete(books[0].path.clone()).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
             }
             other => panic!("expected Connected, got {other:?}"),
         }

@@ -92,6 +92,7 @@ pub(super) struct Peer {
     pub name: String,
     pub formats: Vec<String>,
     ack: bool,
+    can_delete: bool,
     uuid_filenames: bool,
     path_lengths: std::collections::HashMap<String, usize>,
     pub(super) cover_width: Option<u32>,
@@ -339,6 +340,7 @@ impl Peer {
             name: String::new(),
             formats: vec![],
             ack: false,
+            can_delete: false,
             uuid_filenames: false,
             path_lengths: Default::default(),
             cover_width: None,
@@ -414,6 +416,7 @@ impl Peer {
         peer.uuid_filenames = info["useUuidFileNames"] == true;
         peer.sync.configure(library, &info);
         peer.ack = info["canSendOkToSendbook"] == true;
+        peer.can_delete = info["canDeleteMultipleBooks"] == true;
         peer.use_cache = info["canUseCachedMetadata"] == true && use_cache_pref;
         peer.formats = info["acceptedExtensions"]
             .as_array()
@@ -1129,6 +1132,15 @@ impl Peer {
         path: &str,
         cache: &mut BookCache,
     ) -> io::Result<Vec<DeviceBook>> {
+        // Older clients can still browse and transfer books without opcode 13.
+        if !self.can_delete {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                TransferRefused::new(
+                    "This wireless reader does not support deleting books.".into(),
+                ),
+            ));
+        }
         self.call(13, json!({"lpaths":[path]}))?;
         self.receive()?;
         cache.books.remove(path);
