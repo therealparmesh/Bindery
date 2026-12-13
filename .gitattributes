@@ -1,0 +1,18 @@
+* text=auto eol=lf
+
+# Preserve exact test recordings and reader data on every platform.
+*.stdout -text
+*.der binary
+*.epub binary
+*.kfx-zip binary
+*.mobi binary
+*.pdb binary
+*.pdf binary
+*.png binary
+*.t2b binary
+*.t4b binary
+*.ttf binary
+
+.gitattributes export-ignore
+.gitignore export-ignore
+rust/devices/vendor/** linguist-vendored=true

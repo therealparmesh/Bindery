@@ -22,10 +22,12 @@
 
 ## Key Behaviors
 
+- **Find USB and MTP readers** — On Linux, Bindery can ask UDisks to mount storage when one enabled USB storage profile matches. It skips MTP devices and volumes already mounted, including read-only mounts. Ejecting a reader never triggers mounting. On macOS, automatic discovery looks for writable, ejectable leaf volumes.
+- **Kobo database recovery** — If SQLite reports an I/O failure opening the database, Bindery can read a temporary copy that includes committed changes in the write-ahead log. For writes it retries with exclusive locking. If the filesystem cannot lock the original database, the write fails safely.
 - **Eject reader** — Bindery checks the current USB connection and ejects the reader’s other mounted volumes before the selected volume. If Bindery cannot associate the folder with a single reader, use the operating system to eject it. **Disconnect without ejecting** only closes the folder in Bindery.
 - **Windows MTP** — Writes require explicit read-write access. Camera (DCF) and ROM storage remain read-only. Bindery checks Windows protection flags before replacement and deletion and requests nonrecursive deletion.
 
-- **MTP discovery** — Bindery checks USB descriptors and the 1,519 distinct vendor and product pairs from Calibre 9.20. The Linux compatibility test compares `data/mtp_ids.json` with the sorted unique pairs from `calibre_extensions.libmtp.known_devices()`. Matching a device ID does not verify its firmware behavior.
+- **MTP discovery** — The Linux comparison checks the 1,519 vendor and product pairs in [the USB table](data/mtp_ids.json) against Calibre 9.20. The third field holds the libmtp flags for per-object listing, one-byte read padding and extended timeouts. The comparison checks IDs only. Mock USB tests cover padding and Samsung's 64-bit object sizes. Physical firmware behavior and USB resets remain unverified.
 - **MTP history** — For readers with a serial number, Bindery remembers the reader name and connection time in `mtp_devices.json`. You can ignore a connected reader and restore it later from the MTP panel.
 - **Transfer names** — Mounted storage, MTP and wireless readers share filename cleanup and shortening. Each transport accounts for its own path budget. Bindery protects Windows reserved names even when Calibre would write them unchanged.
 
