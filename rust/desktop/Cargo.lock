@@ -567,6 +567,7 @@ dependencies = [
  "regex",
  "roxmltree 0.21.2",
  "serde_json",
+ "sha1",
  "tempfile",
  "zip",
 ]

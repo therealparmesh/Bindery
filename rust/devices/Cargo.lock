@@ -223,6 +223,7 @@ dependencies = [
  "regex",
  "roxmltree",
  "serde_json",
+ "sha1",
  "tempfile",
  "zip",
 ]

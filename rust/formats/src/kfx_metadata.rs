@@ -83,12 +83,53 @@ fn resolve_ion_str<'a>(
     })
 }
 
-fn parse_dir_entry(dir: &[u8; 24]) -> (u32, u32, u64, u64) {
-    let entity_id = u32::from_le_bytes(dir[0..4].try_into().unwrap());
-    let type_id = u32::from_le_bytes(dir[4..8].try_into().unwrap());
-    let offset = u64::from_le_bytes(dir[8..16].try_into().unwrap());
-    let length = u64::from_le_bytes(dir[16..24].try_into().unwrap());
-    (entity_id, type_id, offset, length)
+// The stored offsets are relative to the payload. Return validated file offsets
+// so reading metadata and rebuilding the container use identical boundaries.
+type DirectoryEntry = (u32, u32, u64, u64);
+
+fn read_directory(
+    file: &mut (impl Read + Seek),
+    header: u64,
+    len: u64,
+    index: Option<(u64, u64)>,
+) -> Result<Vec<DirectoryEntry>, String> {
+    let (start, mut remaining) = index.unwrap_or((18, header - 18));
+    if start.checked_add(remaining).is_none_or(|end| end > len) {
+        return Err("Invalid Kindle entity directory bounds".into());
+    }
+    if index.is_some() && !remaining.is_multiple_of(24) {
+        return Err("Incomplete Kindle entity directory".into());
+    }
+    let at = |e: std::io::Error| e.to_string();
+    file.seek(SeekFrom::Start(start)).map_err(at)?;
+    let mut entries = Vec::new();
+    while remaining > 0 || (index.is_none() && entries.is_empty()) {
+        if remaining < 4 {
+            return Err("Missing Kindle entity directory terminator".into());
+        }
+        let mut dir = [0; 24];
+        file.read_exact(&mut dir[..4]).map_err(at)?;
+        if index.is_none() && dir[..4] == ION_BVM {
+            break;
+        }
+        if remaining < 24 {
+            return Err("Incomplete Kindle entity directory".into());
+        }
+        file.read_exact(&mut dir[4..]).map_err(at)?;
+        remaining -= 24;
+        let id = u32::from_le_bytes(dir[0..4].try_into().unwrap());
+        let kind = u32::from_le_bytes(dir[4..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(dir[8..16].try_into().unwrap());
+        let size = u64::from_le_bytes(dir[16..24].try_into().unwrap());
+        let begin = header
+            .checked_add(offset)
+            .ok_or("Invalid Kindle entity offset")?;
+        if begin.checked_add(size).is_none_or(|end| end > len) {
+            return Err("Invalid Kindle entity boundary".into());
+        }
+        entries.push((id, kind, begin, size));
+    }
+    Ok(entries)
 }
 
 fn read_entity_payload(
@@ -179,55 +220,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
         }
     }
 
-    let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
-    if let Some((idx_off, idx_len)) = index_table {
-        if idx_off.checked_add(idx_len).is_none_or(|e| e > len) {
-            return Err("Invalid Kindle entity directory bounds".into());
-        }
-        let count = idx_len / 24;
-        file.seek(SeekFrom::Start(idx_off)).map_err(at)?;
-        for _ in 0..count {
-            let mut directory = [0; 24];
-            file.read_exact(&mut directory).map_err(at)?;
-            let (entity_id, kind, offset, size) = parse_dir_entry(&directory);
-            let begin = header
-                .checked_add(offset)
-                .ok_or("Invalid Kindle entity offset")?;
-            if begin.checked_add(size).is_none_or(|n| n > len) {
-                return Err("Invalid Kindle entity boundary".into());
-            }
-            entries.push((entity_id, kind, begin, size));
-        }
-    } else {
-        let mut off = 18u64;
-        loop {
-            if off == header && !entries.is_empty() {
-                break;
-            }
-            if off + 4 > header {
-                return Err("Missing Kindle entity directory terminator".into());
-            }
-            file.seek(SeekFrom::Start(off)).map_err(at)?;
-            let mut directory = [0; 24];
-            file.read_exact(&mut directory[..4]).map_err(at)?;
-            if directory[..4] == ION_BVM {
-                break;
-            }
-            if off + 24 > header {
-                return Err("Incomplete Kindle entity directory".into());
-            }
-            file.read_exact(&mut directory[4..]).map_err(at)?;
-            off += 24;
-            let (entity_id, kind, offset, size) = parse_dir_entry(&directory);
-            let begin = header
-                .checked_add(offset)
-                .ok_or("Invalid Kindle entity offset")?;
-            if begin.checked_add(size).is_none_or(|n| n > len) {
-                return Err("Invalid Kindle entity boundary".into());
-            }
-            entries.push((entity_id, kind, begin, size));
-        }
-    }
+    let entries = read_directory(&mut file, header, len, index_table)?;
 
     let mut result = Record::default();
     let mut fallback = BTreeMap::new();
@@ -681,60 +674,9 @@ fn check_container_no_drm(
     Ok(())
 }
 
-/// Pure-Rust FIPS 180-4 SHA-1 returning lowercase 40-char hex, used to update
-/// `kfxgen_payload_sha1` in KFX container trailers without extra crate deps.
 fn sha1_hex(data: &[u8]) -> String {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(word);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+    use sha1::{Digest, Sha1};
+    format!("{:x}", Sha1::digest(data))
 }
 
 fn split_enty(raw: &[u8]) -> Result<(&[u8], &[u8]), String> {
@@ -950,28 +892,18 @@ impl EditableContainer {
                 fcap_raw = Some(bytes[fcap_off..fcap_off + fcap_len].to_vec());
             }
 
-            let mut entries = Vec::new();
-            if let (Some(idx_off), Some(idx_len)) = (
-                info_val
-                    .get_field(413)
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| usize::try_from(v).ok()),
-                info_val
-                    .get_field(414)
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| usize::try_from(v).ok()),
-            ) {
-                if idx_off.checked_add(idx_len).is_none_or(|e| e > bytes.len()) {
-                    return Err("Invalid Kindle entity directory bounds".into());
-                }
-                max_end = max_end.max(idx_off + idx_len);
-                let count = idx_len / 24;
-                for i in 0..count {
-                    let pos = idx_off + i * 24;
-                    let dir: &[u8; 24] = bytes[pos..pos + 24].try_into().unwrap();
-                    entries.push(parse_dir_entry(dir));
-                }
-            }
+            let idx_off = info_val.get_field(413).and_then(|v| v.as_u64());
+            let idx_len = info_val.get_field(414).and_then(|v| v.as_u64());
+            let index = idx_off
+                .zip(idx_len)
+                .ok_or("Missing Kindle entity directory")?;
+            let entries = read_directory(
+                &mut Cursor::new(bytes),
+                header_len as u64,
+                bytes.len() as u64,
+                Some(index),
+            )?;
+            max_end = max_end.max((index.0 + index.1) as usize);
 
             let trailer = if max_end < header_len {
                 bytes[max_end..header_len].to_vec()
@@ -990,25 +922,13 @@ impl EditableContainer {
                 entries,
             )
         } else {
-            let mut entries = Vec::new();
-            let mut off = 18usize;
-            loop {
-                if off == header_len && !entries.is_empty() {
-                    break;
-                }
-                if off + 4 > header_len {
-                    return Err("Missing Kindle entity directory terminator".into());
-                }
-                if bytes[off..off + 4] == ION_BVM {
-                    break;
-                }
-                if off + 24 > header_len {
-                    return Err("Incomplete Kindle entity directory".into());
-                }
-                let dir: &[u8; 24] = bytes[off..off + 24].try_into().unwrap();
-                off += 24;
-                entries.push(parse_dir_entry(dir));
-            }
+            let entries = read_directory(
+                &mut Cursor::new(bytes),
+                header_len as u64,
+                bytes.len() as u64,
+                None,
+            )?;
+            let off = 18 + entries.len() * 24;
             let extra_header = bytes[off..header_len].to_vec();
             let old_entry_count = entries.len();
             (
@@ -1024,17 +944,8 @@ impl EditableContainer {
 
         let mut entities = Vec::with_capacity(raw_entries.len());
         for (entity_id, type_id, offset, length) in raw_entries {
-            let off_usize = usize::try_from(offset).map_err(|_| "Invalid Kindle entity offset")?;
-            let len_usize = usize::try_from(length).map_err(|_| "Invalid Kindle entity size")?;
-            let begin = header_len
-                .checked_add(off_usize)
-                .ok_or("Invalid Kindle entity offset")?;
-            let end = begin
-                .checked_add(len_usize)
-                .ok_or("Invalid Kindle entity boundary")?;
-            if end > bytes.len() {
-                return Err("Invalid Kindle entity boundary".into());
-            }
+            let begin = offset as usize;
+            let end = begin + length as usize;
             entities.push(EditableEntity {
                 entity_id,
                 type_id,
@@ -2059,7 +1970,23 @@ pub(crate) fn edit(
 
 #[cfg(test)]
 mod tests {
-    use super::sha1_hex;
+    use super::{Cursor, ION_BVM, read_directory, sha1_hex};
+
+    #[test]
+    fn directory_requires_complete_records_and_respects_legacy_terminators() {
+        let mut bytes = [0; 46];
+        bytes[42..].copy_from_slice(&ION_BVM);
+        let mut file = Cursor::new(bytes);
+        let legacy = read_directory(&mut file, 46, 46, None).unwrap();
+        assert_eq!(legacy, [(0, 0, 46, 0)]);
+        assert_eq!(
+            read_directory(&mut file, 46, 46, Some((18, 24))).unwrap(),
+            legacy
+        );
+        for size in [1, 23, 25, 28] {
+            assert!(read_directory(&mut file, 46, 46, Some((18, size))).is_err());
+        }
+    }
 
     #[test]
     fn sha1_matches_nist_vectors() {
