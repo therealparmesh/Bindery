@@ -637,7 +637,7 @@ pub(crate) fn sync_for_device_storage(
         // 2. Subtitle
         if settings.update_core_metadata
             && settings.update_subtitle
-            && raw_prefs["subtitle_template"].is_string()
+            && ver >= 65
             && let Some(sub_col) = col("Subtitle")
         {
             let rendered = render_template(&settings.subtitle_template, &raw_meta, Some(&stored))?;
@@ -647,7 +647,7 @@ pub(crate) fn sync_for_device_storage(
                 if trimmed.is_empty() {
                     Sql::Null
                 } else {
-                    Sql::Text(trimmed.to_owned())
+                    Sql::Text(rendered)
                 },
             ));
         }
@@ -706,20 +706,13 @@ pub(crate) fn sync_for_device_storage(
                     publisher.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
                 ));
             }
-            if let Some(date_col) = col("DateCreated")
-                && let Some(pubdate) = clean_pubdate(meta["pubdate"].as_str())
-            {
-                updates.push((date_col, Sql::Text(pubdate)));
+            if let Some(date_col) = col("DateCreated") {
+                let date = clean_pubdate(meta["pubdate"].as_str());
+                updates.push((date_col, date.map_or(Sql::Null, Sql::Text)));
             }
             if let Some(desc_col) = col("Description") {
-                let desc = meta["comments"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                updates.push((
-                    desc_col,
-                    desc.map_or(Sql::Null, |s| Sql::Text(s.to_owned())),
-                ));
+                let desc = meta["comments"].as_str().map(str::to_owned);
+                updates.push((desc_col, desc.map_or(Sql::Null, Sql::Text)));
             }
             if let Some(isbn_col) = col("ISBN") {
                 let isbn = meta["identifiers"]["isbn"]

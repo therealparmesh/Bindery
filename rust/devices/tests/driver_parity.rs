@@ -443,6 +443,27 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             assert_eq!(pair, ("Dune Messiah".into(), None));
             drop(conn);
 
+            // Removing a library date or the enabled subtitle template must clear
+            // the previous value rather than leaving stale metadata on the reader.
+            prefs["subtitle_template"] = serde_json::Value::Null;
+            fs::write(&prefs_path, prefs.to_string()).unwrap();
+            bindery_catalogue::edit(&lib, id, &[("pubdate".into(), String::new())].into(), None)
+                .unwrap();
+            let db = Connection::open(lib.join("metadata.db")).unwrap();
+            db.execute(
+                "UPDATE comments SET text = '  keep spacing  ' WHERE book=?",
+                [id],
+            )
+            .unwrap();
+            drop(db);
+            kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            let row: (Option<String>, Option<String>,String) = conn.query_row(
+                "SELECT Subtitle, DateCreated, Description FROM content WHERE ContentID='file:///mnt/onboard/Herbert/Dune Messiah.epub'",
+                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(row, (None, None, "  keep spacing  ".into()));
+            drop(conn);
+
             // Older Kobo DB schema without SeriesNumberFloat/Subtitle/StorePages must still work
             let old_dev = dir.path().join("OldKobo");
             let old_db = create_kobo_db(&old_dev, false);
@@ -2564,6 +2585,61 @@ fn kindle_card_uses_main_collection_index() {
             let books = folder::open_mounted(&card, &profile, folder::Storage::CardA).unwrap();
             assert_eq!(books.len(), 1);
             assert_eq!(books[0].collections, ["Stories"]);
+        },
+    );
+}
+
+#[test]
+fn kobotouch_migrates_three_legacy_layouts_without_rewriting_on_read() {
+    run_in_isolated_config(
+        "kobotouch_migrates_three_legacy_layouts_without_rewriting_on_read",
+        "BINDERY_KOBO_OPTIONS",
+        |cfg| {
+            let name = "device_drivers_KOBOTOUCH.py.json";
+            let path = cfg.join("device_drivers_KOBOTOUCHEXTENDED.py.json");
+            for (tail, series, css) in [
+                (json!([true, "trace"]), true, false),
+                (json!([false, true, "trace"]), false, false),
+                (json!([false, true, true, "trace"]), false, true),
+            ] {
+                let mut old = json!(["tags", true, false, true, false, true, true, false, true]);
+                old.as_array_mut()
+                    .unwrap()
+                    .extend_from_slice(tail.as_array().unwrap());
+                old.as_array_mut().unwrap().push(json!("extension setting"));
+                let raw =
+                    json!({"extra_customization":old,"save_template":"Books/{title}"}).to_string();
+                fs::write(&path, &raw).unwrap();
+                let opts = folder::config_file(name).unwrap();
+                assert_eq!(opts["extra_customization"], json!(["extension setting"]));
+                assert_eq!(opts["debugging_title"], "trace");
+                assert_eq!(opts["support_newer_firmware"], true);
+                assert_eq!(opts["collections_columns"], "tags");
+                assert_eq!(opts["delete_empty_collections"], false);
+                let prefs = kobo_metadata::Settings::load().unwrap();
+                assert_eq!(prefs.update_device_metadata, series);
+                assert_eq!(prefs.update_series, series);
+                assert_eq!(
+                    bindery_devices::kobo_send::Settings::load()
+                        .unwrap()
+                        .modify_css,
+                    css
+                );
+                let cover = bindery_devices::kobo_covers::Preferences::load(false).unwrap();
+                assert!(cover.upload_covers && cover.keep_cover_aspect && !cover.upload_grayscale);
+                assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+                assert!(!cfg.join(name).exists());
+            }
+            let mut cover = bindery_devices::kobo_covers::Preferences::load(false).unwrap();
+            cover.upload_covers = false;
+            cover.save(false).unwrap();
+            let saved = folder::config_file(name).unwrap();
+            assert_eq!(saved["upload_covers"], false);
+            assert_eq!(saved["save_template"], "Books/{title}");
+            assert_eq!(saved["extra_customization"], json!(["extension setting"]));
+            let unrelated = json!({"extra_customization":["settings",true]});
+            fs::write(cfg.join(name), unrelated.to_string()).unwrap();
+            assert_eq!(folder::config_file(name).unwrap(), unrelated);
         },
     );
 }

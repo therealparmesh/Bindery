@@ -6,6 +6,64 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, io, path::Path};
 
+// KoboTouch used three positional layouts before switching to named options.
+// Leave the original file alone until the user actually saves their settings.
+pub(crate) fn migrate_options(settings: &mut Value) {
+    const FIELDS: [&str; 9] = [
+        "collections_columns",
+        "create_collections",
+        "delete_empty_collections",
+        "upload_covers",
+        "upload_grayscale",
+        "keep_cover_aspect",
+        "show_archived_books",
+        "show_previews",
+        "show_recommendations",
+    ];
+    let Some(old) = settings["extra_customization"].as_array() else {
+        return;
+    };
+    if old.len() < 11 || !old[0].is_string() || !old[1..9].iter().all(Value::is_boolean) {
+        return;
+    }
+    let (series, css, newer, title, rest) = match &old[9..] {
+        [Value::Bool(fw), Value::String(title), rest @ ..] => {
+            (true, false, *fw, title.as_str(), rest)
+        }
+        [
+            Value::Bool(series),
+            Value::Bool(fw),
+            Value::String(title),
+            rest @ ..,
+        ] => (*series, false, *fw, title.as_str(), rest),
+        [
+            Value::Bool(series),
+            Value::Bool(css),
+            Value::Bool(fw),
+            title,
+            rest @ ..,
+        ] => (*series, *css, *fw, title.as_str().unwrap_or_default(), rest),
+        _ => return,
+    };
+    let mut migrated = serde_json::json!({
+        "manage_collections": true,
+        "update_series": series,
+        "update_device_metadata": series,
+        "modify_css": css,
+        "support_newer_firmware": newer,
+        "debugging_title": title,
+    });
+    for (key, value) in FIELDS.into_iter().zip(old) {
+        migrated[key] = value.clone();
+    }
+    settings["extra_customization"] = Value::Array(rest.to_vec());
+    for (key, value) in migrated.as_object().unwrap() {
+        if settings.get(key).is_none() {
+            settings[key] = value.clone();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct KoboBook {
     pub content_id: String,
@@ -173,11 +231,9 @@ pub(crate) fn check_database(
             "Unsupported Kobo database version {ver} (expected 53–{max})"
         ));
     }
-    if !legacy
-        && !allow_newer
-        && let [major, minor, ..] = fw
-        && (*major, *minor) > (6, 0)
-    {
+    let major = fw.first().copied().unwrap_or_default();
+    let minor = fw.get(1).copied().unwrap_or_default();
+    if !legacy && !allow_newer && (major, minor) > (6, 0) {
         return Err(format!(
             "Kobo firmware {major}.{minor} is newer than supported. Database editing is disabled."
         ));
@@ -394,6 +450,18 @@ pub(crate) fn books(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_guard_compares_major_minor_even_when_build_is_missing() {
+        for fw in [&[7][..], &[6, 1]] {
+            assert!(check_database(200, fw, &Value::Null, false).is_err());
+        }
+        for fw in [&[6, 0, 999999][..], &[], &[6]] {
+            check_database(200, fw, &Value::Null, false).unwrap();
+        }
+        let prefs = serde_json::json!({"support_newer_firmware": true});
+        check_database(200, &[7], &prefs, false).unwrap();
+    }
 
     #[test]
     fn null_expiration_is_distinct_from_an_older_missing_column() {

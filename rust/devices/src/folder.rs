@@ -2473,7 +2473,13 @@ pub fn config_file(name: &str) -> io::Result<Value> {
             Ok(v) if v.iter().all(u8::is_ascii_whitespace) => {
                 Ok(Some(Value::Object(serde_json::Map::new())))
             }
-            Ok(v) => Ok(Some(serde_json::from_slice(&v).map_err(io::Error::other)?)),
+            Ok(v) => {
+                let mut value = serde_json::from_slice(&v).map_err(io::Error::other)?;
+                if name == "device_drivers_KOBOTOUCH.py.json" {
+                    crate::kobo_catalogue::migrate_options(&mut value);
+                }
+                Ok(Some(value))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
