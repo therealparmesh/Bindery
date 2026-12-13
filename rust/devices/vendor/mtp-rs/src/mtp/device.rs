@@ -702,7 +702,8 @@ impl MtpDeviceBuilder {
             .next()
             .ok_or(crate::PtpError::NoDevice)?;
         let device = device_info.open().map_err(crate::PtpError::from_nusb)?;
-        self.open_usb_device(device).await
+        self.open_usb_device(device, device_info.serial_number)
+            .await
     }
 
     /// Open a device at a specific USB location (port).
@@ -742,7 +743,8 @@ impl MtpDeviceBuilder {
         }
 
         let device = device_info.open().map_err(crate::PtpError::from_nusb)?;
-        self.open_usb_device(device).await
+        self.open_usb_device(device, device_info.serial_number)
+            .await
     }
 
     /// Open a device by its serial number.
@@ -768,7 +770,8 @@ impl MtpDeviceBuilder {
             .find(|d| d.serial_number.as_deref() == Some(serial))
             .ok_or(crate::PtpError::NoDevice)?;
         let device = device_info.open().map_err(crate::PtpError::from_nusb)?;
-        self.open_usb_device(device).await
+        self.open_usb_device(device, device_info.serial_number)
+            .await
     }
 
     /// Open an already-acquired [`nusb::Device`] as an MTP device.
@@ -807,17 +810,24 @@ impl MtpDeviceBuilder {
     /// ```
     #[cfg(feature = "unstable-raw")]
     pub async fn open_nusb_device(self, device: nusb::Device) -> Result<MtpDevice, Error> {
-        self.open_usb_device(device).await
+        self.open_usb_device(device, None).await
     }
 
-    async fn open_usb_device(self, device: nusb::Device) -> Result<MtpDevice, Error> {
+    async fn open_usb_device(
+        self,
+        device: nusb::Device,
+        serial: Option<String>,
+    ) -> Result<MtpDevice, Error> {
         let transport = NusbTransport::open_with_timeout(device, self.timeout).await?;
         let transport: Arc<dyn Transport> = Arc::new(transport);
 
         let session = Arc::new(self.open_ptp_session(transport.clone()).await?);
 
         // Get device info
-        let device_info = session.get_device_info().await?;
+        let mut device_info = session.get_device_info().await?;
+        if device_info.serial_number.trim().is_empty() {
+            device_info.serial_number = serial.unwrap_or_default();
+        }
 
         // Quirk for Garmin devices
         if device_info.manufacturer == "Garmin" {

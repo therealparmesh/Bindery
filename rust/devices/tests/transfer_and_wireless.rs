@@ -256,6 +256,40 @@ fn write_wireless_frame(stream: &mut TcpStream, code: u8, body: Value) {
 }
 
 #[test]
+fn wireless_stops_accepting_handshakes_after_five_failures() {
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity::default(),
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let connect = || {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        BufReader::new(stream)
+    };
+    for _ in 0..5 {
+        let mut client = connect();
+        assert_eq!(read_wireless_frame(&mut client).0, 9);
+        write_wireless_frame(client.get_mut(), 0, json!({"versionOK": false}));
+        assert!(matches!(
+            server.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Disconnected(_))
+        ));
+    }
+    let mut client = connect();
+    assert!(matches!(server.events.recv_timeout(Duration::from_secs(5)),
+        Ok(Event::Disconnected(message)) if message.contains("Too many connection attempts")));
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
 fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     let child = "BINDERY_TRANSFER_WIRELESS_CHILD";
     if std::env::var_os(child).is_none() {
@@ -277,6 +311,8 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     }
 
     let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    fs::write(cfg.join(wireless::preferences::FILE), "[]").unwrap();
+    assert!(wireless::preferences::set_autostart(true).is_err());
     // Configure SMART_DEVICE_APP preferences:
     // [8] OPT_COLLECTIONS = "tags"
     // [13] OPT_COMPRESSION_QUALITY = "82"
@@ -288,7 +324,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         serde_json::to_vec(&json!({
             "extra_customization": [
                 false, "", "", "", false, "9090", false, "",
-                "tags",
+                "tags, abt:All by title, aba:By Author, abs:title",
                 "", false, "", true, "82", false, "",
                 "cbx, .foo",
                 true
@@ -565,6 +601,16 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         json!(["missing_on_reader.txt"])
     );
     assert!(batch_booklist.1["collections"].get("Unrelated").is_none());
+    for name in ["All by title", "By Author", "title"] {
+        assert_eq!(
+            batch_booklist.1["collections"][name]
+                .as_array()
+                .unwrap()
+                .len(),
+            4,
+            "{name}"
+        );
+    }
     let scifi = batch_booklist.1["collections"]["SciFi"]
         .as_array()
         .expect("SciFi collection");
@@ -1298,6 +1344,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
         ("/Append.txt".to_owned(), b"OLD".to_vec()),
+        ("/Stale.txt".to_owned(), b"OLD".to_vec()),
         ("/Flush.txt".to_owned(), b"AAAA".to_vec()),
     ])));
     let flush_get_count = Arc::new(AtomicUsize::new(0));
@@ -1386,7 +1433,9 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
                 let data_end = text.rfind("\r\n--").unwrap();
                 let payload = body[data_start..data_end].to_vec();
                 let mut map = server_files.lock().unwrap();
-                if remote_path == "/Append.txt" {
+                if remote_path == "/Stale.txt" {
+                    // A successful HTTP response without a change on the card.
+                } else if remote_path == "/Append.txt" {
                     // Simulate append-only firmware when the file already exists
                     map.entry(remote_path)
                         .or_default()
@@ -1480,6 +1529,19 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
         flush_get_count.load(Ordering::Acquire) >= 3,
         "verify_upload must retry after stale hash on delay==0"
     );
+
+    assert!(
+        reader
+            .upload_book(
+                "/",
+                "Stale.txt",
+                &append_src,
+                Some("stale"),
+                Some(&json!({"uuid":"stale","size":3}))
+            )
+            .is_err()
+    );
+    assert_eq!(files.lock().unwrap()["/Stale.txt"], b"OLD");
 
     stop.store(true, Ordering::Release);
     handle.join().unwrap();

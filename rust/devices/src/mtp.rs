@@ -20,11 +20,8 @@ pub use kindle::upload_parts;
 mod metadata;
 pub use catalogue::CatalogueBook;
 use futures_lite::future::block_on;
-use mtp_rs::{ByteRange, MtpDevice, ObjectHandle, StorageId};
-use std::{
-    io::{self, Write},
-    path::Path,
-};
+use mtp_rs::{MtpDevice, ObjectHandle, StorageId};
+use std::{io, path::Path};
 use tempfile::NamedTempFile;
 
 // An unreadable handle can be the destination itself. Never infer absence
@@ -135,11 +132,21 @@ fn is_blacklisted(
     })
 }
 
-pub fn readers() -> io::Result<Vec<ReaderInfo>> {
-    let prefs = folder::config_file("mtp_devices.json")?;
-    Ok(MtpDevice::list_devices()
+// Calibre's Unix libmtp.known_devices() also covers non-standard USB descriptors.
+static KNOWN_IDS: std::sync::LazyLock<Vec<(u16, u16)>> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/mtp_ids.json")).expect("invalid MTP device table")
+});
+
+fn devices() -> io::Result<impl Iterator<Item = mtp_rs::MtpDeviceInfo>> {
+    Ok(MtpDevice::list_devices_with_known(&KNOWN_IDS)
         .map_err(io::Error::other)?
         .into_iter()
+        .filter(|d| cfg!(windows) || d.vendor_id != 0x05ac))
+}
+
+pub fn readers() -> io::Result<Vec<ReaderInfo>> {
+    let prefs = folder::config_file("mtp_devices.json")?;
+    Ok(devices()?
         .filter(|d| {
             !is_blacklisted(
                 &prefs,
@@ -184,9 +191,7 @@ pub struct Entry {
 impl Reader {
     pub fn open(location: u64) -> io::Result<Self> {
         let prefs = folder::config_file("mtp_devices.json")?;
-        let descriptor = MtpDevice::list_devices()
-            .map_err(io::Error::other)?
-            .into_iter()
+        let descriptor = devices()?
             .find(|d| d.location_id == location)
             .ok_or_else(|| io::Error::other("MTP reader disconnected"))?;
         if is_blacklisted(
@@ -203,7 +208,11 @@ impl Reader {
         let mut last_err = None;
         let mut opened = None;
         for attempt in 0..3u64 {
-            match block_on(MtpDevice::open_by_location(location)) {
+            match block_on(
+                MtpDevice::builder()
+                    .known_devices(&KNOWN_IDS)
+                    .open_by_location(location),
+            ) {
                 Ok(dev) => {
                     opened = Some(dev);
                     break;
@@ -564,27 +573,12 @@ impl Reader {
         path: &Path,
     ) -> io::Result<std::path::PathBuf> {
         let _op = self.operation()?;
-        self.download(volume, entry, path)?;
-        if !self.is_kindle() || !entry.name.to_ascii_lowercase().ends_with(".kfx") {
-            return Ok(path.into());
-        }
         block_on(async {
             use crate::kindle::assets::{self, Package};
-            let storage = self
-                .device
-                .storage(StorageId(volume))
-                .await
-                .map_err(io::Error::other)?;
-            let info = storage
-                .get_object_info(ObjectHandle(entry.id))
-                .await
-                .map_err(io::Error::other)?;
-            if info.filename != entry.name || info.size != entry.size {
-                return Err(io::Error::other(
-                    "The selected Kindle book changed. Refresh the listing.",
-                ));
+            let (storage, parent) = self.download_entry(volume, entry, path).await?;
+            if !self.is_kindle() || !entry.name.to_ascii_lowercase().ends_with(".kfx") {
+                return Ok(path.into());
             }
-            let parent = (info.parent != ObjectHandle::ROOT).then_some(info.parent);
             let stem = &entry.name[..entry.name.len() - 4];
             let Some(folder) = kindle::directory_from(
                 &storage,
@@ -623,36 +617,47 @@ impl Reader {
     }
 
     pub fn download(&self, volume: u64, entry: &Entry, path: &Path) -> io::Result<()> {
-        block_on(async {
-            let storage = self
-                .device
-                .storage(StorageId(volume))
-                .await
-                .map_err(io::Error::other)?;
-            let mut transfer = storage
-                .download(ObjectHandle(entry.id), ByteRange::Full)
-                .await
-                .map_err(io::Error::other)?;
-            let mut tmp = NamedTempFile::new_in(
-                path.parent()
-                    .ok_or_else(|| io::Error::other("Select a destination file"))?,
-            )?;
-            let mut size = 0;
-            while let Some(bytes) = transfer.next_chunk().await {
-                let bytes = bytes.map_err(io::Error::other)?;
-                tmp.write_all(&bytes)?;
-                size += bytes.len() as u64;
-            }
-            if size != entry.size {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MTP book size changed during transfer",
-                ));
-            }
-            tmp.as_file().sync_all()?;
-            tmp.persist(path)?;
-            Ok(())
-        })
+        let _operation = self.operation()?;
+        block_on(self.download_entry(volume, entry, path)).map(|_| ())
+    }
+
+    async fn download_entry(
+        &self,
+        volume: u64,
+        entry: &Entry,
+        path: &Path,
+    ) -> io::Result<(mtp_rs::Storage, Option<ObjectHandle>)> {
+        let storage = self
+            .device
+            .storage(StorageId(volume))
+            .await
+            .map_err(io::Error::other)?;
+        let info = storage
+            .get_object_info(ObjectHandle(entry.id))
+            .await
+            .map_err(io::Error::other)?;
+        // WPD omits the storage ID on standalone object lookups.
+        if entry.folder
+            || !info.is_file()
+            || info.filename != entry.name
+            || info.size != entry.size
+            || (info.storage_id != StorageId::default() && info.storage_id != storage.id())
+        {
+            return Err(io::Error::other(
+                "Reader book changed. Refresh the listing.",
+            ));
+        }
+        let mut tmp = NamedTempFile::new_in(
+            path.parent()
+                .ok_or_else(|| io::Error::other("Select a destination file"))?,
+        )?;
+        catalogue::transfer(&storage, info.handle, entry.size, &mut tmp).await?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok((
+            storage,
+            (info.parent != ObjectHandle::ROOT).then_some(info.parent),
+        ))
     }
 }
 
@@ -891,6 +896,12 @@ mod tests {
         dev.send(volume, parent, &book).unwrap();
         let entry = dev.list(volume, parent).unwrap().remove(0);
         let output = library.path().join("received.txt");
+        let mut stale = entry.clone();
+        stale.name = "Previous title.txt".into();
+        std::fs::write(&output, b"keep me").unwrap();
+        assert!(dev.download(volume, &stale, &output).is_err());
+        assert!(dev.stage_import(volume, &stale, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
         dev.download(volume, &entry, &output).unwrap();
         assert_eq!(std::fs::read(output).unwrap(), updated_data);
         let folders = [(folder_id, "Books".to_string())];
@@ -1075,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_kindle_cover_index_kept_out_of_amazon_cover_bug_and_cleaned_on_remove() {
+    fn virtual_kindle_cover_index_matches_calibre_and_cleans_up_legacy_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let lib_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("documents")).unwrap();
@@ -1152,29 +1163,14 @@ mod tests {
         };
         dev.send_default(volume, &book).unwrap();
 
-        // amazon-cover-bug/ must contain ONLY the JPEG thumbnail, NEVER SHA1 index files!
-        let bug_entries: Vec<String> = std::fs::read_dir(dir.path().join("amazon-cover-bug"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(bug_entries, vec!["thumbnail_B00MTPCOV1_EBOK_portrait.jpg"]);
-        assert!(
-            dir.path()
-                .join("system/thumbnails/thumbnail_B00MTPCOV1_EBOK_portrait.jpg")
-                .is_file()
-        );
-        let index_entries: Vec<String> = std::fs::read_dir(dir.path().join(".bindery-cover-index"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(index_entries.len(), 1);
-        // .bindery-cover-index is hidden from Kindle folder browsing
+        let cache = dir.path().join("amazon-cover-bug");
+        let system = dir.path().join("system/thumbnails");
+        let key = "thumbnail_B00MTPCOV1_EBOK_portrait.jpg";
+        assert!(cache.join(key).is_file());
+        assert!(system.join(key).is_file());
+        assert!(!dir.path().join(".bindery-cover-index").exists());
         let root_entries = dev.list(volume, None).unwrap();
-        assert!(
-            !root_entries
-                .iter()
-                .any(|e| e.name == ".bindery-cover-index")
-        );
+        assert!(!root_entries.iter().any(|e| e.name == "amazon-cover-bug"));
 
         // Removing the book cleans up cover artwork and index file
         let docs = root_entries
@@ -1187,24 +1183,43 @@ mod tests {
             .into_iter()
             .find(|e| e.name.ends_with(".mobi"))
             .unwrap();
+        use sha1::{Digest, Sha1};
+        let relative = format!("documents/{}", mobi_entry.name.to_lowercase());
+        let hash = format!("{:x}", Sha1::digest(relative.as_bytes()));
+        assert_eq!(std::fs::read_to_string(cache.join(&hash)).unwrap(), key);
+        // Restoring a missing thumbnail must never copy the index into system/thumbnails.
+        let storage = block_on(dev.device.storage(StorageId(volume))).unwrap();
+        let sibling = "documents/second edition.mobi";
+        let sibling_hash = format!("{:x}", Sha1::digest(sibling.as_bytes()));
+        block_on(async {
+            let sys = kindle::directory(&storage, &["system".into(), "thumbnails".into()], false)
+                .await
+                .unwrap();
+            let cover = named_object(&storage, sys, key).await.unwrap().unwrap();
+            storage.delete(cover.handle).await.unwrap();
+            kindle::restore(&storage, false).await.unwrap();
+            assert!(system.join(key).is_file());
+            assert!(!system.join(&hash).exists());
+            let legacy = kindle::directory(&storage, &[".bindery-cover-index".into()], true)
+                .await
+                .unwrap();
+            for name in [&hash, &sibling_hash] {
+                kindle::put_bytes(&storage, legacy, name, key.as_bytes().to_vec(), false)
+                    .await
+                    .unwrap();
+            }
+        });
         dev.remove(volume, &[(docs.id, "documents".into())], &mobi_entry)
             .unwrap();
-        assert!(
-            !dir.path()
-                .join("amazon-cover-bug/thumbnail_B00MTPCOV1_EBOK_portrait.jpg")
-                .exists()
-        );
-        assert!(
-            !dir.path()
-                .join("system/thumbnails/thumbnail_B00MTPCOV1_EBOK_portrait.jpg")
-                .exists()
-        );
-        assert_eq!(
-            std::fs::read_dir(dir.path().join(".bindery-cover-index"))
-                .unwrap()
-                .count(),
-            0
-        );
+        let legacy = dir.path().join(".bindery-cover-index");
+        assert!(!cache.join(&hash).exists());
+        assert!(!legacy.join(&hash).exists());
+        assert!(cache.join(key).is_file());
+        assert!(system.join(key).is_file());
+        block_on(kindle::remove_cover(&storage, sibling)).unwrap();
+        assert!(!legacy.join(sibling_hash).exists());
+        assert!(!cache.join(key).exists());
+        assert!(!system.join(key).exists());
     }
 
     #[test]

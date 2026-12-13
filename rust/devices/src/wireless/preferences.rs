@@ -19,6 +19,9 @@ fn edit_extra_customization(
         false, "", "", "", false, "9090", false, "", "", "", false, "", true, "75", true, "", "",
         false
     ]);
+    if !prefs.is_object() {
+        return Err(io::Error::other("Invalid wireless preferences"));
+    }
     if prefs["extra_customization"].is_null() {
         prefs["extra_customization"] = defaults.clone();
     }

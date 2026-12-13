@@ -839,18 +839,14 @@ impl MtpBackend for UsbBackend {
         let mut storages = Vec::with_capacity(ids.len());
         for id in ids {
             let info = self.session.get_storage_info(id).await?;
-            let mut neutral = StorageInfo::from_ptp(&info);
-            neutral.id = id.into();
-            storages.push(neutral);
+            storages.push(StorageInfo::from_ptp(id.into(), &info));
         }
         Ok(storages)
     }
 
     async fn storage_info(&self, storage: StorageId) -> Result<StorageInfo, Error> {
         let info = self.session.get_storage_info(storage.to_ptp()).await?;
-        let mut neutral = StorageInfo::from_ptp(&info);
-        neutral.id = storage;
-        Ok(neutral)
+        Ok(StorageInfo::from_ptp(storage, &info))
     }
 
     async fn list(

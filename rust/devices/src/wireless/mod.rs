@@ -269,11 +269,12 @@ impl Wireless {
                 wake();
             };
             let mut peer: Option<Peer> = None;
+            let mut attempts = std::collections::HashMap::new();
             let mut cache = cache::BookCache::default();
             let mut heartbeat = Instant::now();
             let mut last_activity = Instant::now();
             while !stopped.load(Ordering::Acquire) {
-                if let Ok((mut incoming, _)) = listener.accept() {
+                if let Ok((mut incoming, remote)) = listener.accept() {
                     if let Some(p) = &peer {
                         use std::io::Write;
                         let bytes =
@@ -282,7 +283,13 @@ impl Wireless {
                         let _ = incoming.set_write_timeout(Some(Duration::from_secs(1)));
                         let _ = write!(incoming, "{}", bytes.len())
                             .and_then(|()| incoming.write_all(&bytes));
+                    } else if attempts.get(&remote.ip()).copied().unwrap_or(0) >= 5 {
+                        report(Event::Disconnected(format!(
+                            "Too many connection attempts from {}. Restart wireless sharing to try again.",
+                            remote.ip()
+                        )));
                     } else {
+                        *attempts.entry(remote.ip()).or_insert(0) += 1;
                         *socket.lock().unwrap_or_else(|e| e.into_inner()) =
                             incoming.try_clone().ok();
                         if stopped.load(Ordering::Acquire) {
@@ -290,6 +297,7 @@ impl Wireless {
                         }
                         match Peer::open(incoming, &options.library, &options.password).and_then(
                             |mut p| {
+                                attempts.remove(&remote.ip());
                                 let books = p.books(&mut cache)?;
                                 Ok((p, books))
                             },

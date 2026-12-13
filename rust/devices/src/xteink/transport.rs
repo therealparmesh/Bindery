@@ -325,6 +325,14 @@ impl Reader {
         expected: Option<u64>,
         out: &mut dyn Write,
     ) -> io::Result<[u8; 32]> {
+        Ok(self.read_hash(path, expected, out)?.finalize().into())
+    }
+    fn read_hash(
+        &self,
+        path: &str,
+        expected: Option<u64>,
+        out: &mut dyn Write,
+    ) -> io::Result<Sha256> {
         let mut resp = checked(agent(30).get(self.url(&quote(path, true))).call())?;
         let content = resp.body().content_length();
         let mut input = resp.body_mut().as_reader();
@@ -343,7 +351,7 @@ impl Reader {
         if expected.is_some_and(|v| n != v) || content.is_some_and(|v| n != v) {
             return Err(io::Error::other(format!("Incomplete read of {path}.")));
         }
-        Ok(hash.finalize().into())
+        Ok(hash)
     }
     fn post_upload(&self, path: &str, file: &mut File, size: u64) -> io::Result<()> {
         file.rewind()?;
@@ -430,18 +438,8 @@ impl Reader {
             )));
         }
         let path = join(&dir, name);
-        let mut digest = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            digest.update(&buf[..n]);
-        }
-        let digest: [u8; 32] = digest.finalize().into();
         let existing = self.lookup(&dir, name)?;
-        if let Some(ref existing) = existing {
+        let mut appended = if let Some(ref existing) = existing {
             if existing.folder {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -456,19 +454,31 @@ impl Reader {
                 })
                 .and_then(|row| row["uuid"].as_str());
             crate::require_same_book(&path, incoming, existing_uuid)?;
-            if existing.size.is_none_or(|s| s == size)
-                && self.download(
-                    &join(&dir, &existing.name),
-                    cached.and_then(|row| row["size"].as_u64()),
-                    &mut io::sink(),
-                )? == digest
-                && existing.name == name
-            {
-                return Ok(size);
+            Some(self.read_hash(
+                &join(&dir, &existing.name),
+                cached.and_then(|row| row["size"].as_u64()),
+                &mut io::sink(),
+            )?)
+        } else {
+            None
+        };
+        let original = appended.clone().map(|h| <[u8; 32]>::from(h.finalize()));
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+            if let Some(hash) = &mut appended {
+                hash.update(&buf[..n]);
             }
         }
-        // Upload in-place without pre-deleting so a failed or interrupted upload
-        // never destroys the existing copy on the reader.
+        let digest: [u8; 32] = digest.finalize().into();
+        if original == Some(digest) && existing.as_ref().is_some_and(|e| e.name == name) {
+            return Ok(size);
+        }
         self.post_upload(&path, &mut file, size)?;
         if self.verify_upload(&dir, name, &path, size, &digest)? {
             if let Some(ref old) = existing
@@ -485,10 +495,13 @@ impl Reader {
             }
             return Ok(size);
         }
-        // Fallback for firmware builds whose /edit appends rather than truncates existing files.
-        if existing.is_some()
+        // A stale or failed readback is not permission to delete the original.
+        // Retry only after confirming the exact old bytes followed by our upload.
+        if let Some(appended) = appended
             && let Some(current) = self.lookup(&dir, name)?
             && !current.folder
+            && self.download(&path, current.size, &mut io::sink())?
+                == <[u8; 32]>::from(appended.finalize())
         {
             self.delete(&dir, &current)?;
             self.post_upload(&path, &mut file, size)?;

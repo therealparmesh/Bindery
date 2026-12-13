@@ -9,7 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type Entries = BTreeMap<u32, (AnnotationKind, String)>;
+// Sort bookmarks before annotations at the same offset without moving them
+// across a displayed location boundary (one location is 150 bytes in MOBI).
+type Entries = BTreeMap<(u32, bool), (AnnotationKind, String)>;
 
 fn word(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(
@@ -26,7 +28,10 @@ fn pdf(data: &[u8]) -> Option<(Entries, i64)> {
         let label = std::str::from_utf8(rest.get(7..7 + size)?).ok()?;
         if let Ok(page) = label.parse::<u32>() {
             offset = i64::from(word(rest, 1)?) - i64::from(page);
-            marks.insert(page, (AnnotationKind::Bookmark, format!("Page {page}")));
+            marks.insert(
+                (page, false),
+                (AnnotationKind::Bookmark, format!("Page {page}")),
+            );
         }
         rest = rest.get(7 + size..)?;
     }
@@ -47,11 +52,11 @@ fn mobi(data: &[u8]) -> Option<(Entries, u32)> {
         rest = tail;
         if bookmark {
             let end = word(body, 8)?;
-            if let Some(entry) = marks.remove(&end) {
-                marks.insert(word(body, 0)?, entry);
+            if let Some(entry) = marks.remove(&(end, true)) {
+                marks.insert((word(body, 0)?, true), entry);
             } else if end != last {
                 marks.insert(
-                    end,
+                    (end, false),
                     (
                         AnnotationKind::Bookmark,
                         format!("Location {}", end / 150 + 1),
@@ -69,7 +74,7 @@ fn mobi(data: &[u8]) -> Option<(Entries, u32)> {
                 let text = char::decode_utf16(units.iter().copied().map(u16::from_be_bytes))
                     .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
                     .collect();
-                marks.insert(pos, (kind, text));
+                marks.insert((pos, true), (kind, text));
             }
         }
     }
@@ -181,7 +186,7 @@ pub(super) fn read(
             )
         };
         let start = out.len();
-        for (pos, (kind, text)) in entries {
+        for ((pos, _), (kind, text)) in entries {
             let location = if is_pdf {
                 format!("Page {pos}")
             } else {
@@ -389,7 +394,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
         }
-        for (start, end) in [(300u32, 450u32), (600, 600), (750, 750)] {
+        for (start, end) in [(300u32, 300u32), (300, 450), (600, 600), (750, 750)] {
             block(
                 &mut mbp,
                 b"BKMK",
@@ -457,7 +462,7 @@ mod tests {
                     .any(|f| f.name.eq_ignore_ascii_case("pdr"))
             );
             let annotations = catalogue::annotations::list(root, Some(id), None, None).unwrap();
-            assert_eq!(annotations.len(), 3);
+            assert_eq!(annotations.len(), 4);
             let fmt = book
                 .formats
                 .iter()
@@ -466,17 +471,19 @@ mod tests {
             assert_eq!(fs::read(book.file(root, fmt).unwrap()).unwrap(), mbp);
         }
         entries.sort_by_key(|e| e.location.clone());
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].book_title, "Book A");
         assert_eq!(entries[0].timestamp, Some(1600000000.));
         assert_eq!(entries[0].location, "Location 3");
-        assert_eq!(entries[0].text, "Hello");
-        assert_eq!(entries[1].location, "Location 6");
-        assert_eq!(entries[1].kind, AnnotationKind::Bookmark);
-        assert_eq!(entries[2].location, "Location 7");
-        assert_eq!(entries[2].note, "Note");
-        assert_eq!(entries[3].location, "Page 12");
-        assert_eq!(entries[3].book_title, "Book B");
+        assert_eq!(entries[0].kind, AnnotationKind::Bookmark);
+        assert_eq!(entries[1].location, "Location 3");
+        assert_eq!(entries[1].text, "Hello");
+        assert_eq!(entries[2].location, "Location 6");
+        assert_eq!(entries[2].kind, AnnotationKind::Bookmark);
+        assert_eq!(entries[3].location, "Location 7");
+        assert_eq!(entries[3].note, "Note");
+        assert_eq!(entries[4].location, "Page 12");
+        assert_eq!(entries[4].book_title, "Book B");
         assert!(mobi(&mbp[..mbp.len() - 1]).is_none());
         assert!(pdf(&pdr[..pdr.len() - 1]).is_none());
         mbp[78..82].fill(255);

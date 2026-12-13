@@ -508,16 +508,18 @@ pub(crate) fn xml_send(
     }
     let xml = finish(raw, edits)?;
     let opts = &settings["extra_customization"];
-    if (opts[1] == true || opts[2] == true)
-        && let Some(dir) = book.file.parent()
-    {
-        xml_covers(
-            root,
-            storage,
-            opts,
-            [(path.as_str(), &Artwork::new(dir, &book.metadata))],
-        )?;
-    }
+    let cover = book
+        .file
+        .parent()
+        .filter(|_| opts[1] == true || opts[2] == true)
+        .map(|dir| Artwork::new(dir, &book.metadata));
+    xml_extensions(
+        root,
+        storage,
+        opts,
+        plan,
+        cover.iter().map(|art| (path.as_str(), art)),
+    )?;
     if storage != Storage::Main {
         subdir(root, Path::new(CARD).parent().unwrap(), true)?;
     }
@@ -525,12 +527,23 @@ pub(crate) fn xml_send(
 }
 
 // Batch reconnect updates so cacheExt.xml is parsed and written once per volume.
-fn xml_covers<'a>(
+fn xml_extensions<'a>(
     root: &Path,
     storage: Storage,
     opts: &Value,
+    plan: &Plan,
     books: impl IntoIterator<Item = (&'a str, &'a Artwork)>,
 ) -> io::Result<()> {
+    let mut entries: BTreeMap<_, _> = books
+        .into_iter()
+        .map(|(path, art)| (path, Some(art)))
+        .collect();
+    for path in plan.periodicals.keys() {
+        entries.entry(path.as_str()).or_default();
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
     let (base, cache) = if storage == Storage::Main {
         ("database/thumbnail", "database/cache/cacheExt.xml")
     } else {
@@ -549,29 +562,42 @@ fn xml_covers<'a>(
         .collect();
     let mut edits = Edits::new();
     let mut new = String::new();
-    for (path, art) in books {
-        let Some(t) = art.thumbnail(opts, 168, 217) else {
-            continue;
-        };
-        let target = subdir(root, &Path::new(base).join(path), true)?
-            .ok_or_else(|| io::Error::other("Missing Sony thumbnail folder"))?;
-        write_at(&target.join("main_thumbnail.jpg"), &t.jpeg)?;
-        let thumbnail = format!(
-            r#"<thumbnail width="{}" height="{}">main_thumbnail.jpg</thumbnail>"#,
-            t.width, t.height
-        );
-        if let Some(&node) = existing.get(path) {
-            if let Some(old) = node.children().find(|n| n.has_tag_name("thumbnail")) {
-                edits.push((old.range(), thumbnail));
-            } else {
-                append(&raw, &mut edits, node, thumbnail)?;
-            }
-        } else {
-            new.push_str(&format!(
-                r#"<text path="{}">{thumbnail}</text>"#,
-                xml_escape(path)
-            ));
+    for (path, art) in entries {
+        let mut thumbnail = String::new();
+        if let Some(t) = art.and_then(|art| art.thumbnail(opts, 168, 217)) {
+            let target = subdir(root, &Path::new(base).join(path), true)?
+                .ok_or_else(|| io::Error::other("Missing Sony thumbnail folder"))?;
+            write_at(&target.join("main_thumbnail.jpg"), &t.jpeg)?;
+            thumbnail = format!(
+                r#"<thumbnail width="{}" height="{}">main_thumbnail.jpg</thumbnail>"#,
+                t.width, t.height
+            );
         }
+        if let Some(&node) = existing.get(path) {
+            // Keep firmware metadata on resend, including its periodical fields.
+            if !thumbnail.is_empty() {
+                if let Some(old) = node.children().find(|n| n.has_tag_name("thumbnail")) {
+                    edits.push((old.range(), thumbnail));
+                } else {
+                    append(&raw, &mut edits, node, thumbnail)?;
+                }
+            }
+            continue;
+        }
+        let mut attrs = String::new();
+        if let Some((name, date)) = plan.periodicals.get(path) {
+            attrs = format!(
+                r#" conformsTo="http://xmlns.sony.net/e-book/prs/periodicals/1.0/newspaper/1.0" description="" periodicalName="{}" publicationDate="{}""#,
+                xml_escape(name),
+                date.to_utc().format(SONY_DATE)
+            );
+        } else if thumbnail.is_empty() {
+            continue;
+        }
+        new.push_str(&format!(
+            r#"<text path="{}"{attrs}>{thumbnail}</text>"#,
+            xml_escape(path)
+        ));
     }
     append(&raw, &mut edits, doc.root_element(), new)?;
     if !edits.is_empty() {
@@ -785,14 +811,13 @@ pub(crate) fn reconnect(
         tx.commit().map_err(io::Error::other)?;
     } else {
         reconnect_xml(root, profile, storage, &plan)?;
-        if !plan.covers.is_empty() {
-            xml_covers(
-                root,
-                storage,
-                &settings["extra_customization"],
-                plan.covers.iter().map(|(path, art)| (path.as_str(), art)),
-            )?;
-        }
+        xml_extensions(
+            root,
+            storage,
+            &settings["extra_customization"],
+            &plan,
+            plan.covers.iter().map(|(path, art)| (path.as_str(), art)),
+        )?;
     }
     if previous != rows {
         crate::folder::save_json(&cache, &rows)?;
@@ -803,6 +828,70 @@ pub(crate) fn reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prs505_periodical_cache_does_not_require_cover_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("database/cache")).unwrap();
+        fs::write(root.join(MEDIA), r#"<cache><records/></cache>"#).unwrap();
+        let profile = crate::DRIVERS
+            .iter()
+            .filter_map(|d| d.profile.as_ref())
+            .find(|p| p.config == "PRS505")
+            .unwrap();
+        let file = root.join("paper.epub");
+        fs::write(&file, b"issue").unwrap();
+        let book = TransferBook {
+            file,
+            format: "epub".into(),
+            metadata: serde_json::json!({"title":"A & B [Friday]", "authors":["Ada"], "tags":["News","History"],
+                "pubdate":"2026-04-03T01:05:06+02:00", "lpath":"paper.epub", "size":5}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let mut cache = vec![];
+        for _ in 0..2 {
+            let plan = plan(
+                &root,
+                profile,
+                Storage::Main,
+                &Value::Null,
+                None,
+                &mut cache,
+                Some(&book.metadata),
+            )
+            .unwrap();
+            xml_send(
+                &root,
+                None,
+                Path::new("paper.epub"),
+                Storage::Main,
+                &book,
+                &Value::Null,
+                &plan,
+            )
+            .unwrap();
+        }
+        let raw = fs::read_to_string(root.join("database/cache/cacheExt.xml")).unwrap();
+        let doc = Document::parse(&raw).unwrap();
+        let mut records = doc.descendants().filter(|n| firmware_named(n, "text"));
+        let issue = records.next().unwrap();
+        assert!(records.next().is_none());
+        assert_eq!(issue.attribute("path"), Some("paper.epub"));
+        assert_eq!(
+            issue.attribute("conformsTo"),
+            Some("http://xmlns.sony.net/e-book/prs/periodicals/1.0/newspaper/1.0")
+        );
+        assert_eq!(issue.attribute("description"), Some(""));
+        assert_eq!(issue.attribute("periodicalName"), Some("A & B"));
+        assert_eq!(
+            issue.attribute("publicationDate"),
+            Some("Thu, 02 Apr 2026 23:05:06 GMT")
+        );
+        assert!(!root.join("database/thumbnail").exists());
+    }
 
     #[test]
     fn reconnect_xml_reserves_distinct_sourceid_and_playlist_id_on_card() {
@@ -842,6 +931,18 @@ mod tests {
             .descendants()
             .find(|n| n.tag_name().name() == "playlist" && n.attribute("title") == Some("SciFi"))
             .expect("SciFi playlist created");
+        let uuid = playlist.attribute("uuid").unwrap();
+        assert_eq!(uuid, uuid.to_ascii_uppercase());
+        assert_eq!(
+            uuid.split('-').map(str::len).collect::<Vec<_>>(),
+            [12, 4, 4, 12]
+        );
+        assert_eq!(
+            uuid::Uuid::parse_str(&uuid.replace('-', ""))
+                .unwrap()
+                .get_version_num(),
+            4
+        );
         let pid: u64 = playlist.attribute("id").unwrap().parse().unwrap();
         let sid: u64 = playlist.attribute("sourceid").unwrap().parse().unwrap();
         assert_ne!(pid, sid, "playlist id and sourceid must not collide");

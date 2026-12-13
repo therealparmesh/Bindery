@@ -1,12 +1,12 @@
 //! Collection membership and ordering in the three calibre metadata management modes.
 use super::author;
+use crate::collections::{Rank, Rules};
 use crate::{
     DeviceBook,
     folder::{self, Profile, Storage},
 };
 use serde_json::{Value, json};
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
@@ -28,11 +28,13 @@ pub(crate) struct Plan {
     pub order: BTreeMap<String, Vec<String>>,
     pub remove: BTreeMap<String, Vec<String>>,
     pub(super) titles: BTreeMap<String, FirmwareBook>,
-    pub(super) periodicals: BTreeMap<String, (String, i64)>,
+    pub(super) periodicals: BTreeMap<String, (String, chrono::DateTime<chrono::FixedOffset>)>,
 }
 
-// PRS-T1 uses the publication's name separately from the dated issue title.
-pub(super) fn periodical(metadata: &Value) -> Option<(String, i64)> {
+// Sony uses the publication's name separately from the dated issue title.
+pub(super) fn periodical(
+    metadata: &Value,
+) -> Option<(String, chrono::DateTime<chrono::FixedOffset>)> {
     let tags = metadata["tags"].as_array()?;
     if !tags.iter().any(|tag| tag == "News") {
         return None;
@@ -52,204 +54,7 @@ pub(super) fn periodical(metadata: &Value) -> Option<(String, i64)> {
                 .find(|tag| *tag != "News" && !tag.is_empty())
         })
         .unwrap_or(title);
-    // calibre uses time.mktime on the issue's local wall-clock fields.
-    let published = date
-        .naive_local()
-        .and_local_timezone(chrono::Local)
-        .earliest()?;
-    Some((name.into(), published.timestamp() * 1000))
-}
-
-struct Rules {
-    fields: Vec<String>,
-    tweaks: Value,
-    auto: bool,
-}
-
-fn value<'a>(m: &'a Value, key: &str) -> &'a Value {
-    if let Some(v) = m.get(key) {
-        return v;
-    }
-    if let Some(base) = key.strip_suffix("_index") {
-        return &m["user_metadata"][base]["#extra#"];
-    }
-    &m["user_metadata"][key]["#value#"]
-}
-fn text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        Value::Array(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
-        _ => v.to_string(),
-    }
-}
-fn names(v: &Value) -> Vec<String> {
-    if let Some(a) = v.as_array() {
-        a.iter().map(text).filter(|s| !s.is_empty()).collect()
-    } else {
-        let s = text(v);
-        if s.is_empty() { vec![] } else { vec![s] }
-    }
-}
-fn render(template: &str, category: &str, value: &str) -> String {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some((prefix, after)) = rest.split_once('{') {
-        out.push_str(prefix);
-        let Some((field, tail)) = after.split_once('}') else {
-            out.push('{');
-            rest = after;
-            break;
-        };
-        let (field, affixes) = field.split_once(':').unwrap_or((field, ""));
-        let val = match field {
-            "category" => category,
-            "value" => value,
-            _ => "",
-        };
-        if !val.is_empty() {
-            let mut args = affixes.split('|').skip(1);
-            out.push_str(args.next().unwrap_or_default());
-            out.push_str(val);
-            out.push_str(args.next().unwrap_or_default());
-        }
-        rest = tail;
-    }
-    out.push_str(rest);
-    out.trim().to_owned()
-}
-
-type Rank = (Value, String);
-impl Rules {
-    fn sort_field(&self, field: &str) -> Option<&str> {
-        for rule in self.tweaks["sony_collection_sorting_rules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if rule[0]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == field || v == "*"))
-                || rule[0].as_str().is_some_and(|s| s == "*" || s == field)
-            {
-                return rule[1].as_str();
-            }
-        }
-        None
-    }
-    fn groups(&self, m: &Value, existing: &[String], derive: bool) -> BTreeMap<String, Rank> {
-        let title = m["_pb_title_sort"]
-            .as_str()
-            .or_else(|| m["title_sort"].as_str())
-            .or_else(|| m["title"].as_str())
-            .unwrap_or("zzzz");
-        let authors = m["_pb_author_sort"]
-            .as_str()
-            .or_else(|| m["author_sort"].as_str())
-            .unwrap_or("");
-        let mut out = BTreeMap::new();
-        for name in existing {
-            let key = if m["series"] == name.as_str() {
-                m["series_index"].clone()
-            } else {
-                json!(title)
-            };
-            out.insert(name.clone(), (key, title.into()));
-        }
-        for raw in &self.fields {
-            if let Some((prefix, name)) = raw.split_once(':') {
-                let name = name.trim();
-                if !name.is_empty() {
-                    let rank = match prefix {
-                        "aba" => Some((json!(authors), title.into())),
-                        "abt" => Some((json!(title), authors.into())),
-                        "abs" => Some((
-                            value(m, self.sort_field(name).unwrap_or(name)).clone(),
-                            title.into(),
-                        )),
-                        _ => None,
-                    };
-                    if let Some(rank) = rank {
-                        out.insert(name.into(), rank);
-                        continue;
-                    }
-                }
-            }
-            if !derive {
-                continue;
-            }
-            let key = raw.to_lowercase();
-            let custom = &m["user_metadata"][&key];
-            for val in names(value(m, &key)) {
-                if (key == "tags" || custom["datatype"] == "text")
-                    && val.starts_with('[')
-                    && val.ends_with(']')
-                    && val.len() > 1
-                {
-                    continue;
-                }
-                let label = self.tweaks["sony_collection_renaming_rules"][&key]
-                    .as_str()
-                    .or_else(|| custom["name"].as_str())
-                    .unwrap_or_default();
-                let name = if self.auto {
-                    render(
-                        self.tweaks["sony_collection_name_template"]
-                            .as_str()
-                            .unwrap_or("{value}{category:| (|)}"),
-                        label,
-                        &val,
-                    )
-                } else {
-                    val.clone()
-                };
-                let series = key == "series"
-                    || custom["datatype"] == "series"
-                    || self.fields.iter().any(|s| s == "series") && m["series"] == val.as_str();
-                if self.auto
-                    && let Some(sort) = self.sort_field(&key)
-                {
-                    out.insert(name, (value(m, sort).clone(), title.into()));
-                } else if series {
-                    out.insert(
-                        name,
-                        (value(m, &format!("{key}_index")).clone(), title.into()),
-                    );
-                } else {
-                    out.entry(name)
-                        .or_insert_with(|| (json!(title), title.into()));
-                }
-            }
-        }
-        out
-    }
-}
-
-fn value_rank(v: &Value) -> u8 {
-    match v {
-        Value::Bool(_) => 0,
-        Value::Number(_) => 1,
-        Value::String(_) => 2,
-        Value::Array(_) => 3,
-        Value::Object(_) => 4,
-        Value::Null => 5,
-    }
-}
-
-fn compare(collator: &icu_collator::CollatorBorrowed<'_>, a: &Rank, b: &Rank) -> Ordering {
-    let order = value_rank(&a.0)
-        .cmp(&value_rank(&b.0))
-        .then_with(|| match (&a.0, &b.0) {
-            (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-            (Value::Number(x), Value::Number(y)) => x
-                .as_f64()
-                .unwrap_or(f64::NAN)
-                .total_cmp(&y.as_f64().unwrap_or(f64::NAN)),
-            (Value::String(x), Value::String(y)) => collator.compare(x, y),
-            _ => Ordering::Equal,
-        });
-    order.then_with(|| a.1.cmp(&b.1))
+    Some((name.into(), date))
 }
 
 /// Keep firmware-only books and shelves; only this reader's previously derived
@@ -264,34 +69,13 @@ pub(crate) fn plan(
     incoming: Option<&Value>,
 ) -> io::Result<Plan> {
     let mode = folder::config_file("global.py.json")?;
-    let tweaks = Value::Object(bindery_catalogue::preferences::read_tweaks());
-    let locale: icu_locale_core::Locale = tweaks["locale_for_sorting"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| mode["language"].as_str())
-        .unwrap_or("en")
-        .replace('_', "-")
-        .parse()
-        .unwrap_or(icu_locale_core::Locale::UNKNOWN);
-    let mut prefs: icu_collator::CollatorPreferences = locale.into();
-    if mode["numeric_collation"] == true {
-        prefs.numeric_ordering = Some(icu_collator::preferences::CollationNumericOrdering::True);
-    }
-    let mut opts = icu_collator::options::CollatorOptions::default();
-    opts.strength = Some(icu_collator::options::Strength::Secondary);
-    let collator = icu_collator::Collator::try_new(prefs, opts).map_err(io::Error::other)?;
-    let mode = mode["manage_device_metadata"].as_str().unwrap_or("manual");
-    let rules = Rules {
-        fields: settings["extra_customization"][0]
+    let rules = Rules::new(
+        settings["extra_customization"][0]
             .as_str()
-            .unwrap_or("series, tags")
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        auto: mode == "on_connect",
-        tweaks,
-    };
+            .unwrap_or("series, tags"),
+        &mode,
+    )?;
+    let mode = mode["manage_device_metadata"].as_str().unwrap_or("manual");
     let (mut actual, time_offset, clock) = if profile.config == "PRS505" {
         let (books, clock) = super::xml_inventory(root, storage)?;
         (books, 0, clock)
@@ -471,8 +255,7 @@ pub(crate) fn plan(
             }
         }
         if refresh {
-            if profile.config == "PRST1"
-                && b.path.to_ascii_lowercase().ends_with(".epub")
+            if b.path.to_ascii_lowercase().ends_with(".epub")
                 && let Some(issue) = periodical(&m)
             {
                 plan.periodicals.insert(b.path.clone(), issue);
@@ -533,7 +316,7 @@ pub(crate) fn plan(
         if !touched.contains(&name) {
             continue;
         }
-        items.sort_by(|a, b| compare(&collator, &a.1, &b.1));
+        items.sort_by(|a, b| rules.compare(&a.1, &b.1));
         plan.order
             .insert(name, items.into_iter().map(|r| r.0).collect());
     }

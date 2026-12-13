@@ -286,7 +286,9 @@ pub(crate) fn books(
     let mut shelves = if device_db::has(db, "ShelfContent", "ShelfName")? {
         device_db::groups(
             db,
-            "SELECT ContentId,ShelfName FROM ShelfContent WHERE lower(CAST(COALESCE(_IsDeleted,'false') AS TEXT)) IN ('false','0') AND ShelfName IS NOT NULL ORDER BY ShelfName",
+            "SELECT ContentId,ShelfName FROM ShelfContent
+             WHERE typeof(ContentId)='text' AND typeof(ShelfName)='text'
+             AND lower(CAST(_IsDeleted AS TEXT)) IN ('false','0') ORDER BY ShelfName",
         )?
     } else {
         Default::default()

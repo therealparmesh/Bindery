@@ -278,11 +278,8 @@ fn has_sidecars(root: &Path) -> bool {
         };
         for entry in entries {
             let Ok(entry) = entry else { continue };
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                if entry.path().extension().is_some_and(|ext| ext == "sdr") {
+                if entry.file_name().to_string_lossy().ends_with(".sdr") {
                     return true;
                 }
                 dirs.push(entry.path());
@@ -381,6 +378,18 @@ mod tests {
         let mut out = header;
         out.extend_from_slice(&rec0);
         out
+    }
+
+    #[test]
+    fn sidecar_detection_includes_hidden_folders_but_skips_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("Book.sdr")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link.sdr")).unwrap();
+        assert!(!has_sidecars(root.path()));
+        fs::create_dir_all(root.path().join("documents/.library/Book.sdr")).unwrap();
+        assert!(has_sidecars(root.path()));
     }
 
     #[test]

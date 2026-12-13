@@ -54,7 +54,7 @@ pub(super) fn marks(
             ),
             _ => continue,
         };
-        entries.insert(pos, entry);
+        entries.insert((pos, entry.0 != AnnotationKind::Bookmark), entry);
     }
     Some((entries, last))
 }

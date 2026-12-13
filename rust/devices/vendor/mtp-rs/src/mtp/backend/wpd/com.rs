@@ -31,7 +31,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
 };
 use windows::Win32::Devices::PortableDevices::*;
-use windows::Win32::Foundation::{PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{ERROR_BUSY, PROPERTYKEY, S_OK};
+use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, IStream, CLSCTX_ALL, STGC_DEFAULT, STGM_READ,
@@ -139,6 +140,12 @@ impl WpdDevice {
         let _ = set_u32(&client, &WPD_CLIENT_MAJOR_VERSION, 1);
         let _ = set_u32(&client, &WPD_CLIENT_MINOR_VERSION, 0);
         let _ = set_u32(&client, &WPD_CLIENT_REVISION, 0);
+
+        set_u32(
+            &client,
+            &WPD_CLIENT_SECURITY_QUALITY_OF_SERVICE,
+            SECURITY_IMPERSONATION.0,
+        )?;
 
         let pnp_w = wide(pnp_id);
         device
@@ -275,9 +282,12 @@ impl WpdDevice {
         };
 
         let parent_w = wide(&parent_wpd);
-        let enumerator = self
-            .content
-            .EnumObjects(0, PCWSTR(parent_w.as_ptr()), None)
+        let enumerate = || self.content.EnumObjects(0, PCWSTR(parent_w.as_ptr()), None);
+        let enumerator = enumerate()
+            .or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                enumerate()
+            })
             .map_err(map_hresult)?;
 
         let mut out = Vec::new();
@@ -300,6 +310,7 @@ impl WpdDevice {
                     storage,
                 ));
             }
+            hr.ok().map_err(map_hresult)?;
             if fetched == 0 || hr != S_OK {
                 break;
             }
@@ -397,17 +408,26 @@ impl WpdDevice {
             .ok_or(Error::StaleHandle)?
             .to_string();
         let w = wide(&wpd_id);
-        let mut optimal: u32 = 0;
-        let mut stream: Option<IStream> = None;
-        self.resources
-            .GetStream(
+        let open = || {
+            let mut optimal = 0;
+            let mut stream = None;
+            self.resources.GetStream(
                 PCWSTR(w.as_ptr()),
                 &WPD_RESOURCE_DEFAULT,
                 STGM_READ.0,
                 &mut optimal,
                 &mut stream,
-            )
-            .map_err(map_hresult)?;
+            )?;
+            Ok::<_, windows::core::Error>(stream)
+        };
+        let stream = match open() {
+            Err(e) if e.code() == ERROR_BUSY.to_hresult() => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                open()
+            }
+            result => result,
+        }
+        .map_err(map_hresult)?;
         stream.ok_or_else(|| Error::Other {
             detail: "WPD GetStream returned a null stream".into(),
         })
@@ -657,9 +677,16 @@ impl WpdDevice {
             .ok_or(Error::StaleHandle)?
             .to_string();
         let w = wide(&id);
-        let values = self.props.GetValues(PCWSTR(w.as_ptr()), None).map_err(map_hresult)?;
-        if values.GetBoolValue(&WPD_OBJECT_ISSYSTEM).is_ok_and(|v| v.as_bool())
-            || values.GetBoolValue(&WPD_OBJECT_CAN_DELETE).is_ok_and(|v| !v.as_bool())
+        let values = self
+            .props
+            .GetValues(PCWSTR(w.as_ptr()), None)
+            .map_err(map_hresult)?;
+        if values
+            .GetBoolValue(&WPD_OBJECT_ISSYSTEM)
+            .is_ok_and(|v| v.as_bool())
+            || values
+                .GetBoolValue(&WPD_OBJECT_CAN_DELETE)
+                .is_ok_and(|v| !v.as_bool())
         {
             return Err(Error::Other {
                 detail: "The reader marked this object as protected".into(),
@@ -1002,6 +1029,7 @@ unsafe fn enum_children(
         for item in batch.iter().take(fetched as usize) {
             out.push(take_pwstr(*item));
         }
+        hr.ok().map_err(map_hresult)?;
         if fetched == 0 || hr != S_OK {
             break;
         }
@@ -1049,7 +1077,11 @@ unsafe fn read_device_info(props: &IPortableDeviceProperties) -> DeviceInfo {
             .unwrap_or_default()
     };
     DeviceInfo {
-        friendly_name: v.GetStringValue(&WPD_DEVICE_FRIENDLY_NAME).ok().map(|p| take_pwstr(p)).filter(|s| !s.is_empty()),
+        friendly_name: v
+            .GetStringValue(&WPD_DEVICE_FRIENDLY_NAME)
+            .ok()
+            .map(|p| take_pwstr(p))
+            .filter(|s| !s.is_empty()),
         manufacturer: get(&WPD_DEVICE_MANUFACTURER),
         model: get(&WPD_DEVICE_MODEL),
         serial_number: get(&WPD_DEVICE_SERIAL_NUMBER),
@@ -1074,7 +1106,11 @@ unsafe fn read_storage_info(
         ..Default::default()
     };
     if let Some(v) = vals {
-        info.storage_type = match v.GetUnsignedIntegerValue(&WPD_STORAGE_TYPE).ok().map(|n| WPD_STORAGE_TYPE_VALUES(n as i32)) {
+        info.storage_type = match v
+            .GetUnsignedIntegerValue(&WPD_STORAGE_TYPE)
+            .ok()
+            .map(|n| WPD_STORAGE_TYPE_VALUES(n as i32))
+        {
             Some(WPD_STORAGE_TYPE_FIXED_RAM) => StorageType::FixedRam,
             Some(WPD_STORAGE_TYPE_FIXED_ROM) => StorageType::FixedRom,
             Some(WPD_STORAGE_TYPE_REMOVABLE_RAM) => StorageType::RemovableRam,
@@ -1104,7 +1140,10 @@ unsafe fn read_storage_info(
             }
         }
         info.is_writable = info.filesystem_type != FilesystemType::Dcf
-            && !matches!(info.storage_type, StorageType::FixedRom | StorageType::RemovableRom)
+            && !matches!(
+                info.storage_type,
+                StorageType::FixedRom | StorageType::RemovableRom
+            )
             && v.GetUnsignedIntegerValue(&WPD_STORAGE_ACCESS_CAPABILITY)
                 .is_ok_and(|access| access == WPD_STORAGE_ACCESS_CAPABILITY_READWRITE.0 as u32);
     }

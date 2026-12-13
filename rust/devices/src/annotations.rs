@@ -229,6 +229,7 @@ fn clippings_path(device_root: &Path) -> io::Result<Option<std::path::PathBuf>> 
     let root = device_root.canonicalize()?;
     let candidates = [
         root.join("documents").join("My Clippings.txt"),
+        root.join("Documents").join("My Clippings.txt"),
         root.join("My Clippings.txt"),
     ];
     let mut resolved = None;
@@ -285,18 +286,15 @@ fn read_kindle_clippings(path: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         .collect())
 }
 
-/// Scan Kindle and KOReader sidecars on a mounted reader (bounded depth).
+/// Scan Kindle and KOReader sidecars on a mounted reader without following symlinks.
 fn read_sidecars(
     device_root: &Path,
     clippings: &[DeviceAnnotation],
 ) -> (Vec<DeviceAnnotation>, Vec<kindle::Report>) {
     let mut out = Vec::new();
     let mut kindle_files = Vec::new();
-    let mut stack = vec![(device_root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 {
-            continue;
-        }
+    let mut stack = vec![device_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -309,7 +307,7 @@ fn read_sidecars(
                 continue;
             }
             if ft.is_dir() {
-                stack.push((path, depth + 1));
+                stack.push(path);
             } else if ft.is_file()
                 && path.extension().is_some_and(|e| {
                     e.eq_ignore_ascii_case("mbp")
@@ -593,6 +591,21 @@ pub fn import_from_mounted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_fire_clippings_and_deeply_nested_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let docs = root.join("Documents");
+        let books = docs.join("Library/Author/Series/Volume");
+        fs::create_dir_all(&books).unwrap();
+        let txt = docs.join("My Clippings.txt");
+        fs::write(&txt, "").unwrap();
+        assert_eq!(clippings_path(&root).unwrap(), Some(txt));
+        fs::write(books.join("A.pdf"), b"book").unwrap();
+        fs::write(books.join("A.pdr"), [0; 13]).unwrap();
+        assert_eq!(read_sidecars(&root, &[]).1.len(), 1);
+    }
 
     #[test]
     fn imports_kobo_sqlite_and_kindle_clippings_into_library() {

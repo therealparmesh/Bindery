@@ -116,6 +116,9 @@ pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<
             "UPDATE books SET conforms_to=NULL,periodical_name=?1,description=NULL,publication_date=?2 WHERE file_path=?3"
         )?;
         for (path, (name, published)) in &plan.periodicals {
+            // PRS-T1 uses time.mktime on the issue's local wall-clock fields.
+            let published = published.naive_local().and_local_timezone(chrono::Local)
+                .earliest().map(|t| t.timestamp() * 1000);
             update.execute(params![name, published, path])?;
         }
     }
@@ -349,8 +352,13 @@ impl Xml<'_> {
                 append(self.raw, edits, node, tail)?;
             } else if !desired.is_empty() {
                 let pid = reserve(self.next)?;
+                // Sony omits the first separator from its uppercase UUIDs.
+                let uuid = uuid::Uuid::new_v4()
+                    .to_string()
+                    .replacen('-', "", 1)
+                    .to_ascii_uppercase();
                 extra.push_str(&format!(
-                    "<playlist xmlns=\"{}\" id=\"{pid}\" sourceid=\"{}\" title=\"{}\">",
+                    "<playlist xmlns=\"{}\" uuid=\"{uuid}\" id=\"{pid}\" sourceid=\"{}\" title=\"{}\">",
                     self.ns,
                     self.source,
                     xml_escape(name)
@@ -396,6 +404,12 @@ mod tests {
         )
         .unwrap();
         sql(&db, &plan, 0).unwrap();
+        let date = date
+            .naive_local()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
         assert!(db.query_row("SELECT periodical_name='Daily Post' AND publication_date=? AND conforms_to IS NULL AND description IS NULL FROM books", [date], |row| row.get::<_,bool>(0)).unwrap());
     }
 

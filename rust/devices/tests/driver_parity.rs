@@ -296,7 +296,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                     "update_bookstats": true,
                     "bookstats_pagecount_template": "320",
                     "bookstats_wordcount_template": "85000",
-                    "bookstats_timetoread_lower_template": "4",
+                    "bookstats_timetoread_lower_template": "4.25",
                     "bookstats_timetoread_upper_template": "6",
                     "update_core_metadata": true,
                     "update_purchased_kepubs": false
@@ -347,7 +347,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 subtitle: String,
                 pages: i64,
                 words: i64,
-                ttr_lower: i64,
+                ttr_lower: f64,
                 ttr_upper: i64,
                 publisher: String,
                 isbn: String,
@@ -390,7 +390,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             assert_eq!(row.subtitle, "Dune Chronicles #2.5");
             assert_eq!(row.pages, 320);
             assert_eq!(row.words, 85000);
-            assert_eq!(row.ttr_lower, 4);
+            assert_eq!(row.ttr_lower, 4.25);
             assert_eq!(row.ttr_upper, 6);
             assert_eq!(row.publisher, "Chilton");
             assert_eq!(row.isbn, "9780441172696");

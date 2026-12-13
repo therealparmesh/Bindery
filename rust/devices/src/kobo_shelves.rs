@@ -312,14 +312,13 @@ pub fn delete_empty_bookshelves(
         return Ok(0);
     }
     let has_type = contains_column(conn, "Shelf", "Type")?;
-    let has_id = contains_column(conn, "Shelf", "Id")?;
     let has_internal = contains_column(conn, "Shelf", "InternalName")?;
     let has_activity = table_exists(conn, "Activity")?
         && contains_column(conn, "Activity", "Type")?
         && contains_column(conn, "Activity", "Id")?;
 
     let sql = format!(
-        "SELECT s.Name, {}, {}, {}, lower(CAST(COALESCE(s._IsSynced, 'false') AS TEXT)), typeof(s._IsDeleted) \
+        "SELECT s.Name, {}, {}, lower(CAST(COALESCE(s._IsSynced, 'false') AS TEXT)), typeof(s._IsDeleted) \
          FROM Shelf s \
          WHERE lower(CAST(COALESCE(s._IsDeleted, 'false') AS TEXT)) IN ('false', '0') \
            AND NOT EXISTS ( \
@@ -333,31 +332,19 @@ pub fn delete_empty_bookshelves(
             "''"
         },
         if has_type { "s.Type" } else { "NULL" },
-        if has_id {
-            "coalesce(s.Id, s.Name)"
-        } else {
-            "s.Name"
-        },
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let candidates: Vec<(String, String, Option<String>, String, String, String)> = stmt
+    let candidates: Vec<(String, String, Option<String>, String, String)> = stmt
         .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
     drop(stmt);
 
     let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut removed = 0usize;
-    for (name, internal, typ, shelf_id, synced, deleted_type) in candidates {
+    for (name, internal, typ, synced, deleted_type) in candidates {
         if protected(&name)
             || protected(&internal)
             || typ
@@ -383,13 +370,17 @@ pub fn delete_empty_bookshelves(
         } else {
             conn.execute("DELETE FROM Shelf WHERE Name = ?", [&name])?;
         }
-        if has_activity {
-            let _ = conn.execute(
-                "DELETE FROM Activity WHERE Type = 'Shelf' AND Id = ?",
-                [&shelf_id],
-            );
-        }
         removed += 1;
+    }
+    if has_activity {
+        // Nickel keys shelf tiles by name, including tiles left by earlier deletions.
+        conn.execute(
+            "DELETE FROM Activity WHERE Type = 'Shelf' AND NOT EXISTS (
+                SELECT 1 FROM Shelf WHERE Shelf.Name = Activity.Id
+                AND lower(CAST(COALESCE(Shelf._IsDeleted, 'false') AS TEXT)) IN ('false', '0')
+            )",
+            [],
+        )?;
     }
     Ok(removed)
 }
@@ -484,9 +475,10 @@ fn apply(
             );
         }
     }
+    // NULL memberships are invisible to calibre. Repair them on an explicit add.
     let state: Option<bool> = tx
         .query_row(
-            "SELECT lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM ShelfContent WHERE ShelfName=? AND ContentId=?",
+            "SELECT lower(CAST(coalesce(_IsDeleted,'true') AS TEXT)) IN ('true','1') FROM ShelfContent WHERE ShelfName=? AND ContentId=?",
             params![name, id],
             |r| r.get(0),
         )
@@ -958,8 +950,8 @@ fn sync(
         let mut current: BTreeSet<String> = {
             let mut stmt = tx.prepare(
                 "SELECT ShelfName FROM ShelfContent \
-                 WHERE ContentId = ? AND lower(CAST(COALESCE(_IsDeleted, 'false') AS TEXT)) IN ('false', '0') \
-                   AND ShelfName IS NOT NULL",
+                 WHERE ContentId = ? AND lower(CAST(_IsDeleted AS TEXT)) IN ('false', '0') \
+                   AND typeof(ShelfName)='text'",
             )?;
             let rows = stmt.query_map([&content_id], |r| r.get::<_, String>(0))?;
             rows.collect::<std::result::Result<_, _>>()?
@@ -1004,6 +996,62 @@ fn sync(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn adding_a_shelf_member_with_a_null_flag_makes_it_visible() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE Shelf(Name, InternalName, LastModified, _IsDeleted);
+             CREATE TABLE ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted);
+             INSERT INTO Shelf VALUES ('Travel','Travel',NULL,'false');
+             INSERT INTO ShelfContent VALUES ('Travel','book',NULL,NULL);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        let options = ShelfValues {
+            version: 53,
+            f: Sql::Text("false".into()),
+            t: Sql::Text("true".into()),
+            time: "2026-01-01T00:00:00Z".into(),
+        };
+        assert!(apply(&tx, "book", "Travel", Action::Add, &options).unwrap());
+        let active: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM ShelfContent WHERE _IsDeleted IN ('false',0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 1);
+    }
+
+    #[test]
+    fn empty_shelf_cleanup_matches_activity_by_name_and_removes_old_tiles() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE Shelf(Id TEXT PRIMARY KEY, Name TEXT, InternalName TEXT,
+                 Type TEXT, LastModified TEXT, _IsDeleted BOOL, _IsSynced BOOL);
+             CREATE TABLE ShelfContent(ShelfName TEXT, _IsDeleted BOOL);
+             CREATE TABLE Activity(Id TEXT, Type TEXT);
+             INSERT INTO Shelf(Id, Name, _IsDeleted, _IsSynced) VALUES
+                 ('1','text','false','true'), ('2','int',0,1), ('3','deleted',1,1),
+                 ('4','synced',0,1), ('5','unsynced','false','false');
+             INSERT INTO ShelfContent VALUES ('text','false'), ('int',0),
+                 ('synced','true'), ('unsynced',1);
+             INSERT INTO Activity VALUES ('text','Shelf'), ('int','Shelf'), ('deleted','Shelf'),
+                 ('synced','Shelf'), ('unsynced','Shelf'), ('gone','Shelf'), ('gone','Book');",
+        )
+        .unwrap();
+        assert_eq!(delete_empty_bookshelves(&db, &BTreeSet::new()).unwrap(), 2);
+        let tiles: Vec<String> = db
+            .prepare("SELECT Type || ':' || Id FROM Activity ORDER BY Type, Id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tiles, ["Book:gone", "Shelf:int", "Shelf:text"]);
+    }
 
     #[test]
     fn touch_status_is_explicit_and_respects_ignored_collections() {

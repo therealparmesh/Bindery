@@ -160,7 +160,12 @@ mod tests {
             (
                 "KOBOTOUCH",
                 ".kobo/KoboReader.sqlite",
-                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded); CREATE TABLE ShelfContent(ContentId, ShelfName, _IsDeleted); INSERT INTO content VALUES(123,NULL,'Bad ID',NULL,'application/epub+zip','true'),('file:///mnt/onboard/test.epub',NULL,'Fixture','A & B','application/epub+zip','true'),('other','chapter','Part',NULL,'text/plain','true'),('file:///mnt/sd/test.epub',NULL,'External',NULL,'application/epub+zip','true'); INSERT INTO ShelfContent VALUES('file:///mnt/onboard/test.epub','Paris','false'),('file:///mnt/onboard/test.epub','Rome','true');",
+                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded); CREATE TABLE ShelfContent(ContentId, ShelfName, _IsDeleted); INSERT INTO content VALUES(123,NULL,'Bad ID',NULL,'application/epub+zip','true'),('file:///mnt/onboard/test.epub',NULL,'Fixture','A & B','application/epub+zip','true'),('other','chapter','Part',NULL,'text/plain','true'),('file:///mnt/sd/test.epub',NULL,'External',NULL,'application/epub+zip','true'); INSERT INTO ShelfContent VALUES('file:///mnt/onboard/test.epub','Paris','false'),('file:///mnt/onboard/test.epub','Rome','true'),
+                 ('file:///mnt/onboard/test.epub','Berlin',0),
+                 ('file:///mnt/onboard/test.epub','Madrid',1),
+                 ('file:///mnt/onboard/test.epub','Missing flag',NULL),
+                 (NULL,'Orphan',0),(123,'Numeric id',0),
+                 ('file:///mnt/onboard/test.epub',42,0),('file:///mnt/onboard/test.epub',NULL,0);",
             ),
             (
                 "PRST1",
@@ -188,7 +193,11 @@ mod tests {
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].title, "Fixture");
             assert_eq!(records[0].authors, ["A", "B"]);
-            assert_eq!(records[0].collections, ["Paris"]);
+            if model == "KOBOTOUCH" {
+                assert_eq!(records[0].collections, ["Berlin", "Paris"]);
+            } else {
+                assert_eq!(records[0].collections, ["Paris"]);
+            }
             assert_eq!(records[0].path, "test.epub");
             assert_eq!(fs::read(path).unwrap(), before);
         }

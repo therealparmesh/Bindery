@@ -375,18 +375,19 @@ fn content_columns(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Strin
     Ok(map)
 }
 
-fn parse_stat_int(rendered: &str) -> Option<i64> {
+fn book_stat(rendered: &str) -> Option<Sql> {
     let s = rendered.trim();
     if s.is_empty() {
-        return None;
+        return Some(Sql::Null);
     }
     if let Ok(n) = s.parse::<i64>() {
-        return Some(n);
+        return Some(Sql::Integer(n));
     }
+    // SQLite retains fractional estimates even in INTEGER-affinity columns.
     s.parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
-        .map(|v| v.round() as i64)
+        .map(Sql::Real)
 }
 
 fn clean_pubdate(raw: Option<&str>) -> Option<String> {
@@ -674,10 +675,8 @@ pub(crate) fn sync_for_device_storage(
                     && let Some(stat_col) = col(name)
                 {
                     let rendered = render_template(template, &raw_meta, Some(&stored))?;
-                    if rendered.trim().is_empty() {
-                        updates.push((stat_col, Sql::Null));
-                    } else if let Some(val) = parse_stat_int(&rendered) {
-                        updates.push((stat_col, Sql::Integer(val)));
+                    if let Some(val) = book_stat(&rendered) {
+                        updates.push((stat_col, val));
                     }
                 }
             }

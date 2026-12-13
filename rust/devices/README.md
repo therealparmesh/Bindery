@@ -25,6 +25,7 @@
 - **Eject reader** — Bindery checks the current USB connection and ejects the reader’s other mounted volumes before the selected volume. If Bindery cannot associate the folder with a single reader, use the operating system to eject it. **Disconnect without ejecting** only closes the folder in Bindery.
 - **Windows MTP** — Writes require explicit read-write access. Camera (DCF) and ROM storage remain read-only. Bindery checks Windows protection flags before replacement and deletion and requests nonrecursive deletion.
 
+- **MTP discovery** — Bindery checks USB descriptors and the 1,519 distinct vendor and product pairs from Calibre 9.20. The Linux compatibility test compares `data/mtp_ids.json` with the sorted unique pairs from `calibre_extensions.libmtp.known_devices()`. Matching a device ID does not verify its firmware behavior.
 - **MTP history** — For readers with a serial number, Bindery remembers the reader name and connection time in `mtp_devices.json`. You can ignore a connected reader and restore it later from the MTP panel.
 - **Transfer names** — Mounted storage, MTP and wireless readers share filename cleanup and shortening. Each transport accounts for its own path budget. Bindery protects Windows reserved names even when Calibre would write them unchanged.
 
@@ -41,6 +42,7 @@
 - **Reader storage** — Bindery uses the reader’s drive information and firmware markers before applying model-specific card ordering. BOOX and connected folders use hidden `.metadata.calibre` and `.driveinfo.calibre` files. Older unhidden Bindery records remain readable when the hidden files are absent. On connection the drive record keeps its name and UUID and records the current mount path, as in calibre.
 - **Android reading apps** — On the Devices page, select Kindle or EPUB separately for USB storage and MTP. Kindle prioritizes the app’s formats and folders. EPUB restores Calibre’s defaults. Per-device MTP preferences still take priority.
 - **Reader capacity** — Check storage requests total and free space from a connected wireless reader. If the reader declines, the session stays open.
+- **Wireless connections** — After five failed handshakes from one IP address, restart wireless sharing to accept connections from that address again. A successful handshake resets the count.
 - **Wireless ports** — Automatic mode tries port 9090, then other ports if it is busy. An explicitly chosen port stays fixed.
 - **Damaged reader metadata** — Bindery can list files on a folder device even when its metadata cache fails to parse. Back up and repair the cache before sending, removing or updating books. Bindery leaves unreadable drive information in place when connecting.
 - **Outgoing metadata & plugboards:** Transfers always prepare a temporary copy—your library file is never modified. Supported formats (EPUB, KEPUB, MOBI/PRC/AZW/AZW3/AZW4, KFX, PDF, DOCX, HTMLZ, TXTZ, FB2/FBZ, ODT, RTF, PDB) receive fresh library metadata, cover artwork, and any matching metadata plugboards before upload.

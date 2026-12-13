@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod annotations;
+mod collections;
 pub mod conversion;
 mod covers;
 mod device_cache;
@@ -265,6 +266,7 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
     Ok(nusb::list_devices()
         .wait()
         .map_err(io::Error::other)?
+        .filter(|d| d.class() != 9) // A USB hub does not own its downstream readers.
         .filter_map(|d| {
             let mut candidates = registry
                 .iter()

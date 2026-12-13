@@ -215,96 +215,51 @@ pub(super) type Collections = std::collections::BTreeMap<String, Vec<String>>;
 fn compute_collections<'a>(
     books: impl IntoIterator<Item = &'a Value>,
     uploaded: &[Value],
-) -> Option<Collections> {
-    let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
+) -> io::Result<Option<Collections>> {
+    let settings = folder::config_file(super::preferences::FILE)?;
     let attrs = settings["extra_customization"][8]
         .as_str()
-        .unwrap_or_default()
-        .to_lowercase();
-    let fields = attrs
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
-    if fields.is_empty() {
-        return None;
+        .unwrap_or_default();
+    if attrs.trim().is_empty() {
+        return Ok(None);
     }
-    let global = folder::config_file("global.py.json").unwrap_or(Value::Null);
-    let mode = global["manage_device_metadata"]
+    let global = folder::config_file("global.py.json")?;
+    let rules = crate::collections::Rules::new(attrs, &global)?;
+    let manual = global["manage_device_metadata"]
         .as_str()
-        .unwrap_or("manual");
+        .unwrap_or("manual")
+        == "manual";
     let new = uploaded
         .iter()
         .filter_map(|m| m["lpath"].as_str())
         .collect::<std::collections::HashSet<_>>();
-    // Each book contributes at most once to a given collection. A series
-    // index takes precedence over title order when two attributes overlap.
     let mut groups = std::collections::BTreeMap::new();
     for book in books {
         let Some(path) = book["lpath"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let sent = new.contains(path);
-        let derive = mode == "on_connect" || sent;
-        let keep = mode == "manual" || (!sent && !derive);
-        let title = book["title_sort"]
-            .as_str()
-            .or_else(|| book["title"].as_str())
-            .unwrap_or_default()
-            .to_lowercase();
-        let attrs = fields
-            .iter()
-            .copied()
-            .filter(|_| derive)
-            .chain(keep.then_some("device_collections"));
-        for attr in attrs {
-            let custom = &book["user_metadata"][attr];
-            let val = if attr.starts_with('#') {
-                &custom["#value#"]
-            } else {
-                &book[attr]
-            };
-            let values = val
-                .as_array()
-                .map_or(std::slice::from_ref(val), Vec::as_slice);
-            for name in values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if (attr == "tags" || custom["datatype"] == "text")
-                    && name.starts_with('[')
-                    && name.ends_with(']')
-                {
-                    continue;
-                }
-                let index = if attr == "series" || book["series"] == name {
-                    book["series_index"].as_f64()
-                } else if custom["datatype"] == "series" {
-                    custom["#extra#"].as_f64()
-                } else {
-                    None
-                };
-                groups
-                    .entry(name)
-                    .or_insert_with(std::collections::BTreeMap::new)
-                    .entry(path)
-                    .and_modify(|(rank, _): &mut (f64, String)| {
-                        *rank = rank.min(index.unwrap_or(f64::INFINITY))
-                    })
-                    .or_insert_with(|| (index.unwrap_or(f64::INFINITY), title.clone()));
-            }
+        let derive = rules.auto || new.contains(path);
+        let existing = if manual || !derive {
+            serde_json::from_value::<Vec<String>>(book["device_collections"].clone())
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        for (name, rank) in rules.groups(book, &existing, derive) {
+            groups
+                .entry(name)
+                .or_insert_with(std::collections::BTreeMap::new)
+                .insert(path, rank);
         }
     }
-    Some(
+    Ok(Some(
         groups
             .into_iter()
             .map(|(name, paths)| {
                 let mut entries = paths.into_iter().collect::<Vec<_>>();
-                entries.sort_by(|(_, (i, a)), (_, (j, b))| i.total_cmp(j).then_with(|| a.cmp(b)));
+                entries.sort_by(|a, b| rules.compare(&a.1, &b.1));
                 (
-                    name.to_owned(),
+                    name,
                     entries
                         .into_iter()
                         .map(|(path, _)| path.to_owned())
@@ -312,7 +267,7 @@ fn compute_collections<'a>(
                 )
             })
             .collect(),
-    )
+    ))
 }
 
 impl Peer {
@@ -831,7 +786,7 @@ impl Peer {
         newly_sent: bool,
     ) -> io::Result<Option<Collections>> {
         let count = books.len();
-        let collections = compute_collections(all_books, if newly_sent { books } else { &[] });
+        let collections = compute_collections(all_books, if newly_sent { books } else { &[] })?;
         self.write(
             7,
             json!({"count":count,"collections":collections.as_ref().unwrap_or(&Collections::new()),"willStreamMetadata":true,"supportsSync":self.sync.read()}),

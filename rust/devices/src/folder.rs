@@ -2057,7 +2057,11 @@ pub(super) fn check_space(available: u64, needed: u64, main: bool) -> io::Result
     if available < reserve || needed > available - reserve {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
-            "Not enough space on the selected reader storage",
+            if main {
+                "Not enough space in the reader’s main memory."
+            } else {
+                "Not enough space on the reader’s storage card."
+            },
         ));
     }
     Ok(())
@@ -2404,7 +2408,7 @@ pub struct DriverPreferences {
 }
 
 fn requires_metadata(config: &str) -> bool {
-    matches!(config, "PRS505" | "PRST1" | "PALADIN" | "SMART_DEVICE_APP")
+    matches!(config, "PRS505" | "PRST1" | "SMART_DEVICE_APP")
 }
 
 impl DriverPreferences {
@@ -2591,9 +2595,11 @@ mod driver_prefs_tests {
         ] {
             let main = slot == Storage::Main;
             assert!(check_space(reserve + 100, 100, main).is_ok());
-            assert_eq!(
-                check_space(reserve + 99, 100, main).unwrap_err().kind(),
-                io::ErrorKind::StorageFull
+            let err = check_space(reserve + 99, 100, main).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            assert!(
+                err.to_string()
+                    .contains(if main { "memory" } else { "card" })
             );
             assert!(check_space(0, u64::MAX, main).is_err());
         }

@@ -372,14 +372,14 @@ async fn extras(
     {
         let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;
         let cache = directory(storage, &["amazon-cover-bug".into()], true).await?;
-        let index_dir = directory(storage, &[".bindery-cover-index".into()], true).await?;
         put_bytes(storage, sys, &key, t.jpeg.clone(), supports_rename).await?;
         put_bytes(storage, cache, &key, t.jpeg, supports_rename).await?;
         let hash = format!(
             "{:x}",
             Sha1::digest(path.join("/").to_lowercase().as_bytes())
         );
-        put_bytes(storage, index_dir, &hash, key.into_bytes(), supports_rename).await?;
+        // Calibre looks up the thumbnail here when removing an MTP book.
+        put_bytes(storage, cache, &hash, key.into_bytes(), supports_rename).await?;
     }
     let prefs = folder::config_file("device_drivers_KINDLE2.py.json")?;
     let opts = &prefs["extra_customization"];
@@ -426,9 +426,9 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
     } else {
         Vec::new()
     };
-    let index = index_files
+    let index = cache_files
         .iter()
-        .chain(cache_files.iter())
+        .chain(index_files.iter())
         .find(|f| f.is_file() && f.filename == index_name)
         .cloned();
     let Some(index) = index else {
@@ -459,7 +459,9 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
     {
         return Err(io::Error::other("Invalid Kindle cover index"));
     }
-    // Another edition can share the same cover identity. Keep its artwork.
+    // The same path may have an older Bindery index and a Calibre index.
+    // Only a different book path counts as a shared cover.
+    let mut shared = false;
     for other in index_files.iter().chain(cache_files.iter()).filter(|o| {
         o.is_file()
             && o.handle != index.handle
@@ -486,8 +488,18 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
         }
         drop(read);
         if matches && offset == data.len() {
-            return storage.delete(index.handle).await.map_err(io::Error::other);
+            if other.filename == index_name {
+                storage
+                    .delete(other.handle)
+                    .await
+                    .map_err(io::Error::other)?;
+            } else {
+                shared = true;
+            }
         }
+    }
+    if shared {
+        return storage.delete(index.handle).await.map_err(io::Error::other);
     }
     if let Some(sys) = directory(storage, &["system".into(), "thumbnails".into()], false).await?
         && let Some(cover) = super::complete_listing(storage, Some(sys))

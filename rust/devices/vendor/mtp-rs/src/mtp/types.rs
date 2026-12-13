@@ -442,17 +442,22 @@ pub struct StorageInfo {
 }
 
 impl StorageInfo {
-    pub(crate) fn from_ptp(s: &PtpStorageInfo) -> Self {
+    pub(crate) fn from_ptp(id: StorageId, s: &PtpStorageInfo) -> Self {
         StorageInfo {
             wpd_object_id: None,
-            // The PTP StorageInfo dataset doesn't carry its own id; the backend fills it in after
-            // the GetStorageInfo call that already knows the id.
-            id: StorageId::default(),
+            id,
             description: s.description.clone(),
             volume_identifier: s.volume_identifier.clone(),
             total_capacity: s.max_capacity,
             free_space: s.free_space_bytes,
-            is_writable: s.access_capability == AccessCapability::ReadWrite,
+            // A zero logical storage number indicates an empty slot. Some
+            // devices report ReadWrite even for that slot or a ROM volume.
+            is_writable: id.0 & 0xffff != 0
+                && !matches!(
+                    s.storage_type,
+                    PtpStorageType::FixedRom | PtpStorageType::RemovableRom
+                )
+                && s.access_capability == AccessCapability::ReadWrite,
             storage_type: s.storage_type.into(),
             filesystem_type: s.filesystem_type.into(),
         }
@@ -514,5 +519,28 @@ impl Capabilities {
                 && op(OperationCode::BeginEditObject)
                 && op(OperationCode::EndEditObject),
         }
+    }
+}
+
+#[test]
+fn ptp_writes_require_a_present_writable_medium() {
+    use PtpStorageType::{FixedRam, FixedRom, RemovableRam, RemovableRom};
+    for (id, storage_type, writable) in [
+        (0x10001, FixedRam, true),
+        (0x20001, RemovableRam, true),
+        (0x20000, RemovableRam, false),
+        (0x10001, FixedRom, false),
+        (0x20001, RemovableRom, false),
+    ] {
+        let mut info = PtpStorageInfo {
+            storage_type,
+            access_capability: AccessCapability::ReadWrite,
+            ..Default::default()
+        };
+        let storage = StorageInfo::from_ptp(StorageId(id), &info);
+        assert_eq!(storage.id, StorageId(id));
+        assert_eq!(storage.is_writable, writable);
+        info.access_capability = AccessCapability::ReadOnlyWithDeletion;
+        assert!(!StorageInfo::from_ptp(StorageId(id), &info).is_writable);
     }
 }

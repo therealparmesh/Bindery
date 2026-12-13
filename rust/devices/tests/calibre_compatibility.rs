@@ -309,6 +309,11 @@ fn built_in_device_drivers() {
 
     let dir = tempfile::tempdir().unwrap();
     let stock = Calibre::new("CALIBRE_CURRENT_BIN", dir.path().join("drivers"));
+    let mtp_ids = stock.run("calibre-debug", &["-c", "from calibre_extensions import libmtp; import json; print(json.dumps(sorted(set(libmtp.known_devices()))))"]);
+    assert_eq!(
+        serde_json::from_str::<Vec<(u16, u16)>>(&mtp_ids).unwrap(),
+        serde_json::from_str::<Vec<(u16, u16)>>(include_str!("../data/mtp_ids.json")).unwrap()
+    );
     // calibre-debug -c executes in a function. Share one namespace between
     // the reference helpers and their imports.
     let results = stock.run(
