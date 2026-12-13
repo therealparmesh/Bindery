@@ -95,7 +95,7 @@ fn is_blacklisted(
 }
 
 pub fn readers() -> io::Result<Vec<ReaderInfo>> {
-    let prefs = folder::config_file("mtp_devices.json").unwrap_or(serde_json::Value::Null);
+    let prefs = folder::config_file("mtp_devices.json")?;
     Ok(MtpDevice::list_devices()
         .map_err(io::Error::other)?
         .into_iter()
@@ -142,7 +142,7 @@ pub struct Entry {
 }
 impl Reader {
     pub fn open(location: u64) -> io::Result<Self> {
-        let prefs = folder::config_file("mtp_devices.json").unwrap_or(serde_json::Value::Null);
+        let prefs = folder::config_file("mtp_devices.json")?;
         let descriptor = MtpDevice::list_devices()
             .map_err(io::Error::other)?
             .into_iter()
@@ -416,6 +416,11 @@ impl Reader {
                     .get_object_info(handle)
                     .await
                     .map_err(io::Error::other)?;
+                if !info.is_folder() {
+                    return Err(io::Error::other(
+                        "The selected MTP destination is no longer a folder",
+                    ));
+                }
                 path.push(info.filename);
                 ancestor = (info.parent != ObjectHandle::ROOT).then_some(info.parent);
             }
@@ -425,13 +430,13 @@ impl Reader {
             let payload_len = prepared.path.metadata()?.len();
             self.check_space(&storage, payload_len).await?;
             let parts = kindle::upload_parts(book, &settings, &path)?;
-            let (name, subdirs) = parts
+            let (_, subdirs) = parts
                 .split_last()
                 .ok_or_else(|| io::Error::other("Invalid MTP book name"))?;
+            path.extend(parts.iter().cloned());
+            kindle::check_destination(&storage, &path, false, &settings)?;
             let target_parent =
                 kindle::directory_from(&storage, parent.map(ObjectHandle), subdirs, true).await?;
-            path.extend(subdirs.iter().cloned());
-            path.push(name.clone());
             kindle::put_book(
                 self,
                 &storage,
@@ -859,6 +864,8 @@ mod tests {
             return;
         }
         let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        std::fs::write(cfg.join("mtp_devices.json"), b"{").unwrap();
+        assert!(readers().is_err());
         std::fs::write(
             cfg.join("mtp_devices.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -874,6 +881,7 @@ mod tests {
         for ext in ["mbp", "tan", "rar", "zip", "xml"] {
             std::fs::write(dir.path().join(format!("Books/ignored.{ext}")), b"sidecar").unwrap();
         }
+        std::fs::create_dir(dir.path().join("DCIM")).unwrap();
         // Place a KFX file in Books to verify MTP catalogue KFX metadata path runs cleanly
         std::fs::write(dir.path().join("Books/Dune - Frank Herbert.kfx"), b"stub").unwrap();
         let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
@@ -896,7 +904,9 @@ mod tests {
             cover_warning: None,
         };
         let volume = dev.volumes().unwrap().remove(0).id;
-        let folder_id = dev.list(volume, None).unwrap()[0].id;
+        let folders = dev.list(volume, None).unwrap();
+        let folder_id = folders.iter().find(|f| f.name == "Books").unwrap().id;
+        let ignored = folders.iter().find(|f| f.name == "DCIM").unwrap().id;
         let source = library.path().join("book.txt");
         std::fs::write(&source, b"hello").unwrap();
         let book = TransferBook {
@@ -911,6 +921,12 @@ mod tests {
                 "authors": ["Frank Herbert"]
             }),
         };
+        let err = dev.send(volume, Some(ignored), &book).unwrap_err();
+        assert!(err.to_string().contains("ignored reader folder"));
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("DCIM")).unwrap().count(),
+            0
+        );
         dev.send(volume, Some(folder_id), &book).unwrap();
         assert!(
             dir.path()

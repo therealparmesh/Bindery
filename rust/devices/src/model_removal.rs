@@ -184,6 +184,14 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 }
             }
         }
+        let tolino = crate::kobo_covers::is_tolino(profile.usb_product, Some(&main));
+        let derived;
+        let image = if !legacy && image.as_deref().is_none_or(str::is_empty) {
+            derived = crate::kobo_covers::image_id(id, tolino, ver);
+            Some(&derived)
+        } else {
+            image.as_ref()
+        };
         if let Some(image) = image
             && !image.is_empty()
             && !image.contains(['/', '\\'])
@@ -192,13 +200,13 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 [Component::Normal(_)]
             )
         {
-            let shared: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
-                [image],
-                |r| r.get(0),
-            )?;
+            let shared: bool = has_image
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
+                    [image],
+                    |r| r.get(0),
+                )?;
             if !shared {
-                let tolino = crate::kobo_covers::is_tolino(profile.usb_product, Some(&main));
                 let mut variants = vec![image.clone()];
                 if tolino {
                     variants.push(image.replace('.', "_"));

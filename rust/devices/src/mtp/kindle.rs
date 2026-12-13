@@ -304,6 +304,25 @@ pub(super) fn upload_parts(
     let rel_parts = components(&book.relative_name(template, template.contains('/'))?)?;
     folder::fit_path(budget, &rel_parts)
 }
+/// Check the full path before creating template subdirectories. An ignored
+/// ancestor would make a successful upload disappear from the next listing.
+pub(super) fn check_destination(
+    storage: &Storage,
+    path: &[String],
+    kindle: bool,
+    settings: &Value,
+) -> io::Result<()> {
+    let storage_key = super::catalogue::storage_key(storage.info());
+    let ignored = (1..path.len())
+        .any(|n| super::catalogue::ignored(&path[..n], &storage_key, kindle, settings));
+    if ignored {
+        return Err(io::Error::other(
+            "The MTP destination is an ignored reader folder",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn send(
     storage: &Storage,
     book: &TransferBook,
@@ -312,14 +331,7 @@ pub(super) async fn send(
 ) -> io::Result<(Vec<String>, Value, Option<io::Error>)> {
     let kindle = reader.is_kindle();
     let path = default_path(storage, book, settings).await?;
-    let storage_key = super::catalogue::storage_key(storage.info());
-    let ignored = (1..path.len())
-        .any(|n| super::catalogue::ignored(&path[..n], &storage_key, kindle, settings));
-    if ignored {
-        return Err(io::Error::other(
-            "The configured MTP destination is an ignored reader folder",
-        ));
-    }
+    check_destination(storage, &path, kindle, settings)?;
     let (name, parents) = path
         .split_last()
         .ok_or_else(|| io::Error::other("Missing Kindle book name"))?;

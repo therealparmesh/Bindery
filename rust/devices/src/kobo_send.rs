@@ -261,13 +261,31 @@ impl Copy {
         })
     }
 }
-fn condition_matches(template: &str, book: &TransferBook) -> io::Result<bool> {
-    let data = book.template_metadata();
-    let result = crate::kobo_metadata::render_template(template, &data, Some(&book.stored))?;
-    Ok(!matches!(
+fn condition_matches(template: &str, book: &TransferBook) -> bool {
+    // The desktop supplies this name before the driver applies its save template.
+    let mut data = book.template_metadata().into_owned();
+    let title = data["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown");
+    let authors = book.formatted_authors();
+    let authors = if authors.is_empty() {
+        "Unknown"
+    } else {
+        &authors
+    };
+    let prefix = folder::wireless_component(&format!("{title} - {authors}"));
+    let id = data["application_id"].as_i64().unwrap_or_default();
+    data["kte_calibre_name"] = Value::String(format!("{prefix}_{id}.{}", book.format));
+    // SafeFormat returns a nonempty error string, so stock proceeds with conversion.
+    let Ok(result) = crate::kobo_metadata::render_template(template, &data, Some(&book.stored))
+    else {
+        return true;
+    };
+    !matches!(
         result.trim().to_lowercase().as_str(),
         "" | "false" | "0" | "no"
-    ))
+    )
 }
 
 pub(super) fn prepare(
@@ -285,7 +303,7 @@ pub(super) fn prepare(
         book.format == "epub" && prefs.kepubify && !kobo_covers::is_tolino(product, main);
     if can_convert
         && !prefs.template_for_kepubify.is_empty()
-        && !condition_matches(&prefs.template_for_kepubify, book)?
+        && !condition_matches(&prefs.template_for_kepubify, book)
     {
         return Ok(None);
     }
@@ -472,6 +490,23 @@ pub(super) fn after_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_condition_uses_the_original_upload_name_without_changing_metadata() {
+        let book = TransferBook {
+            file: PathBuf::new(),
+            format: "epub".into(),
+            metadata: serde_json::json!({"title":"Test: Book", "authors":["Ada", "Bob"], "application_id":42}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let condition = "program: if field('kte_calibre_name') == 'Test_ Book - Ada & Bob_42.epub' then 'no' else 'yes' fi";
+        assert!(!condition_matches(condition, &book));
+        assert!(book.metadata.get("kte_calibre_name").is_none());
+        assert!(condition_matches("program: bad('x')", &book));
+        assert!(!condition_matches("  FALSE  ", &book));
+    }
 
     #[test]
     fn after_send_skips_unsupported_dbversion_and_rejects_symlink_db() {

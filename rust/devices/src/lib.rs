@@ -141,16 +141,27 @@ impl Driver {
                     return None;
                 }
                 u16::from_str_radix(
-                    trimmed.trim_start_matches("0x").trim_start_matches("0X"),
+                    trimmed
+                        .strip_prefix("0x")
+                        .or_else(|| trimmed.strip_prefix("0X"))
+                        .unwrap_or(trimmed),
                     16,
                 )
                 .ok()
             })
         };
         if let (Some(vendor), Some(product)) = (parse(0), parse(1)) {
+            let revision = parse(2);
+            if revision.is_none()
+                && !extras[2].is_null()
+                && !extras[2].as_str().is_some_and(|s| s.trim().is_empty())
+            {
+                // A malformed revision must never turn into a wildcard.
+                return;
+            }
             self.vendor = vendor.into();
             self.product = product.into();
-            self.bcd = parse(2).into();
+            self.bcd = revision.into();
         }
     }
 

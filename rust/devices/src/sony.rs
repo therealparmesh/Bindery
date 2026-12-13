@@ -90,8 +90,10 @@ pub(crate) fn t1(
     let lpath = rel.to_string_lossy().replace('\\', "/");
     let title = book.metadata["title"].as_str().unwrap_or("Unknown");
     let author = author(&book.metadata, settings, true);
-    let now = chrono::DateTime::<chrono::Utc>::from(root.join(rel).metadata()?.modified()?)
-        .timestamp_millis();
+    let modified = chrono::DateTime::<chrono::Utc>::from(root.join(rel).metadata()?.modified()?)
+        .timestamp_millis()
+        .checked_add(plan.time_offset)
+        .ok_or_else(|| io::Error::other("Sony modification date is out of range"))?;
     let size = book.metadata["size"].as_i64().unwrap_or(0);
     let existing = tx
         .query_row("SELECT _id FROM books WHERE file_path=?", [&lpath], |r| {
@@ -107,22 +109,19 @@ pub(crate) fn t1(
     let id = if let Some(id) = existing {
         tx.execute(
             "UPDATE books SET title=?,author=?,modified_date=?,file_size=? WHERE _id=?",
-            params![title, author, now, size, id],
+            params![title, author, modified, size, id],
         )
         .map_err(io::Error::other)?;
         id
     } else {
         let id = index::next_sql_id(&tx, "books", first_id).map_err(io::Error::other)?;
-        tx.execute("INSERT INTO books (_id,title,author,source_id,added_date,modified_date,file_path,file_name,file_size,mime_type,corrupted,prevent_delete) VALUES(?,?,?,?,?,?,?,?,?,?,0,0)",params![id,title,author,store,now,now,lpath,rel.file_name().unwrap().to_string_lossy(),size,book.metadata["mime"].as_str()]).map_err(io::Error::other)?;
+        tx.execute("INSERT INTO books (_id,title,author,source_id,added_date,modified_date,file_path,file_name,file_size,mime_type,corrupted,prevent_delete) VALUES(?,?,?,?,?,?,?,?,?,?,0,0)",params![id,title,author,store,chrono::Utc::now().timestamp_millis(),modified,lpath,rel.file_name().unwrap().to_string_lossy(),size,book.metadata["mime"].as_str()]).map_err(io::Error::other)?;
         id
     };
     index::sql(&tx, plan, store).map_err(io::Error::other)?;
     let opts = &settings["extra_customization"];
-    let upload = if existing.is_some() {
-        opts[2] == true
-    } else {
-        opts[1].as_bool().unwrap_or(true)
-    };
+    // A direct upload has its own cover hook for existing records.
+    let upload = existing.is_some() || opts[1].as_bool().unwrap_or(true);
     if upload && let Some(dir) = book.file.parent() {
         t1_cover(root, &tx, id, &Artwork::new(dir, &book.metadata), opts)?;
     }

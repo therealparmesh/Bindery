@@ -96,6 +96,7 @@ pub(super) struct Peer {
     path_lengths: std::collections::HashMap<String, usize>,
     pub(super) cover_width: Option<u32>,
     pub(super) cover_height: u32,
+    packet_size: usize,
     pub(super) cover_quality: u8,
     pub(super) auto_disconnect_secs: Option<u64>,
     use_cache: bool,
@@ -170,11 +171,29 @@ fn last_modified_matches(cached: &Value, index: &Value) -> bool {
 
 fn parse_compression_quality(settings: &Value) -> u8 {
     let raw = &settings["extra_customization"][13];
-    let parsed = raw
-        .as_u64()
+    if raw.is_null() {
+        return 75;
+    }
+    raw.as_u64()
         .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        .unwrap_or(75);
-    parsed.clamp(50, 99) as u8
+        .filter(|q| (50..=99).contains(q))
+        .unwrap_or(70) as u8
+}
+
+#[test]
+fn wireless_cover_quality_uses_the_stock_fallback_for_invalid_values() {
+    assert_eq!(parse_compression_quality(&Value::Null), 75);
+    let mut settings = json!({"extra_customization": vec![Value::Null; 14]});
+    for (input, expected) in [
+        (json!(49), 70),
+        (json!("50"), 50),
+        (json!(99), 99),
+        (json!("bad"), 70),
+        (json!(100), 70),
+    ] {
+        settings["extra_customization"][13] = input;
+        assert_eq!(parse_compression_quality(&settings), expected);
+    }
 }
 
 fn valid_extensions_with_extras(settings: &Value) -> Vec<String> {
@@ -324,6 +343,7 @@ impl Peer {
             path_lengths: Default::default(),
             cover_width: None,
             cover_height: 160,
+            packet_size: 64 * 1024,
             cover_quality,
             auto_disconnect_secs,
             use_cache: false,
@@ -341,6 +361,9 @@ impl Peer {
         );
         let info=peer.call(9,json!({"serverProtocolVersion":1,"validExtensions":&valid_extensions,"passwordChallenge":challenge,
             "currentLibraryName":library.name,"currentLibraryUUID":library.uuid,"pubdateFormat":"MMM yyyy","timestampFormat":"dd MMM yyyy","lastModifiedFormat":"dd MMM yyyy","calibre_version":[9,20,0],"canSupportUpdateBooks":true,"canSupportLpathChanges":true}))?;
+        let packet_size = json_u64(&info["maxBookContentPacketLen"])
+            .unwrap_or(0)
+            .min(64 * 1024) as usize;
         if ![
             "versionOK",
             "canStreamBooks",
@@ -349,7 +372,7 @@ impl Peer {
         ]
         .iter()
         .all(|key| info[key].as_bool() == Some(true))
-            || json_u64(&info["maxBookContentPacketLen"]).unwrap_or(0) == 0
+            || packet_size == 0
         {
             return Err(io::Error::other(
                 "The reader does not support calibre wireless protocol version 1",
@@ -362,6 +385,7 @@ impl Peer {
                 "Wireless password rejected",
             ));
         }
+        peer.packet_size = packet_size;
         peer.name = info["deviceName"]
             .as_str()
             .or(info["deviceKind"].as_str())
@@ -527,13 +551,12 @@ impl Peer {
     }
     fn resolve_new_books(&mut self, metadata: &mut [Value]) -> io::Result<()> {
         let mut updates = Vec::new();
-        for item in metadata.iter_mut() {
-            let is_new = item
-                .get("_new_book_")
-                .is_some_and(|v| v == true || v.as_i64().is_some_and(|n| n != 0));
-            if !is_new {
-                continue;
-            }
+        let is_new = |item: &Value| {
+            item.get("_new_book_")
+                .is_some_and(|v| v == true || v.as_i64().is_some_and(|n| n != 0))
+        };
+        let total = metadata.iter().filter(|item| is_new(item)).count();
+        for (position, item) in metadata.iter_mut().filter(|item| is_new(item)).enumerate() {
             let Some(lpath) = item["lpath"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -548,7 +571,7 @@ impl Peer {
                 .unwrap_or("bin");
             let tmp_dir = tempfile::tempdir()?;
             let tmp_path = tmp_dir.path().join(format!("sideloaded.{ext}"));
-            match self.download(&lpath, &tmp_path) {
+            match self.download_at(&lpath, &tmp_path, position, total) {
                 Ok(()) => {}
                 Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => continue,
                 Err(e) => return Err(e),
@@ -1058,16 +1081,28 @@ impl Peer {
                 path = changed.to_string();
             }
         }
-        if io::copy(&mut (&mut file).take(len), self.input.get_mut())? != len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Book file changed during transfer",
-            ));
+        let mut remaining = len;
+        let mut buffer = vec![0; self.packet_size];
+        while remaining > 0 {
+            let n = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n])?;
+            self.input.get_mut().write_all(&buffer[..n])?;
+            remaining -= n as u64;
         }
         metadata["lpath"] = json!(path);
         Ok(metadata)
     }
     pub(super) fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {
+        self.download_at(lpath, output, 0, 1)
+    }
+
+    fn download_at(
+        &mut self,
+        lpath: &str,
+        output: &Path,
+        position: usize,
+        total: usize,
+    ) -> io::Result<()> {
         let parent = output
             .parent()
             .ok_or_else(|| io::Error::other("Select a destination file"))?;
@@ -1075,7 +1110,7 @@ impl Peer {
         let length = json_u64(
             &self.call(
                 14,
-                json!({"lpath":lpath,"position":0,"thisBook":0,"totalBooks":1,"canStream":true,"canStreamBinary":true}),
+                json!({"lpath":lpath,"position":0,"thisBook":position,"totalBooks":total,"canStream":true,"canStreamBinary":true}),
             )?["fileLength"],
         )
         .ok_or_else(|| io::Error::other("Reader omitted the file length"))?;

@@ -31,7 +31,7 @@
 - **Outgoing metadata & plugboards:** Transfers always prepare a temporary copy—your library file is never modified. Supported formats (EPUB, KEPUB, MOBI/PRC/AZW/AZW3/AZW4, KFX, PDF, DOCX, HTMLZ, TXTZ, FB2/FBZ, ODT, RTF, PDB) receive fresh library metadata, cover artwork, and any matching metadata plugboards before upload.
 - **Mounted reader annotation import:** Import highlights, notes, and bookmarks directly from mounted Kobo (`KoboReader.sqlite`), Kindle (`My Clippings.txt`), and KOReader (`.sdr/metadata.*.lua`) readers into Bindery's calibre-compatible `annotations` database, automatically matching entries to library books by title and author.
 - **Automatic conversion before send:** If a connected reader accepts none of a book's existing formats, Bindery prompts to convert it to the reader's highest-priority format, attaches the converted file to the library, and delivers it. Declining leaves both library and reader untouched.
-- **Safe transfers & rollback:** FAT32/Windows reserved filenames (`CON`, `AUX`, etc.) and path limits (250 characters on mounted storage and 230 on MTP) are enforced automatically (preserving `.kepub.epub` extensions). Mounted transfers roll back on cache write failure, and SQLite device databases use a 10-second busy timeout.
+- **Safe transfers & rollback:** FAT32/Windows reserved filenames (`CON`, `AUX`, etc.) and path limits (250 characters on mounted storage and 230 on MTP) are enforced automatically (preserving `.kepub.epub` extensions). Mounted transfers check the staged payload and any book backup against available space, reserving 2 MiB on main storage or 1 MiB on a card. They roll back on cache write failure, and SQLite device databases use a 10-second busy timeout.
 - **KoboTouch settings:** Configure format priority, EPUB-to-KEPUB conversion conditions (supporting GPM templates), global and per-model CSS stylesheets, KEPUB hyphenation limits, cover sizing/dithering, and store-book visibility directly from the mounted Kobo view. Conversion on send also honors the justification preference imported from calibre’s `conversion/kepub_output.py`.
 
 ---
@@ -41,3 +41,5 @@
 ```sh
 cargo test --locked --manifest-path rust/devices/Cargo.toml
 ```
+
+The storage regression test sends a supported book through each of the 103 USB profiles and the local folder driver. It reconnects, checks the book identity, resends, checks for duplicates, then removes the book and reconnects again. It uses temporary directories and sample firmware databases. Separate tests cover card scanning, virtual MTP storage and the SmartDevice protocol over TCP. Physical device discovery, firmware indexing and cable disconnection still need hardware testing.

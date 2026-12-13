@@ -399,6 +399,15 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                 }
                 14 => {
                     // GET_BOOK_FILE_SEGMENT
+                    assert_eq!(body["totalBooks"], 2);
+                    assert_eq!(
+                        body["thisBook"],
+                        if body["lpath"] == "sideloaded.txt" {
+                            0
+                        } else {
+                            1
+                        }
+                    );
                     if body["lpath"] == "sideloaded.txt" {
                         let data = b"Hello sideloaded text";
                         write_wireless_frame(

@@ -299,12 +299,6 @@ pub(crate) fn upload(
     payload: &Path,
     settings: &Value,
 ) -> io::Result<()> {
-    if !matches!(
-        book.format.as_str(),
-        "mobi" | "azw3" | "azw" | "prc" | "kfx"
-    ) {
-        return Ok(());
-    }
     let mobi = Mobi::read(payload)?;
     // Thumbnail caching is optional and independent of APNX generation.
     let cover_result = (|| -> io::Result<()> {
@@ -323,7 +317,9 @@ pub(crate) fn upload(
         return cover_result;
     };
     let opts = &settings["extra_customization"];
-    let make_pages = opts[0].as_bool().unwrap_or(true) && mobi.length > 0;
+    let make_pages = matches!(book.format.as_str(), "mobi" | "azw3" | "azw" | "prc")
+        && opts[0].as_bool().unwrap_or(true)
+        && mobi.length > 0;
     if make_pages {
         let mut dir = rel.parent().unwrap_or(Path::new("")).to_owned();
         let stem = rel

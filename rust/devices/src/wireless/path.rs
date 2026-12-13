@@ -124,7 +124,8 @@ pub(super) fn upload(
     } else {
         id.as_str().map_or_else(|| id.to_string().len(), str::len)
     };
-    let mut parts = book.template_components(template, None)?;
+    let news = book.news_template();
+    let mut parts = book.template_components(news.as_deref().unwrap_or(template), None)?;
     shorten(&mut parts, budget.saturating_sub(id_len + 1), false)?;
     let name = parts
         .last_mut()
@@ -134,55 +135,18 @@ pub(super) fn upload(
     if name.starts_with(['.', '_']) {
         name.replace_range(0..1, "x");
     }
-    let file = name.clone();
-    let is_news = book.metadata["tags"]
-        .as_array()
-        .is_some_and(|tags| tags.iter().any(|t| t == "News"));
-    if is_news {
-        let title_raw = book.metadata["title"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Unknown");
-        let title = crate::folder::wireless_component(title_raw);
-        let title = if title.is_empty() {
-            "Unknown".to_owned()
+    if let Some(tag) = book.destination_tag() {
+        let file = name.clone();
+        parts.clear();
+        if tag.starts_with("News") {
+            parts.push("News".into());
         } else {
-            title
-        };
-        let date = ["pubdate", "timestamp"]
-            .into_iter()
-            .find_map(|key| {
-                let s = book.metadata[key].as_str()?;
-                let b = s.as_bytes();
-                if s == "None" || s.starts_with("0101-01-01") || b.len() < 10 {
-                    return None;
-                }
-                if b[4] == b'-'
-                    && b[7] == b'-'
-                    && b[0..4].iter().all(u8::is_ascii_digit)
-                    && b[5..7].iter().all(u8::is_ascii_digit)
-                    && b[8..10].iter().all(u8::is_ascii_digit)
-                {
-                    Some(s[..10].to_owned())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
-        parts = vec!["News".into(), format!("{title}_{date}.{}", book.format)];
-    } else if let Some(category) = book.metadata["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.as_str())
-        .find(|t| t.starts_with('/'))
-    {
-        parts = category
-            .split('/')
-            .filter(|c| !c.trim().is_empty())
-            .map(crate::folder::wireless_component)
-            .filter(|s| !s.is_empty())
-            .collect();
+            parts.extend(
+                tag.split('/')
+                    .map(crate::folder::wireless_component)
+                    .filter(|s| !s.is_empty()),
+            );
+        }
         parts.push(file);
     }
     if !use_subdirs {
@@ -224,7 +188,19 @@ mod tests {
             "application_id": 7
         }));
         let out = upload(&book, "{title} - {authors} ({id})", true, 40).unwrap();
-        assert_eq!(out, "News/Daily Chronicle_2025-07-04.epub");
+        // Recorded with SMART_DEVICE_APP._create_upload_path on calibre 9.20.
+        assert_eq!(out, "News/Daily Chronicle_2025-7-4.epub");
+        let mut book = book;
+        book.metadata["tags"] = json!(["/Events", "News"]);
+        assert_eq!(
+            upload(&book, "{title}", true, 40).unwrap(),
+            "Events/Daily Chronicle_2025-7-4.epub"
+        );
+        book.metadata["tags"] = json!(["Newsletters"]);
+        assert_eq!(
+            upload(&book, "{title}", true, 40).unwrap(),
+            "News/Daily Chronicle.epub"
+        );
     }
 
     #[test]

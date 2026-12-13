@@ -490,31 +490,40 @@ impl TransferBook {
         self.upload_name(template, use_subdirs, true)
     }
 
+    // Filename selection looks for an exact News tag. The first routing tag
+    // independently chooses the destination, even if it precedes News.
+    pub(crate) fn news_template(&self) -> Option<String> {
+        if !self.metadata["tags"]
+            .as_array()?
+            .iter()
+            .any(|tag| tag == "News")
+        {
+            return None;
+        }
+        let day = self.metadata["pubdate"]
+            .as_str()
+            .and_then(|date| date.get(..10))
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .unwrap_or_else(|| chrono::Local::now().date_naive());
+        Some(format!("{{title}}_{}", day.format("%Y-%-m-%-d")))
+    }
+
+    pub(crate) fn destination_tag(&self) -> Option<&str> {
+        self.metadata["tags"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|tag| tag.starts_with('/') || tag.starts_with("News"))
+    }
+
     fn upload_name(
         &self,
         template: &str,
         use_subdirs: bool,
         news_in_folder: bool,
     ) -> io::Result<String> {
-        // calibre.devices.utils.create_upload_path gives News and explicit
-        // slash-prefixed tags precedence over template directories.
-        let tags = self.metadata["tags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str);
-        let news_template;
-        let template = if tags.clone().any(|t| t == "News") {
-            let day = self.metadata["pubdate"]
-                .as_str()
-                .and_then(|date| date.get(..10))
-                .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                .unwrap_or_else(|| chrono::Local::now().date_naive());
-            news_template = format!("{{title}}_{}", day.format("%Y-%-m-%-d"));
-            &news_template
-        } else {
-            template
-        };
+        let news = self.news_template();
+        let template = news.as_deref().unwrap_or(template);
         let mut parts = self.template_components(template, Some(160))?;
         let mut leaf = parts
             .pop()
@@ -524,10 +533,7 @@ impl TransferBook {
         }
         if !use_subdirs {
             parts.clear();
-        } else if let Some(tag) = tags
-            .into_iter()
-            .find(|t| t.starts_with('/') || t.starts_with("News"))
-        {
+        } else if let Some(tag) = self.destination_tag() {
             parts.clear();
             if tag.starts_with("News") {
                 if news_in_folder {
@@ -553,6 +559,17 @@ impl TransferBook {
         let shortened = fit_path(250, &parts)?;
         Ok(shortened.join("/"))
     }
+    pub(crate) fn formatted_authors(&self) -> String {
+        self.metadata["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|a| a.replace('&', "&&"))
+            .collect::<Vec<_>>()
+            .join(" & ")
+    }
+
     pub(crate) fn template_components(
         &self,
         template: &str,
@@ -560,14 +577,7 @@ impl TransferBook {
     ) -> io::Result<Vec<String>> {
         let data = self.template_metadata();
         let m = data.as_ref();
-        let authors = m["authors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|a| a.replace('&', "&&"))
-            .collect::<Vec<_>>()
-            .join(" & ");
+        let authors = self.formatted_authors();
         let send_timefmt = config_file("save_to_disk.py.json")
             .ok()
             .and_then(|v| {
@@ -1336,7 +1346,7 @@ pub fn mounted_books(
     {
         crate::device_db::kobo(&root, &root, &profile, false, &settings)?
     } else if profile.config == "PRST1" {
-        crate::device_db::books(&root, &profile.config)?
+        crate::device_db::sony_books(&root)?.0
     } else {
         Vec::new()
     };
@@ -1350,7 +1360,7 @@ pub fn mounted_books(
             }
         }
     }
-    let indexed = books
+    let mut indexed = books
         .iter()
         .map(|b| b.path.clone())
         .collect::<std::collections::HashSet<_>>();
@@ -1364,6 +1374,16 @@ pub fn mounted_books(
             .filter(|p| p.is_dir())
             .collect()
     };
+    // Flat readers such as COBY and EX124G scan the card root but send to
+    // eBooks. Include the upload directory without walking unrelated folders.
+    if !profile.recursive {
+        for d in profile.dirs(storage) {
+            let dir = root.join(d);
+            if !stack.contains(&dir) && dir.is_dir() {
+                stack.push(dir);
+            }
+        }
+    }
     stack.retain(|p| p.canonicalize().is_ok_and(|c| c.starts_with(&root)));
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(dir)? {
@@ -1414,7 +1434,7 @@ pub fn mounted_books(
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if indexed.contains(&rel) {
+            if !indexed.insert(rel.clone()) {
                 continue;
             }
             let current = cached.get(&rel).filter(|(_, size)| {
@@ -1947,6 +1967,18 @@ fn resolve_send_name(
     Ok((name, true))
 }
 
+// Keep calibre's free-space reserve even while staging a replacement.
+fn check_space(available: u64, needed: u64, storage: Storage) -> io::Result<()> {
+    let reserve = if storage == Storage::Main { 2 } else { 1 } * 1024 * 1024;
+    if available < reserve || needed > available - reserve {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "Not enough space on the selected reader storage",
+        ));
+    }
+    Ok(())
+}
+
 pub fn send_mounted(
     root: &Path,
     library: &Path,
@@ -2088,8 +2120,22 @@ pub fn send_mounted(
     } else {
         &prepared.path
     };
-    book.metadata["size"] = json!(payload.metadata()?.len());
-    io::copy(&mut File::open(payload)?, &mut file)?;
+    let mut source = File::open(payload)?;
+    let size = source.metadata()?.len();
+    let backup = if replace {
+        root.join(rel).metadata()?.len()
+    } else {
+        0
+    };
+    check_space(
+        fs2::available_space(&dest)?,
+        size.saturating_add(backup),
+        storage,
+    )?;
+    book.metadata["size"] = json!(size);
+    if io::copy(&mut source, &mut file)? != size {
+        return Err(io::Error::other("Book size changed during transfer"));
+    }
     file.as_file().sync_all()?;
     book.metadata["lpath"] = json!(name);
     let record = DeviceBook::from_metadata(&book.metadata)?;
@@ -2367,6 +2413,55 @@ pub fn config_file(name: &str) -> io::Result<Value> {
 mod driver_prefs_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn flat_card_scans_include_the_upload_folder_but_skip_unrelated_directories() {
+        for (model, ext) in [("COBY", "epub"), ("EX124G", "mobi")] {
+            let profile = crate::DRIVERS
+                .iter()
+                .filter_map(|d| d.profile.as_ref())
+                .find(|p| p.config == model)
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            for folder in ["", "eBooks", "other"] {
+                let dest = dir.path().join(folder);
+                fs::create_dir_all(&dest).unwrap();
+                fs::write(dest.join(format!("Book.{ext}")), b"book").unwrap();
+            }
+            let books = mounted_books(dir.path(), profile, Storage::CardA).unwrap();
+            assert_eq!(books.len(), 2, "{model}");
+            assert!(books.iter().any(|b| b.path == format!("eBooks/Book.{ext}")));
+            assert!(books.iter().any(|b| b.path == format!("Book.{ext}")));
+        }
+    }
+
+    #[test]
+    fn overlapping_scan_directories_return_one_book() {
+        let mut profile = Profile::folder();
+        profile.scan_root = false;
+        profile.scan_main = vec![String::new(), "Books".into()];
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Books")).unwrap();
+        fs::write(dir.path().join("Books/title.txt"), "Hello").unwrap();
+        let books = mounted_books(dir.path(), &profile, Storage::Main).unwrap();
+        assert_eq!(books.len(), 1);
+    }
+
+    #[test]
+    fn mounted_space_check_keeps_main_and_card_reserves() {
+        for (slot, reserve) in [
+            (Storage::Main, 2 << 20),
+            (Storage::CardA, 1 << 20),
+            (Storage::CardB, 1 << 20),
+        ] {
+            assert!(check_space(reserve + 100, 100, slot).is_ok());
+            assert_eq!(
+                check_space(reserve + 99, 100, slot).unwrap_err().kind(),
+                io::ErrorKind::StorageFull
+            );
+            assert!(check_space(0, u64::MAX, slot).is_err());
+        }
+    }
 
     #[test]
     fn kindle_wireless_filename_fallback_also_applies_to_mobi() {

@@ -22,6 +22,7 @@ pub(super) struct FirmwareBook {
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub(super) time_offset: i64,
     pub(super) covers: BTreeMap<String, super::Artwork>,
     pub order: BTreeMap<String, Vec<String>>,
     pub remove: BTreeMap<String, Vec<String>>,
@@ -290,10 +291,10 @@ pub(crate) fn plan(
         auto: mode == "on_connect",
         tweaks,
     };
-    let mut actual = if profile.config == "PRS505" {
-        super::xml_books(root, storage)?
+    let (mut actual, time_offset) = if profile.config == "PRS505" {
+        (super::xml_books(root, storage)?, 0)
     } else {
-        crate::device_db::books(root, "PRST1")?
+        crate::device_db::sony_books(root)?
     };
     let new_path = incoming.and_then(|v| v["lpath"].as_str());
     if let (Some(path), Some(meta)) = (new_path, incoming)
@@ -328,7 +329,10 @@ pub(crate) fn plan(
         .map_err(io::Error::other)?;
     let mut touched = BTreeSet::new();
     let mut ranked: BTreeMap<String, Vec<(String, Rank)>> = BTreeMap::new();
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        time_offset,
+        ..Plan::default()
+    };
     let mut by_path: BTreeMap<String, usize> = cache
         .iter()
         .enumerate()
@@ -475,7 +479,11 @@ pub(crate) fn plan(
                             .unwrap_or_else(|| bindery_catalogue::title_sort(title)),
                         size: i64::try_from(file.len()).map_err(io::Error::other)?,
                         modified: chrono::DateTime::<chrono::Utc>::from(file.modified()?)
-                            .timestamp_millis(),
+                            .timestamp_millis()
+                            .checked_add(time_offset)
+                            .ok_or_else(|| {
+                                io::Error::other("Sony modification date is out of range")
+                            })?,
                     },
                 );
             }

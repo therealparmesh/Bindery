@@ -58,24 +58,44 @@ pub(crate) fn has(db: &Connection, table: &str, column: &str) -> rusqlite::Resul
     )
 }
 
-fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
+fn sony(root: &Path, db: &Connection) -> rusqlite::Result<(Vec<DeviceBook>, i64)> {
     let mut collections = groups(
         db,
         "SELECT books.file_path, collection.title FROM collections JOIN books ON books._id=collections.content_id JOIN collection ON collection._id=collections.collection_id WHERE typeof(collection.title)='text' AND typeof(books.file_path)='text' ORDER BY collection.title",
     )?;
-    let mut stmt =
-        db.prepare("SELECT file_path,title,author FROM books WHERE typeof(file_path)='text'")?;
+    let modified = if has(db, "books", "modified_date")? {
+        "modified_date"
+    } else {
+        "NULL"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT file_path,title,author,{modified} FROM books WHERE typeof(file_path)='text'"
+    ))?;
+    // PRS-T1 firmware can store local wall time as UTC. Use the most
+    // common offset, breaking ties in database order just as calibre does.
+    let mut offsets = BTreeMap::new();
     let mut rows = stmt.query([])?;
     let mut books = Vec::new();
     while let Some(row) = rows.next()? {
         let path: String = row.get(0)?;
-        if !local(&path)
-            || !root
-                .join(&path)
-                .canonicalize()
-                .is_ok_and(|p| p.starts_with(root) && p.is_file())
-        {
+        if !local(&path) {
             continue;
+        }
+        let Ok(real) = root.join(&path).canonicalize() else {
+            continue;
+        };
+        if !real.starts_with(root) || !real.is_file() {
+            continue;
+        }
+        if let Ok(stored) = row.get::<_, i64>(3)
+            && let Ok(time) = real.metadata().and_then(|m| m.modified())
+            && let Some(delta) =
+                stored.checked_sub(chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis())
+        {
+            let entry = offsets
+                .entry(delta)
+                .or_insert((0usize, std::cmp::Reverse(books.len())));
+            entry.0 += 1;
         }
         books.push(DeviceBook {
             uuid: None,
@@ -95,7 +115,11 @@ fn sony(root: &Path, db: &Connection) -> rusqlite::Result<Vec<DeviceBook>> {
                 .collect(),
         });
     }
-    Ok(books)
+    let offset = offsets
+        .into_iter()
+        .max_by_key(|(_, rank)| *rank)
+        .map_or(0, |(delta, _)| delta);
+    Ok((books, offset))
 }
 
 pub(crate) fn kobo(
@@ -116,11 +140,11 @@ pub(crate) fn kobo(
     .map_err(io::Error::other)
 }
 
-pub(crate) fn books(root: &Path, _model: &str) -> io::Result<Vec<DeviceBook>> {
-    let mut books = sony(root, &connection(root, "Sony_Reader/database/books.db")?)
+pub(crate) fn sony_books(root: &Path) -> io::Result<(Vec<DeviceBook>, i64)> {
+    let (mut books, offset) = sony(root, &connection(root, "Sony_Reader/database/books.db")?)
         .map_err(io::Error::other)?;
     books.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(books)
+    Ok((books, offset))
 }
 
 #[cfg(test)]
@@ -136,7 +160,7 @@ mod tests {
             (
                 "KOBOTOUCH",
                 ".kobo/KoboReader.sqlite",
-                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded); CREATE TABLE ShelfContent(ContentId, ShelfName, _IsDeleted); INSERT INTO content VALUES('file:///mnt/onboard/test.epub',NULL,'Fixture','A & B','application/epub+zip','true'),('other','chapter','Part',NULL,'text/plain','true'),('file:///mnt/sd/test.epub',NULL,'External',NULL,'application/epub+zip','true'); INSERT INTO ShelfContent VALUES('file:///mnt/onboard/test.epub','Paris','false'),('file:///mnt/onboard/test.epub','Rome','true');",
+                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded); CREATE TABLE ShelfContent(ContentId, ShelfName, _IsDeleted); INSERT INTO content VALUES(123,NULL,'Bad ID',NULL,'application/epub+zip','true'),('file:///mnt/onboard/test.epub',NULL,'Fixture','A & B','application/epub+zip','true'),('other','chapter','Part',NULL,'text/plain','true'),('file:///mnt/sd/test.epub',NULL,'External',NULL,'application/epub+zip','true'); INSERT INTO ShelfContent VALUES('file:///mnt/onboard/test.epub','Paris','false'),('file:///mnt/onboard/test.epub','Rome','true');",
             ),
             (
                 "PRST1",
@@ -152,7 +176,7 @@ mod tests {
                 .unwrap();
             let before = fs::read(&path).unwrap();
             let records = if model == "PRST1" {
-                books(&root, model).unwrap()
+                sony_books(&root).unwrap().0
             } else {
                 let p = crate::drivers()
                     .into_iter()

@@ -93,7 +93,12 @@ pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<
                     db.execute("UPDATE collections SET added_order=? WHERE collection_id=? AND content_id=?",params![index as i64,group,id])?;
                 }
                 None => {
-                    db.execute("INSERT INTO collections(collection_id,content_id,added_order) VALUES(?,?,?)",params![group,id,index as i64])?;
+                    if store != 0 && crate::device_db::has(db, "collections", "_id")? {
+                        let row = next_sql_id(db, "collections", 4_294_967_297)?;
+                        db.execute("INSERT INTO collections(_id,collection_id,content_id,added_order) VALUES(?,?,?,?)",params![row,group,id,index as i64])?;
+                    } else {
+                        db.execute("INSERT INTO collections(collection_id,content_id,added_order) VALUES(?,?,?)",params![group,id,index as i64])?;
+                    }
                 }
             }
         }
@@ -260,6 +265,30 @@ mod tests {
         .unwrap();
         sql(&db, &plan, 0).unwrap();
         assert!(db.query_row("SELECT periodical_name='Daily Post' AND publication_date=? AND conforms_to IS NULL AND description IS NULL FROM books", [date], |row| row.get::<_,bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn card_collection_and_membership_use_the_card_id_range() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE books (_id INTEGER, file_path TEXT);
+             INSERT INTO books VALUES (4294967297, 'Book.epub');
+             CREATE TABLE collection (_id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, source_id INTEGER);
+             CREATE TABLE collections (_id INTEGER PRIMARY KEY AUTOINCREMENT, collection_id INTEGER, content_id INTEGER, added_order INTEGER);",
+        ).unwrap();
+        let mut plan = Plan::default();
+        plan.order.insert("Series".into(), vec!["Book.epub".into()]);
+        sql(&db, &plan, 1).unwrap();
+        sql(&db, &plan, 1).unwrap();
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM collections c JOIN collection g ON g._id=c.collection_id
+             WHERE c._id=4294967297 AND g._id=4294967297 AND c.content_id=4294967297",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

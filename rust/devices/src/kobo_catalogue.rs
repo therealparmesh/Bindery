@@ -73,7 +73,11 @@ impl Reader {
     fn visible(&self, r: &Row<'_>, downloaded: bool, access: i64, userid: Option<&str>) -> bool {
         let opt = &self.options;
         let expiry = field(r, "___ExpirationStatus");
-        let expired = expiry.as_deref() == Some("3");
+        // Touch selects FavouritesIndex together with expiration from v16.
+        // On reduced schemas calibre falls back to a query without expiry.
+        let expired = expiry.as_deref() == Some("3")
+            || (self.legacy || r.as_ref().column_index("FavouritesIndex").is_ok())
+                && matches!(r.get_ref("___ExpirationStatus"), Ok(ValueRef::Null));
         let type6 = field(r, "ContentType").as_deref() == Some("6");
         if !self.legacy && (self.version >= 71 || self.overdrive) {
             let store = matches!(access, 1 | 2) || (self.overdrive && matches!(access, 8 | 9));
@@ -191,7 +195,7 @@ pub(crate) fn books(
     let conf = &settings["extra_customization"];
     let options = if legacy {
         Visibility {
-            show_archived_books: conf[3].as_bool().unwrap_or(false),
+            show_archived_books: conf[3].as_bool().unwrap_or(true),
             show_previews: !conf[4].as_bool().unwrap_or(false),
             show_recommendations: conf[5].as_bool().unwrap_or(false),
         }
@@ -230,7 +234,9 @@ pub(crate) fn books(
     let mut rows = stmt.query([])?;
     let mut books = Vec::new();
     while let Some(r) = rows.next()? {
-        let id: String = r.get("ContentID")?;
+        let Ok(id) = r.get::<_, String>("ContentID") else {
+            continue;
+        };
         let mime = field(r, "MimeType").unwrap_or_default();
         let access = field(r, "Accessibility")
             .and_then(|a| a.parse::<i64>().ok())
@@ -377,4 +383,47 @@ pub(crate) fn books(
         });
     }
     Ok(books)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_expiration_is_distinct_from_an_older_missing_column() {
+        let db = Connection::open_in_memory().unwrap();
+        let mut reader = Reader {
+            legacy: false,
+            version: 65,
+            overdrive: false,
+            series_list: false,
+            stats: false,
+            tolino: false,
+            options: Visibility::default(),
+        };
+        let visible = |r: &Reader, fields: &str| {
+            db.query_row(&format!("SELECT {fields}"), [], |row| {
+                Ok(r.visible(row, true, -1, None))
+            })
+            .unwrap()
+        };
+        let null = "NULL AS ___ExpirationStatus, 6 AS ContentType, 0 AS FavouritesIndex";
+        assert!(visible(
+            &reader,
+            "NULL AS ___ExpirationStatus, 6 AS ContentType"
+        ));
+        assert!(!visible(&reader, null));
+        assert!(visible(&reader, "6 AS ContentType"));
+        reader.options.show_archived_books = true;
+        assert!(!visible(&reader, null));
+        assert!(visible(
+            &reader,
+            "NULL AS ___ExpirationStatus, 16 AS ContentType, 0 AS FavouritesIndex"
+        ));
+        reader.version = 71;
+        assert!(visible(&reader, null));
+        reader.legacy = true;
+        reader.version = 8;
+        assert!(!visible(&reader, null));
+    }
 }

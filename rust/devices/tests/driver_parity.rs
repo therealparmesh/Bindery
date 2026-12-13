@@ -929,6 +929,11 @@ fn user_defined_driver_matches_an_explicit_revision_including_ffff() {
     assert!(!ffff_bcd.candidate(0x2237, 0x4232, 0x0110));
     assert!(ffff_bcd.candidate(0x2237, 0x4232, 0xffff));
 
+    for invalid in ["not hex", "0x0x12", "0x10000"] {
+        let mut bad = base.clone();
+        bad.apply_user_defined(&json!({"extra_customization":["0x2237","0x4232",invalid]}));
+        assert!(!bad.candidate(0x2237, 0x4232, 0x0110));
+    }
     let mut exact_bcd = base;
     exact_bcd.apply_user_defined(&json!({
         "extra_customization": ["0x2237", "0x4232", "0x0200"]
@@ -1637,6 +1642,35 @@ fn kindle_fresh_sdr_apnx_and_cover_restore_filters_non_thumbnails() {
     );
 }
 
+fn create_prst1_db(dev: &Path) -> PathBuf {
+    fs::create_dir_all(dev.join("Sony_Reader/database")).unwrap();
+    let sony_db = dev.join("Sony_Reader/database/books.db");
+    let conn = Connection::open(&sony_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE books (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT, author TEXT, kana_title TEXT, kana_author TEXT,
+                    title_key TEXT, author_key TEXT, source_id INTEGER, added_date INTEGER,
+                    modified_date INTEGER, reading_time INTEGER, purchased_date INTEGER,
+                    file_path TEXT, file_name TEXT, file_size INTEGER, thumbnail TEXT,
+                    mime_type TEXT, corrupted INTEGER, expiration_date INTEGER,
+                    prevent_delete INTEGER, sony_id TEXT, periodical_name TEXT,
+                    kana_periodical_name TEXT, description TEXT, conforming_ps INTEGER
+                 );
+                 CREATE TABLE collection (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT, kana_title TEXT, source_id INTEGER, uuid TEXT
+                 );
+                 CREATE TABLE collections (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    collection_id INTEGER, content_id INTEGER, added_order INTEGER
+                 );",
+    )
+    .unwrap();
+    drop(conn);
+    sony_db
+}
+
 #[test]
 fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
     run_in_isolated_config(
@@ -1647,7 +1681,6 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
             let lib = dir.path().join("Library");
             let dev = dir.path().join("Sony");
             bindery_catalogue::create(&lib).unwrap();
-            fs::create_dir_all(dev.join("Sony_Reader/database")).unwrap();
 
             let src = dir.path().join("sony.txt");
             fs::write(&src, "Sony test body").unwrap();
@@ -1680,31 +1713,7 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
                 .unwrap();
             drop(lib_conn);
 
-            // Create minimal PRST1 books.db
-            let sony_db = dev.join("Sony_Reader/database/books.db");
-            let conn = Connection::open(&sony_db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE books (
-                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT, author TEXT, kana_title TEXT, kana_author TEXT,
-                    title_key TEXT, author_key TEXT, source_id INTEGER, added_date INTEGER,
-                    modified_date INTEGER, reading_time INTEGER, purchased_date INTEGER,
-                    file_path TEXT, file_name TEXT, file_size INTEGER, thumbnail TEXT,
-                    mime_type TEXT, corrupted INTEGER, expiration_date INTEGER,
-                    prevent_delete INTEGER, sony_id TEXT, periodical_name TEXT,
-                    kana_periodical_name TEXT, description TEXT, conforming_ps INTEGER
-                 );
-                 CREATE TABLE collection (
-                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT, kana_title TEXT, source_id INTEGER, uuid TEXT
-                 );
-                 CREATE TABLE collections (
-                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    collection_id INTEGER, content_id INTEGER, added_order INTEGER
-                 );",
-            )
-            .unwrap();
-            drop(conn);
+            let sony_db = create_prst1_db(&dev);
 
             fs::write(
                 cfg.join("global.py.json"),
@@ -1747,6 +1756,11 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
                 br#"{"extra_customization":["series, tags",false,true,false]}"#,
             )
             .unwrap();
+            // Teach the driver the reader's one-hour clock offset before reconnect.
+            Connection::open(&sony_db)
+                .unwrap()
+                .execute("UPDATE books SET modified_date=modified_date+3600000", [])
+                .unwrap();
             // Corrupt metadata.calibre entry with stale series/pubdate so reconnect refreshes from library
             let mut cache: Vec<serde_json::Value> =
                 serde_json::from_slice(&fs::read(dev.join("metadata.calibre")).unwrap()).unwrap();
@@ -1782,9 +1796,43 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
                 .query_row("SELECT thumbnail FROM books", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(
-                image::image_dimensions(dev.join(thumb)).unwrap(),
+                image::image_dimensions(dev.join(&thumb)).unwrap(),
                 (108, 144)
             );
+            let check_offset = || {
+                let modified: i64 = db
+                    .query_row("SELECT modified_date FROM books", [], |r| r.get(0))
+                    .unwrap();
+                let timestamp = dev
+                    .join(&mounted[0].path)
+                    .metadata()
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                assert_eq!(
+                    modified - chrono::DateTime::<chrono::Utc>::from(timestamp).timestamp_millis(),
+                    3_600_000
+                );
+            };
+            check_offset();
+            fs::write(
+                cfg.join("global.py.json"),
+                br#"{"manage_device_metadata":"manual"}"#,
+            )
+            .unwrap();
+            fs::remove_file(dev.join(&thumb)).unwrap();
+            folder::open_mounted_for_library(&dev, &sony_prof, folder::Storage::Main, Some(&lib))
+                .unwrap();
+            // Calibre only fetches library artwork on automatic sync or explicit send.
+            assert!(!dev.join(&thumb).exists());
+            fs::write(
+                cfg.join("device_drivers_PRST1.py.json"),
+                br#"{"extra_customization":["series, tags",true,false,false]}"#,
+            )
+            .unwrap();
+            folder::send_mounted(&dev, &lib, id, &sony_prof, folder::Storage::Main).unwrap();
+            assert!(dev.join(&thumb).is_file());
+            check_offset();
             db.execute_batch(
                 "CREATE TABLE dic_histories AS SELECT _id AS content_id FROM books;
                               CREATE TABLE deleted_markups AS SELECT _id AS content_id FROM books;",
@@ -2199,6 +2247,103 @@ fn converted_kepub_honors_hyphenation_and_stylesheet_switches() {
                 assert!(text.contains("-webkit-hyphenate-limit-chars: 8 3 3;"));
                 assert_eq!(text.contains("letter-spacing: 2.25px;"), modify);
             }
+        },
+    );
+}
+
+/// Real file operations on isolated volumes. MTP and SmartDevice have their
+/// own virtual transport tests. Every mounted profile must round-trip a book.
+#[test]
+fn every_storage_profile_round_trips_a_book() {
+    run_in_isolated_config(
+        "every_storage_profile_round_trips_a_book",
+        "BINDERY_ALL_PROFILES",
+        |cfg| {
+            let library = cfg.join("library");
+            bindery_catalogue::create(&library).unwrap();
+            let epub = cfg.join("source.epub");
+            fs::write(
+                &epub,
+                include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+            )
+            .unwrap();
+            let mut samples = Vec::new();
+            for format in ["epub", "txt", "pdf", "mobi", "fb2"] {
+                let file = epub.with_extension(format);
+                if format != "epub" {
+                    bindery_formats::convert(&epub, &file).unwrap();
+                }
+                let id = bindery_catalogue::add(
+                    &library,
+                    &file,
+                    &bindery_catalogue::Import {
+                        title: format!("Harbour {format}"),
+                        authors: vec!["Ada North".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                samples.push((format, id));
+            }
+            let local = folder::Profile::folder();
+            let profiles = DRIVERS
+                .iter()
+                .filter_map(|d| d.profile.as_ref())
+                .chain([&local]);
+            let mut count = 0;
+            for profile in profiles {
+                let model = &profile.config;
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                match model.as_str() {
+                    "KOBO" | "KOBOTOUCH" => {
+                        let db = create_kobo_db(root, true);
+                        if model == "KOBO" {
+                            Connection::open(db)
+                                .unwrap()
+                                .execute("UPDATE dbversion SET version = 170", [])
+                                .unwrap();
+                        }
+                    }
+                    "PRS505" => {
+                        fs::create_dir_all(root.join("database/cache")).unwrap();
+                        fs::write(root.join("database/cache/media.xml"), r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><records></records></cache>"#).unwrap();
+                    }
+                    "PRST1" => {
+                        create_prst1_db(root);
+                    }
+                    _ => {}
+                }
+                let &(_, id) = samples
+                    .iter()
+                    .find(|(ext, _)| profile.formats.iter().any(|v| v.eq_ignore_ascii_case(ext)))
+                    .unwrap_or_else(|| panic!("missing fixture for {model}"));
+                let slot = folder::Storage::Main;
+                let send = || {
+                    folder::send_mounted(root, &library, id, profile, slot)
+                        .unwrap_or_else(|e| panic!("{model} send failed {e}"))
+                };
+                let first = send();
+                let path = root.join(&first.path);
+                assert!(path.metadata().unwrap().len() > 0, "{model}");
+                assert!(first.uuid.is_some(), "{model}");
+                let reopen = || {
+                    folder::open_mounted_for_library(root, profile, slot, Some(&library))
+                        .unwrap_or_else(|e| panic!("{model} reconnect failed {e}"))
+                };
+                let matches = |b: &DeviceBook| b.path == first.path && b.uuid == first.uuid;
+                assert_eq!(reopen().iter().filter(|b| matches(b)).count(), 1, "{model}");
+                let second = send();
+                assert!(matches(&second), "{model}");
+                let books = reopen();
+                assert_eq!(books.len(), 1, "{model}");
+                assert!(matches(&books[0]), "{model}");
+                folder::remove_mounted(root, Some(profile), slot, &books[0])
+                    .unwrap_or_else(|e| panic!("{model} remove failed {e}"));
+                assert!(!path.exists() && reopen().is_empty(), "{model}");
+                count += 1;
+            }
+            assert_eq!(count, 104);
         },
     );
 }
