@@ -71,6 +71,7 @@ pub(crate) struct Devices {
     pub mounted_selected: Option<usize>,
     confirm_mounted: Option<std::path::PathBuf>,
     pub(crate) driver_editor: Option<DriverEditor>,
+    pub(crate) storage_edit: Option<TextEdit>,
     kobo_shelf: TextEdit,
     pub(crate) kobo_visibility: Option<bindery_devices::kobo_catalogue::Visibility>,
     pub(crate) kobo_cover: Option<kobo::CoverEditor>,
@@ -112,6 +113,7 @@ impl Default for Devices {
             mounted_selected: None,
             confirm_mounted: None,
             driver_editor: None,
+            storage_edit: None,
             kobo_shelf: TextEdit::new(""),
             kobo_visibility: None,
             kobo_cover: None,
@@ -156,6 +158,7 @@ impl Devices {
         self.selected = None;
         self.confirm_delete = false;
         self.driver_editor = None;
+        self.storage_edit = None;
         self.kobo_cover = None;
         self.kobo_epub = None;
         self.status.clear();
@@ -182,6 +185,7 @@ impl Devices {
     fn clear_mounted_editors(&mut self) {
         self.mounted_selected = None;
         self.driver_editor = None;
+        self.storage_edit = None;
         self.kobo_cover = None;
         self.kobo_epub = None;
         self.confirm_mounted = None;
@@ -558,6 +562,7 @@ impl State {
     pub(super) fn read_mounted(&mut self, dir: PathBuf, model: Option<Mounted>) {
         let library = self.root();
         self.run("Reading reader storage…", move || {
+            let mut model = model;
             let books = match &model {
                 Some(m) => folder::open_mounted_for_library(
                     &dir,
@@ -568,6 +573,11 @@ impl State {
                 None => folder::folder_books(&dir),
             }
             .map_err(|e| e.to_string())?;
+            if let Some(m) = &mut model
+                && let Ok(Some(name)) = folder::storage_name(&dir, &m.profile)
+            {
+                m.name = name;
+            }
             Ok(Update::Folder(
                 dir,
                 books,
@@ -575,6 +585,28 @@ impl State {
                 String::new(),
                 crate::theme::StatusLevel::Info,
             ))
+        });
+    }
+    fn rename_mounted(&mut self) {
+        let (Some(dir), Some(mut model), Some(edit)) = (
+            self.devices.folder.clone(),
+            self.devices.model.clone(),
+            &self.devices.storage_edit,
+        ) else {
+            return;
+        };
+        let library = self.root();
+        model.name = edit.text.clone();
+        self.run("Saving reader storage name…", move || {
+            folder::rename_storage(
+                &dir,
+                &model.profile,
+                model.storage,
+                library.as_deref(),
+                &model.name,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(Update::StorageRenamed(dir, model.name))
         });
     }
     fn remove_mounted(&mut self) {
@@ -1603,6 +1635,51 @@ fn folder_card(s: &State, p: Palette) -> El {
         |s, _| s.update_mounted_metadata(),
     ));
     if d.model.is_some() {
+        if let Some(edit) = &d.storage_edit {
+            device_actions = device_actions
+                .child(
+                    text_field(
+                        edit,
+                        "mounted-storage-name",
+                        "Storage name",
+                        "Storage name…",
+                        p,
+                        !s.busy,
+                        |s: &mut State| {
+                            s.devices
+                                .storage_edit
+                                .as_mut()
+                                .unwrap_or(&mut s.scratch_edit)
+                        },
+                    )
+                    .w(200.),
+                )
+                .child(filled_button(
+                    "mounted-save-name",
+                    "Save name",
+                    p,
+                    !s.busy && !edit.text.trim().is_empty(),
+                    |s, _| s.rename_mounted(),
+                ))
+                .child(button(
+                    "mounted-cancel-name",
+                    "Cancel",
+                    p,
+                    !s.busy,
+                    |s, _| s.devices.storage_edit = None,
+                ));
+        } else {
+            device_actions = device_actions.child(button(
+                "mounted-rename",
+                "Rename storage",
+                p,
+                !s.busy,
+                |s, _| {
+                    s.devices.storage_edit =
+                        s.devices.model.as_ref().map(|m| TextEdit::new(&m.name));
+                },
+            ));
+        }
         device_actions = device_actions.child(button(
             "mounted-eject",
             "Eject reader",
@@ -2203,6 +2280,43 @@ mod transfer_tests {
         };
         assert_eq!(books.len(), 2, "{msg}");
         assert!(books.iter().all(|b| b.path.ends_with(".epub")));
+    }
+
+    #[test]
+    fn mounted_card_name_survives_reconnect_without_changing_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let model = Mounted {
+            name: "Default".into(),
+            profile: Box::new(folder::Profile::folder()),
+            storage: folder::Storage::CardA,
+        };
+        let path = root.join(model.profile.drive_info_names().0);
+        fs::write(
+            &path,
+            r#"{"device_store_uuid":"abc","device_name":"Original","vendor":17}"#,
+        )
+        .unwrap();
+        let mut s = State::default();
+        let complete = |s: &mut State| {
+            let result = wait_job(s);
+            s.apply_update(Ok(result), None);
+        };
+        s.read_mounted(root.into(), Some(model.clone()));
+        complete(&mut s);
+        assert_eq!(s.devices.model.as_ref().unwrap().name, "Original");
+        s.devices.storage_edit = Some(TextEdit::new("My card"));
+        s.rename_mounted();
+        complete(&mut s);
+        assert!(s.devices.storage_edit.is_none());
+        s.devices.disconnect_folder();
+        s.read_mounted(root.into(), Some(model));
+        complete(&mut s);
+        assert_eq!(s.devices.model.as_ref().unwrap().name, "My card");
+        let info: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(info["location_code"], "A");
+        assert_eq!(info["device_store_uuid"], "abc");
+        assert_eq!(info["vendor"], 17);
     }
 
     #[test]

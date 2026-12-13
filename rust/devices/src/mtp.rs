@@ -659,8 +659,16 @@ mod tests {
             cover_warning: None,
             catalogue: Default::default(),
         };
-        device.connect_catalogue(Some("one")).unwrap();
         let vols = device.volumes().unwrap();
+        let first = vols.iter().find(|v| v.writable).unwrap();
+        device
+            .rename_storage(first.id, "Before connection")
+            .unwrap();
+        assert_eq!(
+            device.storage_name(first.id).as_deref(),
+            Some("Before connection")
+        );
+        device.connect_catalogue(Some("one")).unwrap();
         let mut writable = 0;
         for v in &vols {
             let i = v.label.strip_prefix("Storage ").unwrap();
@@ -686,6 +694,8 @@ mod tests {
             device.rename_storage(v.id, "My reader").unwrap();
             assert_eq!(info()["device_store_uuid"], before["device_store_uuid"]);
             assert_eq!(info()["device_name"], "My reader");
+            assert_eq!(info()["last_library_uuid"], "one");
+            assert_eq!(info()["location_code"], before["location_code"]);
         }
         assert_eq!(writable, 3);
     }

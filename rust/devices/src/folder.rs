@@ -1524,11 +1524,38 @@ fn scan_mounted(
     Ok(books)
 }
 
+/// Calibre stores a separate display name for each mounted volume.
+pub fn storage_name(root: &Path, profile: &Profile) -> io::Result<Option<String>> {
+    let root = check_root(root)?;
+    let (name, fallback) = profile.drive_info_names();
+    let info = Value::Object(read_device_json(&root, name, Some(fallback))?);
+    Ok(info["device_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned))
+}
+
+pub fn rename_storage(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+    library: Option<&Path>,
+    name: &str,
+) -> io::Result<()> {
+    if name.trim().is_empty() {
+        return Err(io::Error::other("Enter a storage name"));
+    }
+    let root = check_root(root)?;
+    let _lock = device_lock(&root)?;
+    update_driveinfo(&root, profile, storage, library, Some(name))
+}
+
 fn update_driveinfo(
     root: &Path,
     profile: &Profile,
     storage: Storage,
     library: Option<&Path>,
+    new_name: Option<&str>,
 ) -> io::Result<()> {
     let (name, fallback) = profile.drive_info_names();
     let path = root.join(name);
@@ -1536,7 +1563,9 @@ fn update_driveinfo(
     if info["device_store_uuid"].as_str().is_none_or(str::is_empty) {
         info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
     }
-    if info["device_name"].as_str().is_none_or(str::is_empty) {
+    if let Some(name) = new_name {
+        info["device_name"] = json!(name);
+    } else if info["device_name"].as_str().is_none_or(str::is_empty) {
         info["device_name"] =
             json!(profile.mounted_name((storage == Storage::Main).then_some(root)));
     }
@@ -1583,7 +1612,9 @@ pub fn open_mounted_for_library(
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
         let _ = crate::kindle::restore(&checked);
     }
-    let _ = update_driveinfo(&checked, profile, storage, library);
+    if let Ok(_lock) = device_lock(&checked) {
+        let _ = update_driveinfo(&checked, profile, storage, library, None);
+    }
     let books = scan_mounted(&checked, profile, storage, true)?;
     let manage_mode = config_file("global.py.json")
         .ok()
@@ -2330,7 +2361,7 @@ pub fn send_mounted(
             return Err(e);
         }
     }
-    let _ = update_driveinfo(&root, &profile, storage, Some(&library));
+    let _ = update_driveinfo(&root, &profile, storage, Some(&library), None);
     if crate::kindle::newer(&profile.config) && storage == Storage::Main {
         let _ = crate::kindle::upload(
             &root,
@@ -2799,6 +2830,6 @@ mod driver_prefs_tests {
         fs::remove_file(dev.join(".metadata.calibre")).unwrap();
 
         std::os::unix::fs::symlink(&outside, dev.join("driveinfo.calibre")).unwrap();
-        assert!(update_driveinfo(&dev, &Profile::folder(), Storage::Main, None).is_err());
+        assert!(update_driveinfo(&dev, &Profile::folder(), Storage::Main, None, None).is_err());
     }
 }

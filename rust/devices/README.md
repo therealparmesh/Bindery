@@ -22,6 +22,7 @@
 
 ## Key Behaviors
 
+- **Storage names**. Rename storage changes the Calibre display name for the selected mounted or MTP volume. Each card keeps its own identity. The operating system volume label stays unchanged.
 - **USB metadata**. Readers that permit filename metadata use the final component of the save template for new books when metadata reading is disabled. Changed books are read again. Opening a generic writable reader reconciles external additions and removals with `metadata.calibre` and preserves an unreadable cache.
 - **Kobo imports**. Adding a sideloaded `.kepub.epub` to the library removes Kobo markup on a private copy. Encrypted books retain their original bytes. If cleanup fails, the original is imported with a warning. Saving a reader file directly keeps its original bytes.
 

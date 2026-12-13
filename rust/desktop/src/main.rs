@@ -65,6 +65,7 @@ enum Update {
         String,
         theme::StatusLevel,
     ),
+    StorageRenamed(PathBuf, String),
     FolderEjected(String),
     Catalogue(Library, String, theme::StatusLevel),
     CreatedEmptyBook(Library, i64),
@@ -869,6 +870,15 @@ impl State {
                 self.devices.set_mounted_folder(dir, books, model);
                 self.sync_on_device_filter();
                 self.set_status(msg, level);
+            }
+            Update::StorageRenamed(dir, name) => {
+                if self.devices.folder.as_ref() == Some(&dir)
+                    && let Some(model) = &mut self.devices.model
+                {
+                    model.name = name;
+                    self.devices.storage_edit = None;
+                    self.set_status("Storage renamed.", crate::theme::StatusLevel::Success);
+                }
             }
             Update::FolderEjected(msg) => {
                 self.devices.disconnect_folder();

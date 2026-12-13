@@ -33,6 +33,7 @@ pub(super) struct Session {
     pub(super) operation: Mutex<()>,
     books: Mutex<HashMap<u64, Vec<CatalogueBook>>>,
     names: Mutex<HashMap<u64, String>>,
+    library_uuid: Mutex<Option<String>>,
 }
 pub(super) type Catalogues = Arc<Session>;
 
@@ -245,82 +246,92 @@ impl Reader {
         self.catalogue.names.lock().ok()?.get(&volume).cloned()
     }
 
+    async fn writable_storages(&self) -> io::Result<Vec<Storage>> {
+        let mut storages = self.device.storages().await.map_err(io::Error::other)?;
+        storages.retain(|s| s.info().is_writable);
+        order_storages(&mut storages, Storage::info);
+        Ok(storages)
+    }
+
+    async fn update_drive_info(
+        &self,
+        storage: &Storage,
+        location: &str,
+        library_uuid: Option<&str>,
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        let parent = self.cache_parent(storage).await?;
+        let mut info = json_file(storage, parent, "driveinfo.calibre").await?;
+        if !info.is_object() {
+            info = json!({});
+        }
+        let volume = storage.id().0;
+        if let Some(name) = name {
+            info["device_name"] = json!(name);
+        }
+        info["last_library_uuid"] = json!(library_uuid);
+        stamp_identity(&mut info, self.device.device_info(), storage.info());
+        info["location_code"] = json!(location);
+        info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
+        info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
+        self.put_catalogue_file(
+            storage,
+            parent,
+            "driveinfo.calibre",
+            serde_json::to_vec(&info)?,
+        )
+        .await?;
+        self.catalogue
+            .names
+            .lock()
+            .map_err(|_| io::Error::other("MTP session was interrupted"))?
+            .insert(
+                volume,
+                info["device_name"].as_str().unwrap_or_default().to_owned(),
+            );
+        Ok(())
+    }
+
     pub fn rename_storage(&self, volume: u64, name: &str) -> io::Result<()> {
         if name.trim().is_empty() {
             return Err(io::Error::other("Enter a storage name"));
         }
         let _operation = self.operation()?;
         block_on(async {
-            let storage = self
-                .device
-                .storage(StorageId(volume))
-                .await
-                .map_err(io::Error::other)?;
-            if !storage.info().is_writable {
-                return Err(io::Error::other("Reader storage is read-only"));
-            }
-            let parent = self.cache_parent(&storage).await?;
-            let mut info = json_file(&storage, parent, "driveinfo.calibre").await?;
-            if !info.is_object() || info["device_store_uuid"].is_null() {
-                return Err(io::Error::other(
-                    "Reconnect the reader to load its storage identity",
-                ));
-            }
-            info["device_name"] = json!(name);
-            info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
-            self.put_catalogue_file(
-                &storage,
-                parent,
-                "driveinfo.calibre",
-                serde_json::to_vec(&info)?,
-            )
-            .await?;
-            self.catalogue
-                .names
+            let storages = self.writable_storages().await?;
+            let (storage, location) = storages
+                .iter()
+                .zip(["main", "A", "B"])
+                .find(|(s, _)| s.id().0 == volume)
+                .ok_or_else(|| io::Error::other("Reader storage is read-only or unavailable"))?;
+            let library = self
+                .catalogue
+                .library_uuid
                 .lock()
                 .map_err(|_| io::Error::other("MTP session was interrupted"))?
-                .insert(volume, name.to_owned());
-            Ok(())
+                .clone();
+            self.update_drive_info(storage, location, library.as_deref(), Some(name))
+                .await
         })
     }
 
     pub fn connect_catalogue(&self, library_uuid: Option<&str>) -> io::Result<()> {
         let _operation = self.operation()?;
+        *self
+            .catalogue
+            .library_uuid
+            .lock()
+            .map_err(|_| io::Error::other("MTP session was interrupted"))? =
+            library_uuid.map(str::to_owned);
         block_on(async {
-            let mut storages: Vec<_> = self
-                .device
-                .storages()
-                .await
-                .map_err(io::Error::other)?
-                .into_iter()
-                .filter(|s| s.info().is_writable)
-                .collect();
-            order_storages(&mut storages, Storage::info);
-            for (storage, location) in storages.iter().zip(["main", "A", "B"]) {
-                let parent = self.cache_parent(storage).await?;
-                let mut info = json_file(storage, parent, "driveinfo.calibre").await?;
-                if !info.is_object() {
-                    info = json!({});
-                }
-                stamp_identity(&mut info, self.device.device_info(), storage.info());
-                info["location_code"] = json!(location);
-                info["last_library_uuid"] = json!(library_uuid);
-                info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
-                info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
-                self.put_catalogue_file(
-                    storage,
-                    parent,
-                    "driveinfo.calibre",
-                    serde_json::to_vec(&info)?,
-                )
-                .await?;
-                if let Some(name) = info["device_name"].as_str() {
-                    self.catalogue
-                        .names
-                        .lock()
-                        .map_err(|_| io::Error::other("MTP session was interrupted"))?
-                        .insert(storage.id().0, name.to_owned());
-                }
+            for (storage, location) in self
+                .writable_storages()
+                .await?
+                .iter()
+                .zip(["main", "A", "B"])
+            {
+                self.update_drive_info(storage, location, library_uuid, None)
+                    .await?;
                 self.sync_catalogue(storage, None).await?;
             }
             Ok(())
