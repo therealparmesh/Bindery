@@ -15,6 +15,7 @@ pub use roxmltree as xml;
 mod docx_metadata;
 mod edit;
 mod fb2_metadata;
+mod kepub;
 mod kindle_authors;
 mod kindle_metadata;
 mod metadata;
@@ -25,6 +26,7 @@ mod rtf_metadata;
 mod search_text;
 
 pub use edit::{edit_epub, split_authors, split_identifier_pairs};
+pub use kepub::unkepubify_staged;
 pub use metadata::{BookMetadata, epub_has_encrypted_content, read_metadata, read_opf_metadata};
 pub use search_text::searchable_text;
 

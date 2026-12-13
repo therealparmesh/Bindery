@@ -826,15 +826,28 @@ impl State {
             let Some(library) = self.root() else { return };
             let title = book.title.clone();
             let rel = book.path;
+            let sideloaded = self
+                .devices
+                .model
+                .as_ref()
+                .is_some_and(|m| m.profile.kobo())
+                && rel.to_ascii_lowercase().ends_with(".kepub.epub");
             self.run("Adding mounted reader book…", move || {
                 let source = resolve_mounted_source(&folder, &rel)?;
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let local = temp.path().join(name);
                 let local =
                     bindery_devices::stage_mounted(&source, &local).map_err(|e| e.to_string())?;
+                let cleanup_warning = if sideloaded {
+                    bindery_formats::unkepubify_staged(&local).err().map(|e| {
+                        format!("Imported the original Kobo file because EPUB cleanup failed. {e}")
+                    })
+                } else {
+                    None
+                };
                 let (_, warning) =
                     bindery_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
-                let (msg, level) = match warning {
+                let (msg, level) = match warning.or(cleanup_warning) {
                     Some(w) => (w, crate::theme::StatusLevel::Info),
                     None => (
                         format!("Added “{title}”."),

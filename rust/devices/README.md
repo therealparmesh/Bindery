@@ -22,6 +22,9 @@
 
 ## Key Behaviors
 
+- **USB metadata**. Readers that permit filename metadata use the final component of the save template for new books when metadata reading is disabled. Changed books are read again. Opening a generic writable reader reconciles external additions and removals with `metadata.calibre` and preserves an unreadable cache.
+- **Kobo imports**. Adding a sideloaded `.kepub.epub` to the library removes Kobo markup on a private copy. Encrypted books retain their original bytes. If cleanup fails, the original is imported with a warning. Saving a reader file directly keeps its original bytes.
+
 - **Existing book files** — Mounted storage, MTP, wireless readers and Xteink X4 allow replacement only when the reader record and incoming book have matching, nonempty UUIDs. If either UUID is missing or they differ, Bindery skips the transfer and reports the filename. Choose a different filename to keep both books. Removing the old file first also allows a new transfer. Reader identity comes from the device inventory or catalogue. A stale record cannot prove the file contents are unchanged.
 - **Sony PRS-505 storage cards** — When main storage and cards are available together, Bindery reserves distinct source and record IDs, updates playlist references and preserves reading positions. Duplicate record IDs within one card stop the repair before any index is written.
 - **Sony PRS-T1 database repair** — Sending a book or syncing a cached library repairs IDs below the storage range and updates linked annotations, bookmarks and collections in the same transaction. As in calibre, sync removes orphaned collection links and reading records with no matching book. Dictionary history and deleted markups are exempt from orphan cleanup.
