@@ -145,6 +145,12 @@ pub(super) fn firmware(main: &Path) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// Pre-shelf KOBO readers support targeted content edits, but not Touch
+/// metadata or shelf writes. Never infer support from a missing version.
+pub(super) fn pre_shelf(legacy: bool, version: i64) -> bool {
+    legacy && (1..53).contains(&version)
+}
+
 /// All Kobo database writes must honor the model's schema and firmware limits.
 /// KoboTouch checks the major/minor pair only. The last number is a build.
 pub(crate) fn check_database(

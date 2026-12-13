@@ -67,6 +67,17 @@ impl Artwork {
     }
 }
 
+pub(crate) const BOOK_REFS: &[&str] = &[
+    "collections",
+    "annotation",
+    "bookmark",
+    "current_position",
+    "freehand",
+    "history",
+    "layout_cache",
+    "preference",
+];
+
 pub(crate) fn t1(
     root: &Path,
     rel: &Path,
@@ -87,6 +98,7 @@ pub(crate) fn t1(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
+    index::repair(&tx, store).map_err(io::Error::other)?;
     let lpath = rel.to_string_lossy().replace('\\', "/");
     let title = book.metadata["title"].as_str().unwrap_or("Unknown");
     let author = author(&book.metadata, settings, true);
@@ -713,8 +725,9 @@ pub(crate) fn reconnect(
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        index::sql(&tx, &plan, if storage == Storage::Main { 0 } else { 1 })
-            .map_err(io::Error::other)?;
+        let store = i64::from(storage != Storage::Main);
+        index::repair(&tx, store).map_err(io::Error::other)?;
+        index::sql(&tx, &plan, store).map_err(io::Error::other)?;
         for (path, dir) in &plan.covers {
             if let Some(id) = tx
                 .query_row("SELECT _id FROM books WHERE file_path=?", [path], |row| {

@@ -72,6 +72,21 @@ fn collection_columns(prefs: &Value, legacy: bool) -> &str {
         .unwrap_or_default()
 }
 
+fn reading_status(name: &str) -> Option<i64> {
+    match name {
+        "Im_Reading" => Some(1),
+        "Read" => Some(2),
+        "Closed" => Some(3),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct CollectionTargets {
+    shelves: BTreeSet<String>,
+    status: Option<i64>,
+}
+
 fn shelves_for_book(
     prefs: &Value,
     legacy: bool,
@@ -79,17 +94,19 @@ fn shelves_for_book(
     stored: Option<&bindery_catalogue::template::Stored>,
     exclude: &BTreeSet<String>,
     strict_columns: bool,
-) -> Result<BTreeSet<String>> {
+) -> Result<CollectionTargets> {
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
     let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
-    let mut selected = BTreeSet::new();
+    let mut selected = CollectionTargets::default();
     let mut add = |value: &str| {
         let value = value.trim_matches([' ', ',']);
-        if !value.is_empty()
-            && !exclude.iter().any(|e| e.eq_ignore_ascii_case(value))
-            && !protected(value)
-        {
-            selected.insert(value.to_owned());
+        if value.is_empty() || exclude.iter().any(|e| e.eq_ignore_ascii_case(value)) {
+            return;
+        }
+        if let Some(status) = reading_status(value) {
+            selected.status = Some(status);
+        } else if !protected(value) {
+            selected.shelves.insert(value.to_owned());
         }
     };
     if use_columns {
@@ -282,7 +299,7 @@ fn configured(
         &exclude,
         strict_columns,
     )?;
-    Ok((selected, prefs["create_collections"] == true))
+    Ok((selected.shelves, prefs["create_collections"] == true))
 }
 
 /// Remove or soft-delete empty Kobo bookshelves, preserving protected/system
@@ -719,20 +736,73 @@ pub(crate) fn sync_all_for_device_storage(
 // its exact future ID. Never infer IDs for unmatched books on a normal scan.
 pub(crate) fn after_send(
     main: &Path,
-    product: u16,
+    profile: &Profile,
     library: &Path,
     book: &DeviceBook,
     storage: Storage,
 ) -> Result<usize> {
     sync(
         main,
-        product,
+        profile.usb_product,
         library,
         std::slice::from_ref(book),
-        "KOBOTOUCH",
+        &profile.config,
         Some(storage),
         true,
     )
+}
+
+fn on_selected_storage(id: &str, storage: Option<Storage>) -> bool {
+    let path = id.strip_prefix("file://").unwrap_or(id);
+    match storage {
+        Some(Storage::Main) => path.starts_with("/mnt/onboard/"),
+        Some(Storage::CardA) => path.starts_with("/mnt/sd/"),
+        Some(Storage::CardB) => false,
+        None => path.starts_with("/mnt/onboard/") || path.starts_with("/mnt/sd/"),
+    }
+}
+
+fn supports_status(db: &Connection) -> rusqlite::Result<bool> {
+    Ok(contains_column(db, "content", "ReadStatus")?
+        && contains_column(db, "content", "FirstTimeReading")?
+        && contains_column(db, "content", "DateLastRead")?)
+}
+
+fn set_status(db: &Connection, id: &str, status: i64) -> rusqlite::Result<usize> {
+    let first = if status == 0 { "true" } else { "false" };
+    db.execute(
+        "UPDATE content SET ReadStatus=?1, FirstTimeReading=?2,
+         DateLastRead=CASE WHEN ?1<>0 THEN coalesce(DateLastRead,CURRENT_TIMESTAMP) ELSE DateLastRead END
+         WHERE BookID IS NULL AND ContentID=?3 AND (ReadStatus IS NOT ?1 OR FirstTimeReading IS NOT ?2
+         OR (?1<>0 AND DateLastRead IS NULL))", params![status,first,id])
+}
+
+// The original Kobo stores these four tag-derived collections on content
+// itself, including on firmware without Shelf or ShelfContent tables.
+fn legacy_status(db: &Connection, id: &str, tags: &Value, favourites: bool) -> Result<usize> {
+    let mut status = 0;
+    let mut shortlist = -1;
+    for tag in tags
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if tag == "Shortlist" {
+            shortlist = 1;
+        } else if let Some(value) = reading_status(tag) {
+            status = value;
+        }
+    }
+    let mut changed = set_status(db, id, status)?;
+    if favourites {
+        changed += db.execute(
+            "UPDATE content SET FavouritesIndex=?1 WHERE BookID IS NULL
+            AND ContentID=?2 AND FavouritesIndex IS NOT ?1",
+            params![shortlist, id],
+        )?;
+    }
+    Ok(usize::from(changed != 0))
 }
 
 fn sync(
@@ -763,7 +833,7 @@ fn sync(
         "device_drivers_KOBOTOUCH.py.json"
     };
     let prefs = folder::config_file(config_name)?;
-    if prefs.is_null() || !prefs["manage_collections"].as_bool().unwrap_or(true) {
+    if (!legacy && prefs.is_null()) || !prefs["manage_collections"].as_bool().unwrap_or(true) {
         return Ok(0);
     }
     let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
@@ -774,13 +844,14 @@ fn sync(
         .unwrap_or_default()
         .trim()
         .is_empty();
-    if (!use_columns || columns_empty) && (!use_template || template_empty) {
+    let configured_shelves = (use_columns && !columns_empty) || (use_template && !template_empty);
+    if !legacy && !configured_shelves {
         return Ok(0);
     }
     let global = folder::config_file("global.py.json").unwrap_or(Value::Null);
     let mode = global["manage_device_metadata"].as_str();
     let automatic = matches!(mode, Some("on_send" | "on_connect"));
-    if sending && !automatic {
+    if (sending || prefs.is_null()) && !automatic {
         return Ok(0);
     }
     let remove_stale = !sending && mode == Some("on_connect");
@@ -796,20 +867,45 @@ fn sync(
         &library.join("metadata.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let stored = bindery_catalogue::template::Stored::read(&lib_db)?;
 
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
     let fw = crate::kobo_catalogue::firmware(&root);
-    if crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy).is_err()
+    let supported = crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy).is_ok();
+    if !(supported || crate::kobo_catalogue::pre_shelf(legacy, ver))
         || !table_exists(&tx, "content")?
-        || !table_exists(&tx, "Shelf")?
-        || !table_exists(&tx, "ShelfContent")?
     {
         return Ok(0);
     }
+    let mut changes = 0;
+    let sync_status = automatic && supports_status(&tx)?;
+    if legacy && sync_status {
+        let favourites = ver >= 14 && contains_column(&tx, "content", "FavouritesIndex")?;
+        // Scope resets to matched books on this storage. Unmatched reading history
+        // can belong to another library or a purchased title.
+        for book in books {
+            let Some(id) = kobo_metadata::find_content_id(&tx, book, storage)? else {
+                continue;
+            };
+            if !on_selected_storage(&id, storage) {
+                continue;
+            }
+            if let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? {
+                changes += legacy_status(&tx, &id, &meta["tags"], favourites)?;
+            }
+        }
+    }
+    if !supported
+        || !configured_shelves
+        || !table_exists(&tx, "Shelf")?
+        || !table_exists(&tx, "ShelfContent")?
+    {
+        tx.commit()?;
+        return Ok(changes);
+    }
+    let stored = bindery_catalogue::template::Stored::read(&lib_db)?;
     let has_internal = contains_column(&tx, "Shelf", "InternalName")?;
     let has_type = contains_column(&tx, "Shelf", "Type")?;
     let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(&root)) {
@@ -829,7 +925,6 @@ fn sync(
     } else {
         Action::Add
     };
-    let mut changes = 0usize;
 
     for book in books {
         if book.kobo.as_ref().is_some_and(|k| !k.allows_shelves) {
@@ -850,7 +945,16 @@ fn sync(
         } else {
             continue;
         };
-        let desired = shelves_for_book(&prefs, legacy, &meta, Some(&stored), &exclude, false)?;
+        let targets = shelves_for_book(&prefs, legacy, &meta, Some(&stored), &exclude, false)?;
+        // A Touch with shelves does not reset reading state when a tag disappears.
+        if !legacy
+            && sync_status
+            && let Some(status) = targets.status
+            && on_selected_storage(&content_id, storage)
+        {
+            changes += set_status(&tx, &content_id, status)?;
+        }
+        let desired = targets.shelves;
         let mut current: BTreeSet<String> = {
             let mut stmt = tx.prepare(
                 "SELECT ShelfName FROM ShelfContent \
@@ -902,6 +1006,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn touch_status_is_explicit_and_respects_ignored_collections() {
+        let prefs = json!({"collections_columns":"tags","use_collections_template":true,"collections_template":"{series}"});
+        let meta = json!({"tags":["Read","Fiction"], "series":"Closed"});
+        let targets = |ignore: &[&str]| {
+            shelves_for_book(
+                &prefs,
+                false,
+                &meta,
+                None,
+                &ignore.iter().map(|s| s.to_string()).collect(),
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(targets(&[]).status, Some(3));
+        assert_eq!(targets(&["closed"]).status, Some(2));
+        assert_eq!(targets(&["Closed", "Read"]).status, None);
+        assert_eq!(
+            targets(&[]).shelves,
+            BTreeSet::from(["Fiction".to_string()])
+        );
+    }
+
+    #[test]
     fn unrated_books_do_not_create_zero_star_collections() {
         let prefs = json!({"collections_columns":"rating,#stars"});
         let meta =
@@ -909,6 +1037,7 @@ mod tests {
         assert!(
             shelves_for_book(&prefs, false, &meta, None, &BTreeSet::new(), false)
                 .unwrap()
+                .shelves
                 .is_empty()
         );
     }
@@ -919,7 +1048,7 @@ mod tests {
         let meta = json!({"tags":["Visible","[Private]","OverDrive","Archived","Deleted"],"rating":4,"user_metadata":{"#stars":{"datatype":"rating","#value#":7},"#private":{"datatype":"text","#value#":"[Hidden]"}}});
         let names = shelves_for_book(&prefs, false, &meta, None, &BTreeSet::new(), false).unwrap();
         assert_eq!(
-            names,
+            names.shelves,
             BTreeSet::from(["Visible", "Smith, Jane", "Books", "4.0", "3.5"].map(String::from))
         );
     }

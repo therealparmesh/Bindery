@@ -68,16 +68,7 @@ fn sony_t1(root: &Path, path: &str) -> Result<Plan> {
                 files.push(root.join(name));
             }
         }
-        for table in [
-            "collections",
-            "annotation",
-            "bookmark",
-            "current_position",
-            "freehand",
-            "history",
-            "layout_cache",
-            "preference",
-        ] {
+        for &table in crate::sony::BOOK_REFS {
             if exists(&db, table)? {
                 db.execute(&format!("DELETE FROM {table} WHERE content_id=?"), [id])?;
             }
@@ -117,7 +108,10 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
     let prefs = crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))
         .unwrap_or(serde_json::Value::Null);
     let fw = crate::kobo_catalogue::firmware(&main);
-    crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
+    let pre_shelf = crate::kobo_catalogue::pre_shelf(legacy, ver);
+    if !pre_shelf {
+        crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
+    }
 
     let raw = format!(
         "/mnt/{}/{}",
@@ -139,6 +133,11 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         params![url, raw],
         |r| r.get(0),
     )?;
+    if pre_shelf {
+        // Old firmware lacks modern download flags. Require a recognized
+        // sideloaded type before editing a matching catalogue entry.
+        query += " AND ContentType IN (16,901,999,'16','901','999')";
+    }
     if column(&db, "content", "Accessibility")? {
         query += " AND Accessibility=-1";
     }
@@ -272,6 +271,40 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_shelf_removal_only_removes_the_selected_sideload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".kobo")).unwrap();
+        let db = Connection::open(root.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion(version INTEGER); INSERT INTO dbversion VALUES(14);
+            CREATE TABLE content(ContentID TEXT, BookID TEXT, ContentType TEXT);
+            INSERT INTO content VALUES ('file:///mnt/onboard/A.epub',NULL,'16'),
+            ('chapter','file:///mnt/onboard/A.epub','9'), ('file:///mnt/onboard/B.epub',NULL,'6'),
+            ('file:///mnt/sd/A.epub',NULL,'16');",
+        )
+        .unwrap();
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBO"))
+            .unwrap();
+        assert!(kobo(&root, profile, Storage::Main, "B.epub").is_err());
+        kobo(&root, profile, Storage::Main, "A.epub")
+            .unwrap()
+            .commit()
+            .unwrap();
+        let count:i64=db.query_row("SELECT count(*) FROM content WHERE ContentID IN ('file:///mnt/onboard/B.epub','file:///mnt/sd/A.epub')",[],|r|r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM content", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.execute("UPDATE dbversion SET version=0", []).unwrap();
+        assert!(kobo(&root, profile, Storage::Main, "A.epub").is_err());
+    }
 
     #[test]
     fn kobo_removal_skips_parent_dir_image_id() {

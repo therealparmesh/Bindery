@@ -25,6 +25,79 @@ pub(super) fn next_sql_id(db: &Connection, table: &str, min: i64) -> rusqlite::R
     Ok(next)
 }
 
+// Calibre uses a disjoint 32-bit range for each PRS-T1 storage database.
+// Repair references before inserting a book so a stale row cannot attach to it.
+pub(super) fn repair(db: &rusqlite::Transaction<'_>, store: i64) -> rusqlite::Result<()> {
+    use crate::device_db::has;
+    let mut refs = Vec::new();
+    for &table in super::BOOK_REFS {
+        if has(db, table, "content_id")? {
+            db.execute(
+                &format!("DELETE FROM {table} WHERE content_id NOT IN (SELECT _id FROM books)"),
+                [],
+            )?;
+            refs.push(table);
+        }
+    }
+    let groups = has(db, "collection", "_id")?;
+    let memberships = groups && has(db, "collections", "collection_id")?;
+    if memberships {
+        db.execute(
+            "DELETE FROM collections WHERE collection_id NOT IN (SELECT _id FROM collection)",
+            [],
+        )?;
+    }
+    for table in ["deleted_markups", "dic_histories"] {
+        if has(db, table, "content_id")? {
+            refs.push(table);
+        }
+    }
+    let floor = store << 32;
+    for table in ["books", "collection", "collections"] {
+        if !has(db, table, "_id")? {
+            continue;
+        }
+        let mut stmt = db.prepare(&format!(
+            "SELECT _id FROM {table} WHERE _id < ? ORDER BY _id"
+        ))?;
+        let ids = stmt
+            .query_map([floor], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            continue;
+        }
+        let mut next = next_sql_id(db, table, floor + 1)?;
+        for old in ids {
+            db.execute(
+                &format!("UPDATE {table} SET _id=? WHERE _id=?"),
+                [next, old],
+            )?;
+            if table == "books" {
+                for t in &refs {
+                    db.execute(
+                        &format!("UPDATE {t} SET content_id=? WHERE content_id=?"),
+                        [next, old],
+                    )?;
+                }
+            } else if table == "collection" && memberships {
+                db.execute(
+                    "UPDATE collections SET collection_id=? WHERE collection_id=?",
+                    [next, old],
+                )?;
+            }
+            next = next.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+        // SQLite updates AUTOINCREMENT on insert but not on primary key edits.
+        if db.table_exists(None, "sqlite_sequence")? {
+            db.execute(
+                "UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?",
+                params![next - 1, table, next - 1],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<()> {
     let mut q = db.prepare("SELECT file_path,_id FROM books WHERE typeof(file_path)='text'")?;
     let ids = q
@@ -265,6 +338,44 @@ mod tests {
         .unwrap();
         sql(&db, &plan, 0).unwrap();
         assert!(db.query_row("SELECT periodical_name='Daily Post' AND publication_date=? AND conforms_to IS NULL AND description IS NULL FROM books", [date], |row| row.get::<_,bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn repair_moves_card_references_together_and_rolls_back_on_failure() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE books(_id INTEGER PRIMARY KEY AUTOINCREMENT);
+            CREATE TABLE collection(_id INTEGER PRIMARY KEY AUTOINCREMENT);
+            CREATE TABLE collections(_id INTEGER PRIMARY KEY AUTOINCREMENT, content_id INTEGER, collection_id INTEGER);
+            CREATE TABLE annotation(content_id INTEGER);
+            CREATE TABLE dic_histories(content_id INTEGER);
+            INSERT INTO books VALUES(4),(4294967297);
+            INSERT INTO collection VALUES(2);
+            INSERT INTO collections VALUES(1,4,2),(2,4,3),(3,5,2);
+            INSERT INTO annotation VALUES(4),(5);
+            INSERT INTO dic_histories VALUES(4),(5);").unwrap();
+        for commit in [false, true] {
+            let tx = db.transaction().unwrap();
+            repair(&tx, 1).unwrap();
+            repair(&tx, 1).unwrap();
+            let count = |sql| tx.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count("SELECT count(*) FROM collections"), 1);
+            assert_eq!(count("SELECT count(*) FROM annotation"), 1);
+            assert_eq!(count("SELECT count(*) FROM dic_histories"), 2);
+            assert_eq!(count("SELECT count(*) FROM collections c JOIN annotation a USING(content_id)
+                JOIN dic_histories d USING(content_id) JOIN books b ON b._id=c.content_id
+                JOIN collection g ON g._id=c.collection_id WHERE b._id=4294967298 AND g._id=c._id AND c._id=4294967297"),1);
+            if commit {
+                tx.commit().unwrap()
+            } else {
+                tx.rollback().unwrap()
+            }
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM books WHERE _id=4", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                i64::from(!commit)
+            );
+        }
     }
 
     #[test]

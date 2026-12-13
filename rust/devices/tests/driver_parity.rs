@@ -901,6 +901,47 @@ fn kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap() {
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(shelves, vec!["LegacyTag", "TouchSeries"]);
+            drop(stmt);
+
+            // Older readers store reading state in content, without shelf tables.
+            conn.execute_batch(
+                "DROP TABLE ShelfContent; DROP TABLE Shelf;
+                UPDATE dbversion SET version=14;
+                ALTER TABLE content ADD COLUMN ReadStatus INTEGER DEFAULT 1;
+                ALTER TABLE content ADD COLUMN FirstTimeReading TEXT DEFAULT 'false';
+                ALTER TABLE content ADD COLUMN FavouritesIndex INTEGER DEFAULT -1;
+                ALTER TABLE content ADD COLUMN DateLastRead TEXT;
+                INSERT INTO content(ContentID) VALUES ('file:///mnt/sd/Books/Legacy.epub');",
+            )
+            .unwrap();
+            fs::write(
+                cfg.join("global.py.json"),
+                br#"{"manage_device_metadata":"on_connect"}"#,
+            )
+            .unwrap();
+            let sync = || kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO").unwrap();
+            let state = |volume: &str| {
+                conn.query_row(
+                "SELECT ReadStatus,FirstTimeReading,FavouritesIndex,DateLastRead IS NOT NULL FROM content WHERE ContentID=?",
+                [format!("file:///mnt/{volume}/Books/Legacy.epub")],
+                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?))).unwrap()
+            };
+            for (tags, status, fav) in [
+                ("Read, Shortlist", 2, 1),
+                ("Closed", 3, -1),
+                ("Im_Reading", 1, -1),
+                ("", 0, -1),
+            ] {
+                fields.insert("tags".into(), tags.into());
+                bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+                assert_eq!(sync(), 1);
+                assert_eq!(sync(), 0);
+                assert_eq!(
+                    state("onboard"),
+                    (status, (status == 0).to_string(), fav, true)
+                );
+                assert_eq!(state("sd"), (1, "false".into(), -1, false));
+            }
         },
     );
 }

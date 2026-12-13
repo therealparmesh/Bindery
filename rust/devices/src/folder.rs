@@ -1183,7 +1183,7 @@ fn read_contained_file(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> 
 
 // An absent or empty file can be initialized. Never replace unreadable metadata
 // with defaults. Prefer the runtime driver’s name when both files exist.
-fn read_device_json<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn read_device_json<T: serde::de::DeserializeOwned + Default>(
     root: &Path,
     primary: &str,
     legacy: Option<&str>,
@@ -1261,7 +1261,7 @@ pub fn folder_books(root: &Path) -> io::Result<Vec<DeviceBook>> {
     mounted_books(root, &Profile::folder(), Storage::Main)
 }
 
-fn scan_book(path: &Path, root: &Path, model: &str, rel: String) -> DeviceBook {
+pub(crate) fn scan_book(path: &Path, root: &Path, model: &str, rel: String) -> DeviceBook {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut metadata = if crate::kindle::newer(model)
         && path
@@ -2284,17 +2284,18 @@ pub fn send_mounted(
         );
     }
     drop(converted);
-    if profile.config == "KOBOTOUCH" && settings["manage_collections"] != false {
+    if profile.kobo() && settings["manage_collections"] != false {
         let main = if storage == Storage::Main {
             Some(root.as_path())
         } else {
             profile.main_storage.as_deref()
         };
         if let Some(main) = main {
-            crate::kobo_shelves::after_send(main, profile.usb_product, &library, &record, storage)
-                .map_err(|error| {
+            crate::kobo_shelves::after_send(main, &profile, &library, &record, storage).map_err(
+                |error| {
                     io::Error::other(format!("Book sent. Kobo collection update failed. {error}"))
-                })?;
+                },
+            )?;
         }
     }
     Ok(record)

@@ -2,6 +2,8 @@
 //! (Kobo `KoboReader.sqlite`, Kindle `My Clippings.txt`, and KOReader `.sdr` sidecars)
 //! and import them into Bindery's Calibre-compatible `annotations` table.
 
+mod kindle;
+
 use bindery_catalogue::annotations::{NewAnnotation, add_many, parse_timestamp_str};
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
@@ -279,9 +281,10 @@ fn read_kindle_clippings(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>
         .collect())
 }
 
-/// Scan KOReader `.sdr/metadata.*.lua` sidecars on a mounted reader (bounded depth).
-fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
+/// Scan Kindle and KOReader sidecars on a mounted reader (bounded depth).
+fn read_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
     let mut out = Vec::new();
+    let mut kindle_files = Vec::new();
     let mut stack = vec![(device_root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if depth > 4 {
@@ -300,6 +303,12 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
             }
             if ft.is_dir() {
                 stack.push((path, depth + 1));
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mbp") || e.eq_ignore_ascii_case("pdr"))
+            {
+                kindle_files.push(path);
             } else if ft.is_file()
                 && dir
                     .extension()
@@ -348,6 +357,7 @@ fn read_koreader_sidecars(device_root: &Path) -> Vec<DeviceAnnotation> {
             }
         }
     }
+    kindle::read(device_root, kindle_files, &mut out);
     out
 }
 
@@ -406,7 +416,7 @@ pub fn import_from_mounted(
 ) -> bindery_catalogue::Result<(usize, usize)> {
     let mut all = read_kobo(device_root)?;
     all.extend(read_kindle_clippings(device_root)?);
-    all.extend(read_koreader_sidecars(device_root));
+    all.extend(read_sidecars(device_root));
     if all.is_empty() {
         return Ok((0, 0));
     }

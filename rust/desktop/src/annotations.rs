@@ -886,7 +886,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     if filtered {
                         "Try broadening your search query or clearing active annotation filters."
                     } else {
-                        "Add a highlight, bookmark, or note above, or import from a PDF, Kindle My Clippings.txt, Kobo reader, KOReader sidecar, or calibre JSON."
+                        "Add a highlight, bookmark, or note above. You can also import from a connected Kindle or Kobo, a PDF, a KOReader sidecar, or calibre JSON."
                     },
                     p,
                 )
