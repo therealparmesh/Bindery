@@ -397,6 +397,16 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                         }),
                     );
                 }
+                4 => write_wireless_frame(
+                    reader.get_mut(),
+                    0,
+                    json!({"total_space_on_device":8589934592u64}),
+                ),
+                5 => write_wireless_frame(
+                    reader.get_mut(),
+                    0,
+                    json!({"free_space_on_device":2147483648u64}),
+                ),
                 14 => {
                     // GET_BOOK_FILE_SEGMENT
                     assert_eq!(body["totalBooks"], 2);
@@ -467,6 +477,10 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         other => panic!("expected Connected, got {other:?}"),
     }
 
+    assert_eq!(
+        server.connection.storage().unwrap(),
+        (8589934592, 2147483648)
+    );
     // Batch upload 2 books
     let b1 = TransferBook::from_wireless_library(&lib, id1, &["txt".into()]).unwrap();
     let b2 = TransferBook::from_wireless_library(&lib, id2, &["txt".into()]).unwrap();
@@ -1743,7 +1757,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                                 "canStreamMetadata": true,
                                 "canReceiveBookBinary": true,
                                 "maxBookContentPacketLen": 65536.0,
-                                "deviceName": "KOReader Mock",
+                                "deviceName": " ", "deviceKind": "KOReader Mock",
                                 "acceptedExtensions": ["epub"],
                                 "canUseCachedMetadata": true,
                                 "canSendOkToSendbook": true,
@@ -1781,6 +1795,11 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                             );
                         }
                     }
+                    4 => write_wireless_frame(
+                        reader.get_mut(),
+                        20,
+                        json!({"message":"Capacity unavailable"}),
+                    ),
                     12 => {
                         if body["ejecting"] == true {
                             break;
@@ -1820,6 +1839,10 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
             Event::Connected { name, books, .. } => {
                 assert_eq!(name, "KOReader Mock");
                 assert_eq!(books.len(), 40);
+                assert_eq!(
+                    server.connection.storage().unwrap_err().kind(),
+                    std::io::ErrorKind::Unsupported
+                );
                 // A local refusal must leave the cache and connection usable for eject.
                 let err = server.connection.delete(books[0].path.clone()).unwrap_err();
                 assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);

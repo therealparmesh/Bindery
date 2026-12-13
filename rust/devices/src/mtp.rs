@@ -1,5 +1,17 @@
 //! MTP storage and object handles stay tied to a selected device session.
 use crate::{EXTENSIONS, TransferBook, folder};
+pub(crate) const DEFAULT_PATHS: &[&str] = &[
+    "Calibre_Companion",
+    "Books",
+    "eBooks/import",
+    "eBooks",
+    "wordplayer/calibretransfer",
+    "sdcard/ebooks",
+    "Android/data/com.amazon.kindle/files",
+    "kindle",
+    "NOOK",
+    "Documents",
+];
 mod catalogue;
 mod kindle;
 mod metadata;
@@ -209,18 +221,7 @@ impl Reader {
         let mut settings =
             prefs[format!("device-{}", self.device.device_info().serial_number)].clone();
         let generic_formats = &["epub", "azw3", "mobi", "pdf"][..];
-        let generic_paths = &[
-            "Calibre_Companion",
-            "Books",
-            "eBooks/import",
-            "eBooks",
-            "wordplayer/calibretransfer",
-            "sdcard/ebooks",
-            "Android/data/com.amazon.kindle/files",
-            "kindle",
-            "NOOK",
-            "Documents",
-        ][..];
+
         let (formats, paths): (Option<&[&str]>, Option<&[&str]>) = match (self.vendor, self.product)
         {
             (0x1949, _) => (
@@ -245,7 +246,7 @@ impl Reader {
         };
         for (key, model, fallback) in [
             ("format_map", formats, generic_formats),
-            ("send_to", paths, generic_paths),
+            ("send_to", paths, DEFAULT_PATHS),
         ] {
             if settings[key].is_null() {
                 settings[key] = model

@@ -388,9 +388,11 @@ impl Peer {
             ));
         }
         peer.packet_size = packet_size;
-        peer.name = info["deviceName"]
-            .as_str()
-            .or(info["deviceKind"].as_str())
+        peer.name = ["deviceName", "deviceKind"]
+            .into_iter()
+            .filter_map(|key| info[key].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
             .unwrap_or("Wireless reader")
             .into();
         peer.cover_height = info["coverHeight"]
@@ -1036,14 +1038,40 @@ impl Peer {
         }
         Ok(())
     }
+    fn space_value(&mut self, opcode: u8, field: &str) -> io::Result<u64> {
+        let reply = match self.call(opcode, json!({})) {
+            Ok(reply) => reply,
+            // A complete refusal leaves the stream synchronized.
+            Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    TransferRefused::new(e.to_string()),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        json_u64(&reply[field]).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                TransferRefused::new("This reader did not report its storage capacity.".into()),
+            )
+        })
+    }
+
+    pub(super) fn storage(&mut self) -> io::Result<(u64, u64)> {
+        Ok((
+            self.space_value(4, "total_space_on_device")?,
+            self.space_value(5, "free_space_on_device")?,
+        ))
+    }
+
     fn check_space(&mut self, len: u64) -> io::Result<()> {
         let ignore_space = folder::config_file(super::preferences::FILE)?["extra_customization"]
             [17]
         .as_bool()
         .unwrap_or(false);
         if !ignore_space {
-            let available =
-                json_u64(&self.call(5, json!({}))?["free_space_on_device"]).unwrap_or(0);
+            let available = self.space_value(5, "free_space_on_device")?;
             if available < len.saturating_add(2 * 1024 * 1024) {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,

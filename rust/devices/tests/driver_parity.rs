@@ -975,6 +975,32 @@ fn user_defined_driver_matches_an_explicit_revision_including_ffff() {
         bad.apply_user_defined(&json!({"extra_customization":["0x2237","0x4232",invalid]}));
         assert!(!bad.candidate(0x2237, 0x4232, 0x0110));
     }
+    // Calibre 9.20 marks slots 4–7 unused. Old PNP labels must not
+    // reject a reader identified by USB IDs or change its configured swap.
+    let mut old = base.clone();
+    let options = json!([
+        "1234",
+        "5678",
+        "0100",
+        "",
+        "OLD_VENDOR",
+        "OLD_MAIN",
+        "OLD_CARD",
+        "OLD_ID",
+        "Books",
+        "Card",
+        true
+    ]);
+    old.apply_user_defined(&json!({"extra_customization":options}));
+    assert!(old.candidate(0x1234, 0x5678, 0x0100));
+    assert!(old.matches_usb_strings("Current", "Reader", "Serial"));
+    assert_eq!(
+        old.profile
+            .as_ref()
+            .unwrap()
+            .swap_storage("windows", (0x1234, 0x5678, 0x0100), &options),
+        Some(true)
+    );
     let mut exact_bcd = base;
     exact_bcd.apply_user_defined(&json!({
         "extra_customization": ["0x2237", "0x4232", "0x0200"]
@@ -2385,6 +2411,83 @@ fn every_storage_profile_round_trips_a_book() {
                 count += 1;
             }
             assert_eq!(count, 104);
+        },
+    );
+}
+
+#[test]
+fn reading_app_presets_preserve_overrides_and_restore_defaults() {
+    use bindery_devices::presets::{
+        ReadingApp::{GenericEpub, Kindle},
+        Transport::{Android, Mtp},
+        apply,
+    };
+    run_in_isolated_config(
+        "reading_app_presets_preserve_overrides_and_restore_defaults",
+        "BINDERY_READING_APP_PRESETS",
+        |cfg| {
+            let android = DRIVERS
+                .iter()
+                .filter_map(|d| d.profile.as_ref())
+                .find(|p| p.config == "ANDROID")
+                .unwrap();
+            let formats = json!(["azw3", "mobi", "azw", "azw1", "azw4", "pdf"]);
+            let usb = "device_drivers_ANDROID.py.json";
+            fs::write(cfg.join(usb), r#"{"save_template":"{title}"}"#).unwrap();
+            apply(Android, Kindle).unwrap();
+            let prefs = folder::config_file(usb).unwrap();
+            assert_eq!(
+                prefs["extra_customization"],
+                json!([
+                    "kindle,eBooks/import,wordplayer/calibretransfer,Books,sdcard/ebooks",
+                    ""
+                ])
+            );
+            assert_eq!(json!(android.send_formats().unwrap()), formats);
+            assert!(!android.driver_preferences().unwrap().use_subdirs);
+            apply(Android, GenericEpub).unwrap();
+            assert_eq!(
+                folder::config_file(usb).unwrap(),
+                json!({"save_template":"{title}","use_author_sort":false,"read_metadata":true,
+                    "extra_customization":["eBooks/import, wordplayer/calibretransfer, Books, sdcard/ebooks",""],
+                    "format_map":["epub","pdf"],"use_subdirs":true})
+            );
+            assert_eq!(android.send_formats().unwrap(), android.formats);
+
+            let mtp = "mtp_devices.json";
+            let mut original = json!({"device-123":{"format_map":["txt"]},"rules":[["pdf","School"]],"blacklist":["private"]});
+            fs::write(cfg.join(mtp), original.to_string()).unwrap();
+            apply(Mtp, Kindle).unwrap();
+            let prefs = folder::config_file(mtp).unwrap();
+            assert_eq!(prefs["send_to"][2], "Calibre_Companion");
+            assert_eq!(prefs["format_map"], formats);
+            assert_eq!(prefs["send_template"], "{title} - {authors}");
+            let mut custom = original.clone();
+            custom["send_to"] = json!([
+                "Docs",
+                "kindle",
+                "Other",
+                "Android/data/com.amazon.kindle/files"
+            ]);
+            fs::write(cfg.join(mtp), custom.to_string()).unwrap();
+            for _ in 0..2 {
+                apply(Mtp, Kindle).unwrap();
+                assert_eq!(
+                    folder::config_file(mtp).unwrap()["send_to"],
+                    json!([
+                        "Android/data/com.amazon.kindle/files",
+                        "kindle",
+                        "Docs",
+                        "Other"
+                    ])
+                );
+            }
+            apply(Mtp, GenericEpub).unwrap();
+            assert_eq!(folder::config_file(mtp).unwrap(), original);
+            original["send_to"] = json!(42);
+            fs::write(cfg.join(mtp), original.to_string()).unwrap();
+            assert!(apply(Mtp, Kindle).is_err());
+            assert_eq!(folder::config_file(mtp).unwrap(), original);
         },
     );
 }

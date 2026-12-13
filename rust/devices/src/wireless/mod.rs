@@ -54,6 +54,7 @@ pub enum Event {
 }
 
 enum Operation {
+    Storage(SyncSender<(u64, u64)>),
     Refresh,
     Send(TransferBook),
     SendBatch(Vec<TransferBook>),
@@ -80,6 +81,13 @@ impl Connection {
             .map_err(|_| io::Error::other("Wireless service stopped"))?;
         rx.recv()
             .map_err(|_| io::Error::other("Wireless connection ended"))?
+    }
+    /// Query total and free bytes on demand. Older clients may lack TOTAL_SPACE.
+    pub fn storage(&self) -> io::Result<(u64, u64)> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.run(Operation::Storage(tx))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("Wireless storage information unavailable"))
     }
     pub fn refresh(&self) -> io::Result<()> {
         self.run(Operation::Refresh)
@@ -315,6 +323,9 @@ impl Wireless {
                         };
                         let mut eject = false;
                         let result = match operation {
+                            Operation::Storage(tx) => p.storage().map(|space| {
+                                let _ = tx.send(space);
+                            }),
                             Operation::Refresh => {
                                 p.books(&mut cache).map(|books| report(Event::Books(books)))
                             }

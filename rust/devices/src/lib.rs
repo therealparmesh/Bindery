@@ -16,6 +16,7 @@ pub mod kobo_shelves;
 mod model_removal;
 mod mounts;
 pub mod mtp;
+pub mod presets;
 mod reader_covers;
 mod sony;
 pub mod wireless;

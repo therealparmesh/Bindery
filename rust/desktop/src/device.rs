@@ -1153,6 +1153,27 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     !s.busy && s.selected.is_some(),
                     |s, _| s.send_wireless(true),
                 ))
+                .child(button(
+                    "wireless-storage",
+                    "Check storage",
+                    p,
+                    !s.busy,
+                    |s, _| {
+                        let Some(w) = &s.devices.wireless else { return };
+                        let c = w.connection.clone();
+                        s.run("Checking reader storage…", move || {
+                            let (total, free) = c.storage().map_err(|e| e.to_string())?;
+                            Ok(Update::Notice(
+                                format!(
+                                    "{} free of {} on the reader.",
+                                    crate::ui::format_file_size(free),
+                                    crate::ui::format_file_size(total)
+                                ),
+                                crate::theme::StatusLevel::Success,
+                            ))
+                        })
+                    },
+                ))
                 .child(button("wireless-refresh", "Refresh", p, !s.busy, |s, _| {
                     let Some(w) = &s.devices.wireless else { return };
                     let c = w.connection.clone();
@@ -1746,6 +1767,49 @@ fn folder_card(s: &State, p: Palette) -> El {
     card_el
 }
 
+fn reading_app_presets(s: &State, p: Palette) -> El {
+    use bindery_devices::presets::{ReadingApp, Transport, apply};
+    let mut panel = card(p)
+        .child(heading("Android reading apps", 17., p))
+        .child(muted(
+            "Kindle prioritizes Kindle formats and folders. EPUB restores the driver defaults. Individual MTP device settings take priority.",
+            p,
+        ));
+    for (key, label, transport) in [
+        ("usb", "USB storage", Transport::Android),
+        ("mtp", "MTP", Transport::Mtp),
+    ] {
+        let mut controls = row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .flex_wrap()
+            .child(muted(label, p).grow(1.));
+        for (id, name, app) in [
+            ("kindle", "Kindle", ReadingApp::Kindle),
+            ("epub", "EPUB", ReadingApp::GenericEpub),
+        ] {
+            controls = controls.child(tonal_button(
+                &format!("reading-app-{key}-{id}"),
+                name,
+                p,
+                !s.busy && s.devices.driver_editor.is_none(),
+                move |s, _| {
+                    s.run("Saving transfer settings…", move || {
+                        apply(transport, app).map_err(|e| e.to_string())?;
+                        Ok(Update::Notice(
+                            format!("{label} now uses the {name} defaults."),
+                            crate::theme::StatusLevel::Success,
+                        ))
+                    })
+                },
+            ));
+        }
+        panel = panel.child(controls);
+    }
+    panel
+}
+
 fn driver_inventory_card(d: &Devices, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let mut list = col().w_full().pt(6.).gap(4.);
@@ -1798,7 +1862,8 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .min_w(0.)
         .gap(16.)
         .child(wireless_card(s, p))
-        .child(mtp::view(s, p));
+        .child(mtp::view(s, p))
+        .child(reading_app_presets(s, p));
 
     let right_col = col()
         .grow(1.)
@@ -1820,6 +1885,68 @@ mod wireless_storage_tests {
     use super::*;
     use rune::{Env, Runtime};
     use std::{env, fs, process::Command};
+
+    #[test]
+    fn reading_app_buttons_update_only_the_selected_driver() {
+        let child = "BINDERY_RUNE_READING_APPS";
+        if env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "device::wireless_storage_tests::reading_app_buttons_update_only_the_selected_driver"])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut ui = Runtime::new(
+            State::default(),
+            |s, cx| {
+                let panel = reading_app_presets(s, crate::theme::palette(cx.system_dark()));
+                rune_kit::root(panel, Vec::new())
+            },
+            (480., 360.),
+            Env {
+                scale: 1.,
+                system_dark: false,
+            },
+        );
+        for (index, (button, usb, mtp)) in [
+            ("usb-kindle", true, false),
+            ("mtp-kindle", true, true),
+            ("usb-epub", false, true),
+            ("mtp-epub", false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.invalidate();
+            ui.frame(index as f64);
+            let (x, y) = ui.find(&format!("reading-app-{button}")).unwrap();
+            ui.pointer_down(x, y);
+            ui.pointer_up(x, y);
+            ui.frame(index as f64 + 0.1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut tx = crate::Tx::default();
+            while ui.state.busy && std::time::Instant::now() < deadline {
+                if ui.state.poll_job(&mut tx) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!ui.state.busy);
+            for (file, expected) in [
+                ("device_drivers_ANDROID.py.json", usb),
+                ("mtp_devices.json", mtp),
+            ] {
+                assert_eq!(
+                    folder::config_file(file).unwrap()["format_map"][0] == "azw3",
+                    expected,
+                    "{button}: {file}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn rune_persists_wireless_storage_check() {
