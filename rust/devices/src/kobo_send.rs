@@ -4,7 +4,6 @@ use crate::folder::{
     self, Profile, Storage, TransferBook, nullable_bool_false, nullable_bool_true, nullable_text,
 };
 use crate::kobo_covers::{self, image_id, screen, version_info};
-use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::{
     fs::{self, File},
@@ -379,21 +378,10 @@ pub(super) fn after_send(
     } else {
         return Ok(());
     };
-    let db_path = main.join(".kobo/KoboReader.sqlite");
-    match fs::symlink_metadata(&db_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(io::Error::other(
-                "Refusing to follow symlink for KoboReader.sqlite",
-            ));
-        }
-        Ok(meta) if !meta.file_type().is_file() => return Ok(()),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    if !crate::kobo_db::present(&main)? {
+        return Ok(());
     }
-    let path = folder::verify_no_symlinks_within(&main, &db_path)?;
-    let mut db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(io::Error::other)?;
+    let mut db = crate::kobo_db::write(&main)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;

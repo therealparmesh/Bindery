@@ -1929,6 +1929,15 @@ pub fn remove_mounted(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            // Only Kindle sidecars are directories. Never recursively delete a
+            // directory occupying a cache, thumbnail or bookmark file path.
+            if !meta.is_file()
+                && !(meta.is_dir()
+                    && source.extension().is_some_and(|ext| ext == "sdr")
+                    && profile.delete_exts.iter().any(|ext| ext == ".sdr"))
+            {
+                return Err(io::Error::other("Unexpected reader companion file type"));
+            }
             let containing_root = if source.starts_with(&root) {
                 Some(root.as_path())
             } else {

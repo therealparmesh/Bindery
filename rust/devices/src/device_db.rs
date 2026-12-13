@@ -132,7 +132,7 @@ pub(crate) fn kobo(
     crate::kobo_catalogue::books(
         main,
         root,
-        &connection(&main.canonicalize()?, ".kobo/KoboReader.sqlite")?,
+        &crate::kobo_db::read(&main.canonicalize()?)?.db,
         profile,
         card,
         settings,

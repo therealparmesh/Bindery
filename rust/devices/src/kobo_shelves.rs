@@ -235,10 +235,8 @@ fn configured(
             kobo: None,
             collections: vec![],
         };
-        if let Ok(kobo_db) = crate::folder::open_sqlite(
-            &main.join(".kobo/KoboReader.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        ) {
+        if let Ok(reader) = crate::kobo_db::read(main) {
+            let kobo_db = &reader.db;
             let prefix = if slot == Storage::Main {
                 "/mnt/onboard/"
             } else {
@@ -547,10 +545,6 @@ pub fn edit_for_library(
             .ok_or("Select the main reader volume containing KoboReader.sqlite")?
             .canonicalize()?
     };
-    let dbpath = main.join(".kobo/KoboReader.sqlite").canonicalize()?;
-    if !dbpath.starts_with(&main) {
-        return Err("Kobo database is outside the selected main storage".into());
-    }
     let legacy = profile.config == "KOBO";
     let prefs = folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let (set, create) = if matches!(action, Action::Configured) {
@@ -565,7 +559,7 @@ pub fn edit_for_library(
     if set.is_empty() {
         return Ok(0);
     }
-    let mut db = crate::folder::open_sqlite(&dbpath, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = crate::kobo_db::write(&main)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
@@ -807,17 +801,9 @@ fn sync(
     sending: bool,
 ) -> Result<usize> {
     let root = root.canonicalize()?;
-    let dbpath = root.join(".kobo/KoboReader.sqlite");
-    match fs::symlink_metadata(&dbpath) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err("Refusing to follow symlink for KoboReader.sqlite".into());
-        }
-        Ok(meta) if !meta.file_type().is_file() => return Ok(0),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
+    if !crate::kobo_db::present(&root)? {
+        return Ok(0);
     }
-    let dbpath = folder::verify_no_symlinks_within(&root, &dbpath)?;
     let legacy = device == "KOBO";
     let config_name = if legacy {
         "device_drivers_KOBO.py.json"
@@ -854,7 +840,7 @@ fn sync(
         .unwrap_or(false);
     let exclude = parse_ignore_names(&prefs);
 
-    let mut db = crate::folder::open_sqlite(&dbpath, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = crate::kobo_db::write(&root)?;
     let lib_db = crate::folder::open_sqlite(
         &library.join("metadata.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,

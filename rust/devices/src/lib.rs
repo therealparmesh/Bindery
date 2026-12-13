@@ -12,6 +12,7 @@ mod kindle;
 pub use kindle::assets::stage_mounted;
 pub mod kobo_catalogue;
 pub mod kobo_covers;
+mod kobo_db;
 pub mod kobo_metadata;
 pub mod kobo_send;
 pub mod kobo_shelves;
@@ -252,7 +253,13 @@ pub fn is_mtp_usb_device(vendor: u16, interfaces: &[(u8, u8, u8, Option<&str>)])
     })
 }
 
+/// Find readers on request, asking UDisks to mount unambiguous Linux reader storage.
 pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
+    scan_usb(true)
+}
+
+// Ejection rechecks ownership without mounting any volumes.
+fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
     let mut registry = drivers();
     if let Some(driver) = registry
         .iter_mut()
@@ -307,7 +314,13 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                     d.product_id()
                 ),
                 #[cfg(target_os = "linux")]
-                mounts: mounts::mounted(d.sysfs_path()),
+                mounts: mounts::mounted(
+                    d.sysfs_path(),
+                    _allow_mount
+                        && !mtp
+                        && ifaces.iter().any(|i| i.0 == 8)
+                        && matches!(candidates.as_slice(), [d] if d.enabled && d.profile.is_some()),
+                ),
                 #[cfg(target_os = "macos")]
                 mounts: mounted
                     .get_or_init(|| calibre_mac_mounts::Mounts::scan().unwrap_or_default())

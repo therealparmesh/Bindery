@@ -873,6 +873,20 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
         .find(|b| b.path == "documents/corrupt.mobi")
         .expect("corrupt mobi listed")
         .clone();
+    let bookmark = kindle_dev.join("documents/corrupt.mbp");
+    fs::create_dir(&bookmark).unwrap();
+    fs::write(bookmark.join("notes"), b"Keep this").unwrap();
+    assert!(
+        folder::remove_mounted(
+            &kindle_dev,
+            Some(kindle_prof),
+            folder::Storage::Main,
+            &corrupt
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(bookmark.join("notes")).unwrap(), b"Keep this");
+    fs::rename(&bookmark, kindle_dev.join("documents/corrupt.sdr")).unwrap();
     let after = folder::remove_mounted(
         &kindle_dev,
         Some(kindle_prof),
@@ -882,6 +896,7 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     .unwrap();
     assert!(after.is_empty());
     assert!(!kindle_dev.join("documents/corrupt.mobi").exists());
+    assert!(!kindle_dev.join("documents/corrupt.sdr").exists());
 
     // 7. AZBOOKA disables the inherited ALEX thumbnail writer.
     let lib = dir.path().join("AzbookaLib");
@@ -1024,6 +1039,22 @@ fn mounted_send_does_not_replace_a_different_edition_at_the_same_path() {
         b"Voyage prose for device transfer."
     );
     assert_eq!(folder_books(&device).unwrap().len(), 1);
+}
+
+#[test]
+fn removing_a_book_preserves_a_directory_at_the_cache_path() {
+    let (dir, library, id) = setup_library();
+    let device = dir.path().join("Reader");
+    fs::create_dir(&device).unwrap();
+    let sent = send_to_folder(&device, &library, id).unwrap();
+    let cache = device.join(".metadata.calibre");
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("notes"), b"Keep this").unwrap();
+    let books = folder_books(&device).unwrap();
+    assert!(folder::remove_mounted(&device, None, folder::Storage::Main, &books[0]).is_err());
+    assert!(device.join(sent.path).is_file());
+    assert_eq!(fs::read(cache.join("notes")).unwrap(), b"Keep this");
 }
 
 #[test]

@@ -78,7 +78,7 @@ fn media() -> io::Result<Vec<(u64, String)>> {
         return Err(io::Error::other("No IOMedia match dictionary"));
     }
     let yes = CFBoolean::true_value();
-    for key in ["Leaf", "Writable"] {
+    for key in ["Leaf", "Writable", "Ejectable"] {
         let key = CFString::new(key);
         // SAFETY: matching is a valid mutable CFDictionary that retains these CF keys and values.
         unsafe {

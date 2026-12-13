@@ -102,7 +102,8 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
             .ok_or("Select Kobo main storage to remove a book from the card")?
             .canonicalize()?
     };
-    let db = tx(&main, ".kobo/KoboReader.sqlite")?;
+    let db = crate::kobo_db::write(&main)?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
     let ver: i64 = db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
     let legacy = profile.config == "KOBO";
     let prefs = crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))

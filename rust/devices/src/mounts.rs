@@ -15,7 +15,7 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
             "Mounted device path does not exist",
         ));
     }
-    let readers = crate::connected_usb()?;
+    let readers = crate::scan_usb(false)?;
     eject_volumes(root, &readers, eject_volume)
 }
 
@@ -256,6 +256,16 @@ fn unescape(input: &str) -> Option<PathBuf> {
     Some(String::from_utf8(data).ok()?.into())
 }
 
+// A second physical USB device can sit below this reader in the sysfs tree.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn owns_block(usb: &Path, node: &Path) -> bool {
+    node.starts_with(usb)
+        && !node
+            .ancestors()
+            .take_while(|p| *p != usb)
+            .any(|p| p.join("idVendor").exists())
+}
+
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) fn volumes(sysfs: &Path, blocks: &Path, mountinfo: &str) -> io::Result<Vec<PathBuf>> {
     let usb = sysfs.canonicalize()?;
@@ -282,7 +292,7 @@ pub(super) fn volumes(sysfs: &Path, blocks: &Path, mountinfo: &str) -> io::Resul
             || !blocks
                 .join(fields[2])
                 .canonicalize()
-                .is_ok_and(|p| p.starts_with(&usb))
+                .is_ok_and(|p| owns_block(&usb, &p))
         {
             continue;
         }
@@ -304,7 +314,7 @@ pub(super) fn has_storage(usb: &Path, blocks: &Path) -> io::Result<bool> {
         let Ok(node) = entry?.path().canonicalize() else {
             continue;
         };
-        if node.starts_with(&usb)
+        if owns_block(&usb, &node)
             && std::fs::read_to_string(node.join("size"))?
                 .trim()
                 .parse::<u64>()
@@ -316,12 +326,99 @@ pub(super) fn has_storage(usb: &Path, blocks: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// UDisks takes a block device, not a mount point. Select the largest partition
+/// per disk, falling back to the whole disk only for an unpartitioned reader.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn mount_candidates(usb: &Path, blocks: &Path, mountinfo: &str) -> io::Result<Vec<PathBuf>> {
+    use std::{collections::BTreeMap, fs};
+    let usb = usb.canonicalize()?;
+    let mounted: BTreeSet<_> = mountinfo
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().nth(2))
+        .collect();
+    let mut disks = BTreeMap::new();
+    for entry in fs::read_dir(blocks)? {
+        let Ok(node) = entry?.path().canonicalize() else {
+            continue;
+        };
+        if !owns_block(&usb, &node) {
+            continue;
+        }
+        let Some(parent) = node.parent() else {
+            continue;
+        };
+        let partition = node.join("partition").is_file();
+        let disk = if partition { parent } else { &node };
+        if !disk.parent().is_some_and(|p| p.ends_with("block")) {
+            continue;
+        }
+        let size = fs::read_to_string(node.join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or_default();
+        let disk = disk.to_owned();
+        let rank = (partition, size, node);
+        if disks.get(&disk).is_none_or(|best| rank > *best) {
+            disks.insert(disk, rank);
+        }
+    }
+    Ok(disks
+        .into_values()
+        .filter_map(|(_, size, node)| {
+            let id = fs::read_to_string(node.join("dev")).ok()?;
+            if size == 0
+                || mounted.contains(id.trim())
+                || fs::read_to_string(node.join("ro")).ok()?.trim() != "0"
+                || blocks.join(id.trim()).canonicalize().ok()? != node
+            {
+                return None;
+            }
+            Some(node)
+        })
+        .take(3)
+        .collect())
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn mounted(usb: &Path) -> Vec<PathBuf> {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .and_then(|text| volumes(usb, Path::new("/sys/dev/block"), &text).ok())
-        .unwrap_or_default()
+pub(super) fn mounted(usb: &Path, allow_mount: bool) -> Vec<PathBuf> {
+    let blocks = Path::new("/sys/dev/block");
+    let info = "/proc/self/mountinfo";
+    let Ok(mut text) = std::fs::read_to_string(info) else {
+        return vec![];
+    };
+    if allow_mount
+        && let Ok(devices) = mount_candidates(usb, blocks, &text)
+        && !devices.is_empty()
+    {
+        for node in devices {
+            let Some(name) = node.file_name() else {
+                continue;
+            };
+            // Recheck ownership after any earlier mount calls. Device names
+            // can be recycled if a reader is unplugged during the scan.
+            if !Path::new("/sys/class/block")
+                .join(name)
+                .canonicalize()
+                .is_ok_and(|p| p == node)
+            {
+                continue;
+            }
+            // UDisks may be absent or the desktop may have mounted it first.
+            // Only trust a fresh kernel mount table, never localized command output.
+            let _ = Command::new("udisksctl")
+                .args([
+                    "mount",
+                    "--no-user-interaction",
+                    "--options",
+                    "rw,noexec,nosuid,nodev",
+                    "--block-device",
+                ])
+                .arg(Path::new("/dev").join(name))
+                .output();
+        }
+        text = std::fs::read_to_string(info).unwrap_or_default();
+    }
+    volumes(usb, blocks, &text).unwrap_or_default()
 }
 
 #[cfg(all(test, unix))]
@@ -390,6 +487,45 @@ mod tests {
         let other = temp.path().join("1-20");
         fs::create_dir(&other).unwrap();
         assert!(!has_storage(&other, &blocks).unwrap());
+    }
+
+    #[test]
+    fn mount_only_reader_media_and_never_remount_readonly_volumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb = tmp.path().canonicalize().unwrap().join("1-1");
+        let blocks = tmp.path().join("dev/block");
+        fs::create_dir_all(&blocks).unwrap();
+        let block = |relative: &str, id: &str, size: u64, ro: bool| {
+            let node = tmp.path().join(relative);
+            fs::create_dir_all(&node).unwrap();
+            fs::write(node.join("dev"), id).unwrap();
+            fs::write(node.join("size"), size.to_string()).unwrap();
+            fs::write(node.join("ro"), if ro { "1" } else { "0" }).unwrap();
+            if !node.parent().unwrap().ends_with("block") {
+                fs::write(node.join("partition"), "1").unwrap();
+            }
+            std::os::unix::fs::symlink(&node, blocks.join(id)).unwrap();
+        };
+        block("1-1/block/sda", "8:0", 120, false);
+        block("1-1/block/sda/sda1", "8:1", 10, false);
+        block("1-1/block/sda/sda2", "8:2", 100, false);
+        block("1-1/block/sdb", "8:16", 50, false);
+        block("1-1/block/sdc", "8:32", 0, false);
+        block("1-1/block/sr0", "11:0", 100, true);
+        block("1-10/block/sdd", "8:48", 100, false);
+        block("1-1/1-1.1/block/sde", "8:64", 100, false);
+        fs::write(usb.join("1-1.1/idVendor"), "1234").unwrap();
+        assert_eq!(
+            mount_candidates(&usb, &blocks, "").unwrap(),
+            [usb.join("block/sda/sda2"), usb.join("block/sdb")]
+        );
+        let existing =
+            "1 0 8:2 / /books ro - vfat /dev/sda2 ro\n2 0 8:16 / /card rw - vfat /dev/sdb rw";
+        assert!(
+            mount_candidates(&usb, &blocks, existing)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

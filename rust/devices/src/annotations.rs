@@ -8,7 +8,6 @@ use bindery_catalogue::annotations::{NewAnnotation, add_many, parse_timestamp_st
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
 };
-use rusqlite::OpenFlags;
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -58,21 +57,10 @@ fn kobo_color_name(code: Option<i64>) -> Option<String> {
 /// Read highlights, notes, and bookmarks from a mounted Kobo reader's `.kobo/KoboReader.sqlite`.
 fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     let root = device_root.canonicalize()?;
-    let db_path = root.join(".kobo").join("KoboReader.sqlite");
-    match fs::symlink_metadata(&db_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(io::Error::other(
-                "Refusing to follow symlink for KoboReader.sqlite",
-            ));
-        }
-        Ok(meta) if !meta.file_type().is_file() => return Ok(Vec::new()),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+    if !crate::kobo_db::present(&root)? {
+        return Ok(Vec::new());
     }
-    let db_path = crate::folder::verify_no_symlinks_within(&root, &db_path)?;
-    let db = crate::folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(io::Error::other)?;
+    let db = &crate::kobo_db::read(&root)?.db;
     let (has_color, has_type, has_date_created, has_date_modified) = db
         .prepare("PRAGMA table_info(Bookmark)")
         .and_then(|mut s| {
@@ -110,7 +98,7 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         (false, true) => "CAST(COALESCE(TRIM(b.DateCreated), '') AS TEXT)",
         (false, false) => "''",
     };
-    let has_book_id = crate::device_db::has(&db, "content", "BookID").unwrap_or(false);
+    let has_book_id = crate::device_db::has(db, "content", "BookID").unwrap_or(false);
     let content_filter = if has_book_id {
         "c.BookID IS NULL"
     } else {

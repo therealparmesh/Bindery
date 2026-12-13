@@ -4,7 +4,6 @@ use crate::{DeviceBook, TransferBook};
 use base64::Engine;
 use bindery_catalogue::{custom, wireless_sync};
 use chrono::Utc;
-use rusqlite::{OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -194,16 +193,11 @@ impl Peer {
                             Some(r) if r.is_finite() && r > 0.0 => json!(r * 2.0),
                             _ => Value::Null,
                         };
-                        if let Ok(db) = crate::folder::open_sqlite(
-                            &root.join("metadata.db"),
-                            OpenFlags::SQLITE_OPEN_READ_ONLY,
-                        ) && let Ok(Some(rel_dir)) = db
-                            .query_row("SELECT path FROM books WHERE id=?", [id], |r| {
-                                r.get::<_, String>(0)
-                            })
-                            .optional()
+                        if let Some(rel_dir) = library["path"].as_str()
+                            && let Ok(dir) =
+                                crate::folder::verify_no_symlinks_within(&root, &root.join(rel_dir))
                             && let Ok(Some(cover)) = crate::covers::thumbnail_fit_from_dir(
-                                &root.join(rel_dir),
+                                &dir,
                                 self.cover_width,
                                 self.cover_height,
                                 self.cover_quality,

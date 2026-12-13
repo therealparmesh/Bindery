@@ -470,19 +470,9 @@ pub(crate) fn sync_for_device_storage(
     storage: Option<folder::Storage>,
 ) -> io::Result<SyncReport> {
     let root = root.canonicalize()?;
-    let db_path = root.join(".kobo/KoboReader.sqlite");
-    match std::fs::symlink_metadata(&db_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(io::Error::other(
-                "Refusing to follow symlink for KoboReader.sqlite",
-            ));
-        }
-        Ok(meta) if !meta.file_type().is_file() => return Ok(SyncReport::default()),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SyncReport::default()),
-        Err(e) => return Err(e),
+    if !crate::kobo_db::present(&root)? {
+        return Ok(SyncReport::default());
     }
-    let db_path = folder::verify_no_symlinks_within(&root, &db_path)?;
     let raw_prefs = Settings::load_raw_for_device(device)?;
     let settings = if raw_prefs.is_null() {
         Settings::default()
@@ -495,8 +485,7 @@ pub(crate) fn sync_for_device_storage(
     if books.is_empty() {
         return Ok(SyncReport::default());
     }
-    let mut kobo_db = folder::open_sqlite(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(io::Error::other)?;
+    let mut kobo_db = crate::kobo_db::write(&root)?;
     let ver: i64 = kobo_db
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
