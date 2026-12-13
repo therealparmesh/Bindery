@@ -545,14 +545,7 @@ impl TransferBook {
         Ok(parts.join("/"))
     }
     pub(crate) fn formatted_authors(&self) -> String {
-        self.metadata["authors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|a| a.replace('&', "&&"))
-            .collect::<Vec<_>>()
-            .join(" & ")
+        crate::device_db::formatted_authors(&self.metadata["authors"])
     }
 
     fn template_components(&self, template: &str, maximum: usize) -> io::Result<Vec<String>> {

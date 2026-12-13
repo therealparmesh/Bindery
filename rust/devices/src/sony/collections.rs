@@ -272,7 +272,10 @@ pub(crate) fn plan(
                     stored.as_ref(),
                 )
                 .map_err(io::Error::other)?;
-                let title = m["title"].as_str().unwrap_or("Unknown");
+                let title = m["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Unknown");
                 plan.titles.insert(
                     b.path.clone(),
                     FirmwareBook {
@@ -280,6 +283,7 @@ pub(crate) fn plan(
                         author: author(&m, settings, profile.config == "PRST1"),
                         sort: m["title_sort"]
                             .as_str()
+                            .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .unwrap_or_else(|| bindery_catalogue::title_sort(title)),
                         size: i64::try_from(file.len()).map_err(io::Error::other)?,

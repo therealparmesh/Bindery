@@ -679,7 +679,7 @@ pub(crate) fn sync_for_device_storage(
                 updates.push((title_col, Sql::Text(title.to_owned())));
             }
             if let Some(attr_col) = col("Attribution") {
-                let authors = formatted(&meta["authors"], " & ");
+                let authors = crate::device_db::formatted_authors(&meta["authors"]);
                 if !authors.is_empty() {
                     updates.push((attr_col, Sql::Text(authors)));
                 }

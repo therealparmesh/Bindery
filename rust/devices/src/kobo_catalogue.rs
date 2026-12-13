@@ -427,11 +427,9 @@ pub(crate) fn books(
         }
         books.push(DeviceBook {
             title,
-            authors: field(r, "Attribution")
-                .unwrap_or_else(|| "Unknown".into())
-                .split('&')
-                .map(|s| s.trim().into())
-                .collect(),
+            authors: bindery_formats::split_authors(
+                field(r, "Attribution").as_deref().unwrap_or("Unknown"),
+            ),
             path,
             uuid: None,
             application_id: None,

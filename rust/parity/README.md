@@ -12,6 +12,9 @@ The [compatibility workflow](../../.github/workflows/compatibility.yml) runs in 
 6. The live template test compares 54 expressions and rejection cases with calibre 9.20. The native driver suite includes 15 recorded Kobo cases from calibre 9.20’s `KOBOTOUCH.set_core_metadata`. These check series display text, series IDs, numeric order and language in simulated Kobo databases.
 7. The live driver comparison checks all 106 registrations, USB matching for 103 storage drivers and 1,519 MTP vendor/product pairs. For 104 storage profiles including the folder driver, it compares defaults, cache names, simulated drive ordering and upload paths for 16 titles in each advertised format plus EPUB. Bindery deliberately changes `NUL.txt` to `NUL_.txt` to avoid a reserved Windows name. Linux runs the comparison with the Windows MTP platform added to the reference registration. Simulated USB product IDs and firmware markers check Kobo and Tolino model names. Separate synthetic tests cover Sony PRS-T1 storage detection.
 8. The protocol test compares 2,430 MTP and wireless upload paths against Calibre 9.20. It checks generated names without transferring files to a reader.
+9. With `CALIBRE_CURRENT_BIN` set, the storage round-trip test runs Bindery and Calibre 9.20 on separate temporary readers for all 104 profiles and three destinations each. It sends one supported book twice, syncs metadata and deletes it. It compares paths, core book and drive fields, and the file lists after transfer and removal. Calibre mounts each folder destination independently. On the Sony PRS-T1, Bindery allocates card IDs immediately, supports thumbnails on the simulated second card and removes orphaned thumbnails.
+
+These tests exercise virtual storage, simulated MTP devices and wireless loopback peers. They cannot verify physical USB detection, ejection or firmware behavior after disconnect.
 
 ## Running locally
 

@@ -42,6 +42,50 @@ async fn complete_listing(
     Ok(listing.objects)
 }
 
+// Standalone object handles are device-wide. WPD omits storage IDs in
+// standalone lookups, so confirm the topmost handle in the selected volume.
+async fn object_path(
+    storage: &mtp_rs::Storage,
+    mut info: mtp_rs::ObjectInfo,
+) -> io::Result<Vec<String>> {
+    let mut path = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if !seen.insert(info.handle) {
+            return Err(io::Error::other("Cycle in MTP folder parents"));
+        }
+        if info.storage_id != StorageId::default() && info.storage_id != storage.id() {
+            return Err(io::Error::other(
+                "The MTP selection belongs to another volume",
+            ));
+        }
+        path.push(info.filename);
+        if info.parent == ObjectHandle::ROOT {
+            if info.storage_id == StorageId::default()
+                && !complete_listing(storage, None)
+                    .await?
+                    .iter()
+                    .any(|o| o.handle == info.handle)
+            {
+                return Err(io::Error::other(
+                    "The MTP selection is no longer on this volume",
+                ));
+            }
+            path.reverse();
+            return Ok(path);
+        }
+        info = storage
+            .get_object_info(info.parent)
+            .await
+            .map_err(io::Error::other)?;
+        if !info.is_folder() {
+            return Err(io::Error::other(
+                "Reader folder changed. Refresh the listing.",
+            ));
+        }
+    }
+}
+
 // Never choose a parent, book or cache by enumeration order.
 async fn named_object(
     storage: &mtp_rs::Storage,
@@ -473,15 +517,9 @@ impl Reader {
                     "Reader storage is read-only",
                 ));
             }
-            let mut path = Vec::new();
-            let mut ancestor = parent.map(ObjectHandle);
-            let mut seen = std::collections::HashSet::new();
-            while let Some(handle) = ancestor {
-                if !seen.insert(handle) {
-                    return Err(io::Error::other("Cycle in MTP folder parents"));
-                }
+            let mut path = if let Some(id) = parent {
                 let info = storage
-                    .get_object_info(handle)
+                    .get_object_info(ObjectHandle(id))
                     .await
                     .map_err(io::Error::other)?;
                 if !info.is_folder() {
@@ -489,10 +527,10 @@ impl Reader {
                         "The selected MTP destination is no longer a folder",
                     ));
                 }
-                path.push(info.filename);
-                ancestor = (info.parent != ObjectHandle::ROOT).then_some(info.parent);
-            }
-            path.reverse();
+                object_path(&storage, info).await?
+            } else {
+                Vec::new()
+            };
             let settings = self.settings()?;
             let prepared = book.prepared_for("MTP_DEVICE")?;
             let payload_len = prepared.path.metadata()?.len();
@@ -670,6 +708,9 @@ impl Reader {
                 "Reader book changed. Refresh the listing.",
             ));
         }
+        if info.storage_id == StorageId::default() {
+            object_path(&storage, info.clone()).await?;
+        }
         let mut tmp = NamedTempFile::new_in(
             path.parent()
                 .ok_or_else(|| io::Error::other("Select a destination file"))?,
@@ -739,6 +780,27 @@ mod tests {
         };
         let vols = device.volumes().unwrap();
         let first = vols.iter().find(|v| v.writable).unwrap();
+        let second = vols
+            .iter()
+            .find(|v| v.writable && v.id != first.id)
+            .unwrap();
+        let folder = device
+            .list(first.id, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Books")
+            .unwrap();
+        let flash = block_on(device.device.storage(StorageId(first.id))).unwrap();
+        let card = block_on(device.device.storage(StorageId(second.id))).unwrap();
+        let mut info = block_on(flash.get_object_info(ObjectHandle(folder.id))).unwrap();
+        assert!(block_on(object_path(&card, info.clone())).is_err());
+        // WPD returns a neutral storage ID for this same lookup.
+        info.storage_id = StorageId::default();
+        assert_eq!(
+            block_on(object_path(&flash, info.clone())).unwrap(),
+            ["Books"]
+        );
+        assert!(block_on(object_path(&card, info)).is_err());
         device
             .rename_storage(first.id, "Before connection")
             .unwrap();
@@ -948,6 +1010,17 @@ mod tests {
         assert!(dev.remove(volume, &folders, &stale).is_err());
         dev.remove(volume, &folders, &entry).unwrap();
         assert!(dev.list(volume, parent).unwrap().is_empty());
+
+        std::fs::write(dir.path().join("reader-log.txt"), b"log").unwrap();
+        for _ in 0..2 {
+            dev.send(volume, None, &book).unwrap();
+            let books = dev.refresh_catalogue(volume).unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].uuid.as_deref(), Some("first-edition"));
+        }
+        let books = dev.refresh_catalogue(volume).unwrap();
+        dev.remove(volume, &[], &books[0].entry).unwrap();
+        assert!(dev.refresh_catalogue(volume).unwrap().is_empty());
     }
 
     #[test]

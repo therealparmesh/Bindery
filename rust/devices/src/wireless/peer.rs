@@ -316,8 +316,20 @@ impl Peer {
             "{:x}",
             Sha1::digest(format!("{password}{challenge}").as_bytes())
         );
-        let info=peer.call(9,json!({"serverProtocolVersion":1,"validExtensions":&valid_extensions,"passwordChallenge":challenge,
-            "currentLibraryName":library.name,"currentLibraryUUID":library.uuid,"pubdateFormat":"MMM yyyy","timestampFormat":"dd MMM yyyy","lastModifiedFormat":"dd MMM yyyy","calibre_version":[9,20,0],"canSupportUpdateBooks":true,"canSupportLpathChanges":true}))?;
+        let tweaks = Value::Object(bindery_catalogue::preferences::read_tweaks());
+        let info = peer.call(9, json!({
+            "serverProtocolVersion": 1,
+            "validExtensions": valid_extensions,
+            "passwordChallenge": challenge,
+            "currentLibraryName": library.name,
+            "currentLibraryUUID": library.uuid,
+            "pubdateFormat": tweaks["gui_pubdate_display_format"].as_str().unwrap_or("MMM yyyy"),
+            "timestampFormat": tweaks["gui_timestamp_display_format"].as_str().unwrap_or("dd MMM yyyy"),
+            "lastModifiedFormat": tweaks["gui_last_modified_display_format"].as_str().unwrap_or("dd MMM yyyy"),
+            "calibre_version": [9, 20, 0],
+            "canSupportUpdateBooks": true,
+            "canSupportLpathChanges": true
+        }))?;
         let packet_size = json_u64(&info["maxBookContentPacketLen"])
             .unwrap_or(0)
             .min(64 * 1024) as usize;
@@ -958,7 +970,12 @@ impl Peer {
         let mut targets = UploadTargets::from_inventory(inventory.iter());
         for (index, path, book) in books {
             targets.reserve(&path, book.metadata["uuid"].as_str())?;
-            let prepared = book.prepared_for("SMART_DEVICE_APP")?;
+            let mut prepared = book.prepared_for("SMART_DEVICE_APP")?;
+            // Refreshing the file must not drop the reader's own shelves from
+            // either SEND_BOOK or the following SEND_BOOKLISTS inventory.
+            if let Some(collections) = inventory[index].get("device_collections") {
+                prepared.metadata["device_collections"] = collections.clone();
+            }
             let len = prepared.path.metadata()?.len();
             bytes = bytes
                 .checked_add(len)
@@ -1122,6 +1139,12 @@ impl Peer {
                 TransferRefused::new(
                     "This wireless reader does not support deleting books.".into(),
                 ),
+            ));
+        }
+        if !cache.books.contains_key(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                TransferRefused::new("The book is no longer listed on this reader.".into()),
             ));
         }
         self.call(13, json!({"lpaths":[path]}))?;

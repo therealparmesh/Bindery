@@ -26,19 +26,20 @@ mod volumes;
 pub(crate) use collections::{Plan, plan};
 pub(crate) use volumes::coordinate_ids;
 fn author(metadata: &Value, settings: &Value, t1: bool) -> String {
+    let authors = &metadata["authors"];
     if settings["use_author_sort"].as_bool() == Some(true) {
-        return metadata["author_sort"].as_str().unwrap_or("Unknown").into();
+        if let Some(sort) = metadata["author_sort"].as_str().filter(|s| !s.is_empty()) {
+            return sort.into();
+        }
+        let names = crate::device_db::author_names(authors)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        return bindery_catalogue::default_author_sort(&names);
     }
-    let list = metadata["authors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>();
     if t1 && settings["extra_customization"][4].as_bool() == Some(true) {
-        return list.first().unwrap_or(&"Unknown").to_string();
+        return authors[0].as_str().unwrap_or("Unknown").into();
     }
-    list.join(" & ")
+    crate::device_db::formatted_authors(authors)
 }
 
 pub(super) struct Artwork {
@@ -51,7 +52,9 @@ impl Artwork {
         Self {
             dir: dir.into(),
             title: meta["title"].as_str().unwrap_or("Unknown").to_owned(),
-            authors: author(meta, &Value::Null, false),
+            authors: crate::device_db::author_names(&meta["authors"])
+                .collect::<Vec<_>>()
+                .join(" & "),
         }
     }
 
@@ -102,7 +105,10 @@ pub(crate) fn t1(
         .map_err(io::Error::other)?;
     index::repair(&tx, store).map_err(io::Error::other)?;
     let lpath = rel.to_string_lossy().replace('\\', "/");
-    let title = book.metadata["title"].as_str().unwrap_or("Unknown");
+    let title = book.metadata["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown");
     let author = author(&book.metadata, settings, true);
     let modified = chrono::DateTime::<chrono::Utc>::from(root.join(rel).metadata()?.modified()?)
         .timestamp_millis()
@@ -291,12 +297,7 @@ fn xml_inventory(root: &Path, storage: Storage) -> io::Result<(Vec<DeviceBook>, 
             kobo: None,
             path: path.into(),
             title: text.attribute("title").unwrap_or("Unknown").into(),
-            authors: text
-                .attribute("author")
-                .unwrap_or("Unknown")
-                .split(" & ")
-                .map(str::to_owned)
-                .collect(),
+            authors: bindery_formats::split_authors(text.attribute("author").unwrap_or("Unknown")),
             collections: groups
                 .remove(text.attribute("id").unwrap_or_default())
                 .unwrap_or_default(),
@@ -437,7 +438,10 @@ pub(crate) fn xml_send(
     } else {
         reserve(&mut next)?.to_string()
     };
-    let title = book.metadata["title"].as_str().unwrap_or("Unknown");
+    let title = book.metadata["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown");
     let author = author(&book.metadata, settings, false);
     let date = plan
         .clock
@@ -455,6 +459,7 @@ pub(crate) fn xml_send(
     };
     let sort = book.metadata["title_sort"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| bindery_catalogue::title_sort(title));
     let mut attrs = vec![
@@ -541,15 +546,19 @@ fn xml_extensions<'a>(
     for path in plan.periodicals.keys() {
         entries.entry(path.as_str()).or_default();
     }
-    if entries.is_empty() {
-        return Ok(());
-    }
     let (base, cache) = if storage == Storage::Main {
         ("database/thumbnail", "database/cache/cacheExt.xml")
     } else {
         ("Sony Reader/thumbnail", "Sony Reader/database/cacheExt.xml")
     };
     let ext = xml_path(root, cache, true)?;
+    // Calibre initializes the extension cache even for books without artwork.
+    if entries.is_empty() {
+        if !ext.try_exists()? {
+            write_at(&ext, EXT_TEMPLATE.as_bytes())?;
+        }
+        return Ok(());
+    }
     let raw = match fs::read_to_string(&ext) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => EXT_TEMPLATE.into(),
@@ -830,6 +839,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sony_author_modes_match_calibre() {
+        let mut metadata = serde_json::json!({"authors":["A & Co", "Ada North"]});
+        let first_author = serde_json::json!({"extra_customization":["",true,false,true,true]});
+        assert_eq!(author(&metadata, &first_author, true), "A & Co");
+        assert_eq!(
+            author(&metadata, &first_author, false),
+            "A && Co & Ada North"
+        );
+        let sorted = serde_json::json!({"use_author_sort":true});
+        metadata["authors"] = serde_json::json!(["Ada North"]);
+        for t1 in [false, true] {
+            metadata["author_sort"] = serde_json::json!("");
+            assert_eq!(
+                author(&metadata, &sorted, t1),
+                bindery_catalogue::default_author_sort(&["Ada North".into()])
+            );
+            metadata["author_sort"] = serde_json::json!("Override");
+            assert_eq!(author(&metadata, &sorted, t1), "Override");
+        }
+    }
+
+    #[test]
     fn prs505_periodical_cache_does_not_require_cover_uploads() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -845,7 +876,7 @@ mod tests {
         let book = TransferBook {
             file,
             format: "epub".into(),
-            metadata: serde_json::json!({"title":"A & B [Friday]", "authors":["Ada"], "tags":["News","History"],
+            metadata: serde_json::json!({"title":"A & B [Friday]", "authors":["A & Co","Ada"], "tags":["News","History"],
                 "pubdate":"2026-04-03T01:05:06+02:00", "lpath":"paper.epub", "size":5}),
             plugboards: Value::Null,
             stored: Default::default(),
@@ -874,6 +905,8 @@ mod tests {
             )
             .unwrap();
         }
+        let records = xml_books(&root, Storage::Main).unwrap();
+        assert_eq!(records[0].authors, ["A & Co", "Ada"]);
         let raw = fs::read_to_string(root.join("database/cache/cacheExt.xml")).unwrap();
         let doc = Document::parse(&raw).unwrap();
         let mut records = doc.descendants().filter(|n| firmware_named(n, "text"));

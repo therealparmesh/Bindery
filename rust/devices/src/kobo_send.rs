@@ -412,7 +412,11 @@ pub(super) fn after_send(
         .as_bool()
         .unwrap_or(true)
     {
-        tx.execute("UPDATE content SET ___FileSize=? WHERE ContentID=? AND ContentType=6 AND CAST(___FileSize AS INTEGER)<>?",rusqlite::params![size,id,size]).map_err(io::Error::other)?;
+        tx.execute(
+            "UPDATE content SET ___FileSize=?1 WHERE ContentID=?2 AND ContentType=6 AND CAST(___FileSize AS INTEGER) IS NOT ?1",
+            rusqlite::params![size, id],
+        )
+        .map_err(io::Error::other)?;
     }
     tx.commit().map_err(io::Error::other)?;
     if config["upload_covers"] != true {
@@ -616,6 +620,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated_size, 999);
+        conn.execute("UPDATE content SET ___FileSize=NULL", [])
+            .unwrap();
+        after_send(
+            &dev,
+            Path::new("Dune.epub"),
+            &profile,
+            Storage::Main,
+            1001,
+            &allow_config,
+        )
+        .unwrap();
+        let repaired: i64 = conn
+            .query_row("SELECT ___FileSize FROM content", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(repaired, 1001);
         drop(conn);
 
         #[cfg(unix)]

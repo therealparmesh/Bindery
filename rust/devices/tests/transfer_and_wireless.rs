@@ -313,6 +313,11 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
     fs::write(cfg.join(wireless::preferences::FILE), "[]").unwrap();
     assert!(wireless::preferences::set_autostart(true).is_err());
+    fs::write(
+        cfg.join("tweaks.json"),
+        br#"{"gui_pubdate_display_format":"yyyy","gui_timestamp_display_format":"yyyy-MM-dd"}"#,
+    )
+    .unwrap();
     // Configure SMART_DEVICE_APP preferences:
     // [8] OPT_COLLECTIONS = "tags"
     // [13] OPT_COMPRESSION_QUALITY = "82"
@@ -382,6 +387,9 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
             match code {
                 9 => {
                     // GET_INITIALIZATION_INFO
+                    assert_eq!(body["pubdateFormat"], "yyyy");
+                    assert_eq!(body["timestampFormat"], "yyyy-MM-dd");
+                    assert_eq!(body["lastModifiedFormat"], "dd MMM yyyy");
                     let valid = body["validExtensions"].as_array().unwrap();
                     assert!(valid.iter().any(|v| v == "cbx"));
                     assert!(valid.iter().any(|v| v == "foo"));
@@ -572,7 +580,9 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     ));
 
     // Delete 1 book (updates cache in-memory without GET_BOOK_COUNT)
-    server.connection.delete(uploaded_path).unwrap();
+    server.connection.delete(uploaded_path.clone()).unwrap();
+    let stale = server.connection.delete(uploaded_path).unwrap_err();
+    assert_eq!(stale.kind(), std::io::ErrorKind::NotFound);
     let after_delete = server
         .events
         .recv_timeout(Duration::from_secs(5))
@@ -590,6 +600,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     // GET_BOOK_COUNT (6) was called ONLY ONCE (at initial connect), never re-fetched on upload/delete!
     let book_count_calls = ops.iter().filter(|(c, _)| *c == 6).count();
     assert_eq!(book_count_calls, 1);
+    assert_eq!(ops.iter().filter(|(op, _)| *op == 13).count(), 1);
 
     // Verify batch SEND_BOOKLISTS (7) included computed collections from OPT_COLLECTIONS="tags"
     let batch_booklist = ops
@@ -1574,7 +1585,7 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
         serde_json::to_vec(&json!({
             "extra_customization": [
                 false, "", "", "", false, "9090", false, "",
-                "", "", false, "", true, "75", false, "", "", true
+                "tags", "", false, "", true, "75", false, "", "", true
             ]
         }))
         .unwrap(),
@@ -1670,6 +1681,7 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
                             "title": "Refreshed With Date",
                             "authors": ["Author One"],
                             "lpath": "b1.txt",
+                            "device_collections": ["Favorites"],
                             "uuid": u1,
                             "size": 10,
                             "last_modified": "2020-01-01T00:00:00+00:00",
@@ -1735,6 +1747,9 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
         .find(|m| m["data"]["uuid"] == uuid1)
         .expect("book 1 SEND_BOOK_METADATA");
     assert_eq!(msg1["supportsSync"], true);
+    assert_eq!(msg1["data"]["device_collections"], json!(["Favorites"]));
+    let (_, batch) = ops.iter().find(|(op, _)| *op == 7).unwrap();
+    assert_eq!(batch["collections"]["Favorites"], json!(["b1.txt"]));
     assert_eq!(msg1["data"]["_is_read_"], true);
     assert!(
         msg1["data"]["_last_read_date_"]

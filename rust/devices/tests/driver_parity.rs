@@ -2425,6 +2425,8 @@ fn every_storage_profile_round_trips_a_book() {
                 .iter()
                 .filter_map(|d| d.profile.as_ref())
                 .chain([&local]);
+            let stock = std::env::var_os("CALIBRE_CURRENT_BIN");
+            let mut cases = Vec::new();
             let mut count = 0;
             for base in profiles {
                 for (slot, location) in [
@@ -2444,7 +2446,7 @@ fn every_storage_profile_round_trips_a_book() {
                     let profile = &profile;
                     let model = format!("{} {location}", profile.config);
                     setup_reader(profile, main.path(), root);
-                    let &(_, id) = samples
+                    let &(format, id) = samples
                         .iter()
                         .find(|(ext, _)| {
                             profile.formats.iter().any(|v| v.eq_ignore_ascii_case(ext))
@@ -2483,13 +2485,60 @@ fn every_storage_profile_round_trips_a_book() {
                     let books = reopen();
                     assert_eq!(books.len(), 1, "{model}");
                     assert!(matches(&books[0]), "{model}");
+                    let sent = stock.as_ref().map(|_| {
+                        let base = cfg.join(count.to_string());
+                        let main = base.join("main");
+                        let target = base.join(location);
+                        fs::create_dir_all(&main).unwrap();
+                        fs::create_dir_all(&target).unwrap();
+                        setup_reader(profile, &main, &target);
+                        fs::copy(
+                            epub.with_extension(format),
+                            base.join(format!("source.{format}")),
+                        )
+                        .unwrap();
+                        fs::copy(root.join(profile.mounted_cache()), base.join("cache")).unwrap();
+                        reader_files(root)
+                    });
                     folder::remove_mounted(root, Some(profile), slot, &books[0])
                         .unwrap_or_else(|e| panic!("{model} remove failed {e}"));
                     assert!(!path.exists() && reopen().is_empty(), "{model}");
+                    if let Some(sent) = sent {
+                        cases.push(json!([
+                            profile.config,
+                            location,
+                            format,
+                            id,
+                            first.uuid,
+                            first.path,
+                            identity,
+                            sent,
+                            reader_files(root)
+                        ]));
+                    }
                     count += 1;
                 }
             }
             assert_eq!(count, 104 * 3);
+            if let Some(bin) = stock {
+                assert_eq!(cases.len(), count);
+                fs::write(cfg.join("cases.json"), serde_json::to_vec(&cases).unwrap()).unwrap();
+                let output = Command::new(PathBuf::from(bin).join("calibre-debug"))
+                    .env("CALIBRE_CONFIG_DIRECTORY", cfg.join("calibre"))
+                    .env("CALIBRE_OVERRIDE_LANG", "en")
+                    .args(["-c", "import sys; exec(sys.argv[1], {})", MOUNTED_REFERENCE])
+                    .arg(cfg)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .lines()
+                            .any(|line| line == "matched 312 storage cases"),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         },
     );
 }
@@ -2747,6 +2796,21 @@ fn setup_reader(profile: &folder::Profile, main: &Path, root: &Path) {
     match profile.config.as_str() {
         "KOBO" | "KOBOTOUCH" => {
             let db = create_kobo_db(main, true);
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "
+                ALTER TABLE content ADD COLUMN ReadStatus INTEGER;
+                ALTER TABLE content ADD COLUMN FirstTimeReading TEXT;
+                ALTER TABLE content ADD COLUMN FavouritesIndex INTEGER;
+                CREATE TABLE volume_shortcovers (volumeid TEXT);
+                CREATE TABLE content_keys (volumeid TEXT);
+                CREATE TABLE Bookmark (VolumeID TEXT);
+                CREATE TABLE content_settings (ContentID TEXT);
+                CREATE TABLE ratings (ContentID TEXT);
+            ",
+                )
+                .unwrap();
             if profile.config == "KOBO" {
                 Connection::open(db)
                     .unwrap()
@@ -2770,9 +2834,164 @@ fn setup_reader(profile: &folder::Profile, main: &Path, root: &Path) {
                 .unwrap();
             }
         }
+        "WEBOS" => {
+            let covers = if main == root {
+                ".palmkindle/coverCache"
+            } else {
+                "coverCache"
+            };
+            fs::create_dir_all(root.join(covers)).unwrap();
+        }
         "PRST1" => {
-            create_prst1_db(root);
+            let db = Connection::open(create_prst1_db(root)).unwrap();
+            for table in [
+                "deleted_markups",
+                "dic_histories",
+                "annotation",
+                "bookmark",
+                "current_position",
+                "freehand",
+                "history",
+                "layout_cache",
+                "preference",
+            ] {
+                db.execute(&format!("CREATE TABLE {table} (content_id INTEGER)"), [])
+                    .unwrap();
+            }
         }
         _ => {}
     }
 }
+
+fn reader_files(root: &Path) -> Vec<String> {
+    let mut dirs = vec![root.to_owned()];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+// Run the installed Calibre drivers in one process against separate, disposable readers.
+// Calibre disables Python assertions in release builds, so raise on every mismatch.
+const MOUNTED_REFERENCE: &str = r#"
+from calibre.customize.builtins import plugins
+from calibre.devices.usbms.driver import USBMS
+from calibre.devices.folder_device.driver import FOLDER_DEVICE
+from calibre.ebooks.metadata.book.base import Metadata
+from calibre.devices.usbms.books import Book
+from calibre.ebooks.metadata.book.json_codec import JsonCodec
+from pathlib import Path
+from types import SimpleNamespace
+from io import BytesIO, StringIO
+from contextlib import redirect_stderr
+from PIL import Image
+import json, sys, traceback
+
+
+def equal(field, actual, expected):
+    if actual != expected:
+        raise AssertionError((field, actual, expected))
+
+def check(cls, base, location, fmt, book_id, uuid, path, identity, sent, removed):
+    root = base / location
+    # Folder devices only have a main volume. Mount each test folder independently.
+    folder = cls.__name__ == 'FOLDER_DEVICE_FOR_CONFIG'
+    main = root if folder else base / 'main'
+    device = FOLDER_DEVICE(str(main)) if folder else cls(None)
+    device._main_prefix = str(main) + '/'
+    device._card_a_prefix = str(base / 'A') + '/' if location == 'A' else None
+    device._card_b_prefix = str(base / 'B') + '/' if location == 'B' else None
+    device.report_progress = lambda *args: None
+    device.current_library_uuid = identity['last_library_uuid']
+    device.detected_device = SimpleNamespace(idProduct=0x4237)
+    if cls.__name__ in ('KOBO', 'KOBOTOUCH', 'ANDROID', 'PRST1'):
+        device.post_open_callback()
+    if cls.__name__ == 'KOBOTOUCH':
+        device.debugging_title = device.get_debugging_title()
+    mi = Metadata('Harbour ' + fmt, ['Ada North'])
+    mi.author_sort = 'North, Ada'
+    mi.application_id = mi.id = book_id
+    mi.uuid = uuid
+    thumb = BytesIO()
+    Image.new("RGB", (120, 160)).save(thumb, "JPEG")
+    mi.thumbnail = (120, 160, thumb.getvalue())
+    card = None if folder else {'main': None, 'A': 'carda', 'B': 'cardb'}[location]
+    src = base / ('source.' + fmt)
+    drive = device._update_driveinfo_file(str(root) + '/', location)
+    books = []
+    with (base / 'cache').open('rb') as stream:
+        JsonCodec().decode_from_file(stream, books, Book, str(root) + '/')
+    book, = books
+    slot = [None, 'carda', 'cardb'].index(card)
+    lists = [None, None, None]
+    lists[slot] = device.booklist_class(card, str(root) + '/', device.settings())
+    payload = src.read_bytes()
+    for _ in range(2):
+        src.write_bytes(payload)
+        with redirect_stderr(StringIO()) as log:
+            paths = device.upload_books([str(src)], [src.name], on_card=card, metadata=[mi])
+        # USBMS swallows cover errors. PRS-T1 assumes every card is card A.
+        diagnostic = log.getvalue()
+        if cls.__name__ == 'PRST1' and location == 'B':
+            equal('cover error', diagnostic.count('Traceback'), 1)
+            equal('cover handler', 'prst1/driver.py' in diagnostic, True)
+            equal('card prefix', diagnostic.splitlines()[-1], 'TypeError: must be str, not NoneType')
+        else:
+            equal('upload errors', diagnostic, '')
+        dest = Path(paths[0][0])
+        equal('payload', dest.read_bytes() == src.read_bytes(), True)
+        equal('path', dest.relative_to(root).as_posix(), path)
+        device.add_books_to_metadata(paths, [mi], lists)
+        reference, = lists[slot]
+        for key in ('title', 'authors', 'application_id', 'uuid', 'author_sort', 'lpath'):
+            equal(key, getattr(book, key), getattr(reference, key))
+        device.sync_booklists(lists)
+    def files():
+        return {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+    uploaded = files()
+    device.delete_books([str(dest)])
+    device.remove_books_from_metadata([str(dest)], [lists[slot]])
+    device.sync_booklists(lists)
+    equal('deleted', dest.exists(), False)
+    for key in ('device_name', 'location_code', 'calibre_version', 'last_library_uuid'):
+        equal(key, drive[key], identity[key])
+    remaining = files()
+    if cls.__name__ == 'PRST1':
+        # Stock leaves orphan thumbnails and uses ID 1 before repairing card IDs.
+        # Bindery uses the card range immediately and cleans up on removal.
+        thumb = 'Sony_Reader/database/cache/books/{}/thumbnail/main_thumbnail.jpg'
+        if location != 'B':
+            uploaded.remove(thumb.format(1))
+            remaining.remove(thumb.format(1))
+        sent.remove(thumb.format(1 if location == 'main' else 4294967297))
+    equal('sent', uploaded, set(sent))
+    equal('removed', remaining, set(removed))
+
+fixtures = Path(sys.argv[2])
+cases = json.loads((fixtures / 'cases.json').read_text())
+classes = {c.__name__: c for c in plugins if issubclass(c, USBMS)}
+errors = []
+for index, (name, *case) in enumerate(cases):
+    try:
+        check(classes[name], fixtures / str(index), *case)
+    except Exception:
+        errors.append(f'{name} {case[0]}: {traceback.format_exc()}')
+if errors:
+    raise RuntimeError('\n'.join(errors))
+print(f'matched {len(cases)} storage cases')
+"#;

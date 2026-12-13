@@ -434,7 +434,6 @@ impl Reader {
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
                     if obj.filename.starts_with("._")
-                        || (names.is_empty() && ext.eq_ignore_ascii_case("txt"))
                         || ["mbp", "tan", "rar", "zip", "xml"]
                             .iter()
                             .any(|s| s.eq_ignore_ascii_case(ext))
@@ -447,6 +446,19 @@ impl Reader {
                 *path.last_mut().unwrap() = name.clone();
                 let lpath = path.join("/");
                 let key = lpath.to_ascii_lowercase();
+                let incoming = sent.as_ref().filter(|(p, _)| p == &key);
+                // Ignore root-level text logs, but keep books explicitly sent there
+                // so their cached identity survives a refresh and permits re-sending.
+                if names.is_empty()
+                    && key.ends_with(".txt")
+                    && incoming.is_none()
+                    && !previous.get(&key).is_some_and(|row| {
+                        row["size"].as_u64() == Some(obj.size)
+                            && row["uuid"].as_str().is_some_and(|id| !id.is_empty())
+                    })
+                {
+                    continue;
+                }
                 let entry = Entry {
                     id: obj.handle.0,
                     name: obj.filename,
@@ -459,7 +471,7 @@ impl Reader {
                         fields.entry(key).or_insert_with(|| default.clone());
                     }
                 }
-                if let Some((_, book)) = sent.as_ref().filter(|(p, _)| p == &key) {
+                if let Some((_, book)) = incoming {
                     row = record();
                     update(&mut row, &book.metadata);
                     row["lpath"] = json!(key);
