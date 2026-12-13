@@ -109,29 +109,38 @@ impl Settings {
     }
 }
 
+// Calibre selects CSS independently of the marketing name and screen size.
 pub fn effective_product(product: u16, main: Option<&Path>) -> u16 {
+    css_product(product, main).0
+}
+
+fn css_product(product: u16, main: Option<&Path>) -> (u16, Option<u16>) {
     let Some(main) = main.filter(|_| product == 0x4237) else {
-        return product;
+        return (product, None);
     };
     let version = version_info(main);
     let model = version.trim().rsplit(',').next().unwrap_or("");
-    [
+    if model.ends_with("690") {
+        // Earlier Rust builds used the dedicated Vision Color ID on shared USB hardware.
+        return (product, Some(0x5237));
+    }
+    let pid = [
         ("391", 0x4239),
         ("393", 0x4238),
         ("691", 0x5239),
         ("693", 0x5238),
-        ("690", 0x5237),
     ]
     .into_iter()
     .find_map(|(suffix, product)| model.ends_with(suffix).then_some(product))
-    .unwrap_or(product)
+    .unwrap_or(product);
+    (pid, None)
 }
 fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<String> {
     if !prefs.modify_css {
         return Ok(String::new());
     }
     let mut all = Vec::new();
-    let pid = effective_product(product, main);
+    let (pid, fallback) = css_product(product, main);
     if let Some(main) = main {
         let extra = main.join("kobo_extra.css");
         if extra
@@ -149,9 +158,12 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
             &prefs.per_device_css
         })
         .map_err(io::Error::other)?;
-    for key in ["pid=-1".to_owned(), format!("pid={pid}")] {
-        if let Some(s) = css.get(&key).filter(|s| !s.is_empty()) {
-            all.push(s.clone());
+    let specific = css
+        .get(&format!("pid={pid}"))
+        .or_else(|| fallback.and_then(|old| css.get(&format!("pid={old}"))));
+    for style in [css.get("pid=-1"), specific].into_iter().flatten() {
+        if !style.is_empty() {
+            all.push(style.clone());
         }
     }
     Ok(all.join("\n\n"))
@@ -490,6 +502,26 @@ pub(super) fn after_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_color_uses_stock_shared_css_and_preserves_older_preferences() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path();
+        fs::create_dir(main.join(".kobo")).unwrap();
+        fs::write(main.join(".kobo/version"), "serial,build,version,690").unwrap();
+        let mut prefs = Settings {
+            modify_css: true,
+            per_device_css: r#"{"pid=-1":"global","pid=21047":"legacy"}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            css_for(Some(main), 0x4237, &prefs).unwrap(),
+            "global\n\nlegacy"
+        );
+        prefs.per_device_css = r#"{"pid=16951":"stock","pid=21047":"legacy"}"#.into();
+        assert_eq!(css_for(Some(main), 0x4237, &prefs).unwrap(), "stock");
+        assert_eq!(css_for(Some(main), 0x5237, &prefs).unwrap(), "legacy");
+    }
 
     #[test]
     fn conversion_condition_uses_the_original_upload_name_without_changing_metadata() {

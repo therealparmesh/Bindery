@@ -439,7 +439,7 @@ def describe(c):
                 probe.gui_name = p["gui_name"]
                 probe.detected_device = SimpleNamespace(idProduct=pid)
                 probe.get_device_model_id = lambda: model
-                d["device_names"].append([pid, model, probe.set_device_name()])
+                d["device_names"].append([pid, model, probe.set_device_name(), probe.detected_product_id()])
         c.gui_name = p["gui_name"]
     d["paths"] = {}
     for title in [
@@ -551,12 +551,12 @@ print(
             "{class} runtime files"
         );
         if profile.config == "KOBOTOUCH" {
-            let names: Vec<(u16, String, String)> =
+            let names: Vec<(u16, String, String, u16)> =
                 serde_json::from_value(reference["device_names"].take()).unwrap();
             let root = tempfile::tempdir().unwrap();
             let kobo = root.path().join(".kobo");
             fs::create_dir(&kobo).unwrap();
-            for (product, model, expected) in names {
+            for (product, model, expected, css_pid) in names {
                 let mut device = profile.clone();
                 device.apply_usb_revision(product, 0);
                 fs::write(
@@ -564,6 +564,11 @@ print(
                     format!("serial,build,version,{model}"),
                 )
                 .unwrap();
+                assert_eq!(
+                    bindery_devices::kobo_send::effective_product(product, Some(root.path())),
+                    css_pid,
+                    "Kobo CSS product {product:x} {model}"
+                );
                 assert_eq!(
                     device.mounted_name(Some(root.path())),
                     expected,
