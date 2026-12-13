@@ -2,6 +2,7 @@
 //! streams. UDP discovery and DNS-SD advertise the same listening port.
 mod cache;
 mod path;
+pub use path::upload as upload_path;
 mod peer;
 pub mod preferences;
 mod sync;

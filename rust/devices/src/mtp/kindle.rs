@@ -73,6 +73,20 @@ struct BookTarget<'a> {
     uuid: Option<&'a str>,
 }
 
+fn file_chunks(mut file: File) -> impl Stream<Item = io::Result<Bytes>> + Unpin + Send {
+    stream::iter(std::iter::from_fn(move || {
+        let mut data = vec![0; 128 * 1024];
+        match file.read(&mut data) {
+            Ok(0) => None,
+            Ok(n) => {
+                data.truncate(n);
+                Some(Ok(Bytes::from(data)))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }))
+}
+
 async fn put<S>(
     storage: &Storage,
     parent: Option<ObjectHandle>,
@@ -115,6 +129,9 @@ where
         let mut backup = tempfile::NamedTempFile::new()?;
         super::catalogue::transfer(storage, old.handle, old.size, backup.as_file_mut()).await?;
         backup.as_file().sync_all()?;
+        // Open the restore stream while the original is still on the reader.
+        // A local open failure after deletion could discard the only copy.
+        let restore_file = backup.reopen()?;
         storage.delete(old.handle).await.map_err(io::Error::other)?;
         match storage
             .upload(parent, NewObjectInfo::file(name, len), input)
@@ -125,24 +142,11 @@ where
                 if let Some(handle) = e.partial {
                     let _ = storage.delete(handle).await;
                 }
-                let mut restore_file = File::open(backup.path())?;
-                let restore_len = restore_file.metadata()?.len();
-                let restore_chunks = stream::iter(std::iter::from_fn(move || {
-                    let mut data = vec![0; 128 * 1024];
-                    match restore_file.read(&mut data) {
-                        Ok(0) => None,
-                        Ok(n) => {
-                            data.truncate(n);
-                            Some(Ok(Bytes::from(data)))
-                        }
-                        Err(err) => Some(Err(err)),
-                    }
-                }));
                 if let Err(restore) = storage
                     .upload(
                         parent,
-                        NewObjectInfo::file(&old.filename, restore_len),
-                        restore_chunks,
+                        NewObjectInfo::file(&old.filename, old.size),
+                        file_chunks(restore_file),
                     )
                     .await
                 {
@@ -180,8 +184,13 @@ where
             return Err(io::Error::other(e));
         }
         if let Err(e) = storage.rename(new, name).await {
-            let _ = storage.rename(old.handle, &old.filename).await;
+            let restored = storage.rename(old.handle, &old.filename).await;
             let _ = storage.delete(new).await;
+            if let Err(restore) = restored {
+                return Err(io::Error::other(format!(
+                    "Could not replace {name} ({e}) or restore its name ({restore}). Look for {backup} in the same folder on the reader."
+                )));
+            }
             return Err(io::Error::other(e));
         }
         storage.delete(old.handle).await.map_err(io::Error::other)?;
@@ -200,19 +209,9 @@ pub(super) async fn put_book(
     let name = destination
         .last()
         .ok_or_else(|| io::Error::other("Missing MTP book name"))?;
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let len = file.metadata()?.len();
-    let chunks = stream::iter(std::iter::from_fn(move || {
-        let mut data = vec![0; 128 * 1024];
-        match file.read(&mut data) {
-            Ok(0) => None,
-            Ok(n) => {
-                data.truncate(n);
-                Some(Ok(Bytes::from(data)))
-            }
-            Err(e) => Some(Err(e)),
-        }
-    }));
+    let chunks = file_chunks(file);
     let target = BookTarget {
         reader,
         path: &destination.join("/"),
@@ -283,13 +282,14 @@ pub(super) async fn default_path(
     Ok(prefix)
 }
 
-pub(super) fn upload_parts(
+/// Return the relative components below the selected MTP routing directory.
+pub fn upload_parts(
     book: &TransferBook,
     settings: &Value,
     parents: &[String],
 ) -> io::Result<Vec<String>> {
     let prefix_len: usize =
-        parents.iter().map(|p| p.chars().count()).sum::<usize>() + parents.len();
+        parents.iter().map(|p| p.chars().count()).sum::<usize>() + parents.len().saturating_sub(1);
     let budget = 230usize.saturating_sub(prefix_len);
     if budget < 8 {
         return Err(io::Error::other(
@@ -301,7 +301,7 @@ pub(super) fn upload_parts(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("{title} - {authors}");
-    let rel_parts = components(&book.relative_name(template, template.contains('/'))?)?;
+    let rel_parts = components(&book.upload_name(template, template.contains('/'), true, 230)?)?;
     folder::fit_path(budget, &rel_parts)
 }
 /// Check the full path before creating template subdirectories. An ignored
@@ -565,4 +565,61 @@ pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Res
         put_bytes(storage, Some(sys), &known.filename, bytes, supports_rename).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mtp_rs::{
+        MtpDevice,
+        virtual_device::{VirtualDeviceConfig, VirtualStorageConfig},
+    };
+
+    #[test]
+    fn failed_replacement_preserves_the_only_copy_with_and_without_rename() {
+        for supports_rename in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("metadata.calibre");
+            let original = b"original catalogue";
+            std::fs::write(&file, original).unwrap();
+            futures_lite::future::block_on(async {
+                let dev = MtpDevice::builder()
+                    .open_virtual(VirtualDeviceConfig {
+                        supports_rename,
+                        storages: vec![VirtualStorageConfig {
+                            description: "Main".into(),
+                            capacity: 1_000_000,
+                            backing_dir: root.path().into(),
+                            read_only: false,
+                        }],
+                        watch_backing_dirs: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let storage = dev.storages().await.unwrap().remove(0);
+                let chunks = stream::iter([
+                    Ok(Bytes::from_static(b"partial")),
+                    Err(io::Error::other("simulated source read failure")),
+                ]);
+                let result = put(
+                    &storage,
+                    None,
+                    "metadata.calibre",
+                    20,
+                    chunks,
+                    None,
+                    supports_rename,
+                )
+                .await;
+                assert!(result.is_err());
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    original,
+                    "rename={supports_rename}"
+                );
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            });
+        }
+    }
 }

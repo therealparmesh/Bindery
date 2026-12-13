@@ -2236,7 +2236,12 @@ fn device_book_list_updates_and_mtp_rescan_sync_on_device_filter() {
     // Simulate stale on_device_only left over when MTP live session is cleared by rescan.
     state.on_device_only = true;
     state.matches.clear();
-    state.apply_mtp(crate::device::mtp::Response::Scan(vec![], vec![], None));
+    state.apply_mtp(crate::device::mtp::Response::Scan(
+        vec![],
+        vec![],
+        vec![],
+        None,
+    ));
     assert!(!state.on_device_only);
     assert_eq!(state.matches.len(), 2);
 }

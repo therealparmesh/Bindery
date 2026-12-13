@@ -13,7 +13,10 @@ pub(crate) const DEFAULT_PATHS: &[&str] = &[
     "Documents",
 ];
 mod catalogue;
+mod history;
+pub use history::{ignored_readers, set_ignored};
 mod kindle;
+pub use kindle::upload_parts;
 mod metadata;
 pub use catalogue::CatalogueBook;
 use futures_lite::future::block_on;
@@ -206,11 +209,16 @@ impl Reader {
             catalogue: Default::default(),
             cover_warning: None,
         };
+        let mut warnings = Vec::new();
+        if let Err(e) = device.record_connection() {
+            warnings.push(format!("Could not save MTP connection history. {e}"));
+        }
         if let Err(e) = device.restore_covers() {
-            device.cover_warning = Some(format!(
-                "Connected. Some cached Kindle covers could not be restored: {e}"
+            warnings.push(format!(
+                "Some cached Kindle covers could not be restored. {e}"
             ));
         }
+        device.cover_warning = (!warnings.is_empty()).then(|| warnings.join(" "));
         Ok(device)
     }
     pub fn is_kindle(&self) -> bool {
@@ -220,6 +228,12 @@ impl Reader {
         let prefs = folder::config_file("mtp_devices.json")?;
         let mut settings =
             prefs[format!("device-{}", self.device.device_info().serial_number)].clone();
+        if !settings.is_null() && !settings.is_object() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected per-reader MTP settings to be an object",
+            ));
+        }
         let generic_formats = &["epub", "azw3", "mobi", "pdf"][..];
 
         let (formats, paths): (Option<&[&str]>, Option<&[&str]>) = match (self.vendor, self.product)
@@ -880,7 +894,7 @@ mod tests {
         std::fs::write(
             cfg.join("mtp_devices.json"),
             serde_json::to_vec(&serde_json::json!({
-                "format_map": ["txt"], "send_to": ["Books"],
+                "blacklist":[[123,456]], "format_map": ["txt"], "send_to": ["Books"],
                 "send_template": "{author_sort}/{title} - {authors}"
             }))
             .unwrap(),
@@ -914,6 +928,39 @@ mod tests {
             catalogue: Default::default(),
             cover_warning: None,
         };
+        let serial = dev.serial_number().unwrap();
+        let path = cfg.join("mtp_devices.json");
+        let original = std::fs::read(&path).unwrap();
+        for invalid in [
+            serde_json::json!(false),
+            serde_json::json!("bad"),
+            serde_json::json!([]),
+        ] {
+            let mut prefs = serde_json::json!({});
+            prefs[format!("device-{serial}")] = invalid;
+            std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(
+                dev.settings().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        std::fs::write(&path, original).unwrap();
+        dev.record_connection().unwrap();
+        let before = folder::config_file("mtp_devices.json").unwrap();
+        let record = &before["history"][serial];
+        assert!(chrono::DateTime::parse_from_rfc3339(record[1].as_str().unwrap()).is_ok());
+        set_ignored(serial, true).unwrap();
+        set_ignored(serial, true).unwrap();
+        let prefs = folder::config_file("mtp_devices.json").unwrap();
+        assert_eq!(prefs["blacklist"], serde_json::json!([[123, 456], serial]));
+        assert!(is_blacklisted(&prefs, 0, 0, Some(serial)));
+        assert_eq!(
+            ignored_readers().unwrap(),
+            vec![(serial.to_owned(), record[0].as_str().unwrap().to_owned())]
+        );
+        set_ignored(serial, false).unwrap();
+        assert!(ignored_readers().unwrap().is_empty());
+        assert_eq!(folder::config_file("mtp_devices.json").unwrap(), before);
         let volume = dev.volumes().unwrap().remove(0).id;
         let folders = dev.list(volume, None).unwrap();
         let folder_id = folders.iter().find(|f| f.name == "Books").unwrap().id;

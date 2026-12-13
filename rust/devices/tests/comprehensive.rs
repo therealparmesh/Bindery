@@ -75,11 +75,20 @@ fn profile_apply_usb_revision_adjusts_tolino_and_nook_color_folders() {
     tolino.apply_usb_revision(0x6052, 0x0100);
     assert_eq!(tolino.main, vec!["Books"]);
 
+    tolino.apply_usb_revision(0x1688, 0x0226);
+    assert_eq!(tolino.main, vec!["Books"]);
+    tolino.apply_usb_revision(0x1688, 0x0225);
+    assert_eq!(tolino.main, vec![""]);
+
     let mut nook = driver_by_config("NOOK_COLOR").profile.clone().unwrap();
     nook.apply_usb_revision(0x000e, 0x0100);
     assert_eq!(nook.main, vec!["NOOK/Books"]);
     nook.apply_usb_revision(0x000b, 0x0100);
     assert_eq!(nook.main, vec!["NOOK/My Files"]);
+    nook.apply_usb_revision(0x0002, 0x0100);
+    assert_eq!(nook.main, vec!["My Files"]);
+    assert_eq!(nook.card_a, nook.main);
+    assert_eq!(nook.scan_main, nook.main);
 }
 
 #[test]

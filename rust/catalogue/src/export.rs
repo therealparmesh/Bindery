@@ -374,13 +374,10 @@ fn render(
     .render(&opts.template)
 }
 
-fn sanitize(raw: &str, opts: &Options) -> String {
-    let mut s = if opts.asciiize {
-        deunicode::deunicode(raw)
-    } else {
-        raw.into()
-    };
-    s = s
+/// Calibre's filename sanitization for a single component before applying
+/// export preferences or reader-specific reserved-name handling.
+pub fn sanitize_filename(raw: &str) -> String {
+    let mut s = raw
         .chars()
         .map(|c| {
             if c < ' ' || "\\|?*<\":>+/".contains(c) {
@@ -409,6 +406,16 @@ fn sanitize(raw: &str, opts: &Options) -> String {
     if s.starts_with('.') {
         s.replace_range(..1, "_")
     }
+    s
+}
+
+fn sanitize(raw: &str, opts: &Options) -> String {
+    let mut s = if opts.asciiize {
+        deunicode::deunicode(raw)
+    } else {
+        raw.into()
+    };
+    s = sanitize_filename(&s);
     if opts.lowercase {
         s = s.to_lowercase()
     }

@@ -12,6 +12,7 @@ use rune::{El, FileDialogOptions, TextEdit, Tx, row};
 #[derive(Default)]
 pub(super) struct Panel {
     devices: Vec<ReaderInfo>,
+    ignored: Vec<(String, String)>,
     usb: Vec<bindery_devices::UsbReader>,
     live: Option<Browser>,
     rename: Option<TextEdit>,
@@ -49,10 +50,12 @@ pub(crate) struct Browser {
 pub(crate) enum Response {
     Scan(
         Vec<ReaderInfo>,
+        Vec<(String, String)>,
         Vec<bindery_devices::UsbReader>,
         Option<(std::path::PathBuf, super::Mounted)>,
     ),
     Page(Browser),
+    Ignored(Vec<(String, String)>, bool),
 }
 
 fn detect_automatic_mount(
@@ -141,9 +144,10 @@ impl Browser {
 impl State {
     pub(crate) fn apply_mtp(&mut self, r: Response) {
         match r {
-            Response::Scan(devices, usb, automatic) => {
+            Response::Scan(devices, ignored, usb, automatic) => {
                 self.devices.mtp = Panel {
                     devices,
+                    ignored,
                     usb,
                     live: None,
                     rename: None,
@@ -156,6 +160,18 @@ impl State {
                 }
                 if let Some((path, model)) = automatic {
                     self.read_mounted(path, Some(model));
+                }
+            }
+            Response::Ignored(ignored, disconnected) => {
+                self.devices.mtp.ignored = ignored;
+                if disconnected {
+                    self.devices.mtp.devices.clear();
+                    self.devices.mtp.live = None;
+                    self.devices.mtp.rename = None;
+                    self.sync_on_device_filter();
+                    self.set_info("Reader disconnected and ignored.");
+                } else {
+                    self.set_info("Reader restored. Scan again to connect.");
                 }
             }
             Response::Page(browser) => {
@@ -198,6 +214,13 @@ impl State {
                 browser.reload()
             },
         );
+    }
+    fn ignore_mtp(&mut self, serial: String, ignore: bool) {
+        self.run("Saving MTP reader settings…", move || {
+            mtp::set_ignored(&serial, ignore).map_err(|e| e.to_string())?;
+            let ignored = mtp::ignored_readers().map_err(|e| e.to_string())?;
+            Ok(Update::Mtp(Response::Ignored(ignored, ignore)))
+        });
     }
     fn open_mtp(&mut self, location: u64) {
         let library = self.root();
@@ -310,10 +333,23 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     let readers = mtp::readers().map_err(|e| e.to_string())?;
                     let usb = bindery_devices::connected_usb().map_err(|e| e.to_string())?;
                     let automatic = detect_automatic_mount(&usb);
-                    Ok(Update::Mtp(Response::Scan(readers, usb, automatic)))
+                    let ignored = mtp::ignored_readers().map_err(|e| e.to_string())?;
+                    Ok(Update::Mtp(Response::Scan(
+                        readers, ignored, usb, automatic,
+                    )))
                 })
             },
         )));
+    for (i, (serial, name)) in panel.ignored.iter().enumerate() {
+        let serial = serial.clone();
+        section_ui = section_ui.child(button(
+            &format!("mtp-restore-{i}"),
+            &format!("Stop ignoring {name}"),
+            p,
+            !s.busy,
+            move |s, _| s.ignore_mtp(serial.clone(), false),
+        ));
+    }
     for (i, device) in panel.usb.iter().enumerate() {
         section_ui = section_ui.child(muted(&device.label, p));
         for (j, driver) in device.candidates.iter().enumerate() {
@@ -394,6 +430,16 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             s.sync_on_device_filter();
         },
     ));
+    if let Some(serial) = browser.device.serial_number() {
+        let serial = serial.to_owned();
+        section_ui = section_ui.child(button(
+            "mtp-ignore",
+            "Disconnect and ignore this reader",
+            p,
+            !s.busy,
+            move |s, _| s.ignore_mtp(serial.clone(), true),
+        ));
+    }
     let Some(volume) = &browser.volume else {
         for volume in &browser.volumes {
             let volume = volume.clone();

@@ -22,6 +22,9 @@
 
 ## Key Behaviors
 
+- **MTP history** — For readers with a serial number, Bindery remembers the reader name and connection time in `mtp_devices.json`. You can ignore a connected reader and restore it later from the MTP panel.
+- **Transfer names** — Mounted storage, MTP and wireless readers share filename cleanup and shortening. Each transport accounts for its own path budget. Bindery protects Windows reserved names even when Calibre would write them unchanged.
+
 - **Storage names**. Rename storage changes the Calibre display name for the selected mounted or MTP volume. Each card keeps its own identity. The operating system volume label stays unchanged.
 - **USB metadata**. Readers that permit filename metadata use the final component of the save template for new books when metadata reading is disabled. Changed books are read again. Opening a generic writable reader reconciles external additions and removals with `metadata.calibre` and preserves an unreadable cache.
 - **Kobo imports**. Adding a sideloaded `.kepub.epub` to the library removes Kobo markup on a private copy. Encrypted books retain their original bytes. If cleanup fails, the original is imported with a warning. Saving a reader file directly keeps its original bytes.
@@ -52,3 +55,5 @@ cargo test --locked --manifest-path rust/devices/Cargo.toml
 ```
 
 The storage regression test sends a supported book through each of the 103 USB profiles and the local folder driver. It reconnects, checks the book identity, resends, checks for duplicates, then removes the book and reconnects again. It uses temporary directories and sample firmware databases. Separate tests cover card scanning, virtual MTP storage and the SmartDevice protocol over TCP. Physical device discovery, firmware indexing and cable disconnection still need hardware testing.
+
+The Linux compatibility suite compares generated paths with Calibre for every mounted profile and tests MTP and SmartDevice paths across templates, tags, long titles and Unicode. To include these tests, set `CALIBRE_CURRENT_BIN` and `CALIBRE_LEGACY_BIN` to the corresponding Calibre binary directories and run the device tests with `-- --include-ignored`.

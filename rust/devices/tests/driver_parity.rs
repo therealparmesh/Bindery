@@ -2443,33 +2443,7 @@ fn every_storage_profile_round_trips_a_book() {
                     };
                     let profile = &profile;
                     let model = format!("{} {location}", profile.config);
-                    match profile.config.as_str() {
-                        "KOBO" | "KOBOTOUCH" => {
-                            let db = create_kobo_db(main.path(), true);
-                            if profile.config == "KOBO" {
-                                Connection::open(db)
-                                    .unwrap()
-                                    .execute("UPDATE dbversion SET version = 170", [])
-                                    .unwrap();
-                            }
-                        }
-                        "PRS505" => {
-                            fs::create_dir_all(main.path().join("database/cache")).unwrap();
-                            fs::write(main.path().join("database/cache/media.xml"), r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><records></records></cache>"#).unwrap();
-                            if slot != folder::Storage::Main {
-                                fs::create_dir_all(root.join("Sony Reader/database")).unwrap();
-                                fs::write(
-                                    root.join("Sony Reader/database/cache.xml"),
-                                    r#"<cache xmlns="http://www.kinoma.com/FskCache/1"></cache>"#,
-                                )
-                                .unwrap();
-                            }
-                        }
-                        "PRST1" => {
-                            create_prst1_db(root);
-                        }
-                        _ => {}
-                    }
+                    setup_reader(profile, main.path(), root);
                     let &(_, id) = samples
                         .iter()
                         .find(|(ext, _)| {
@@ -2679,4 +2653,126 @@ fn kobotouch_migrates_three_legacy_layouts_without_rewriting_on_read() {
             assert_eq!(folder::config_file(name).unwrap(), unrelated);
         },
     );
+}
+
+#[test]
+fn every_mounted_format_is_discoverable_in_each_upload_directory() {
+    run_in_isolated_config(
+        "every_mounted_format_is_discoverable_in_each_upload_directory",
+        "BINDERY_ALL_FORMATS",
+        |cfg| {
+            use folder::Storage::{CardA, CardB, Main};
+            let local = folder::Profile::folder();
+            let mut failures = Vec::new();
+            let mut count = 0;
+            for profile in DRIVERS
+                .iter()
+                .filter_map(|d| d.profile.as_ref())
+                .chain([&local])
+            {
+                let name = &profile.config;
+                // Narrowing send preferences must not hide built-in formats.
+                fs::write(
+                    cfg.join(format!("device_drivers_{name}.py.json")),
+                    br#"{"format_map":["customext"],"read_metadata":false}"#,
+                )
+                .unwrap();
+                for (slot, dirs) in [
+                    (Main, &profile.main),
+                    (CardA, &profile.card_a),
+                    (CardB, &profile.card_b),
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    let main = tempfile::tempdir().unwrap();
+                    let mut profile = profile.clone();
+                    if slot != Main {
+                        profile.main_storage = Some(main.path().to_owned());
+                    }
+                    setup_reader(
+                        &profile,
+                        profile.main_storage.as_deref().unwrap_or(root.path()),
+                        root.path(),
+                    );
+                    let mut expected = std::collections::BTreeSet::new();
+                    for (i, dir) in dirs.iter().enumerate() {
+                        let target = root.path().join(dir);
+                        fs::create_dir_all(&target).unwrap();
+                        for (j, fmt) in profile
+                            .formats
+                            .iter()
+                            .map(String::as_str)
+                            .chain(["customext"])
+                            .enumerate()
+                        {
+                            for (case, ext) in
+                                [fmt.to_lowercase(), fmt.to_uppercase()].iter().enumerate()
+                            {
+                                let file = target.join(format!("Sample-{i}-{j}-{case}.{ext}"));
+                                fs::write(&file, b"fixture").unwrap();
+                                expected.insert(
+                                    file.strip_prefix(root.path())
+                                        .unwrap()
+                                        .to_string_lossy()
+                                        .replace('\\', "/"),
+                                );
+                            }
+                        }
+                    }
+                    let books = folder::mounted_books(root.path(), &profile, slot)
+                        .unwrap_or_else(|e| panic!("{name} {slot:?} {e}"));
+                    count += expected.len();
+                    for b in books {
+                        assert!(
+                            expected.remove(&b.path),
+                            "{name} {slot:?} duplicate or unexpected {}",
+                            b.path
+                        );
+                    }
+                    if !expected.is_empty() {
+                        failures.push(format!(
+                            "{name} {slot:?} missing {} files including {:?}",
+                            expected.len(),
+                            expected.first()
+                        ));
+                    }
+                }
+            }
+            eprintln!("Checked {count} file paths");
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        },
+    );
+}
+
+fn setup_reader(profile: &folder::Profile, main: &Path, root: &Path) {
+    match profile.config.as_str() {
+        "KOBO" | "KOBOTOUCH" => {
+            let db = create_kobo_db(main, true);
+            if profile.config == "KOBO" {
+                Connection::open(db)
+                    .unwrap()
+                    .execute("UPDATE dbversion SET version = 170", [])
+                    .unwrap();
+            }
+        }
+        "PRS505" => {
+            fs::create_dir_all(main.join("database/cache")).unwrap();
+            fs::write(
+                main.join("database/cache/media.xml"),
+                r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><records></records></cache>"#,
+            )
+            .unwrap();
+            if main != root {
+                fs::create_dir_all(root.join("Sony Reader/database")).unwrap();
+                fs::write(
+                    root.join("Sony Reader/database/cache.xml"),
+                    r#"<cache xmlns="http://www.kinoma.com/FskCache/1"></cache>"#,
+                )
+                .unwrap();
+            }
+        }
+        "PRST1" => {
+            create_prst1_db(root);
+        }
+        _ => {}
+    }
 }

@@ -286,7 +286,7 @@ fn condition_matches(template: &str, book: &TransferBook) -> bool {
     } else {
         &authors
     };
-    let prefix = folder::wireless_component(&format!("{title} - {authors}"));
+    let prefix = folder::device_component(&format!("{title} - {authors}"));
     let id = data["application_id"].as_i64().unwrap_or_default();
     data["kte_calibre_name"] = Value::String(format!("{prefix}_{id}.{}", book.format));
     // SafeFormat returns a nonempty error string, so stock proceeds with conversion.

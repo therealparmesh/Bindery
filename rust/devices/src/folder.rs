@@ -220,27 +220,6 @@ pub(crate) struct PreparedBook {
     pub metadata: Value,
     _temporary: Option<tempfile::TempDir>,
 }
-pub(crate) fn wireless_component(text: &str) -> String {
-    let mut s: String = deunicode::deunicode(text)
-        .chars()
-        .map(|c| {
-            if c.is_control() || "/\\:|*?<>+\"".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    s = s.trim().to_owned().replace("..", "_");
-    if s.ends_with('.') {
-        s.pop();
-        s.push('_');
-    }
-    if s.starts_with('.') {
-        s.replace_range(0..1, "_");
-    }
-    s
-}
 impl TransferBook {
     pub(crate) fn template_metadata(&self) -> std::borrow::Cow<'_, Value> {
         if self.template_fields.is_empty() {
@@ -487,7 +466,8 @@ impl TransferBook {
     }
 
     pub(crate) fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
-        self.upload_name(template, use_subdirs, true)
+        let name = self.upload_name(template, use_subdirs, true, 250)?;
+        fit_name(&name, 250)
     }
 
     // Filename selection looks for an exact News tag. The first routing tag
@@ -516,15 +496,21 @@ impl TransferBook {
             .find(|tag| tag.starts_with('/') || tag.starts_with("News"))
     }
 
-    fn upload_name(
+    pub(crate) fn upload_name(
         &self,
         template: &str,
         use_subdirs: bool,
         news_in_folder: bool,
+        max_path: usize,
     ) -> io::Result<String> {
         let news = self.news_template();
         let template = news.as_deref().unwrap_or(template);
-        let mut parts = self.template_components(template, Some(160))?;
+        let id_len = match &self.metadata["application_id"] {
+            Value::Null => 0,
+            Value::String(s) => s.chars().count(),
+            id => id.to_string().len(),
+        };
+        let mut parts = self.template_components(template, max_path.saturating_sub(id_len + 1))?;
         let mut leaf = parts
             .pop()
             .ok_or_else(|| io::Error::other("Device template produced an empty path"))?;
@@ -556,8 +542,7 @@ impl TransferBook {
         if let Some(last) = parts.last_mut() {
             last.push_str(&ext);
         }
-        let shortened = fit_path(250, &parts)?;
-        Ok(shortened.join("/"))
+        Ok(parts.join("/"))
     }
     pub(crate) fn formatted_authors(&self) -> String {
         self.metadata["authors"]
@@ -570,11 +555,7 @@ impl TransferBook {
             .join(" & ")
     }
 
-    pub(crate) fn template_components(
-        &self,
-        template: &str,
-        maximum: Option<usize>,
-    ) -> io::Result<Vec<String>> {
+    fn template_components(&self, template: &str, maximum: usize) -> io::Result<Vec<String>> {
         let data = self.template_metadata();
         let m = data.as_ref();
         let authors = self.formatted_authors();
@@ -587,12 +568,6 @@ impl TransferBook {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "%b, %Y".to_owned());
-        let clean = |v: &str| {
-            if maximum.is_none() {
-                return wireless_component(v);
-            }
-            device_component(v)
-        };
         let lookup = |key: &str| {
             let key = key.to_lowercase();
             let value = match key.as_str() {
@@ -625,26 +600,12 @@ impl TransferBook {
         }
         .render(template)
         .map_err(io::Error::other)?;
-        let mut parts = Vec::new();
-        for component in rendered.split('/') {
-            let part = clean(component);
-            if !part.is_empty() {
-                let truncated = if let Some(limit) = maximum {
-                    let s: String = part.chars().take(limit).collect();
-                    let trimmed = s.trim_matches([' ', '.']);
-                    if trimmed.is_empty() {
-                        String::new()
-                    } else {
-                        sanitize_windows_reserved(trimmed)
-                    }
-                } else {
-                    part
-                };
-                if !truncated.is_empty() {
-                    parts.push(truncated);
-                }
-            }
-        }
+        let parts: Vec<_> = rendered
+            .split('/')
+            .map(device_component)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let parts = shorten_components_to(maximum, &parts, false);
         if parts.is_empty() {
             return Err(io::Error::other("Device template produced an empty path"));
         }
@@ -652,13 +613,17 @@ impl TransferBook {
     }
 }
 
-fn device_component(v: &str) -> String {
-    let cleaned = deunicode::deunicode(v)
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
-        .replace(|c: char| c.is_control(), "")
-        .trim_matches([' ', '.'])
-        .to_string();
-    sanitize_windows_reserved(&cleaned)
+pub(crate) fn device_component(v: &str) -> String {
+    // Calibre preserves the separator following each transliterated Han
+    // character, including before whitespace already present in the title.
+    let ascii = if v.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}')) {
+        v.chars()
+            .map(|c| deunicode::deunicode_char(c).unwrap_or("_"))
+            .collect()
+    } else {
+        deunicode::deunicode(v)
+    };
+    sanitize_windows_reserved(&bindery_catalogue::export::sanitize_filename(&ascii))
 }
 
 const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
@@ -710,6 +675,16 @@ pub fn sanitize_windows_reserved(component: &str) -> String {
 
 // A deeply nested tag can exceed the limit even with one character per
 // component. Reject it before creating directories on the reader.
+pub(crate) fn fit_name(name: &str, budget: usize) -> io::Result<String> {
+    if budget < 8 {
+        return Err(io::Error::other(
+            "The reader folder leaves too little room for a book filename.",
+        ));
+    }
+    let parts: Vec<_> = name.split('/').map(str::to_owned).collect();
+    Ok(fit_path(budget, &parts)?.join("/"))
+}
+
 pub(crate) fn fit_path(budget: usize, parts: &[String]) -> io::Result<Vec<String>> {
     let too_long = || io::Error::other("The book path is too long for this reader.");
     if parts.len() > budget.div_ceil(2) {
@@ -773,73 +748,47 @@ pub fn shorten_components_to(
     components: &[String],
     last_has_extension: bool,
 ) -> Vec<String> {
-    fn inner(
-        length: usize,
-        components: &[String],
-        more_to_take: usize,
-        last_has_extension: bool,
-    ) -> Vec<String> {
-        let components: Vec<String> = components.iter().map(|c| limit_component(c, 254)).collect();
-        let joined_len: usize = components.iter().map(|c| c.chars().count()).sum::<usize>()
-            + components.len().saturating_sub(1);
-        let budget = length.saturating_sub(more_to_take);
-        if joined_len <= budget {
-            return components;
-        }
-        let extra = joined_len - budget;
-        let last_idx = components.len().saturating_sub(1);
-        let mut ans = Vec::with_capacity(components.len());
-        for (i, x) in components.iter().enumerate() {
-            let x_len = x.chars().count();
-            let pct = x_len as f64 / joined_len as f64;
-            let delta = (pct * extra as f64).ceil() as usize;
-            let r = if last_has_extension && i == last_idx {
-                let (base, ext) = split_ext_keep_kepub(x);
-                let base_len = base.chars().count();
-                let mut out = if base_len.saturating_sub(delta) < 2 {
-                    base.trim_matches([' ', '.'])
-                        .chars()
-                        .next()
-                        .map_or_else(|| "x".into(), |c| c.to_string())
-                } else {
-                    shorten_component(base, delta)
-                        .trim_matches([' ', '.'])
-                        .to_owned()
-                };
-                if out.is_empty() {
-                    out.push(base.trim_matches([' ', '.']).chars().next().unwrap_or('x'));
-                }
-                out.push_str(ext);
-                sanitize_windows_reserved(&out)
-            } else if x_len.saturating_sub(delta) < 2 {
-                x.trim_matches([' ', '.'])
+    let components: Vec<_> = components.iter().map(|c| limit_component(c, 254)).collect();
+    let total = components.iter().map(|x| x.chars().count()).sum::<usize>()
+        + components.len().saturating_sub(1);
+    if total <= length {
+        return components;
+    }
+
+    // Like Calibre, shorten the middle of each component proportionally.
+    // A one- or two-character ID must survive if other components can shrink.
+    // Bound retries so even an impossibly small client budget terminates.
+    let mut result = Vec::with_capacity(components.len());
+    for extra in (total - length..=total).step_by(2) {
+        result.clear();
+        let mut size = components.len().saturating_sub(1);
+        for (i, part) in components.iter().enumerate() {
+            let delta = (part.chars().count() as f64 / total as f64 * extra as f64).ceil() as usize;
+            let (base, suffix) = if last_has_extension && i + 1 == components.len() {
+                split_ext_keep_kepub(part)
+            } else {
+                (part.as_str(), "")
+            };
+            let shortened = shorten_component(base, delta);
+            let mut text = shortened.trim_matches([' ', '.']).to_owned();
+            if text.is_empty() || extra + 2 > total {
+                text = base
+                    .trim_matches([' ', '.'])
                     .chars()
                     .next()
-                    .map_or_else(|| "x".into(), |c| c.to_string())
-            } else {
-                let mut shortened = shorten_component(x, delta)
-                    .trim_matches([' ', '.'])
-                    .to_owned();
-                if shortened.is_empty() {
-                    shortened = x
-                        .trim_matches([' ', '.'])
-                        .chars()
-                        .next()
-                        .map_or_else(|| "x".into(), |c| c.to_string());
-                }
-                sanitize_windows_reserved(&shortened)
-            };
-            ans.push(r);
+                    .unwrap_or('x')
+                    .to_string();
+            }
+            text.push_str(suffix);
+            let name = sanitize_windows_reserved(&text);
+            size += name.chars().count();
+            result.push(name);
         }
-        let new_len: usize =
-            ans.iter().map(|c| c.chars().count()).sum::<usize>() + ans.len().saturating_sub(1);
-        if new_len > length && more_to_take + 2 < length {
-            inner(length, &components, more_to_take + 2, last_has_extension)
-        } else {
-            ans
+        if size <= length {
+            break;
         }
     }
-    inner(length, components, 0, last_has_extension)
+    result
 }
 
 fn split_ext_keep_kepub(name: &str) -> (&str, &str) {
@@ -933,17 +882,16 @@ impl Profile {
     pub fn apply_usb_revision(&mut self, product: u16, revision: u16) {
         self.usb_product = product;
         match self.config.as_str() {
-            "TOLINO"
-                if matches!(product, 0x6033 | 0x6052 | 0x6053)
-                    || (product == 0x1688 && revision == 0x0226) =>
-            {
-                self.main = vec!["Books".into()]
+            "TOLINO" => {
+                let books = matches!(product, 0x6033 | 0x6052 | 0x6053)
+                    || (product == 0x1688 && revision == 0x0226);
+                self.main = vec![if books { "Books" } else { "" }.into()];
             }
-            "NOOK_COLOR" if product >= 0x0b => {
-                let folder = if product >= 0x0d {
-                    "NOOK/Books"
-                } else {
-                    "NOOK/My Files"
+            "NOOK_COLOR" => {
+                let folder = match product {
+                    0x0d.. => "NOOK/Books",
+                    0x0b..=0x0c => "NOOK/My Files",
+                    _ => "My Files",
                 };
                 self.main = vec![folder.into()];
                 self.card_a = self.main.clone();
@@ -1063,11 +1011,51 @@ impl Profile {
             .to_owned()
     }
 
+    fn max_path(&self) -> usize {
+        match self.config.as_str() {
+            "KOBOTOUCH" => 185,
+            "PRS505" => 201,
+            _ => 250,
+        }
+    }
+
     pub fn book_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
+        self.book_name_in(book, settings, Path::new(""))
+    }
+
+    pub fn book_name_in(
+        &self,
+        book: &TransferBook,
+        settings: &Value,
+        directory: &Path,
+    ) -> io::Result<String> {
+        self.fit_name_in(&self.unfitted_name(book, settings)?, directory)
+    }
+
+    fn fit_name_in(&self, name: &str, directory: &Path) -> io::Result<String> {
+        let prefix = directory.to_string_lossy();
+        let prefix = prefix
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&prefix)
+            .chars()
+            .count();
+        let budget = self.max_path().saturating_sub(prefix);
+        if self.config == "NOOK_COLOR"
+            && let Some((section, rest)) = name.split_once('/')
+            && matches!(section, "Magazines" | "Books")
+        {
+            let rest = fit_name(rest, budget.saturating_sub(section.len() + 1))?;
+            return Ok(format!("{section}/{rest}"));
+        }
+        fit_name(name, budget)
+    }
+
+    fn unfitted_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
         let name = book.upload_name(
             &self.send_template(settings),
             self.supports_subdirs && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
             self.config != "NOOK_COLOR",
+            self.max_path(),
         )?;
         if self.config == "PRS505"
             && let Some(id) = book.metadata["application_id"].as_i64()
@@ -2113,7 +2101,19 @@ pub fn send_mounted(
         .plugboard_device(&book.plugboards, &book.format)
         .to_owned();
     let mut prepared = book.prepared_for(&pb_device)?;
-    let mut name = profile.book_name(&book, &settings)?;
+    let directory = profile
+        .dirs(storage)
+        .iter()
+        .find(|d| root.join(d).is_dir())
+        .or_else(|| profile.dirs(storage).first())
+        .map(String::as_str)
+        .unwrap_or_default();
+    let destination = if directory.is_empty() {
+        root.clone()
+    } else {
+        root.join(directory)
+    };
+    let mut name = profile.unfitted_name(&book, &settings)?;
     let converted = if profile.config == "KOBOTOUCH" {
         let main = if storage == Storage::Main {
             Some(root.as_path())
@@ -2167,32 +2167,11 @@ pub fn send_mounted(
     if !book.template_fields.is_empty() && !book.metadata["user_metadata"].is_object() {
         book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     }
-    let choices = profile.dirs(storage);
-    let directory = choices
-        .iter()
-        .find(|d| root.join(d).is_dir())
-        .or_else(|| choices.first());
-    // Leave room for the firmware's derived cover and thumbnail paths.
-    let max: usize = match profile.config.as_str() {
-        "KOBOTOUCH" => 185,
-        "PRS505" => 201,
-        _ => 250,
-    };
-    let directory = directory.map(String::as_str).unwrap_or_default();
-    let prefix = directory.chars().count() + usize::from(!directory.is_empty());
-    let budget = max.saturating_sub(prefix);
-    if budget < 8 {
-        return Err(io::Error::other(
-            "The reader folder leaves too little room for a book filename.",
-        ));
+    // The final suffix may have changed to .kepub.epub during conversion.
+    name = profile.fit_name_in(&name, &destination)?;
+    if !directory.is_empty() {
+        name = format!("{directory}/{name}");
     }
-    let parts: Vec<String> = name.split('/').map(str::to_owned).collect();
-    let fitted = fit_path(budget, &parts)?.join("/");
-    let name = if directory.is_empty() {
-        fitted
-    } else {
-        format!("{directory}/{fitted}")
-    };
     let rel = Path::new(&name);
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(io::Error::other("Invalid relative device path"));

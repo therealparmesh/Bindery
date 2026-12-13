@@ -452,6 +452,13 @@ def describe(c):
         "Periodical",
         "Nested",
         "Leading dot",
+        ".Hidden",
+        "trailing. ",
+        "A" * 260,
+        "Málaga 東京 — Αθήνα",
+        "A/B" + chr(92) + "C:D*E?F",
+        "First... Last",
+        "NUL.txt",
     ]:
         mi = Metadata(title, ["Ada North", "John West"])
         mi.author_sort = "North, Ada & West, John"
@@ -463,12 +470,10 @@ def describe(c):
             "Leading dot": ["/.././Books"],
         }.get(title, [])
         mi.pubdate = datetime(2020, 5, 9, tzinfo=timezone.utc)
-        d["paths"][title] = [
-            mi.tags,
-            a.create_upload_path("/mnt", mi, "book.epub", create_dirs=False).removeprefix(
-                "/mnt/"
-            ),
-        ]
+        d["paths"][title] = [mi.tags, {
+            fmt: a.create_upload_path("/mnt", mi, "book." + fmt, create_dirs=False).removeprefix("/mnt/")
+            for fmt in sorted({"epub", *(f.lower() for f in c.FORMATS)})
+        }]
     return d
 
 
@@ -591,21 +596,110 @@ print(
             assert_eq!(&fields[key], value, "{class} {key}");
         }
         for (title, case) in reference["paths"].as_object().unwrap() {
-            let book = TransferBook {
-                file: "book.epub".into(),
-                stored: Default::default(),
-                plugboards: Value::Null,
-                template_fields: Default::default(),
-                format: "epub".into(),
-                metadata: json!({"title":title,"authors":["Ada North","John West"],
+            for (format, path) in case[1].as_object().unwrap() {
+                let book = TransferBook {
+                    file: format!("book.{format}").into(),
+                    stored: Default::default(),
+                    plugboards: Value::Null,
+                    template_fields: Default::default(),
+                    format: format.clone(),
+                    metadata: json!({"title":title,"authors":["Ada North","John West"],
                     "author_sort":"North, Ada & West, John","application_id":42,"tags":case[0],"pubdate":"2020-05-09T00:00:00Z"}),
-            };
-            assert_eq!(
-                profile.book_name(&book, &Value::Null).unwrap(),
-                case[1],
-                "{class} {title}"
-            );
+                };
+                assert_eq!(
+                    profile
+                        .book_name_in(&book, &Value::Null, std::path::Path::new("/mnt"))
+                        .unwrap(),
+                    // Keep Windows device names safe even when stock Linux
+                    // emits a path that cannot be represented on FAT.
+                    path.as_str().unwrap().replace("NUL.txt", "NUL_.txt"),
+                    "{class} {title} {format}"
+                );
+            }
         }
     }
     assert!(expected.is_empty(), "Missing drivers {:?}", expected.keys());
+}
+
+/// The two protocol drivers do not inherit USBMS. Exercise their own path
+/// functions without opening a socket or depending on attached hardware.
+#[test]
+#[ignore = "requires stock calibre 9.20"]
+fn protocol_upload_paths() {
+    use bindery_devices::{TransferBook, mtp, wireless};
+    let dir = tempfile::tempdir().unwrap();
+    let stock = Calibre::new("CALIBRE_CURRENT_BIN", dir.path().join("protocols"));
+    let results = stock.run("calibre-debug", &["-c","import sys; exec(sys.argv[1], {})",r#"
+from calibre.devices.smart_device_app.driver import SMART_DEVICE_APP
+from calibre.devices.mtp.driver import MTP_DEVICE
+from calibre.ebooks.metadata.book.base import Metadata
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import json
+
+wireless = SMART_DEVICE_APP(None)
+wireless._debug = lambda *args: None
+wireless.client_wants_uuid_file_names = False
+mtp = MTP_DEVICE(None)
+for fmt in ['epub','mobi','pdf','azw3','kfx','cbz','fb2','txt','docx','kepub']:
+    for template in ['{author_sort}/{title} - {authors}', '{title}', '{authors}/{title}/{id}']:
+        mtp.get_pref = lambda key: template
+        wireless.save_template = lambda: template
+        for title in ['Simple', '.Hidden', 'A'*260, 'A/B+Hot: epub', 'First... Last', 'Málaga 東京 — Αθήνα', 'Tagged', 'News', 'Mixed']:
+            mi = Metadata(title, ['Ada North','John West'])
+            mi.author_sort = 'North, Ada & West, John'
+            mi.id = mi.application_id = 42
+            mi.tags = {'Tagged':['/Poetry/Modern'], 'News':['News'], 'Mixed':['/Dates','News']}.get(title, [])
+            mi.pubdate = datetime(2020,5,9,tzinfo=timezone.utc)
+            filename = 'book.' + fmt
+            for prefix in ['', 'Books', 'Reader/My Books']:
+                result = mtp.create_upload_path(prefix, mi, filename, {})
+                print(json.dumps([fmt, template, title, mi.tags, prefix, '/'.join(result)]))
+            for use in (True, False):
+                wireless.settings = lambda: SimpleNamespace(extra_customization=[False]*30, use_subdirs=use)
+                for reserve in [0,40,90]:
+                    wireless.exts_path_lengths = {fmt:reserve}
+                    print(json.dumps([fmt, template, title, mi.tags, [use,reserve], wireless._create_upload_path(mi, filename)]))
+"#]);
+    let mut count = 0;
+    for row in results.lines() {
+        let (format, template, title, tags, options, expected): (
+            String,
+            String,
+            String,
+            Vec<String>,
+            Value,
+            String,
+        ) = serde_json::from_str(row).unwrap();
+        let book = TransferBook {
+            file: format!("book.{format}").into(),
+            format,
+            metadata: json!({"title":title,"authors":["Ada North","John West"],"author_sort":"North, Ada & West, John","application_id":42,"tags":tags,"pubdate":"2020-05-09T00:00:00Z"}),
+            stored: Default::default(),
+            template_fields: Default::default(),
+            plugboards: Value::Null,
+        };
+        let path = if let Some(prefix) = options.as_str() {
+            let mut dirs: Vec<_> = prefix
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            dirs.extend(
+                mtp::upload_parts(&book, &json!({"send_template":template}), &dirs).unwrap(),
+            );
+            dirs.join("/")
+        } else {
+            wireless::upload_path(
+                &book,
+                &template,
+                options[0].as_bool().unwrap(),
+                options[1].as_u64().unwrap() as usize,
+            )
+            .unwrap()
+        };
+        assert_eq!(path, expected, "{row}");
+        count += 1;
+    }
+    assert_eq!(count, 2430);
 }

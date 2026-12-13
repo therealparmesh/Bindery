@@ -18,7 +18,15 @@ fn identify(p: &Profile, path: &Path) -> Option<Storage> {
             };
         }
     }
-    ((p.kobo() && path.join(".kobo/KoboReader.sqlite").is_file())
+    ((p.kobo()
+        && path
+            .join(".kobo")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        && path
+            .join(".kobo/KoboReader.sqlite")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file()))
         || (p.config.starts_with("KINDLE")
             && path.join("system").is_dir()
             && path.join("documents").is_dir())
@@ -73,6 +81,23 @@ pub(crate) fn detect(
 ) -> Vec<Option<Storage>> {
     use Storage::{CardA, Main};
     let mut slots: Vec<_> = mounts.iter().map(|path| identify(p, path)).collect();
+    // KoboTouch sorts by the firmware folder even during initial setup,
+    // before the database exists. Keep actual database writes tied to the
+    // independently verified main volume in kobo_covers::main_volume.
+    if p.config == "KOBOTOUCH" && !slots.contains(&Some(Main)) {
+        let mut markers = mounts.iter().enumerate().filter(|(i, path)| {
+            slots[*i].is_none()
+                && path
+                    .join(".kobo")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir())
+        });
+        if let Some((index, _)) = markers.next()
+            && markers.next().is_none()
+        {
+            slots[index] = Some(Main);
+        }
+    }
     // A saved drive identity outranks a macOS volume name.
     if cfg!(target_os = "macos")
         && mounts.len() > 1
@@ -193,6 +218,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detect(&p, &dirs, (0, 0, 0), None), [None, None]);
+    }
+
+    #[test]
+    fn kobo_firmware_folder_orders_both_directions_before_database_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Profile::folder();
+        p.config = "KOBOTOUCH".into();
+        let mut dirs = ["Card", "Internal"].map(|s| root.path().join(s));
+        std::fs::create_dir_all(&dirs[0]).unwrap();
+        std::fs::create_dir_all(dirs[1].join(".kobo")).unwrap();
+        let identify = |dirs: &[PathBuf]| detect(&p, dirs, (0, 0, 0), None);
+        assert_eq!(identify(&dirs), [Some(Storage::CardA), Some(Storage::Main)]);
+        dirs.reverse();
+        assert_eq!(identify(&dirs), [Some(Storage::Main), Some(Storage::CardA)]);
+        std::fs::create_dir(dirs[1].join(".kobo")).unwrap();
+        assert_eq!(identify(&dirs), [None, None]);
+        std::fs::write(dirs[1].join(".kobo/KoboReader.sqlite"), []).unwrap();
+        assert_eq!(identify(&dirs), [Some(Storage::CardA), Some(Storage::Main)]);
+    }
+
+    #[test]
+    fn every_saved_three_volume_assignment_preserves_roles_or_rejects_conflicts() {
+        use Storage::{CardA, CardB, Main};
+        let p = Profile::folder();
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ["disk0", "disk1", "disk2"].map(|s| tmp.path().join(s));
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let roles = [None, Some(Main), Some(CardA), Some(CardB)];
+        for code in 0..64 {
+            let input = [0, 2, 4].map(|shift| roles[(code >> shift) & 3]);
+            for (dir, role) in dirs.iter().zip(input) {
+                let file = dir.join(p.drive_info_names().0);
+                let value = match role {
+                    Some(Main) => "main",
+                    Some(CardA) => "A",
+                    Some(CardB) => "B",
+                    None => {
+                        if file.exists() {
+                            std::fs::remove_file(file).unwrap();
+                        }
+                        continue;
+                    }
+                };
+                std::fs::write(file, json!({"location_code":value}).to_string()).unwrap();
+            }
+            let slots = detect(&p, &dirs, (0, 0, 0), None);
+            if input
+                .iter()
+                .enumerate()
+                .any(|(i, r)| r.is_some() && input[..i].contains(r))
+            {
+                assert_eq!(slots, [None; 3], "{input:?}");
+            } else {
+                for (i, r) in input.iter().enumerate().filter(|(_, r)| r.is_some()) {
+                    assert_eq!(slots[i], *r, "{input:?}");
+                }
+                if input.contains(&Some(Main)) || input.iter().flatten().count() == 2 {
+                    for role in [Main, CardA, CardB] {
+                        assert!(slots.contains(&Some(role)), "{input:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

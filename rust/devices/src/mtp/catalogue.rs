@@ -71,14 +71,7 @@ fn stamp_identity(info: &mut Value, device: &DeviceInfo, storage: &StorageInfo) 
         info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
     }
     if info["device_name"].is_null() {
-        info["device_name"] = json!(
-            device
-                .friendly_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!device.model.is_empty()).then_some(device.model.as_str()))
-                .unwrap_or("Unknown MTP device")
-        );
+        info["device_name"] = json!(super::history::friendly_name(device));
     }
     if storage.wpd_object_id.is_some() || !cfg!(windows) || info["mtp_prefix"].is_null() {
         info["mtp_prefix"] = json!(format!("mtp:::{}:::", storage_key(storage)));
