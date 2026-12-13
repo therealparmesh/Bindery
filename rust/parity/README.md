@@ -29,7 +29,7 @@ Close other calibre processes first. The calibre command line uses a process loc
 )
 ```
 
-Normal `cargo test` runs the recorded driver cases and skips the four tests that need external programs. The workflow explicitly runs all four and fails if an executable is missing. It checks each Linux archive against its pinned SHA-512 digest before extraction. When updating the reference version, verify the digest against the upstream release, review any changed output and retain a separate legacy migration case.
+Normal `cargo test` runs the recorded driver cases and skips the five tests that need external programs. The workflow runs all five and fails if an executable is missing. It checks each Linux archive against its pinned SHA-512 digest before extraction. When updating the reference version, verify the digest against the upstream release, review any changed output and retain a separate legacy migration case.
 
 ## Limits
 

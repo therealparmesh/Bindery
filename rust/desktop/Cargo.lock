@@ -519,9 +519,9 @@ dependencies = [
  "base64 0.22.1",
  "bindery-catalogue",
  "bindery-formats",
+ "bindery-mac-mounts",
+ "bindery-win-mounts",
  "bytes",
- "calibre-mac-mounts",
- "calibre-win-mounts",
  "chrono",
  "cssparser",
  "deunicode",
@@ -571,6 +571,15 @@ dependencies = [
  "sha1",
  "tempfile",
  "zip",
+]
+
+[[package]]
+name = "bindery-mac-mounts"
+version = "0.1.0"
+dependencies = [
+ "core-foundation 0.10.1",
+ "io-kit-sys",
+ "libc",
 ]
 
 [[package]]
@@ -638,6 +647,13 @@ dependencies = [
  "sha2 0.10.9",
  "unicode-normalization",
  "zip",
+]
+
+[[package]]
+name = "bindery-win-mounts"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -811,22 +827,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
-name = "calibre-mac-mounts"
-version = "0.1.0"
-dependencies = [
- "core-foundation 0.10.1",
- "io-kit-sys",
- "libc",
-]
-
-[[package]]
-name = "calibre-win-mounts"
-version = "0.1.0"
-dependencies = [
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "calloop"

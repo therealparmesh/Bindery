@@ -38,11 +38,11 @@ icu_collator = "2.4.1"
 icu_locale_core = "2.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-calibre-mac-mounts = { path = "src/mounts/mac" }
+bindery-mac-mounts = { path = "src/mounts/mac" }
 
 [dev-dependencies]
 mtp-rs = { path = "vendor/mtp-rs", version = "=0.41.0", features = ["virtual-device"] }
 percent-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
-calibre-win-mounts = { path = "src/mounts/win32" }
+bindery-win-mounts = { path = "src/mounts/win32" }

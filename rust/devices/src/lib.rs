@@ -323,11 +323,11 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                 ),
                 #[cfg(target_os = "macos")]
                 mounts: mounted
-                    .get_or_init(|| calibre_mac_mounts::Mounts::scan().unwrap_or_default())
+                    .get_or_init(|| bindery_mac_mounts::Mounts::scan().unwrap_or_default())
                     .for_device(d.registry_entry_id()),
                 #[cfg(target_os = "windows")]
                 mounts: mounted
-                    .get_or_init(calibre_win_mounts::Mounts::scan)
+                    .get_or_init(bindery_win_mounts::Mounts::scan)
                     .for_device(d.instance_id()),
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 mounts: vec![],

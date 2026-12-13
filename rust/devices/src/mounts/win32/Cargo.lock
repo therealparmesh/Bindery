@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "calibre-win-mounts"
+name = "bindery-win-mounts"
 version = "0.1.0"
 dependencies = [
  "windows-sys",

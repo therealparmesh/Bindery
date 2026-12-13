@@ -174,9 +174,9 @@ dependencies = [
  "base64 0.22.1",
  "bindery-catalogue",
  "bindery-formats",
+ "bindery-mac-mounts",
+ "bindery-win-mounts",
  "bytes",
- "calibre-mac-mounts",
- "calibre-win-mounts",
  "chrono",
  "cssparser",
  "deunicode",
@@ -230,6 +230,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindery-mac-mounts"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "io-kit-sys",
+ "libc",
+]
+
+[[package]]
 name = "bindery-protected"
 version = "0.1.0"
 dependencies = [
@@ -250,6 +259,13 @@ dependencies = [
  "uuid",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "bindery-win-mounts"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
@@ -358,22 +374,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
-name = "calibre-mac-mounts"
-version = "0.1.0"
-dependencies = [
- "core-foundation",
- "io-kit-sys",
- "libc",
-]
-
-[[package]]
-name = "calibre-win-mounts"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
 
 [[package]]
 name = "castaway"

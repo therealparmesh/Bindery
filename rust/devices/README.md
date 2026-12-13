@@ -2,8 +2,6 @@
 
 `bindery-devices` implements Bindery's native reader transports: **Wireless SmartDevice**, **USB Mass Storage**, **USB MTP**, **Local folders**, and **XTEINK X4** Wi-Fi transfer. Open **Devices** in the top navigation bar to connect or manage readers.
 
----
-
 ## Compatibility Matrix
 
 | Transport / Reader Family | What's Supported | Notes |
@@ -18,12 +16,11 @@
 | **XTEINK X4 & X4 Pro** | Dedicated X4 HTTP file manager (auto-discovery or manual IP, destination folder, EPUB & TXT send with auto-conversion, overwrite, and read-back check, browse/import/delete/eject). X4 Pro uses **Wireless reader** | Ported from the first-party XTEINK plugin. |
 | **Local Folder** | Connect any folder as a reader drive to browse, send, save, import, or remove books with metadata embedding and plugboards | Uses calibre’s `FOLDER_DEVICE` metadata and path conventions. |
 
----
-
 ## Key Behaviors
 
 - **Find USB and MTP readers** — On Linux, Bindery can ask UDisks to mount storage when one enabled USB storage profile matches. It skips MTP devices and volumes already mounted, including read-only mounts. Ejecting a reader never triggers mounting. On macOS, automatic discovery looks for writable, ejectable leaf volumes.
 - **Kobo database recovery** — If SQLite reports an I/O failure opening the database, Bindery can read a temporary copy that includes committed changes in the write-ahead log. For writes it retries with exclusive locking. If the filesystem cannot lock the original database, the write fails safely.
+- **Removing books** — Bindery preserves companion files when another listed format in the same folder shares their name. Mounted scans skip symbolic links and filenames that cannot round-trip through the reader cache.
 - **Eject reader** — Bindery checks the current USB connection and ejects the reader’s other mounted volumes before the selected volume. If Bindery cannot associate the folder with a single reader, use the operating system to eject it. **Disconnect without ejecting** only closes the folder in Bindery.
 - **Windows MTP** — Writes require explicit read-write access. Camera (DCF) and ROM storage remain read-only. Bindery checks Windows protection flags before replacement and deletion and requests nonrecursive deletion.
 
@@ -53,14 +50,6 @@
 - **Safe transfers & rollback:** FAT32/Windows reserved filenames (`CON`, `AUX`, etc.) and path limits (250 characters on mounted storage and 230 on MTP) are enforced automatically (preserving `.kepub.epub` extensions). Mounted transfers check the staged payload and any book backup against available space, reserving 2 MiB on main storage or 1 MiB on a card. They roll back on cache write failure, and SQLite device databases use a 10-second busy timeout.
 - **KoboTouch settings:** Configure format priority, EPUB-to-KEPUB conversion conditions (supporting GPM templates), global and per-model CSS stylesheets, KEPUB hyphenation limits, cover sizing/dithering, and store-book visibility directly from the mounted Kobo view. Conversion on send also honors the justification preference imported from calibre’s `conversion/kepub_output.py`.
 
----
+## Verification
 
-## Testing
-
-```sh
-cargo test --locked --manifest-path rust/devices/Cargo.toml
-```
-
-The storage regression test sends a supported book through each of the 103 USB profiles and the local folder driver. It reconnects, checks the book identity, resends, checks for duplicates, then removes the book and reconnects again. It uses temporary directories and sample firmware databases. Separate tests cover card scanning, virtual MTP storage and the SmartDevice protocol over TCP. Physical device discovery, firmware indexing and cable disconnection still need hardware testing.
-
-The Linux compatibility suite compares generated paths with Calibre for every mounted profile and tests MTP and SmartDevice paths across templates, tags, long titles and Unicode. To include these tests, set `CALIBRE_CURRENT_BIN` and `CALIBRE_LEGACY_BIN` to the corresponding Calibre binary directories and run the device tests with `-- --include-ignored`.
+The [compatibility suite](../parity/README.md) checks all 103 USB profiles and the folder driver using temporary storage. Physical discovery, firmware indexing and cable disconnection still need hardware testing.

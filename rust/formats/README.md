@@ -2,8 +2,6 @@
 
 `bindery-formats` is Bindery's in-process ebook engine, powered by [ebook-rs](https://github.com/SV-stark/ebook-rs) (`v0.21.0`). It handles format conversion, Kobo KEPUB export, searchable text extraction, metadata reading & in-place Calibre metadata embedding, and native cover art generation.
 
----
-
 ## Supported Formats
 
 ### Output Formats (29 Canonical Formats + Extension Aliases)
@@ -38,8 +36,6 @@ Conversions, **Save a copy…**, **Embed metadata**, and outgoing device transfe
 
 Standalone `metadata.opf` sidecars are also read by `read_metadata`.
 
----
-
 ## Conversion & Library Capabilities
 
 - **Conversion (`convert` / `convert_with_options`):** Runs `ebook-rs`'s `export_format_bytes_with_pipeline` with `TransformPipeline` (`SmartTypographyTransform`, `StripEmptyParagraphsTransform`, `RegexReplaceTransform` with Python-style `\1` / `\g<name>` backreferences) and `ConversionOptions` (`title`, `author`, `cover_image`, `extra_css`, `optimize_epub`), writing atomically via a sibling temp file.
@@ -48,16 +44,6 @@ Standalone `metadata.opf` sidecars are also read by `read_metadata`.
 - **Full-text extraction (`searchable_text`):** Uses `ebook-rs::Book::from_file` across ebooks and PDFs.
 - **PalmDOC & KFX helpers:** Delegates PalmDOC decompression (`ebook_rs::mobi::decompress_palmdoc`) and KFX Ion parsing (`ebook_rs::kfx::ion`) directly to `ebook-rs`.
 - **Cover generation:** `cover::generate` renders crisp 1200 × 1600 title-and-author covers with Unicode shaping using the bundled Inter font ([Inter license](assets/Inter-LICENSE.txt)) and system fallback fonts.
-
----
-
-## Testing
-
-```sh
-cargo test --locked --manifest-path rust/formats/Cargo.toml
-```
-
----
 
 ## Third-Party Format Libraries
 
