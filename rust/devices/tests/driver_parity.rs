@@ -2426,59 +2426,96 @@ fn every_storage_profile_round_trips_a_book() {
                 .filter_map(|d| d.profile.as_ref())
                 .chain([&local]);
             let mut count = 0;
-            for profile in profiles {
-                let model = &profile.config;
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path();
-                match model.as_str() {
-                    "KOBO" | "KOBOTOUCH" => {
-                        let db = create_kobo_db(root, true);
-                        if model == "KOBO" {
-                            Connection::open(db)
-                                .unwrap()
-                                .execute("UPDATE dbversion SET version = 170", [])
-                                .unwrap();
+            for base in profiles {
+                for (slot, location) in [
+                    (folder::Storage::Main, "main"),
+                    (folder::Storage::CardA, "A"),
+                    (folder::Storage::CardB, "B"),
+                ] {
+                    let mut profile = base.clone();
+                    let main = tempfile::tempdir().unwrap();
+                    let card = tempfile::tempdir().unwrap();
+                    let root = if slot == folder::Storage::Main {
+                        main.path()
+                    } else {
+                        profile.main_storage = Some(main.path().to_owned());
+                        card.path()
+                    };
+                    let profile = &profile;
+                    let model = format!("{} {location}", profile.config);
+                    match profile.config.as_str() {
+                        "KOBO" | "KOBOTOUCH" => {
+                            let db = create_kobo_db(main.path(), true);
+                            if profile.config == "KOBO" {
+                                Connection::open(db)
+                                    .unwrap()
+                                    .execute("UPDATE dbversion SET version = 170", [])
+                                    .unwrap();
+                            }
                         }
+                        "PRS505" => {
+                            fs::create_dir_all(main.path().join("database/cache")).unwrap();
+                            fs::write(main.path().join("database/cache/media.xml"), r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><records></records></cache>"#).unwrap();
+                            if slot != folder::Storage::Main {
+                                fs::create_dir_all(root.join("Sony Reader/database")).unwrap();
+                                fs::write(
+                                    root.join("Sony Reader/database/cache.xml"),
+                                    r#"<cache xmlns="http://www.kinoma.com/FskCache/1"></cache>"#,
+                                )
+                                .unwrap();
+                            }
+                        }
+                        "PRST1" => {
+                            create_prst1_db(root);
+                        }
+                        _ => {}
                     }
-                    "PRS505" => {
-                        fs::create_dir_all(root.join("database/cache")).unwrap();
-                        fs::write(root.join("database/cache/media.xml"), r#"<cache xmlns="http://www.kinoma.com/FskCache/1"><records></records></cache>"#).unwrap();
-                    }
-                    "PRST1" => {
-                        create_prst1_db(root);
-                    }
-                    _ => {}
+                    let &(_, id) = samples
+                        .iter()
+                        .find(|(ext, _)| {
+                            profile.formats.iter().any(|v| v.eq_ignore_ascii_case(ext))
+                        })
+                        .unwrap_or_else(|| panic!("missing fixture for {model}"));
+                    let send = || {
+                        folder::send_mounted(root, &library, id, profile, slot)
+                            .unwrap_or_else(|e| panic!("{model} send failed {e}"))
+                    };
+                    let first = send();
+                    let path = root.join(&first.path);
+                    assert!(path.metadata().unwrap().len() > 0, "{model}");
+                    assert!(first.uuid.is_some(), "{model}");
+                    let reopen = || {
+                        folder::open_mounted_for_library(root, profile, slot, Some(&library))
+                            .unwrap_or_else(|e| panic!("{model} reconnect failed {e}"))
+                    };
+                    let matches = |b: &DeviceBook| b.path == first.path && b.uuid == first.uuid;
+                    assert_eq!(reopen().iter().filter(|b| matches(b)).count(), 1, "{model}");
+                    let drive = || -> serde_json::Value {
+                        serde_json::from_slice(
+                            &fs::read(root.join(profile.drive_info_names().0)).unwrap(),
+                        )
+                        .unwrap()
+                    };
+                    let identity = drive();
+                    assert_eq!(identity["location_code"], location, "{model}");
+                    assert!(identity["device_store_uuid"].is_string(), "{model}");
+                    let second = send();
+                    assert_eq!(
+                        drive()["device_store_uuid"],
+                        identity["device_store_uuid"],
+                        "{model}"
+                    );
+                    assert!(matches(&second), "{model}");
+                    let books = reopen();
+                    assert_eq!(books.len(), 1, "{model}");
+                    assert!(matches(&books[0]), "{model}");
+                    folder::remove_mounted(root, Some(profile), slot, &books[0])
+                        .unwrap_or_else(|e| panic!("{model} remove failed {e}"));
+                    assert!(!path.exists() && reopen().is_empty(), "{model}");
+                    count += 1;
                 }
-                let &(_, id) = samples
-                    .iter()
-                    .find(|(ext, _)| profile.formats.iter().any(|v| v.eq_ignore_ascii_case(ext)))
-                    .unwrap_or_else(|| panic!("missing fixture for {model}"));
-                let slot = folder::Storage::Main;
-                let send = || {
-                    folder::send_mounted(root, &library, id, profile, slot)
-                        .unwrap_or_else(|e| panic!("{model} send failed {e}"))
-                };
-                let first = send();
-                let path = root.join(&first.path);
-                assert!(path.metadata().unwrap().len() > 0, "{model}");
-                assert!(first.uuid.is_some(), "{model}");
-                let reopen = || {
-                    folder::open_mounted_for_library(root, profile, slot, Some(&library))
-                        .unwrap_or_else(|e| panic!("{model} reconnect failed {e}"))
-                };
-                let matches = |b: &DeviceBook| b.path == first.path && b.uuid == first.uuid;
-                assert_eq!(reopen().iter().filter(|b| matches(b)).count(), 1, "{model}");
-                let second = send();
-                assert!(matches(&second), "{model}");
-                let books = reopen();
-                assert_eq!(books.len(), 1, "{model}");
-                assert!(matches(&books[0]), "{model}");
-                folder::remove_mounted(root, Some(profile), slot, &books[0])
-                    .unwrap_or_else(|e| panic!("{model} remove failed {e}"));
-                assert!(!path.exists() && reopen().is_empty(), "{model}");
-                count += 1;
             }
-            assert_eq!(count, 104);
+            assert_eq!(count, 104 * 3);
         },
     );
 }
