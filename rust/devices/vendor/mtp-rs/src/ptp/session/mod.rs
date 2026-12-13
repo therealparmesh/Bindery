@@ -261,6 +261,9 @@ pub struct PtpSession {
     /// Some devices require the 12-byte PTP header and data payload to arrive
     /// as separate USB bulk transfers.
     split_header_data: AtomicBool,
+    /// Legacy USB firmware sends one byte in place of a zero-length packet.
+    pub(crate) padded_reads: bool,
+    wide_object_size: AtomicBool,
     /// Tracks whether the bulk pipe needs draining before the next operation
     /// because a prior transaction was abandoned mid-flight. Shared via `Arc`
     /// with [`ReceiveStream`] so a dropped download flags it too.
@@ -281,6 +284,8 @@ impl PtpSession {
             transaction_id: AtomicU32::new(TransactionId::FIRST.0),
             operation_lock: Arc::new(OperationLock::default()),
             split_header_data: AtomicBool::new(false),
+            padded_reads: false,
+            wide_object_size: AtomicBool::new(false),
             recovery: Arc::new(RecoveryState::default()),
             deferred_edit_closes: std::sync::Mutex::new(Vec::new()),
             edits_deferred: AtomicBool::new(false),
@@ -731,7 +736,10 @@ impl PtpSession {
         self.transport.send_bulk(&cmd.to_bytes()).await?;
 
         // Receive data container(s), then the response.
-        let mut reader = ContainerReader::default();
+        let mut reader = ContainerReader {
+            padded_reads: self.padded_reads,
+            ..Default::default()
+        };
         let mut data = Vec::new();
         let mut skipped = 0;
 
@@ -978,12 +986,13 @@ const BUFFERED_READ: usize = 64 * 1024;
 /// ([`PtpSession::execute_with_receive`] and `PtpDevice::get_device_info`).
 ///
 /// Accumulates data containers split across bulk transfers (larger than 64 KiB, or a
-/// separate 12-byte header transfer), and skips at most one trailing zero-length packet
+/// separate 12-byte header transfer), and skips at most one trailing terminator
 /// immediately after a `Data` container whose last read filled [`BUFFERED_READ`]. Empty
 /// reads anywhere else stay errors.
 #[derive(Default)]
 pub(crate) struct ContainerReader {
-    zero_length_packet_may_follow: bool,
+    terminator_may_follow: bool,
+    padded_reads: bool,
 }
 
 impl ContainerReader {
@@ -993,10 +1002,12 @@ impl ContainerReader {
         transport: &dyn Transport,
     ) -> Result<(ContainerType, Vec<u8>), Error> {
         let mut bytes = transport.receive_bulk(BUFFERED_READ).await?;
-        if bytes.is_empty() && std::mem::take(&mut self.zero_length_packet_may_follow) {
+        if self.terminator_may_follow
+            && (bytes.is_empty() || (self.padded_reads && bytes.len() == 1))
+        {
             bytes = transport.receive_bulk(BUFFERED_READ).await?;
         }
-        self.zero_length_packet_may_follow = false;
+        self.terminator_may_follow = false;
         if bytes.is_empty() {
             return Err(Error::invalid_data("Empty response"));
         }
@@ -1015,7 +1026,9 @@ impl ContainerReader {
                 last_read = more.len();
                 bytes.extend_from_slice(&more);
             }
-            self.zero_length_packet_may_follow = last_read == BUFFERED_READ;
+            // Inline padding already falls outside DataContainer's declared length.
+            // Only a full read can leave the terminator for the next transfer.
+            self.terminator_may_follow = last_read == BUFFERED_READ;
         }
         Ok((ct, bytes))
     }
@@ -1333,6 +1346,29 @@ mod tests {
             .execute(OperationCode::GetStorageIds, &[])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_legacy_padding_never_enters_the_payload() {
+        for len in [64 - HEADER_SIZE, BUFFERED_READ - HEADER_SIZE] {
+            let (mut session, mock) = session_for_buffered_receive().await;
+            session.padded_reads = true;
+            let data = payload(len);
+            let mut packet = data_container(1, OperationCode::GetPartialObject, &data);
+            if packet.len() == BUFFERED_READ {
+                mock.queue_response(packet);
+                mock.queue_response(vec![0xab]);
+            } else {
+                packet.push(0xab);
+                mock.queue_response(packet);
+            }
+            mock.queue_response(ok_response(1));
+            assert_eq!(
+                get_partial_object(&session, len as u32).await.unwrap(),
+                data
+            );
+            assert_session_in_sync(&session, &mock, 2).await;
+        }
     }
 
     #[tokio::test]

@@ -110,6 +110,20 @@ pub(crate) struct UsbOptions {
     pub(crate) upload_pacing: UploadPacing,
 }
 
+// libmtp also recognises these firmware families by vendor extension on
+// devices without a known USB ID. A broken query can hang before fallback.
+fn broken_prop_list(extensions: &str) -> bool {
+    let has = |name: &str| {
+        extensions.split(';').any(|entry| {
+            let token = entry.split_once(':').map_or(entry, |(key, _)| key);
+            token.trim().eq_ignore_ascii_case(name)
+        })
+    };
+    has("android.com")
+        || has("sony.net/WMFU")
+        || (has("microsoft.com/WPDNA") && has("sonyericsson.com/SE"))
+}
+
 impl UsbBackend {
     /// Build the backend from an open session, deriving neutral info/capabilities once.
     ///
@@ -129,6 +143,7 @@ impl UsbBackend {
         let has_partial_object_64 = ptp_info.supports_operation(OperationCode::GetPartialObject64);
         let has_partial_object = ptp_info.supports_operation(OperationCode::GetPartialObject);
         let has_object_prop_list = options.use_object_prop_list
+            && !broken_prop_list(&ptp_info.vendor_extension_desc)
             && ptp_info.supports_operation(OperationCode::GetObjectPropList);
         Self {
             session,
@@ -1283,6 +1298,20 @@ mod tests {
     use crate::transport::mock::MockTransport;
 
     const OVER_4GIB: u64 = u32::MAX as u64 + 1;
+
+    #[test]
+    fn firmware_extensions_disable_broken_property_lists() {
+        assert!(broken_prop_list("microsoft.com: 1.0; Android.com: 1.0;"));
+        assert!(broken_prop_list("sony.net/WMFU: 1.0"));
+        assert!(!broken_prop_list(
+            "sony.net/other: 1.0; notandroid.com: 1.0"
+        ));
+        assert!(broken_prop_list(
+            "microsoft.com/WPDNA: 1.0; sonyericsson.com/SE: 1.0"
+        ));
+        assert!(!broken_prop_list("microsoft.com/WPDNA: 1.0"));
+        assert!(!broken_prop_list(""));
+    }
 
     #[test]
     fn a_declined_all_handle_request_falls_back_to_parent_zero() {

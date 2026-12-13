@@ -10,6 +10,7 @@ use crate::ptp::{
 use crate::PtpError as Error;
 
 use super::PtpSession;
+use std::sync::atomic::Ordering;
 
 impl PtpSession {
     /// Returns information about the device including its capabilities,
@@ -83,10 +84,21 @@ impl PtpSession {
     /// larger than 4 GB. Use [`get_object_info_full`](Self::get_object_info_full)
     /// to auto-resolve the real u64 size via `GetObjectPropValue`.
     pub async fn get_object_info(&self, handle: ObjectHandle) -> Result<ObjectInfo, Error> {
-        let (response, data) = self
+        let (response, mut data) = self
             .execute_with_receive(OperationCode::GetObjectInfo, &[handle.0])
             .await?;
         Self::check_response(&response, OperationCode::GetObjectInfo)?;
+        // Some Galaxy firmware widens ObjectCompressedSize at byte 8. As in
+        // libmtp, detect the shifted filename length, then mirror the layout
+        // for uploads on this session only.
+        if data.get(52..56) == Some(&[0; 4]) && data.get(56).is_some_and(|n| *n > 0) {
+            let size = unpack_u64(&data[8..])?;
+            data.drain(12..16);
+            let mut info = ObjectInfo::from_bytes(&data)?;
+            info.size = size;
+            self.wide_object_size.store(true, Ordering::Relaxed);
+            return Ok(info);
+        }
         ObjectInfo::from_bytes(&data)
     }
 
@@ -267,7 +279,10 @@ impl PtpSession {
         parent: ObjectHandle,
         info: &ObjectInfo,
     ) -> Result<(StorageId, ObjectHandle, ObjectHandle), Error> {
-        let data = info.to_bytes()?;
+        let mut data = info.to_bytes()?;
+        if self.wide_object_size.load(Ordering::Relaxed) {
+            data.splice(8..12, info.size.to_le_bytes());
+        }
         let response = self
             .execute_with_send_locked(
                 OperationCode::SendObjectInfo,
@@ -615,6 +630,34 @@ mod tests {
             session.get_device_info().await.unwrap();
             assert_eq!(mock.drain_on_cancel(), drains, "{desc}");
         }
+    }
+
+    #[tokio::test]
+    async fn galaxy_object_size_is_preserved_on_read_and_send() {
+        let (transport, mock) = mock_transport();
+        mock.queue_response(ok_response(0));
+        let mut payload = ObjectInfo {
+            filename: "book.epub".into(),
+            parent: ObjectHandle(7),
+            ..ObjectInfo::default()
+        }
+        .to_bytes()
+        .unwrap();
+        let size = (1u64 << 32) + 123;
+        payload.splice(8..12, size.to_le_bytes());
+        mock.queue_response(data_container(1, OperationCode::GetObjectInfo, &payload));
+        mock.queue_response(ok_response(1));
+        mock.queue_response(response_with_params(2, ResponseCode::Ok, &[1, 7, 9]));
+        let session = PtpSession::open(transport, 1).await.unwrap();
+        let info = session.get_object_info(ObjectHandle(8)).await.unwrap();
+        assert_eq!(info.size, size);
+        assert_eq!(info.filename, "book.epub");
+        assert_eq!(info.parent, ObjectHandle(7));
+        session
+            .send_object_info(StorageId(1), info.parent, &info)
+            .await
+            .unwrap();
+        assert_eq!(&mock.get_sends().last().unwrap()[12..], payload);
     }
 
     #[tokio::test]

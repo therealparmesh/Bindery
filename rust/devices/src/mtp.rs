@@ -133,12 +133,31 @@ fn is_blacklisted(
 }
 
 // Calibre's Unix libmtp.known_devices() also covers non-standard USB descriptors.
-static KNOWN_IDS: std::sync::LazyLock<Vec<(u16, u16)>> = std::sync::LazyLock::new(|| {
-    serde_json::from_str(include_str!("../data/mtp_ids.json")).expect("invalid MTP device table")
+// Keep only these bits from upstream/device-flags.h. The separate ALL flag
+// applies to whole-device queries, which our USB backend never issues.
+const BROKEN_MTPGETOBJPROPLIST: u32 = 0x0000_0004;
+const NO_ZERO_READS: u32 = 0x0000_0008;
+const LONG_TIMEOUT: u32 = 0x0800_0000;
+struct DeviceTable {
+    ids: Vec<(u16, u16)>,
+    flags: Vec<u32>,
+}
+static KNOWN: std::sync::LazyLock<DeviceTable> = std::sync::LazyLock::new(|| {
+    let rows: Vec<(u16, u16, u32)> = serde_json::from_str(include_str!("../data/mtp_ids.json"))
+        .expect("invalid MTP device table");
+    let (ids, flags) = rows.into_iter().map(|(v, p, f)| ((v, p), f)).unzip();
+    DeviceTable { ids, flags }
 });
 
+fn device_flags(vendor: u16, product: u16) -> u32 {
+    KNOWN
+        .ids
+        .binary_search(&(vendor, product))
+        .map_or(0, |i| KNOWN.flags[i])
+}
+
 fn devices() -> io::Result<impl Iterator<Item = mtp_rs::MtpDeviceInfo>> {
-    Ok(MtpDevice::list_devices_with_known(&KNOWN_IDS)
+    Ok(MtpDevice::list_devices_with_known(&KNOWN.ids)
         .map_err(io::Error::other)?
         .into_iter()
         .filter(|d| cfg!(windows) || d.vendor_id != 0x05ac))
@@ -205,14 +224,18 @@ impl Reader {
                 "MTP reader is blacklisted in mtp_devices.json",
             ));
         }
+        let flags = device_flags(descriptor.vendor_id, descriptor.product_id);
         let mut last_err = None;
         let mut opened = None;
         for attempt in 0..3u64 {
-            match block_on(
-                MtpDevice::builder()
-                    .known_devices(&KNOWN_IDS)
-                    .open_by_location(location),
-            ) {
+            let mut builder = MtpDevice::builder()
+                .known_devices(&KNOWN.ids)
+                .padded_reads(flags & NO_ZERO_READS != 0)
+                .use_object_prop_list(flags & BROKEN_MTPGETOBJPROPLIST == 0);
+            if flags & LONG_TIMEOUT != 0 {
+                builder = builder.timeout(std::time::Duration::from_secs(60));
+            }
+            match block_on(builder.open_by_location(location)) {
                 Ok(dev) => {
                     opened = Some(dev);
                     break;
@@ -665,6 +688,21 @@ impl Reader {
 mod tests {
     use super::*;
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+    #[test]
+    fn usb_table_selects_quirks_by_exact_vendor_and_product() {
+        assert!(KNOWN.ids.windows(2).all(|w| w[0] < w[1]));
+        for id in [(0x1949, 0x9981), (0x2080, 0x000f)] {
+            assert_eq!(
+                device_flags(id.0, id.1),
+                BROKEN_MTPGETOBJPROPLIST | LONG_TIMEOUT
+            );
+        }
+        assert_eq!(device_flags(0x04e8, 0x505a), NO_ZERO_READS);
+        // Dell DJ (2nd generation) only breaks whole-device queries.
+        assert_eq!(device_flags(0x041e, 0x412f), 0);
+        assert_eq!(device_flags(0x1949, 0xffff), 0);
+    }
+
     #[test]
     fn virtual_storage_identity_and_readonly_catalogue() {
         use std::fs;

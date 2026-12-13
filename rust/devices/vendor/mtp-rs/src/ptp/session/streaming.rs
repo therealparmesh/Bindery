@@ -138,7 +138,8 @@ impl PtpSession {
             payload_yielded: 0,
             large_object: false,
             in_payload: false,
-            short_read: false,
+            last_read: 0,
+            padded_reads: self.padded_reads,
             expect_zero_length_packet: false,
             done: false,
             stale_replies_skipped: 0,
@@ -512,8 +513,9 @@ pub struct ReceiveStream {
     large_object: bool,
     /// Whether a data container header has been consumed and its payload is streaming.
     in_payload: bool,
-    /// Whether the last bulk read came up short, which ends a data phase.
-    short_read: bool,
+    /// A short read ends a data phase. A full read can leave its terminator pending.
+    last_read: usize,
+    padded_reads: bool,
     /// Whether an empty read is expected next. A data phase whose length divides the
     /// USB packet size is terminated by a zero-length packet, and when the payload also
     /// filled our whole read the device has nothing left to piggyback it on, so it
@@ -565,7 +567,11 @@ impl ReceiveStream {
             // short packet does: whatever is buffered is the last of the payload. The
             // "already yielded something" guard keeps a split-header transfer (header
             // alone in one short read) from reading as an instant end of phase.
-            if self.in_payload && self.large_object && self.short_read && self.payload_yielded > 0 {
+            if self.in_payload
+                && self.large_object
+                && self.last_read < RECEIVE_CHUNK
+                && self.payload_yielded > 0
+            {
                 let buffered = self.buffer.len() as u64;
                 self.payload_remaining = Some(
                     self.payload_remaining
@@ -598,15 +604,23 @@ impl ReceiveStream {
             }
 
             // Need more data from USB.
-            self.short_read = false;
             match self.transport.receive_bulk(RECEIVE_CHUNK).await {
                 Ok(bytes) => {
+                    if self.padded_reads
+                        && self.expect_zero_length_packet
+                        && self.last_read == RECEIVE_CHUNK
+                        && bytes.len() == 1
+                    {
+                        self.expect_zero_length_packet = false;
+                        continue;
+                    }
+                    self.last_read = bytes.len();
                     if bytes.is_empty() {
                         // A zero-length packet terminating a data phase: expected right
                         // after one ended, and the end-of-phase signal itself for a
                         // >4 GiB container. Anywhere else it means the device went quiet.
                         if self.in_payload && self.large_object {
-                            self.short_read = true;
+                            continue;
                         } else if self.expect_zero_length_packet {
                             self.expect_zero_length_packet = false;
                         } else {
@@ -615,7 +629,6 @@ impl ReceiveStream {
                         continue;
                     }
                     self.expect_zero_length_packet = false;
-                    self.short_read = bytes.len() < RECEIVE_CHUNK;
                     self.buffer.extend_from_slice(&bytes);
                 }
                 Err(e) => {
@@ -699,6 +712,11 @@ impl ReceiveStream {
 
     /// Finish the container being streamed and go back to expecting a header.
     fn end_container(&mut self) {
+        // NO_ZERO_READS devices can append one byte to a 64-byte-aligned
+        // transfer. Only discard it beyond the declared payload, never within it.
+        if self.padded_reads && self.buffer.len() == 1 && self.last_read % 64 == 1 {
+            self.buffer.clear();
+        }
         self.expect_zero_length_packet = true;
         self.in_payload = false;
         self.payload_remaining = None;
@@ -991,6 +1009,36 @@ mod tests {
             peak_buffer <= 8 * BULK_READ,
             "buffer grew to {peak_buffer} bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn streamed_legacy_padding_is_skipped_for_inline_and_split_headers() {
+        for split in [false, true] {
+            for len in [64, BULK_READ] {
+                let (transport, mock) = mock_transport();
+                mock.queue_response(ok_response(0));
+                let mut session = PtpSession::open(transport, 1).await.unwrap();
+                session.padded_reads = true;
+                let data = vec![0xab; if split { len } else { len - HEADER_SIZE }];
+                let mut packet = data_container(1, OperationCode::GetObject, &data);
+                if split {
+                    mock.queue_response(packet.drain(..HEADER_SIZE).collect());
+                }
+                if len == BULK_READ {
+                    mock.queue_response(packet);
+                    mock.queue_response(vec![0xab]);
+                } else {
+                    packet.push(0xab);
+                    mock.queue_response(packet);
+                }
+                mock.queue_response(ok_response(1));
+                let session = Arc::new(session);
+                let mut stream = session.get_object_stream(ObjectHandle(1)).await.unwrap();
+                assert_eq!(stream.next_chunk().await.unwrap().unwrap().as_ref(), data);
+                assert!(stream.next_chunk().await.is_none());
+                assert!(!session.needs_recovery());
+            }
+        }
     }
 
     #[tokio::test]

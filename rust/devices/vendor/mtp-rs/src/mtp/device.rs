@@ -448,6 +448,7 @@ pub struct MtpDeviceBuilder {
     backend: Backend,
     reuse_existing_session_id: Option<u32>,
     use_object_prop_list: bool,
+    padded_reads: bool,
     upload_pacing: crate::UploadPacing,
 }
 
@@ -460,6 +461,7 @@ impl MtpDeviceBuilder {
             backend: Backend::default(),
             reuse_existing_session_id: None,
             use_object_prop_list: true,
+            padded_reads: false,
             upload_pacing: crate::UploadPacing::default(),
         }
     }
@@ -619,15 +621,20 @@ impl MtpDeviceBuilder {
         self
     }
 
+    /// Accept a one-byte terminator instead of a zero-length packet on legacy
+    /// USB devices with libmtp's NO_ZERO_READS quirk.
+    #[must_use]
+    pub fn padded_reads(mut self, enabled: bool) -> Self {
+        self.padded_reads = enabled;
+        self
+    }
+
     /// Whether folder listings may use `GetObjectPropList` (default `true`).
     ///
-    /// On a device that advertises it (modern Android does), listing a folder other than the
-    /// storage root asks for every child's metadata in one request, instead of one
-    /// `GetObjectInfo` per child. On Android that's the difference between seconds and about a
-    /// minute for a 10,000-photo folder, because Android reads each photo's EXIF to answer
-    /// `GetObjectInfo`. A listing falls back to `GetObjectInfo` by itself whenever the device
-    /// declines the request or answers something unusable, so there's normally no reason to
-    /// turn it off.
+    /// Compatible devices can report all children of a non-root folder in bulk,
+    /// falling back to per-handle queries if the device declines. Android, Sony NWZ
+    /// and Aricent firmware extensions disable bulk listing even when advertised,
+    /// because affected devices may hang before declining the request.
     ///
     /// Pass `false` as a kill switch when a device misbehaves on that path (wrong or missing
     /// objects in listings that the per-handle path gets right), or to compare the two paths'
@@ -685,10 +692,12 @@ impl MtpDeviceBuilder {
         &self,
         transport: Arc<dyn Transport>,
     ) -> Result<PtpSession, crate::PtpError> {
-        match self.reuse_existing_session_id {
+        let mut session = match self.reuse_existing_session_id {
             Some(session_id) => PtpSession::open_reusing_existing(transport, session_id).await,
             None => PtpSession::open(transport, 1).await,
-        }
+        }?;
+        session.padded_reads = self.padded_reads;
+        Ok(session)
     }
 
     /// Open the first available device.
