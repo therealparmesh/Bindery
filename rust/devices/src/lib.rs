@@ -326,6 +326,12 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
                     p,
                     &reader.mounts,
                     (d.vendor_id(), d.product_id(), d.device_version()),
+                    #[cfg(target_os = "macos")]
+                    mounted
+                        .get()
+                        .and_then(|m| m.second_disk_is_higher(d.registry_entry_id())),
+                    #[cfg(not(target_os = "macos"))]
+                    None,
                 );
                 if (p.config == "PRS505" || kindle::newer(&p.config))
                     && let Some(i) = reader

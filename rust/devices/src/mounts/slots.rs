@@ -47,13 +47,57 @@ fn swap(model: &str, os: &str, ids: (u16, u16, u16), options: &Value) -> Option<
     }
 }
 
+fn mac_main(model: &str, mounts: &[PathBuf], slots: &[Option<Storage>]) -> Option<usize> {
+    let prefix = match model {
+        "CYBOOK" | "MUSE" | "DIVA" | "ORIZON" => "Cybook",
+        "POCKETBOOK360" => "Pocket",
+        "EB511" => "eReader",
+        "KOBOTOUCH" => "KOBOeReader",
+        _ => return None,
+    };
+    let mut matches = mounts.iter().enumerate().filter(|(i, path)| {
+        slots[*i].is_none()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+    });
+    let (i, _) = matches.next()?;
+    matches.next().is_none().then_some(i)
+}
+
 pub(crate) fn detect(
     p: &Profile,
     mounts: &[PathBuf],
     ids: (u16, u16, u16),
+    second_disk_is_higher: Option<bool>,
 ) -> Vec<Option<Storage>> {
     use Storage::{CardA, Main};
     let mut slots: Vec<_> = mounts.iter().map(|path| identify(p, path)).collect();
+    // A saved drive identity outranks a macOS volume name.
+    if cfg!(target_os = "macos")
+        && mounts.len() > 1
+        && !slots.contains(&Some(Main))
+        && let Some(i) = mac_main(&p.config, mounts, &slots)
+    {
+        slots[i] = Some(Main);
+    }
+    if slots.len() == 3 {
+        let mut free = vec![Main, CardA, Storage::CardB];
+        for role in slots.iter().flatten() {
+            let Some(i) = free.iter().position(|s| s == role) else {
+                return vec![None; 3];
+            };
+            free.remove(i);
+        }
+        // Main is identified by firmware or driveinfo. Keep platform order
+        // for the two remaining card slots unless one has an explicit label.
+        if free.len() == 1 || slots.contains(&Some(Main)) {
+            for (slot, role) in slots.iter_mut().filter(|s| s.is_none()).zip(free) {
+                *slot = Some(role);
+            }
+        }
+        return slots;
+    }
     if let [first, second] = slots.as_mut_slice() {
         match (*first, *second) {
             (Some(Main), None) | (None, Some(CardA)) => {
@@ -71,9 +115,13 @@ pub(crate) fn detect(
                 else {
                     return slots;
                 };
-                if let Some(reverse) =
-                    p.swap_storage(std::env::consts::OS, ids, &settings["extra_customization"])
-                {
+                let reverse = match (p.config.as_str(), second_disk_is_higher) {
+                    ("HANLINV3" | "HANLINV5" | "SPECTRA", Some(higher)) => Some(higher),
+                    _ => {
+                        p.swap_storage(std::env::consts::OS, ids, &settings["extra_customization"])
+                    }
+                };
+                if let Some(reverse) = reverse {
                     *first = Some(if reverse { CardA } else { Main });
                     *second = Some(if reverse { Main } else { CardA });
                 }
@@ -136,7 +184,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            detect(&p, &dirs, (0, 0, 0)),
+            detect(&p, &dirs, (0, 0, 0), None),
             [Some(Storage::CardA), Some(Storage::Main)]
         );
         std::fs::write(
@@ -144,6 +192,64 @@ mod tests {
             br#"{"location_code":"A"}"#,
         )
         .unwrap();
-        assert_eq!(detect(&p, &dirs, (0, 0, 0)), [None, None]);
+        assert_eq!(detect(&p, &dirs, (0, 0, 0), None), [None, None]);
+    }
+
+    #[test]
+    fn three_volumes_and_hanlin_disk_numbers() {
+        use Storage::{CardA, CardB, Main};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["A", "Main", "B"].map(|name| dir.path().join(name));
+        let mut p = Profile::folder();
+        p.config = "PRS505".into();
+        std::fs::create_dir_all(paths[1].join("database/cache")).unwrap();
+        std::fs::write(paths[1].join("database/cache/media.xml"), "<cache/>").unwrap();
+        assert_eq!(
+            detect(&p, &paths, (0, 0, 0), None),
+            [Some(CardA), Some(Main), Some(CardB)]
+        );
+        for i in [0, 2] {
+            std::fs::create_dir_all(&paths[i]).unwrap();
+            std::fs::write(
+                paths[i].join("driveinfo.calibre"),
+                br#"{"location_code":"B"}"#,
+            )
+            .unwrap();
+        }
+        assert_eq!(detect(&p, &paths, (0, 0, 0), None), [None; 3]);
+        p.config = "HANLINV5".into();
+        let disks = ["one", "two"].map(|name| dir.path().join(name));
+        assert_eq!(
+            detect(&p, &disks, (0, 0, 0), Some(false)),
+            [Some(Main), Some(CardA)]
+        );
+        assert_eq!(
+            detect(&p, &disks, (0, 0, 0), Some(true)),
+            [Some(CardA), Some(Main)]
+        );
+    }
+
+    #[test]
+    fn mac_volume_names_respect_saved_card_roles_and_ambiguity() {
+        for (model, name) in [
+            ("DIVA", "Cybook"),
+            ("MUSE", "Cybook"),
+            ("ORIZON", "Cybook"),
+            ("CYBOOK", "Cybook"),
+            ("POCKETBOOK360", "PocketBook"),
+            ("KOBOTOUCH", "KOBOeReader"),
+            ("EB511", "eReader"),
+        ] {
+            let paths = [
+                PathBuf::from("/Volumes/SD"),
+                Path::new("/Volumes").join(name),
+            ];
+            assert_eq!(mac_main(model, &paths, &[None, None]), Some(1));
+            assert_eq!(mac_main(model, &paths, &[None, Some(Storage::CardA)]), None);
+            assert_eq!(
+                mac_main(model, &[paths[1].clone(), paths[1].clone()], &[None, None]),
+                None
+            );
+        }
     }
 }

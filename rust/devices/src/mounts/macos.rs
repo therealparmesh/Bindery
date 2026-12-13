@@ -165,7 +165,7 @@ fn disk_order(name: &str) -> Option<(bool, u32, u32)> {
 }
 #[derive(Default)]
 pub struct Mounts {
-    devices: HashMap<u64, Vec<PathBuf>>,
+    devices: HashMap<u64, Vec<(u32, PathBuf)>>,
 }
 impl Mounts {
     fn from_entries(mut media: Vec<(u64, String)>, mounts: &BTreeMap<PathBuf, PathBuf>) -> Self {
@@ -186,8 +186,9 @@ impl Mounts {
         }
         media.retain(|(_, name)| disk_order(name).is_some());
         media.sort_by_key(|(_, name)| disk_order(name));
-        let mut devices = HashMap::<u64, Vec<PathBuf>>::new();
+        let mut devices = HashMap::<u64, Vec<(u32, PathBuf)>>::new();
         for (owner, name) in media {
+            let (_, disk, _) = disk_order(&name).unwrap();
             let device = Path::new("/dev").join(name);
             if let Some(point) = mounts
                 .get(&device)
@@ -195,8 +196,8 @@ impl Mounts {
                 .filter(|p| p.is_absolute())
             {
                 let entries = devices.entry(owner).or_default();
-                if !entries.contains(point) {
-                    entries.push(point.clone())
+                if !entries.iter().any(|(_, path)| path == point) {
+                    entries.push((disk, point.clone()))
                 }
             }
         }
@@ -206,7 +207,18 @@ impl Mounts {
         Ok(Self::from_entries(media()?, &mounted_filesystems()?))
     }
     pub fn for_device(&self, id: u64) -> Vec<PathBuf> {
-        self.devices.get(&id).cloned().unwrap_or_default()
+        self.devices
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+    pub fn second_disk_is_higher(&self, id: u64) -> Option<bool> {
+        let [(first, _), (second, _), ..] = self.devices.get(&id)?.as_slice() else {
+            return None;
+        };
+        Some(second > first)
     }
 }
 #[cfg(test)]
@@ -243,6 +255,8 @@ mod tests {
         );
         assert_eq!(result.for_device(12), [PathBuf::from("/Volumes/Other")]);
         assert!(result.for_device(13).is_empty());
+        assert_eq!(result.second_disk_is_higher(11), Some(false));
+        assert_eq!(result.second_disk_is_higher(12), None);
     }
     #[test]
     fn queries_the_running_kernel() {

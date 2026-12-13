@@ -67,15 +67,14 @@ fn detect_automatic_mount(
     let p = d.profile.as_ref()?;
     let (path, store) = match (reader.mounts.as_slice(), reader.slots.as_slice()) {
         ([path], [Some(slot)]) => (path, *slot),
-        ([a, b], [Some(first), Some(second)]) => {
+        (paths, slots)
+            if (2..=3).contains(&paths.len())
+                && paths.len() == slots.len()
+                && slots.iter().all(Option::is_some) =>
+        {
             use bindery_devices::folder::Storage::Main;
-            if *first == Main {
-                (a, Main)
-            } else if *second == Main {
-                (b, Main)
-            } else {
-                return None;
-            }
+            let index = slots.iter().position(|s| *s == Some(Main))?;
+            (&paths[index], Main)
         }
         _ => return None,
     };
@@ -90,6 +89,31 @@ fn detect_automatic_mount(
             storage: store,
         },
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn auto_open_three_volumes_uses_identified_main() {
+    use bindery_devices::{
+        UsbReader,
+        folder::Storage::{CardA, CardB, Main},
+    };
+    let driver = bindery_devices::DRIVERS
+        .iter()
+        .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "PRS505"))
+        .unwrap()
+        .clone();
+    let mut reader = UsbReader {
+        label: "Sony".into(),
+        candidates: vec![driver],
+        mounts: vec!["a".into(), "main".into(), "b".into()],
+        slots: vec![Some(CardA), Some(Main), Some(CardB)],
+    };
+    let (path, model) = detect_automatic_mount(std::slice::from_ref(&reader)).unwrap();
+    assert_eq!(path, std::path::Path::new("main"));
+    assert_eq!(model.storage, Main);
+    reader.slots[2] = None;
+    assert!(detect_automatic_mount(&[reader]).is_none());
 }
 
 impl Browser {
