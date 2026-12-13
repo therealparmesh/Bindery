@@ -1,9 +1,12 @@
 //! The two calibre files live on the reader, separately on each writable storage.
 use super::{
     Entry, Reader, kindle,
-    metadata::{embedded, filename, merge_embedded, record, update},
+    metadata::{embedded, filename},
 };
-use crate::{EXTENSIONS, TransferBook};
+use crate::{
+    EXTENSIONS, TransferBook,
+    device_cache::{merge_embedded, record, update},
+};
 use futures_lite::future::block_on;
 use mtp_rs::{ByteRange, DeviceInfo, ObjectHandle, Storage, StorageId, StorageInfo, StorageType};
 use serde_json::{Value, json};
@@ -386,7 +389,7 @@ impl Reader {
         }
         let settings = self.settings()?;
         let storage_key = storage_key(storage.info());
-        let pattern = super::metadata::filename_pattern(settings["send_template"].as_str());
+        let pattern = crate::device_cache::filename_pattern(settings["send_template"].as_str());
         let sent = sent.map(|(path, b)| (path.to_ascii_lowercase(), b));
         let mut dirty = false;
         let mut records = Vec::new();

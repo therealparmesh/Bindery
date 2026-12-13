@@ -1489,6 +1489,25 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
                 ))
                 .build(kit),
         );
+    if ed.prefs.can_choose_metadata_source() {
+        box_el = box_el
+            .child(row().child(crate::theme::switch_control(
+                "driver-read-metadata",
+                "Read metadata from new book files",
+                ed.prefs.read_metadata,
+                p,
+                !s.busy,
+                |s| {
+                    if let Some(ed) = s.devices.driver_editor.as_mut() {
+                        ed.prefs.read_metadata = !ed.prefs.read_metadata;
+                    }
+                },
+            )))
+            .child(muted(
+                "When off, the save template determines the title and authors from the filename.",
+                p,
+            ));
+    }
     if ed.prefs.supports_subdirs {
         box_el = box_el.child(row().child(crate::theme::switch_control(
             "driver-use-subdirs",

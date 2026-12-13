@@ -963,20 +963,11 @@ impl Profile {
 
     pub fn driver_preferences(&self) -> io::Result<DriverPreferences> {
         let settings = config_file(&format!("device_drivers_{}.py.json", self.config))?;
-        let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
         Ok(DriverPreferences {
             config: self.config.clone(),
             format_map: self.formats_from(&settings),
-            save_template: settings["save_template"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    save_to_disk["send_template"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or(&self.template)
-                .to_owned(),
+            save_template: self.send_template(&settings),
+            read_metadata: self.read_metadata(&settings),
             use_subdirs: self.supports_subdirs
                 && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
             supports_subdirs: self.supports_subdirs,
@@ -1054,9 +1045,13 @@ impl Profile {
             Storage::CardB => &self.scan_card_b,
         }
     }
-    pub fn book_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
+    fn read_metadata(&self, settings: &Value) -> bool {
+        requires_metadata(&self.config) || settings["read_metadata"] != false
+    }
+
+    fn send_template(&self, settings: &Value) -> String {
         let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
-        let template = settings["save_template"]
+        settings["save_template"]
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| {
@@ -1064,9 +1059,13 @@ impl Profile {
                     .as_str()
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or(&self.template);
+            .unwrap_or(&self.template)
+            .to_owned()
+    }
+
+    pub fn book_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
         let name = book.upload_name(
-            template,
+            &self.send_template(settings),
             self.supports_subdirs && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
             self.config != "NOOK_COLOR",
         )?;
@@ -1264,7 +1263,7 @@ pub fn folder_books(root: &Path) -> io::Result<Vec<DeviceBook>> {
     mounted_books(root, &Profile::folder(), Storage::Main)
 }
 
-pub(crate) fn scan_book(path: &Path, root: &Path, model: &str, rel: String) -> DeviceBook {
+fn scan_metadata(path: &Path, root: &Path, model: &str) -> bindery_formats::BookMetadata {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut metadata = if crate::kindle::newer(model)
         && path
@@ -1299,6 +1298,14 @@ pub(crate) fn scan_book(path: &Path, root: &Path, model: &str, rel: String) -> D
             metadata.title = title.to_owned();
         }
     }
+    metadata
+}
+
+pub(crate) fn scan_book(path: &Path, root: &Path, model: &str, rel: String) -> DeviceBook {
+    scanned_book(scan_metadata(path, root, model), rel)
+}
+
+fn scanned_book(metadata: bindery_formats::BookMetadata, rel: String) -> DeviceBook {
     DeviceBook {
         uuid: None,
         application_id: None,
@@ -1315,9 +1322,21 @@ pub fn mounted_books(
     profile: &Profile,
     storage: Storage,
 ) -> io::Result<Vec<DeviceBook>> {
+    scan_mounted(root, profile, storage, false)
+}
+
+fn scan_mounted(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+    sync: bool,
+) -> io::Result<Vec<DeviceBook>> {
+    use crate::device_cache;
     let root = check_root(root)?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
+    let from_filename = (!profile.read_metadata(&settings))
+        .then(|| device_cache::filename_pattern(Some(&profile.send_template(&settings))));
     // USBMS.formats_to_scan_for includes built-ins even when send preferences
     // have been narrowed to a single format.
     let extra: Vec<String> =
@@ -1325,17 +1344,26 @@ pub fn mounted_books(
     let allowed = || profile.formats.iter().chain(&extra);
     // Browsing can fall back to scanning files. Writes must preserve a cache
     // that we cannot decode instead of silently replacing it with an empty one.
-    let records = match metadata_cache_for(&root, &profile) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Vec::new(),
+    let mut refresh =
+        sync && !profile.kobo() && !matches!(profile.config.as_str(), "PRS505" | "PRST1");
+    let _lock = refresh.then(|| device_lock(&root)).transpose()?;
+    let mut records = match metadata_cache_for(&root, &profile) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            refresh = false;
+            Vec::new()
+        }
         result => result?,
     };
+    let mut dirty = false;
     let cached: BTreeMap<_, _> = records
-        .into_iter()
-        .filter_map(|v| {
-            let b = DeviceBook::from_metadata(&v).ok()?;
-            Some((b.path.clone(), (b, v["size"].as_u64())))
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let b = DeviceBook::from_metadata(v).ok()?;
+            Some((b.path.clone(), (b, i)))
         })
         .collect();
+    refresh &= cached.len() == records.len();
     let mut books = if profile.kobo()
         && storage == Storage::CardA
         && let Some(main) = &profile.main_storage
@@ -1440,14 +1468,47 @@ pub fn mounted_books(
             if !indexed.insert(rel.clone()) {
                 continue;
             }
-            let current = cached.get(&rel).filter(|(_, size)| {
-                size.is_none_or(|n| entry.metadata().is_ok_and(|m| m.len() == n))
-            });
-            books.push(
-                current
-                    .map(|(book, _)| book.clone())
-                    .unwrap_or_else(|| scan_book(&path, &root, &profile.config, rel)),
-            );
+            let previous = cached.get(&rel);
+            let size = entry.metadata()?.len();
+            if let Some((book, i)) = previous
+                && records[*i]["size"].as_u64().is_none_or(|n| n == size)
+            {
+                books.push(book.clone());
+                continue;
+            }
+            // USBMS.update_metadata_item always re-reads a changed file.
+            let metadata = match (previous, &from_filename) {
+                (None, Some(pattern)) => device_cache::from_filename(&path, pattern),
+                _ => scan_metadata(&path, &root, &profile.config),
+            };
+            if refresh {
+                let row = if let Some((_, i)) = previous {
+                    &mut records[*i]
+                } else {
+                    records.push(device_cache::record());
+                    records.last_mut().unwrap()
+                };
+                device_cache::scanned(row, &metadata, &rel, size);
+                dirty = true;
+            }
+            books.push(scanned_book(metadata, rel));
+        }
+    }
+    if refresh {
+        let old_count = records.len();
+        records.retain(|row| {
+            let Some(rel) = row["lpath"].as_str() else {
+                return true;
+            };
+            indexed.contains(rel)
+                || !Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+                || root.join(rel).try_exists().unwrap_or(true)
+        });
+        if dirty || old_count != records.len() {
+            // Browsing read-only media remains possible. Explicit writes report errors.
+            let _ = save_json(&root.join(profile.mounted_cache()), &records);
         }
     }
     if crate::kindle::newer(&profile.config) {
@@ -1523,7 +1584,7 @@ pub fn open_mounted_for_library(
         let _ = crate::kindle::restore(&checked);
     }
     let _ = update_driveinfo(&checked, profile, storage, library);
-    let books = mounted_books(root, profile, storage)?;
+    let books = scan_mounted(&checked, profile, storage, true)?;
     let manage_mode = config_file("global.py.json")
         .ok()
         .and_then(|g| g["manage_device_metadata"].as_str().map(str::to_owned))
@@ -2319,11 +2380,20 @@ pub struct DriverPreferences {
     pub config: String,
     pub format_map: Vec<String>,
     pub save_template: String,
+    pub read_metadata: bool,
     pub use_subdirs: bool,
     pub supports_subdirs: bool,
 }
 
+fn requires_metadata(config: &str) -> bool {
+    matches!(config, "PRS505" | "PRST1" | "PALADIN" | "SMART_DEVICE_APP")
+}
+
 impl DriverPreferences {
+    pub fn can_choose_metadata_source(&self) -> bool {
+        !requires_metadata(&self.config)
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let dir = bindery_catalogue::preferences::config_dir()
             .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
@@ -2364,6 +2434,9 @@ impl DriverPreferences {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             obj.insert("format_map".into(), serde_json::json!(formats));
+            if self.can_choose_metadata_source() {
+                obj.insert("read_metadata".into(), Value::Bool(self.read_metadata));
+            }
             if had_driver_template || global_template != Some(template) {
                 obj.insert("save_template".into(), Value::from(template));
             }
@@ -2563,12 +2636,48 @@ mod driver_prefs_tests {
         prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
         prefs.save_template = "{authors}/{title}".into();
         prefs.use_subdirs = false;
+        prefs.read_metadata = false;
         prefs.save().unwrap();
 
         let reloaded = profile.driver_preferences().unwrap();
         assert_eq!(reloaded.format_map, vec!["epub", "azw3"]);
         assert_eq!(reloaded.save_template, "{authors}/{title}");
         assert!(!reloaded.use_subdirs);
+        assert!(!reloaded.read_metadata);
+        let reader = tempfile::tempdir().unwrap();
+        let file = reader.path().join("The_New_Title.epub");
+        fs::write(
+            &file,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let scan = || {
+            mounted_books(reader.path(), &profile, Storage::Main)
+                .unwrap()
+                .remove(0)
+        };
+        assert_eq!(scan().title, "The New Title");
+        prefs.save_template = "{series}/{authors} - {title}".into();
+        prefs.save().unwrap();
+        fs::rename(
+            file,
+            reader.path().join("Jane_Doe & Sam_West - My_Title.epub"),
+        )
+        .unwrap();
+        let book = scan();
+        assert_eq!(book.title, "My Title");
+        assert_eq!(book.authors, ["Jane Doe", "Sam West"]);
+        fs::write(
+            reader.path().join(profile.mounted_cache()),
+            json!([{"lpath":book.path,"size":1,"title":"Stale"}]).to_string(),
+        )
+        .unwrap();
+        assert_eq!(scan().title, "Harbour Ledger");
+        for model in ["PRST1", "PRS505"] {
+            let mut forced = profile.clone();
+            forced.config = model.into();
+            assert!(forced.read_metadata(&json!({"read_metadata":false})));
+        }
 
         let canonical_file = dir.join("device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json");
         let raw: Value = serde_json::from_slice(&fs::read(&canonical_file).unwrap()).unwrap();

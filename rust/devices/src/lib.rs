@@ -4,6 +4,7 @@
 pub mod annotations;
 pub mod conversion;
 mod covers;
+mod device_cache;
 mod device_db;
 pub mod folder;
 mod kindle;

@@ -1126,3 +1126,47 @@ fn mounted_resend_requires_an_identified_book_even_after_metadata_refresh() {
         refuse();
     }
 }
+
+#[test]
+fn mounted_open_reconciles_external_files_without_trusting_replaced_ids() {
+    let dev = tempfile::tempdir().unwrap();
+    let profile = folder::Profile::folder();
+    let cache = dev.path().join(profile.mounted_cache());
+    let file = dev.path().join("reader.epub");
+    let open = || folder::open_mounted(dev.path(), &profile, folder::Storage::Main).unwrap();
+    let rows =
+        || serde_json::from_slice::<Vec<serde_json::Value>>(&fs::read(&cache).unwrap()).unwrap();
+    fs::write(
+        &file,
+        include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+    )
+    .unwrap();
+    assert_eq!(folder::folder_books(dev.path()).unwrap().len(), 1);
+    assert!(!cache.exists());
+    assert_eq!(open().len(), 1);
+    let mut records = rows();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["title"], "Harbour Ledger");
+    assert_eq!(records[0]["mime"], "application/epub+zip");
+    assert_eq!(records[0]["size"], file.metadata().unwrap().len());
+    records[0]["title"] = "Stale".into();
+    records[0]["uuid"] = "old-library-id".into();
+    records[0]["application_id"] = 42.into();
+    records[0]["size"] = 1.into();
+    records[0]["reader_setting"] = true.into();
+    records.push(serde_json::json!({"lpath":"removed.epub","title":"Gone"}));
+    fs::write(&cache, serde_json::to_vec(&records).unwrap()).unwrap();
+    assert_eq!(open()[0].title, "Harbour Ledger");
+    let refreshed = rows();
+    assert_eq!(refreshed.len(), 1);
+    assert!(refreshed[0]["uuid"].is_null());
+    assert!(refreshed[0]["application_id"].is_null());
+    assert_eq!(refreshed[0]["reader_setting"], true);
+    fs::remove_file(&file).unwrap();
+    assert!(open().is_empty());
+    assert!(rows().is_empty());
+    fs::write(&cache, b"[broken").unwrap();
+    fs::write(&file, b"new").unwrap();
+    assert_eq!(open().len(), 1);
+    assert_eq!(fs::read(&cache).unwrap(), b"[broken");
+}
