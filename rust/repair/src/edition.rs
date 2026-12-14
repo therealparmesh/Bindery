@@ -1,4 +1,4 @@
-//! Signals for an ebook edition from OPF metadata, copyright pages, and Kindle headers.
+//! Ebook edition evidence from shared metadata readers and EPUB copyright pages.
 use regex::Regex;
 use roxmltree::Document;
 use scraper::{Html, Selector};
@@ -52,7 +52,9 @@ pub struct Evidence {
 impl Evidence {
     pub(crate) fn add_ids(&mut self, ids: &BTreeMap<String, String>) {
         for (k, v) in ids {
-            let val = if k == "isbn" {
+            // The generic reader preserves untyped dc:identifier values as URI.
+            let is_isbn = matches!(k.as_str(), "isbn" | "uri");
+            let val = if is_isbn {
                 isbn(v)
             } else if kindle_key(k) {
                 asin(v)
@@ -60,7 +62,7 @@ impl Evidence {
                 continue;
             };
             if !val.is_empty() {
-                if k == "isbn" {
+                if is_isbn {
                     self.isbns.insert(val);
                 } else {
                     self.asins.insert(val);

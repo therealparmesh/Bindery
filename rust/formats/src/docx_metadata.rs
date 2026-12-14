@@ -203,6 +203,9 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
         let d = Document::parse(&xml).map_err(|e| e.to_string())?;
         m.title = properties(&d, DC, "title").unwrap_or_default().into();
         m.authors = crate::split_authors(properties(&d, DC, "creator").unwrap_or_default());
+        if let Some(id) = properties(&d, DC, "identifier") {
+            metadata::identifier(&mut m.identifiers, None, id.trim());
+        }
         m.comments = properties(&d, DC, "description").map(str::to_owned);
         m.tags = properties(&d, CP, "keywords")
             .unwrap_or_default()

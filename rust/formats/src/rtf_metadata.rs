@@ -492,6 +492,24 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             meta.comments = Some(decoded);
         }
     }
+    // Only accept explicitly typed metadata keywords. Numbers in body text
+    // and subject lines can refer to other editions or entirely different books.
+    if let Some((pos, raw)) = extract_tag_bytes(info, b"keywords") {
+        let keywords = decode_tag(raw, codec, detect_scope_uc(&info[..pos], header_uc));
+        for kind in ["isbn", "asin"] {
+            let mut values = keywords
+                .split([',', ';'])
+                .filter_map(|tag| tag.split_once(':'))
+                .filter(|(key, _)| key.trim().eq_ignore_ascii_case(kind))
+                .map(|(_, value)| value.trim())
+                .filter(|value| !value.is_empty());
+            if let Some(first) = values.next()
+                && values.all(|v| v == first)
+            {
+                meta.identifiers.insert(kind.into(), first.into());
+            }
+        }
+    }
     if let Some((pos, tags)) = extract_tag_bytes(info, b"category") {
         meta.tags = decode_tag(tags, codec, detect_scope_uc(&info[..pos], header_uc))
             .split(',')

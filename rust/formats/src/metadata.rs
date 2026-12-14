@@ -386,7 +386,7 @@ pub(crate) fn parse_bare_identifier(val: &str) -> Option<(&str, &str)> {
     Some((scheme, rest))
 }
 
-fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
+pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
     let urn = val
         .get(..4)
         .filter(|s| s.eq_ignore_ascii_case("urn:"))

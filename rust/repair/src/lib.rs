@@ -168,15 +168,33 @@ fn prepare(
     }
     let (origin, cover) = capture(fields, &directory)?;
     let mut evidence = edition::Evidence::default();
-    for format in ["EPUB", "KEPUB", "AZW3", "AZW", "MOBI"] {
-        let Some(f) = book
-            .formats
-            .iter()
-            .find(|f| f.name.eq_ignore_ascii_case(format))
-        else {
-            continue;
+    // Prefer the original evidence sources in their established order. Additional
+    // formats contribute only when the shared reader finds an edition identifier.
+    const PRIMARY: [&str; 5] = ["EPUB", "KEPUB", "AZW3", "AZW", "MOBI"];
+    let priority = |name: &str| PRIMARY.iter().position(|f| name.eq_ignore_ascii_case(f));
+    let mut formats = book.formats.iter().collect::<Vec<_>>();
+    formats.sort_by_key(|f| priority(&f.name).unwrap_or(PRIMARY.len()));
+    for f in formats {
+        if stop.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        let format = &f.name;
+        let primary = priority(format).is_some();
+        let result = book
+            .file(root, f)
+            .map_err(err)
+            .and_then(|path| edition::read(&path));
+        let e = match result {
+            Ok(e) if !primary && e.isbns.is_empty() && e.asins.is_empty() => continue,
+            Ok(e) => e,
+            Err(error) if primary => return Err(error),
+            Err(error) => {
+                preview
+                    .notes
+                    .push(format!("Skipped {format} metadata: {error}"));
+                continue;
+            }
         };
-        let e = edition::read(&book.file(root, f).map_err(err)?)?;
         if !plan::identity(&e.title, &e.authors, &evidence.title, &evidence.authors) {
             return Err(format!("{format} conflicts with another library format"));
         }

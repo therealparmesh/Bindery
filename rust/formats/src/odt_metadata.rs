@@ -119,6 +119,9 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             meta.authors = list;
         }
     }
+    if let Some(id) = find(DCNS, "identifier") {
+        crate::metadata::identifier(&mut meta.identifiers, None, &id);
+    }
     if let Some(d) = find(DCNS, "description") {
         meta.comments = Some(d);
     }
