@@ -14,6 +14,16 @@ use tempfile::NamedTempFile;
 pub use transport::{Entry, Reader, address, filename, filename_with_ext, folder_path};
 use unicase::UniCase;
 
+const FORMATS: [&str; 2] = ["epub", "txt"];
+
+pub fn send_formats() -> Vec<String> {
+    FORMATS.into_iter().map(String::from).collect()
+}
+
+fn supported(ext: &str) -> bool {
+    FORMATS.iter().any(|f| ext.eq_ignore_ascii_case(f))
+}
+
 const SETTINGS: &str = "plugins/xteink_wifi.json";
 
 fn json_read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
@@ -159,7 +169,7 @@ impl Session {
                 let Some((stem, ext)) = e.name.rsplit_once('.') else {
                     continue;
                 };
-                if !(ext.eq_ignore_ascii_case("epub") || ext.eq_ignore_ascii_case("txt")) {
+                if !supported(ext) {
                     continue;
                 }
                 let (title, authors) = stem.split_once(" - ").unwrap_or((stem, ""));
@@ -196,7 +206,7 @@ impl Session {
         Ok(result)
     }
     pub fn send(&self, dir: &str, book: &TransferBook) -> io::Result<String> {
-        if !(book.format.eq_ignore_ascii_case("epub") || book.format.eq_ignore_ascii_case("txt")) {
+        if !supported(&book.format) {
             return Err(io::Error::other("Send an EPUB or TXT to this reader."));
         }
         self.reader.check(3)?;

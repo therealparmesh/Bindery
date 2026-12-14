@@ -97,7 +97,7 @@ pub fn filename_with_ext(s: &str, ext: &str) -> String {
 }
 pub fn filename(s: &str) -> String {
     if let Some((stem, ext)) = s.rsplit_once('.')
-        && (ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("epub"))
+        && super::supported(ext)
     {
         return filename_with_ext(stem, ext);
     }

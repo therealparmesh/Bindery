@@ -13,7 +13,7 @@
 | **Sony PRS-T1 & PRS-505** | Ordered collections and playlist updates, firmware database & XML cache updates, main + SD card ID coordination, PRS-T1 periodical metadata and optional thumbnail refresh on reconnect | Preserves reading positions and reader-owned shelves. |
 | **USB MTP** *(Generic, Kindle, NOOK, Supernote)* | Catalogue & folder browsing, multi-storage identity and caches, send/save/import/remove, and storage renaming (Unix `mtp-rs` + Windows WPD) | Tests use a virtual MTP device. Windows WPD needs runtime testing. |
 | **Bookeen, NOOK, WebOS, Alex, Pandigital, LumiRead** | Model-specific thumbnail formats and paths (including Bookeen packed 2-bit/4-bit payloads and WebOS dual sizes) | Native cover encoders matching calibre driver hooks. |
-| **XTEINK X4 & X4 Pro** | Dedicated X4 HTTP file manager (auto-discovery or manual IP, destination folder, EPUB & TXT send with auto-conversion, overwrite, and read-back check, browse/import/delete/eject). X4 Pro uses **Wireless reader** | Ported from the first-party XTEINK plugin. |
+| **XTEINK X4 & X4 Pro** | Dedicated X4 HTTP file manager (auto-discovery or manual IP, destination folder, send selected or checked books as EPUB or TXT with conversion when needed, overwrite checks and read-back verification per book, browse/import/delete/eject). X4 Pro uses **Wireless reader** | Ported from the first-party XTEINK plugin. |
 | **Local Folder** | Connect any folder as a reader drive to browse, send, save, import, or remove books with metadata embedding and plugboards | Uses calibre’s `FOLDER_DEVICE` metadata and path conventions. |
 
 ## Key Behaviors

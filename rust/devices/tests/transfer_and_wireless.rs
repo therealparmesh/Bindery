@@ -777,7 +777,12 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
     let id = add_txt_book(&lib, dir.path(), "notes.txt", "Version 1", f);
 
     let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
-    let book1 = TransferBook::from_library(&lib, id, &["txt".into()]).unwrap();
+    let formats = xteink::send_formats();
+    assert_eq!(formats, ["epub", "txt"]);
+    let book1 = TransferBook::from_library(&lib, id, &formats).unwrap();
+    let mut unsupported = book1.clone();
+    unsupported.format = "pdf".into();
+    assert!(session.send("/", &unsupported).is_err());
     let remote = session.send("/", &book1).unwrap();
     assert_eq!(remote, "/Field Notes - Jane.txt");
     assert_eq!(files.lock().unwrap().get(&remote).unwrap(), b"Version 1");

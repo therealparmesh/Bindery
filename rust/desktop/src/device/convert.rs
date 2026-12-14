@@ -15,7 +15,7 @@ pub(crate) struct AfterConversion {
     generation: Option<u64>,
     mounted_folder: Option<PathBuf>,
     mtp: bool,
-    xteink: bool,
+    xteink: Option<String>,
     persisted_auto_convert: bool,
     send: SendJob,
 }
@@ -75,6 +75,20 @@ fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
 }
 
 impl State {
+    fn after_conversion(&self, target: SendTarget, send: SendJob) -> AfterConversion {
+        AfterConversion {
+            generation: matches!(target, SendTarget::Wireless).then_some(self.devices.generation),
+            mounted_folder: matches!(target, SendTarget::Mounted)
+                .then(|| self.devices.folder.clone())
+                .flatten(),
+            mtp: matches!(target, SendTarget::Mtp),
+            xteink: matches!(target, SendTarget::Xteink)
+                .then(|| self.devices.xteink.connected_label())
+                .flatten(),
+            persisted_auto_convert: false,
+            send,
+        }
+    }
     pub(super) fn device_send(
         &mut self,
         formats: impl FnOnce() -> std::io::Result<Vec<String>> + Send + 'static,
@@ -86,16 +100,11 @@ impl State {
             return;
         };
         let auto_convert = self.devices.auto_convert;
-        let generation = matches!(target, SendTarget::Wireless).then_some(self.devices.generation);
-        let mounted_folder = matches!(target, SendTarget::Mounted)
-            .then(|| self.devices.folder.clone())
-            .flatten();
-        let mtp = matches!(target, SendTarget::Mtp);
-        let xteink = matches!(target, SendTarget::Xteink);
+        let after = self.after_conversion(target, Box::new(send));
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
             let Some(offer) = Offer::for_book(&root, &book, &fs).map_err(|e| e.to_string())? else {
-                return send();
+                return (after.send)();
             };
             let prompt = Prompt {
                 root,
@@ -105,14 +114,7 @@ impl State {
                     title: book.title,
                     offer,
                 }],
-                after: AfterConversion {
-                    generation,
-                    mounted_folder,
-                    mtp,
-                    xteink,
-                    persisted_auto_convert: false,
-                    send: Box::new(send),
-                },
+                after,
             };
             if auto_convert {
                 run_conversion(prompt, false)
@@ -137,12 +139,7 @@ impl State {
             .filter_map(|&id| library.books.iter().find(|b| b.id == id).cloned())
             .collect();
         let auto_convert = self.devices.auto_convert;
-        let generation = matches!(target, SendTarget::Wireless).then_some(self.devices.generation);
-        let mounted_folder = matches!(target, SendTarget::Mounted)
-            .then(|| self.devices.folder.clone())
-            .flatten();
-        let mtp = matches!(target, SendTarget::Mtp);
-        let xteink = matches!(target, SendTarget::Xteink);
+        let after = self.after_conversion(target, Box::new(send));
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
             let mut offers = Vec::new();
@@ -156,20 +153,13 @@ impl State {
                 }
             }
             if offers.is_empty() {
-                return send();
+                return (after.send)();
             }
             let prompt = Prompt {
                 root,
                 single_selected: None,
                 offers,
-                after: AfterConversion {
-                    generation,
-                    mounted_folder,
-                    mtp,
-                    xteink,
-                    persisted_auto_convert: false,
-                    send: Box::new(send),
-                },
+                after,
             };
             if auto_convert {
                 run_conversion(prompt, false)
@@ -224,7 +214,10 @@ impl State {
             .as_ref()
             .is_none_or(|dir| self.devices.folder.as_ref() == Some(dir));
         let mtp_ok = !job.mtp || self.devices.mtp.is_connected();
-        let xteink_ok = !job.xteink || self.devices.xteink.is_connected();
+        let xteink_ok = job
+            .xteink
+            .as_ref()
+            .is_none_or(|id| self.devices.xteink.connected_label().as_ref() == Some(id));
         wireless_ok && mounted_ok && mtp_ok && xteink_ok
     }
     pub(crate) fn device_converted(
@@ -264,12 +257,17 @@ pub(super) fn mount_dialog(prompt: &Prompt, busy: bool, p: Palette, overlays: &m
         let source = item.offer.input.to_uppercase();
         let output = item.offer.output.to_uppercase();
         let title = &item.title;
+        let send = if prompt.single_selected.is_some() {
+            "send it to the reader"
+        } else {
+            "send all selected books to the reader"
+        };
         format!(
-            "Convert “{title}” from {source} to {output}, save the new format in your library, and send it to the reader?"
+            "Convert “{title}” from {source} to {output}, save the new format in your library, and {send}?"
         )
     } else {
         format!(
-            "Convert {} to formats accepted by this reader, save the new formats in your library, and send them?",
+            "Convert {} to formats accepted by this reader, save the new formats in your library, and send all selected books?",
             crate::theme::plural(prompt.offers.len(), "selected book", "selected books")
         )
     };
@@ -423,7 +421,7 @@ mod tests {
             generation: None,
             mounted_folder: Some(volume),
             mtp: false,
-            xteink: false,
+            xteink: None,
             persisted_auto_convert: false,
             send: Box::new(|| panic!("send closure must not run after folder disconnect")),
         };

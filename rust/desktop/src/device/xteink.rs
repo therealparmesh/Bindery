@@ -1,5 +1,5 @@
 use super::*;
-use bindery_devices::xteink::{Book, Entry, Session, Settings};
+use bindery_devices::xteink::{Book, Entry, Session, Settings, send_formats};
 use std::{
     io,
     sync::mpsc::{self, Receiver, Sender},
@@ -279,41 +279,49 @@ impl State {
         }
     }
     pub(super) fn xteink_send(&mut self) {
-        let (Some(root), Some(id), Some(st)) = (
-            self.root(),
-            self.selected,
-            self.devices.xteink.state.as_ref(),
-        ) else {
+        if let Some(id) = self.selected {
+            self.send_x4(&[id]);
+        }
+    }
+    fn send_x4(&mut self, ids: &[i64]) {
+        let (Some(root), Some(st)) = (self.root(), self.devices.xteink.state.as_ref()) else {
             return;
         };
         let session = st.session.clone();
         let browse_dir = st.dir.clone();
         let dir = self.devices.xteink.saved.directory.clone();
-        let accepted = vec!["epub".into(), "txt".into()];
-        let check_accepted = accepted.clone();
-        self.device_send(
-            move || Ok(check_accepted),
-            super::convert::SendTarget::Xteink,
-            "Sending book to X4…",
-            move || {
-                let b =
-                    TransferBook::from_library(&root, id, &accepted).map_err(|e| e.to_string())?;
-                let result = session
-                    .send(&dir, &b)
-                    .map(|path| format!("Sent and verified {path}."))
-                    .map_err(|e| e.to_string());
-                let (message, level) = match result {
-                    Ok(msg) => (msg, crate::theme::StatusLevel::Success),
-                    Err(msg) => (msg, crate::theme::StatusLevel::Error),
-                };
-                Ok(Update::Xteink(Response {
-                    identity: session.reader.identity.clone(),
-                    snapshot: Snapshot::load(session, browse_dir),
-                    message,
-                    level,
-                }))
-            },
-        );
+        let send_ids = ids.to_vec();
+        let send = move || {
+            let accepted = send_formats();
+            let transfer = |id| {
+                let book = TransferBook::from_library(&root, id, &accepted)?;
+                session.send(&dir, &book)
+            };
+            let (message, level) = if let [id] = send_ids.as_slice() {
+                match transfer(*id) {
+                    Ok(path) => (
+                        format!("Sent and verified {path}."),
+                        crate::theme::StatusLevel::Success,
+                    ),
+                    Err(e) => (e.to_string(), crate::theme::StatusLevel::Error),
+                }
+            } else {
+                send_books(&send_ids, "X4", transfer)
+            };
+            Ok(Update::Xteink(Response {
+                identity: session.reader.identity.clone(),
+                snapshot: Snapshot::load(session, browse_dir),
+                message,
+                level,
+            }))
+        };
+        let formats = || Ok(send_formats());
+        let target = super::convert::SendTarget::Xteink;
+        if ids.len() == 1 {
+            self.device_send(formats, target, "Sending book to X4…", send);
+        } else if !ids.is_empty() {
+            self.device_send_batch(ids, formats, target, "Sending selected books to X4…", send);
+        }
     }
     fn xteink_library_match(&mut self) {
         let x = &self.devices.xteink;
@@ -480,23 +488,29 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 crate::ui::format_file_size(total)
             )
         }
+        let mut send_row = row().gap(6.).center_y().flex_wrap().child(filled_button(
+            "xteink-send",
+            "Send selected book",
+            p,
+            !s.busy && s.selected.is_some(),
+            |s, _| s.xteink_send(),
+        ));
+        if s.selected_books.len() >= 2 {
+            send_row = send_row.child(tonal_button(
+                "xteink-send-checked",
+                &format!("Send {} checked books", s.selected_books.len()),
+                p,
+                !s.busy,
+                |s, _| s.send_x4(&s.selected_book_ids()),
+            ));
+        }
         let mut connected = col()
             .key("xteink-connected")
             .w_full()
             .gap(10.)
             .child(badge(title, BadgeTone::Success, p))
             .child(
-                row()
-                    .gap(6.)
-                    .center_y()
-                    .flex_wrap()
-                    .child(filled_button(
-                        "xteink-send",
-                        "Send selected book",
-                        p,
-                        !s.busy && s.selected.is_some(),
-                        |s, _| s.xteink_send(),
-                    ))
+                send_row
                     .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
                         s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed.".into()))
                     }))

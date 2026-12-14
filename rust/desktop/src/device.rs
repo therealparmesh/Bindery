@@ -311,6 +311,30 @@ fn matches_library_book(
         !norm.is_empty() && lib_candidates.contains(&norm)
     })
 }
+fn send_books<T>(
+    ids: &[i64],
+    destination: &str,
+    mut send: impl FnMut(i64) -> std::io::Result<T>,
+) -> (String, crate::theme::StatusLevel) {
+    use crate::theme::{StatusLevel, plural};
+    let errors: Vec<_> = ids
+        .iter()
+        .filter_map(|&id| send(id).err().map(|e| format!("#{id}: {e}")))
+        .collect();
+    let count = plural(ids.len() - errors.len(), "book", "books");
+    if errors.is_empty() {
+        (
+            format!("Sent {count} to {destination}."),
+            StatusLevel::Success,
+        )
+    } else {
+        (
+            format!("Sent {count} to {destination}. {}", errors.join("; ")),
+            StatusLevel::Error,
+        )
+    }
+}
+
 impl State {
     pub(crate) fn send_current_to_connected(&mut self) {
         if self.devices.reader.is_some() {
@@ -776,42 +800,17 @@ impl State {
             convert::SendTarget::Mounted,
             "Sending selected books to reader storage…",
             move || {
-                let mut sent = 0usize;
-                let mut errors = Vec::new();
-                for id in send_ids {
-                    let res = if let Some(m) = &model {
+                let (msg, level) = send_books(&send_ids, "reader storage", |id| {
+                    if let Some(m) = &model {
                         folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
                     } else {
                         folder::send_to_folder(&dir, &lib, id)
-                    };
-                    match res {
-                        Ok(_) => sent += 1,
-                        Err(e) => errors.push(format!("#{id}: {e}")),
                     }
-                }
+                });
                 let books = if let Some(m) = &model {
                     folder::mounted_books(&dir, &m.profile, m.storage)
                 } else {
                     folder::folder_books(&dir)
-                };
-                let (msg, level) = if errors.is_empty() {
-                    (
-                        format!(
-                            "Sent {} to reader storage.",
-                            crate::theme::plural(sent, "book", "books")
-                        ),
-                        crate::theme::StatusLevel::Success,
-                    )
-                } else {
-                    (
-                        format!(
-                            "Sent {} ({}: {}).",
-                            crate::theme::plural(sent, "book", "books"),
-                            crate::theme::plural(errors.len(), "error", "errors"),
-                            errors.join("; ")
-                        ),
-                        crate::theme::StatusLevel::Error,
-                    )
                 };
                 Ok(Update::Folder(
                     dir,
@@ -2240,6 +2239,25 @@ mod transfer_tests {
         // Non-matching book
         let unmatched = sample_library_book(100, "No Match Here", &["Nobody"], None, None);
         assert!(!devices.book_on_device(&unmatched));
+    }
+
+    #[test]
+    fn batch_send_reports_failure_and_continues_with_remaining_books() {
+        let mut attempted = Vec::new();
+        let (msg, status) = send_books(&[3, 4, 5], "X4", |id| {
+            attempted.push(id);
+            if id == 4 {
+                Err(std::io::Error::other("collision"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempted, [3, 4, 5]);
+        assert_eq!(status, crate::theme::StatusLevel::Error);
+        assert!(
+            msg.contains("2 books") && msg.contains("#4: collision"),
+            "{msg}"
+        );
     }
 
     #[test]
