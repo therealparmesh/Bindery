@@ -536,7 +536,12 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     }
     drop(db);
     let recovered = stage.path().join("metadata.db");
-    fs::File::open(&recovered)?.sync_all()?;
+    // Windows requires write access for FlushFileBuffers. Never create or
+    // truncate the database that just passed the integrity check.
+    fs::File::options()
+        .write(true)
+        .open(&recovered)?
+        .sync_all()?;
     report.previous = previous(&root, &live)?;
     // Keep both databases on the library volume. Rename replaces the destination atomically.
     #[cfg(windows)]

@@ -3137,7 +3137,7 @@ fn normalize_datetime_windows_names_and_catalog_identifiers() {
     let id_con = add_txt(
         &lib,
         dir.path(),
-        "con.txt",
+        "source.txt",
         "body",
         import("Author . .", &["CON .foo"], &[]),
     );
@@ -4142,7 +4142,13 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
         // Book / metadata helpers
         assert_eq!(eval("series_sort()"), "Dune Chronicles, The");
         assert_eq!(eval("has_cover()"), "");
-        assert!(eval("booksize()").parse::<i64>().unwrap() > 0);
+        assert_eq!(
+            eval("booksize()"),
+            fs::metadata(dir.path().join("dune.txt"))
+                .unwrap()
+                .len()
+                .to_string()
+        );
         assert_eq!(eval("rating_to_stars('4.5', '1')"), "★★★★⯨");
         assert_eq!(eval("rating_to_stars('4.5', '0')"), "★★★★");
         assert_eq!(eval("language_codes('English, French')"), "eng, fra");

@@ -16,6 +16,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   compatibility:
@@ -74,6 +76,9 @@ jobs:
           done
 
   test:
+    # All eight manifests share dependency artifacts on the same runner.
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -142,13 +147,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux desktop build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
-
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
 
@@ -172,10 +170,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
-          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
-            linux --target x86_64-unknown-linux-gnu --output dist/bindery-linux-x86_64.tar.gz
+          docker build --platform linux/amd64 -f rust/packager/linux.Dockerfile \
+            --build-arg RUST_VERSION="$(rustc --version | cut -d' ' -f2)" \
+            --build-arg ARTIFACT="bindery-linux-x86_64.tar.gz" --output type=local,dest=dist .
           docker build --platform linux/amd64 -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
           docker run --rm --platform linux/amd64 \
             -v "$PWD/dist/bindery-linux-x86_64.tar.gz:/release.tar.gz:ro" \

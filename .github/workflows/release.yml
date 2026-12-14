@@ -46,13 +46,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux desktop build dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev
-
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
 
@@ -124,10 +117,9 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
-          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
-            linux --target "${{ matrix.target }}" --output "dist/${{ matrix.artifact }}"
+          docker build --platform "${{ matrix.docker_platform }}" -f rust/packager/linux.Dockerfile \
+            --build-arg RUST_VERSION="$(rustc --version | cut -d' ' -f2)" \
+            --build-arg ARTIFACT="${{ matrix.artifact }}" --output type=local,dest=dist .
           docker build --platform "${{ matrix.docker_platform }}" -t bindery-linux-test - < rust/parity/linux-standalone.Dockerfile
           docker run --rm --platform "${{ matrix.docker_platform }}" \
             -v "$PWD/dist/${{ matrix.artifact }}:/release.tar.gz:ro" \
@@ -170,5 +162,5 @@ jobs:
         run: |
           set -euo pipefail
           cd release-artifacts
-          sha256sum * > SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" --repo "${GH_REPO}" --generate-notes *
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" --repo "${GH_REPO}" --generate-notes ./*

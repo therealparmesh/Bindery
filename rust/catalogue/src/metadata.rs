@@ -814,7 +814,9 @@ pub(crate) fn insert_formats<'a>(
         if target.try_exists()? {
             return Err(format!("Format filename collision: {stem}.{ext}").into());
         }
-        let size = fs::copy(src, target)?;
+        fs::copy(src, &target)?;
+        // Wine can report zero bytes copied for a nonempty file.
+        let size = fs::metadata(target)?.len();
         db.execute(
             "INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?)",
             params![id, ext.to_ascii_uppercase(), stem, i64::try_from(size)?],
