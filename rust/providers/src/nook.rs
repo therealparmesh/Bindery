@@ -1,6 +1,7 @@
 //! Read metadata and cover from a selected Barnes & Noble NOOK ebook product URL.
 use crate::http::{FetchError, Providers, public_web_url};
 use crate::listings::{parse_page, sel, text};
+use serde_json::Value;
 use url::Url;
 
 const SITE: &str = "www.barnesandnoble.com";
@@ -33,18 +34,56 @@ fn product(s: &str) -> Option<Url> {
     Some(safe)
 }
 
-fn image(base: &Url, value: &str) -> String {
-    if value.is_empty() {
-        return String::new();
-    }
-    base.join(value)
-        .ok()
-        .filter(public_web_url)
-        .map(String::from)
-        .unwrap_or_default()
+pub(crate) fn groups(doc: &scraper::Html) -> Vec<Value> {
+    doc.select(&sel("script[type='application/ld+json']"))
+        .filter_map(|script| serde_json::from_str::<Value>(&script.inner_html()).ok())
+        .flat_map(|mut data| match data.get_mut("@graph").map(Value::take) {
+            Some(Value::Array(groups)) => groups,
+            _ => vec![data],
+        })
+        .collect()
 }
 
-fn edition(base: &Url, doc: &scraper::Html) -> Result<(String, crate::BookMetadata), FetchError> {
+pub(crate) fn is_ebook(variant: &Value) -> bool {
+    variant["bookFormat"]
+        .as_str()
+        .and_then(|s| s.rsplit('/').next())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ebook"))
+}
+
+pub(crate) fn image(base: &Url, value: &Value) -> Option<Url> {
+    let images = value
+        .as_array()
+        .map_or(std::slice::from_ref(value), Vec::as_slice);
+    images.iter().find_map(|item| {
+        let raw = item
+            .as_str()
+            .or_else(|| item["url"].as_str())
+            .or_else(|| item["contentUrl"].as_str())?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut url = base.join(raw).ok()?;
+        if url.scheme() == "http" {
+            url.set_scheme("https").ok()?;
+        }
+        (url.scheme() == "https"
+            && public_web_url(&url)
+            && url.domain().is_some_and(|d| {
+                d == "cdn.shopify.com"
+                    || ["barnesandnoble.com", "bn.com"].iter().any(|host| {
+                        d == *host || d.strip_suffix(host).is_some_and(|s| s.ends_with('.'))
+                    })
+            }))
+        .then_some(url)
+    })
+}
+
+fn edition(
+    base: &Url,
+    doc: &scraper::Html,
+) -> Result<(Option<Url>, crate::BookMetadata), FetchError> {
     let author = doc
         .select(&sel(".product__contributor"))
         .next()
@@ -52,60 +91,47 @@ fn edition(base: &Url, doc: &scraper::Html) -> Result<(String, crate::BookMetada
             crate::metadata::join_authors(node.select(&sel("a[href*='/authors/']")).map(text))
         })
         .unwrap_or_default();
-    for script in doc.select(&sel("script[type='application/ld+json']")) {
-        let Ok(data) = serde_json::from_str::<serde_json::Value>(&script.inner_html()) else {
-            continue;
-        };
-        for group in data["@graph"].as_array().into_iter().flatten() {
-            for edition in group["hasVariant"].as_array().into_iter().flatten() {
-                if edition["bookFormat"]
-                    .as_str()
-                    .and_then(|s| s.rsplit('/').next())
-                    != Some("EBook")
-                {
-                    continue;
-                }
-                let Some(link) = edition["url"].as_str().and_then(product) else {
-                    continue;
-                };
-                if link.path() != base.path()
-                    || base.query().is_some_and(|q| link.query() != Some(q))
-                {
-                    continue;
-                }
-                let Some(title) = edition["name"].as_str().or_else(|| group["name"].as_str())
-                else {
-                    continue;
-                };
-                let mut metadata = crate::BookMetadata::default();
-                metadata.insert("title", title.into());
-                metadata.insert("authors", author);
-                for (key, source) in [
-                    ("publisher", "publisher"),
-                    ("pubdate", "datePublished"),
-                    ("comments", "description"),
-                ] {
-                    if let Some(value) = edition[source].as_str().or_else(|| group[source].as_str())
-                    {
-                        metadata.insert(key, value.into())
-                    }
-                }
-                metadata.identifiers.insert("nook".into(), link.to_string());
-                if let Some(id) = edition["sku"].as_str().and_then(crate::metadata::isbn) {
-                    metadata.identifiers.insert("isbn".into(), id);
-                }
-                metadata.insert(
-                    "identifiers",
-                    metadata
-                        .identifiers
-                        .iter()
-                        .map(|(k, v)| format!("{k}:{v}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-                let cover_url = image(base, edition["image"].as_str().unwrap_or_default());
-                return Ok((cover_url, metadata));
+    for group in groups(doc) {
+        for edition in group["hasVariant"].as_array().into_iter().flatten() {
+            if !is_ebook(edition) {
+                continue;
             }
+            let Some(link) = edition["url"].as_str().and_then(product) else {
+                continue;
+            };
+            if link.path() != base.path() || base.query().is_some_and(|q| link.query() != Some(q)) {
+                continue;
+            }
+            let Some(title) = edition["name"].as_str().or_else(|| group["name"].as_str()) else {
+                continue;
+            };
+            let mut metadata = crate::BookMetadata::default();
+            metadata.insert("title", title.into());
+            metadata.insert("authors", author);
+            for (key, source) in [
+                ("publisher", "publisher"),
+                ("pubdate", "datePublished"),
+                ("comments", "description"),
+            ] {
+                if let Some(value) = edition[source].as_str().or_else(|| group[source].as_str()) {
+                    metadata.insert(key, value.into())
+                }
+            }
+            metadata.identifiers.insert("nook".into(), link.to_string());
+            if let Some(id) = edition["sku"].as_str().and_then(crate::metadata::isbn) {
+                metadata.identifiers.insert("isbn".into(), id);
+            }
+            metadata.insert(
+                "identifiers",
+                metadata
+                    .identifiers
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            let cover_url = image(base, &edition["image"]);
+            return Ok((cover_url, metadata));
         }
     }
     Err(
@@ -124,19 +150,13 @@ impl Providers {
         let url = product(link).ok_or("Enter a Barnes & Noble ebook product URL".to_owned())?;
         let doc = parse_page(&self.get(url.clone())?, SITE)?;
         let (cover_url, mut m) = edition(&url, &doc)?;
-        if cover && !cover_url.is_empty() {
-            let image = Url::parse(&cover_url).map_err(|e| e.to_string())?;
-            if image
-                .domain()
-                .is_some_and(|d| d == "cdn.shopify.com" || d.ends_with(".barnesandnoble.com"))
-            {
-                match self.get(image) {
-                    Ok(data) if crate::metadata::image_dimensions(&data).is_some() => {
-                        m.cover = Some(data)
-                    }
-                    Ok(_) => (),
-                    Err(e) => m.notices.push(e.to_string()),
+        if cover && let Some(image) = cover_url {
+            match self.get(image) {
+                Ok(data) if crate::metadata::image_dimensions(&data).is_some() => {
+                    m.cover = Some(data)
                 }
+                Ok(_) => (),
+                Err(e) => m.notices.push(e.to_string()),
             }
         }
         Ok(m)

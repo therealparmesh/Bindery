@@ -15,7 +15,7 @@
 | **Kindle High-Resolution Covers** | Searches US/regional ASINs and Goodreads editions to rank and present selectable high-resolution edition covers directly inside Bindery's metadata editor. |
 | **Barnes & Noble (NOOK)** | Direct `nook:PRODUCT_URL` metadata lookup (publisher, date, description, ISBN, and optional cover) plus edition-repair lookups. |
 | **Edelweiss** | Explicit SKU lookup (when enabled in calibre's source config) for bibliographic metadata and cached covers. |
-| **Ebook Metadata Repair stores** | Dedicated Google Books, Amazon Kindle, and Barnes & Noble lookups tailored for `bindery-repair` edition verification. |
+| **Ebook Metadata Repair stores** | Repair shares Google Books zoom selection and placeholder filtering, the Kindle high-resolution image cache, and NOOK ebook and image parsing with the editor. Automatic repair requires edition evidence. You can browse other editions manually in the editor. |
 
 ## Edition Merging & Network Policy
 

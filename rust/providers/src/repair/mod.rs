@@ -3,7 +3,7 @@ mod google;
 mod retailers;
 mod settings;
 use crate::http::public_web_url;
-pub use crate::metadata::normalize_isbn;
+pub use crate::metadata::{normalize_isbn, usable_google_cover};
 use serde::{Deserialize, Serialize};
 pub use settings::{google_key_configured, set_google_key};
 use std::{
@@ -25,6 +25,26 @@ pub struct Edition {
     pub covers: Vec<String>,
     pub needs_ebook_evidence: bool,
     pub listed_isbn: String,
+}
+
+impl Edition {
+    /// Preserve the store response and try the editor's additional Google size
+    /// only after the repair planner has verified this volume.
+    pub fn cover_urls(&self) -> Vec<String> {
+        let mut urls = self.covers.clone();
+        if self.source == "Google Books"
+            && let Some(base) = urls.first().and_then(|s| s.strip_suffix("&zoom=0"))
+            && let Ok(base) = Url::parse(base)
+        {
+            for url in crate::metadata::google_zooms(&base) {
+                let candidate = String::from(url);
+                if !urls.contains(&candidate) {
+                    urls.push(candidate);
+                }
+            }
+        }
+        urls
+    }
 }
 
 fn trusted(url: &Url) -> bool {
@@ -69,6 +89,7 @@ type CapturedHttp = Box<dyn FnMut(&Url, bool) -> ureq::http::Response<ureq::Body
 pub struct Batch {
     #[cfg(test)]
     captured_http: Option<CapturedHttp>,
+    providers: Option<crate::Providers>,
     http: ureq::Agent,
     google_key: String,
     paused: HashMap<String, u16>,
@@ -85,8 +106,13 @@ fn google_key_from(prefs: &serde_json::Value) -> String {
 
 impl Default for Batch {
     fn default() -> Self {
-        let google_key = crate::Providers::new()
-            .ok()
+        Self::with_providers(crate::Providers::new().ok())
+    }
+}
+impl Batch {
+    pub(crate) fn with_providers(providers: Option<crate::Providers>) -> Self {
+        let google_key = providers
+            .as_ref()
             .map(|p| google_key_from(&p.prefs(std::path::Path::new(settings::FILE))))
             .unwrap_or_default();
         Self {
@@ -99,6 +125,7 @@ impl Default for Batch {
                 .user_agent("Mozilla/5.0 (compatible; calibre ebook metadata repair)")
                 .build()
                 .into(),
+            providers,
             google_key,
             paused: HashMap::new(),
             kindle_pause: None,
@@ -185,6 +212,22 @@ impl Batch {
         Err("Too many store redirects".to_owned().into())
     }
     pub fn download(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+        // Share the editor's hi-res cache only for canonical, edition-bound
+        // Kindle URLs. Keep repair's host, redirect and byte limits on misses.
+        if let Some(id) = crate::kindle_covers::image_asin(url)
+            && let Some(providers) = self.providers.clone()
+        {
+            let cover = providers
+                .kindle_image(id, |u| {
+                    self.fetch(u.as_str(), limit).map_err(|e| e.message.into())
+                })
+                .map_err(|e| e.to_string())?
+                .ok_or("No Kindle cover available")?;
+            if cover.image.len() > limit {
+                return Err("Kindle cover exceeds the download limit".into());
+            }
+            return Ok(cover.image);
+        }
         self.fetch(url, limit).map_err(|e| e.message)
     }
     pub fn lookup(

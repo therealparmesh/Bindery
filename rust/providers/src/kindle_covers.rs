@@ -28,6 +28,15 @@ pub(crate) struct KindleCovers {
 fn asin(s: &str) -> bool {
     s.len() == 10 && s.starts_with('B') && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
+pub(crate) fn image_url(id: &str) -> String {
+    format!("https://{CDN}/images/P/{id}.01.MAIN._SCRM_.jpg")
+}
+
+pub(crate) fn image_asin(url: &str) -> Option<&str> {
+    let id = url.rsplit_once('/')?.1.split_once('.')?.0;
+    (asin(id) && url == image_url(id)).then_some(id)
+}
+
 fn goodreads_url(url: &Url) -> bool {
     public_web_url(url)
         && url.scheme() == "https"
@@ -178,7 +187,11 @@ impl Providers {
         }
         Ok(ids)
     }
-    fn kindle_image(&self, asin: &str) -> Result<Option<KindleCover>, FetchError> {
+    pub(crate) fn kindle_image(
+        &self,
+        asin: &str,
+        fetch: impl FnOnce(Url) -> Result<Vec<u8>, FetchError>,
+    ) -> Result<Option<KindleCover>, FetchError> {
         let db = self.kindle_cache()?;
         let now = self.seconds();
         let cached: Option<Vec<u8>> = db
@@ -199,9 +212,8 @@ impl Providers {
             }));
         }
         self.pace_search(CDN)?;
-        let url = Url::parse(&format!("https://{CDN}/images/P/{asin}.01.MAIN._SCRM_.jpg"))
-            .map_err(|e| e.to_string())?;
-        let bytes = self.get(url)?;
+        let url = Url::parse(&image_url(asin)).map_err(|e| e.to_string())?;
+        let bytes = fetch(url)?;
         let Some(dimensions) = image_size(&bytes) else {
             if bytes.iter().copied().find(|v| !v.is_ascii_whitespace()) == Some(b'<') {
                 parse_page(&bytes, "Amazon Kindle images")?;
@@ -236,7 +248,7 @@ impl Providers {
             .into_iter()
             .take(limit)
         {
-            match self.kindle_image(&id) {
+            match self.kindle_image(&id, |url| self.get(url)) {
                 Ok(Some(image)) => result.editions.push(image),
                 Ok(None) => (),
                 Err(e @ FetchError::Refused(_)) => {

@@ -638,7 +638,6 @@ dependencies = [
  "bindery-providers",
  "chrono",
  "image",
- "md5",
  "percent-encoding",
  "regex",
  "roxmltree 0.21.2",

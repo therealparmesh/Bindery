@@ -137,22 +137,18 @@ pub fn choose<S: Sources>(
     let inside = Picture::open(embedded).ok();
     let mut options = vec![];
     for r in rows {
-        for url in &r.covers {
+        for url in r.cover_urls() {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            let data = match sources.download(url, 12_000_000) {
+            let data = match sources.download(&url, 12_000_000) {
                 Ok(d) => d,
                 Err(e) => {
                     notes.push(format!("{} cover unavailable ({e})", r.source));
                     continue;
                 }
             };
-            if r.source == "Google Books"
-                && matches!(
-                    format!("{:x}", md5::compute(&data)).as_str(),
-                    "0de4383ebad0adad5eeb8975cd796657" | "a64fa89d7ebc97075c1d363fc5fea71f"
-                )
+            if r.source == "Google Books" && !bindery_providers::repair::usable_google_cover(&data)
             {
                 continue;
             }
@@ -198,8 +194,9 @@ pub fn choose<S: Sources>(
         .max_by_key(|(s, p)| {
             (
                 p.good(),
-                usize::MAX - STORES.iter().position(|v| s == v).unwrap_or(3),
                 u64::from(p.width) * u64::from(p.height),
+                p.edges.to_bits(),
+                std::cmp::Reverse(STORES.iter().position(|v| s == v).unwrap_or(3)),
             )
         })
         .map(|(_, p)| p.data)

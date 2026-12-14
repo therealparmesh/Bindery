@@ -153,3 +153,31 @@ fn google_key_from_trims_whitespace_and_ignores_blank_keys() {
         "my-api-key"
     );
 }
+
+#[test]
+fn verified_google_volumes_include_editor_sizes_without_duplicate_requests() {
+    let base = "https://books.google.com/books/content?id=verified&printsec=frontcover&img=1";
+    let mut edition = Edition {
+        source: "Google Books".into(),
+        covers: vec![format!("{base}&zoom=0"), format!("{base}&zoom=3")],
+        ..Default::default()
+    };
+    let urls = edition.cover_urls();
+    assert_eq!(urls.len(), 3);
+    assert_eq!(urls[2], format!("{base}&zoom=1"));
+    edition.covers = urls.clone();
+    assert_eq!(edition.cover_urls(), urls);
+}
+
+#[test]
+fn nook_and_repair_share_ebook_variant_and_image_selection() {
+    let link = "https://www.barnesandnoble.com/w/book/123?ean=9780743273565";
+    let html = format!(
+        r#"<script type="application/ld+json">{{"hasVariant":[
+        {{"sku":"9780743273565","bookFormat":"Hardcover","image":"print.jpg"}},
+        {{"sku":"9780743273565","url":"{link}","bookFormat":"ebook","name":"Night Harbor","image":["https://example.org/wrong.jpg",{{"contentUrl":"//cdn.shopify.com/book.jpg"}}]}}
+    ]}}</script>"#
+    );
+    let editions = retailers::barnes(html.as_bytes(), "9780743273565").unwrap();
+    assert_eq!(editions[0].covers, ["https://cdn.shopify.com/book.jpg"]);
+}

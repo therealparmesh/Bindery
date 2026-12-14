@@ -595,6 +595,19 @@ fn nook_product_reads_only_requested_edition_and_optional_cover() {
     assert_eq!(m.identifiers["isbn"], "9780743273565");
     assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
     assert_eq!(r.calls.lock().unwrap().len(), 2);
+    let alternate = doc.replace(
+        r#""https://cdn.shopify.com/cover.jpg""#,
+        r#"["https://example.org/wrong.jpg","https://other.shopify.com/wrong.jpg",{"contentUrl":"//cdn.shopify.com/cover.jpg"}]"#,
+    );
+    let alt = run(vec![ok(alternate.as_bytes()), ok(&cover)]);
+    assert_eq!(
+        alt.api.lookup(&query).unwrap().cover.as_deref(),
+        Some(cover.as_slice())
+    );
+    assert_eq!(
+        alt.calls.lock().unwrap()[1].as_str(),
+        "https://cdn.shopify.com/cover.jpg"
+    );
     let r = run(vec![ok(doc.as_bytes())]);
     let m = r.api.lookup_with_cover(&query, false).unwrap();
     assert!(m.cover.is_none());
@@ -700,6 +713,11 @@ fn kindle_selection_cache_and_explicit_limit() {
             .collect::<Vec<_>>(),
         ["B000000002", "B000000001"]
     );
+    let mut repair = crate::repair::Batch::with_providers(Some(r.api.clone()));
+    let url = crate::kindle_covers::image_url("B000000002");
+    assert_eq!(repair.download(&url, 12_000_000).unwrap(), kindle_png(2));
+    assert!(repair.download(&url, 1).is_err());
+    assert!(crate::kindle_covers::image_asin(&format!("{url}?other")).is_none());
     let fresh = r.api.clone();
     assert_eq!(fresh.kindle_covers(&q).unwrap().editions.len(), 2);
     assert_eq!(r.calls.lock().unwrap().len(), 2);

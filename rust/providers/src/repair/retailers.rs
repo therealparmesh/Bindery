@@ -108,46 +108,22 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
     let doc = parse_page(bytes, "Barnes & Noble").map_err(|e| e.to_string())?;
     let mut found = bn_product(&doc, key);
     let mut variants = false;
-    for node in doc.select(&sel("script[type='application/ld+json']")) {
-        let Ok(data) = serde_json::from_str::<Value>(&node.inner_html()) else {
-            continue;
-        };
-        for group in data["@graph"]
-            .as_array()
-            .map(|g| g.as_slice())
-            .unwrap_or(std::slice::from_ref(&data))
-        {
-            for item in group["hasVariant"].as_array().into_iter().flatten() {
-                variants = true;
-                if item["sku"] != key
-                    || !item["bookFormat"]
-                        .as_str()
-                        .and_then(|s| s.rsplit('/').next())
-                        .is_some_and(|s| s.eq_ignore_ascii_case("ebook"))
-                {
-                    continue;
-                }
-                let mut record = found.take().unwrap_or_else(|| Edition {
-                    source: "Barnes & Noble".into(),
-                    title: string(&item["name"]),
-                    ..Default::default()
-                });
-                let base = Url::parse("https://www.barnesandnoble.com/w/").unwrap();
-                if let Some(raw_url) = item["image"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && let Ok(mut parsed) = base.join(raw_url)
-                {
-                    if parsed.scheme() == "http" {
-                        let _ = parsed.set_scheme("https");
-                    }
-                    if trusted(&parsed) {
-                        record.covers = vec![parsed.into()];
-                    }
-                }
-                return Ok(vec![record]);
+    for group in crate::nook::groups(&doc) {
+        for item in group["hasVariant"].as_array().into_iter().flatten() {
+            variants = true;
+            if item["sku"] != key || !crate::nook::is_ebook(item) {
+                continue;
             }
+            let mut record = found.take().unwrap_or_else(|| Edition {
+                source: "Barnes & Noble".into(),
+                title: string(&item["name"]),
+                ..Default::default()
+            });
+            let base = Url::parse("https://www.barnesandnoble.com/w/").unwrap();
+            if let Some(url) = crate::nook::image(&base, &item["image"]) {
+                record.covers = vec![url.into()];
+            }
+            return Ok(vec![record]);
         }
     }
     if found.is_none() && !variants {
@@ -235,9 +211,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
             title.truncate(pos)
         }
     }
-    let mut covers = vec![format!(
-        "https://ec2.images-amazon.com/images/P/{id}.01.MAIN._SCRM_.jpg"
-    )];
+    let mut covers = vec![crate::kindle_covers::image_url(id)];
     for (selector, key) in [
         ("#landingImage, #ebooksImgBlkFront", "data-old-hires"),
         ("#ebooksImgBlkFront", "src"),

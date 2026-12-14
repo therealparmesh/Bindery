@@ -10,6 +10,22 @@ use std::{
 };
 use url::Url;
 
+pub(crate) fn google_zooms(base: &Url) -> impl Iterator<Item = Url> + '_ {
+    ["0", "1"].into_iter().map(|zoom| {
+        let mut url = base.clone();
+        url.query_pairs_mut().append_pair("zoom", zoom);
+        url
+    })
+}
+
+pub fn usable_google_cover(data: &[u8]) -> bool {
+    !data.is_empty()
+        && !matches!(
+            format!("{:x}", md5::compute(data)).as_str(),
+            "0de4383ebad0adad5eeb8975cd796657" | "a64fa89d7ebc97075c1d363fc5fea71f"
+        )
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Lookup {
     pub title: String,
@@ -662,9 +678,7 @@ impl Providers {
         }
         let mut last_err = None;
         let mut any_ok = false;
-        for zoom in ["0", "1"] {
-            let mut candidate = url.clone();
-            candidate.query_pairs_mut().append_pair("zoom", zoom);
+        for candidate in google_zooms(&url) {
             let data = match self.get(candidate) {
                 Ok(data) => {
                     any_ok = true;
@@ -676,12 +690,7 @@ impl Providers {
                     continue;
                 }
             };
-            if !data.is_empty()
-                && !matches!(
-                    format!("{:x}", md5::compute(&data)).as_str(),
-                    "0de4383ebad0adad5eeb8975cd796657" | "a64fa89d7ebc97075c1d363fc5fea71f"
-                )
-            {
+            if usable_google_cover(&data) {
                 return Ok(Some(data));
             }
         }

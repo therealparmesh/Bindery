@@ -486,3 +486,66 @@ fn preview_omits_noop_author_sort_diff_when_author_sort_unchanged() {
     assert_eq!(updated["authors"], serde_json::json!(["Draft Author"]));
     assert_eq!(updated["author_sort"], "Author, Draft");
 }
+
+#[test]
+fn verified_cover_selection_prefers_resolution_and_rejects_conflicting_art() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    fn cover(width: u32, inverse: bool) -> Vec<u8> {
+        let art = RgbImage::from_fn(width, width * 3 / 2, |x, y| {
+            let bright = ((x + y) / (width / 16)).is_multiple_of(2) ^ inverse;
+            Rgb([if bright { 240u8 } else { 20 }; 3])
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        art.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let path = dir.path().join("book.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&path, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &path,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut sources = MockSources {
+        editions: BTreeMap::new(),
+        covers: BTreeMap::new(),
+    };
+    for (store, width) in [
+        ("Google Books", 320),
+        ("Amazon Kindle", 480),
+        ("Barnes & Noble", 640),
+    ] {
+        let mut book = sample_edition(store, isbn, "Draft Title", "Draft Author");
+        book.covers.push(store.to_string());
+        sources
+            .editions
+            .insert((store.into(), isbn.into()), vec![book]);
+        sources.covers.insert(store.into(), cover(width, false));
+    }
+    let preview = |s: &mut MockSources| {
+        preview_with(&lib, &[id], Mode::Merge, &AtomicBool::new(false), s)
+            .unwrap()
+            .remove(0)
+    };
+    let first = preview(&mut sources);
+    assert!(
+        first.replacement.as_ref() == Some(&sources.covers["Barnes & Noble"]),
+        "{:?}",
+        first.notes
+    );
+    sources
+        .covers
+        .insert("Barnes & Noble".into(), cover(640, true));
+    let second = preview(&mut sources);
+    assert!(second.replacement.is_none());
+    assert!(second.notes.iter().any(|s| s.contains("artwork differs")));
+}
