@@ -94,7 +94,7 @@ enum Update {
     KoboEpubLoaded(Box<device::kobo::epub::Editor>),
     KoboEpubSaved,
     KoboVisibilitySaved,
-    WirelessStarted(Box<bindery_devices::wireless::Wireless>, bool),
+    WirelessStarted(Box<bindery_devices::wireless::Wireless>),
     WirelessStorageCheck(bool),
     WirelessAutostart(bool),
     AutoConvertChanged(bool),
@@ -653,6 +653,7 @@ impl State {
         };
         self.busy = false;
         self.apply_update(res, Some(tx));
+        self.library_device_connections();
         true
     }
 
@@ -836,8 +837,8 @@ impl State {
                     self.read_mounted(path, self.devices.model.clone());
                 }
             }
-            Update::WirelessStarted(service, autostart) => {
-                self.on_wireless_started(*service, autostart);
+            Update::WirelessStarted(service) => {
+                self.on_wireless_started(*service);
             }
             Update::WirelessStorageCheck(ignore) => {
                 self.devices.ignore_reader_space = ignore;
@@ -1912,8 +1913,8 @@ fn main() {
         min_size: Some((780.0, 520.0)),
         setup: Some(|s: &mut State, w| {
             s.devices.waker = Some(w.clone());
-            s.init_device_connections();
             s.job.set_waker(w.clone());
+            s.init_device_connections();
             s.cover_loader.set_waker(w.clone());
             s.grid_cover_loader.set_waker(w.clone());
             s.repair_cover_loader.set_waker(w.clone());

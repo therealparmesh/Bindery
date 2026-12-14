@@ -60,15 +60,7 @@ impl Artwork {
 
     fn thumbnail(&self, opts: &Value, width: u32, height: u32) -> Option<covers::Thumbnail> {
         let width = (!opts[3].as_bool().unwrap_or(true)).then_some(width);
-        // An invalid cover must not prevent a reader from connecting.
-        match covers::thumbnail_from_dir(&self.dir, width, height, 75) {
-            Ok(Some(t)) => Some(t),
-            Ok(None) => {
-                let image = bindery_formats::cover::generate(&self.title, &self.authors).ok()?;
-                covers::encode_thumbnail(image.into(), width, height, 75, false).ok()
-            }
-            Err(_) => None,
-        }
+        covers::library_thumbnail(&self.dir, &self.title, &self.authors, width, height, 75)
     }
 }
 

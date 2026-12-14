@@ -310,7 +310,7 @@ impl Peer {
         let challenge = if password.is_empty() {
             String::new()
         } else {
-            Uuid::new_v4().to_string()
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
         };
         let expected = format!(
             "{:x}",
@@ -347,12 +347,26 @@ impl Peer {
                 "The reader does not support calibre wireless protocol version 1",
             ));
         }
-        if !password.is_empty() && info["passwordHash"].as_str() != Some(expected.as_str()) {
-            peer.call(17,json!({"messageKind":1, "currentLibraryName":library.name,"currentLibraryUUID":library.uuid}))?;
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Wireless password rejected",
-            ));
+        if info["appName"] == "CalibreCompanion"
+            && info["ccVersionNumber"].as_f64().is_some_and(|v| v < 128.0)
+        {
+            // The misspelling is part of the SmartDevice wire protocol.
+            peer.call(17, json!({"messageKind":2,"lastestKnownAppVersion":128}))?;
+        }
+        if !password.is_empty() {
+            let hash = info["passwordHash"].as_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Missing wireless password response",
+                )
+            })?;
+            if hash != expected {
+                let _ = peer.call(17,json!({"messageKind":1, "currentLibraryName":library.name,"currentLibraryUUID":library.uuid}));
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Wireless password rejected",
+                ));
+            }
         }
         peer.packet_size = packet_size;
         peer.name = ["deviceName", "deviceKind"]
@@ -410,7 +424,7 @@ impl Peer {
             drive["device_store_uuid"] = json!(Uuid::new_v4().to_string());
         }
         if !drive["device_name"].is_string() {
-            drive["device_name"] = json!(peer.name);
+            drive["device_name"] = json!(peer.gui_name());
         }
         drive["location_code"] = json!("main");
         drive["last_library_uuid"] = json!(library.uuid);
@@ -448,6 +462,13 @@ impl Peer {
             peer.call(19,json!({"libraryName":library.name,"libraryUuid":library.uuid,"fieldMetadata":fields,"otherInfo":{"id_link_rules":links}}))?;
         }
         Ok(peer)
+    }
+    pub(super) fn gui_name(&self) -> String {
+        if self.name == "Wireless reader" {
+            "Wireless device".into()
+        } else {
+            format!("Wireless device: {}", self.name)
+        }
     }
     fn write(&mut self, code: u8, body: Value) -> io::Result<()> {
         Self::write_frame(self.input.get_mut(), code, body)
@@ -521,7 +542,7 @@ impl Peer {
         let _ = self.write(12, json!({"ejecting": true}));
         let _ = self.input.get_mut().flush();
     }
-    fn resolve_new_books(&mut self, metadata: &mut [Value]) -> io::Result<()> {
+    fn resolve_new_books(&mut self, metadata: &mut [Value]) -> io::Result<bool> {
         let mut updates = Vec::new();
         let is_new = |item: &Value| {
             item.get("_new_book_")
@@ -597,7 +618,7 @@ impl Peer {
         if !updates.is_empty() {
             self.send_metadata(&updates, metadata.iter(), false)?;
         }
-        Ok(())
+        Ok(!updates.is_empty())
     }
     pub(super) fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
         cache.select(&self.device_id, &self.library);
@@ -703,7 +724,12 @@ impl Peer {
                 metadata.push(self.receive()?);
             }
         }
-        self.resolve_new_books(&mut metadata)?;
+        for row in &mut metadata {
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("_series_sort_");
+            }
+        }
+        let sent_sideloads = self.resolve_new_books(&mut metadata)?;
         // Preserve ambiguity if repeated paths get collapsed into the cache.
         let mut seen = std::collections::HashSet::new();
         for row in &mut metadata {
@@ -713,7 +739,7 @@ impl Peer {
                 row["uuid"] = Value::Null;
             }
         }
-        self.synchronize(&mut metadata)?;
+        self.synchronize(&mut metadata, sent_sideloads)?;
         let books = metadata
             .iter()
             .map(DeviceBook::from_metadata)
@@ -727,13 +753,17 @@ impl Peer {
         let _ = cache.persist();
         Ok(books)
     }
-    fn decorate_metadata(&self, book_file: &Path, metadata: &mut Value) {
-        if let Ok(Some(cover)) = crate::covers::thumbnail_fit(
-            book_file,
-            self.cover_width,
-            self.cover_height,
-            self.cover_quality,
-        ) {
+    pub(super) fn decorate_metadata(&self, directory: Option<&Path>, metadata: &mut Value) {
+        if let Some(dir) = directory
+            && let Some(cover) = crate::covers::library_thumbnail(
+                dir,
+                metadata["title"].as_str().unwrap_or_default(),
+                &crate::device_db::formatted_authors(&metadata["authors"]),
+                self.cover_width,
+                self.cover_height,
+                self.cover_quality,
+            )
+        {
             metadata["thumbnail"] = json!([
                 cover.width,
                 cover.height,
@@ -741,9 +771,7 @@ impl Peer {
             ]);
         }
         metadata["_series_sort_"] = json!(
-            metadata["series"]
-                .as_str()
-                .map(bindery_catalogue::title_sort)
+            bindery_catalogue::export::filename_field(metadata, "series", 0, "")
                 .unwrap_or_default()
         );
         self.sync.apply_read_state(metadata);
@@ -752,7 +780,7 @@ impl Peer {
         let mut metadata = book
             .plugboarded("SMART_DEVICE_APP", &book.format)
             .unwrap_or_else(|_| book.metadata.clone());
-        self.decorate_metadata(&book.file, &mut metadata);
+        self.decorate_metadata(book.file.parent(), &mut metadata);
         metadata
     }
     /// Update every copy of the same library UUID. Reader paths, byte sizes and
@@ -787,7 +815,7 @@ impl Peer {
         if updates.is_empty() {
             return Ok(None);
         }
-        self.send_metadata(&updates, cache.books.values(), false)?;
+        self.send_metadata(&updates, cache.books.values(), true)?;
         let _ = cache.persist();
         Ok(Some(cache.device_books()))
     }
@@ -795,10 +823,10 @@ impl Peer {
         &mut self,
         books: &[Value],
         all_books: impl IntoIterator<Item = &'a Value>,
-        newly_sent: bool,
+        from_library: bool,
     ) -> io::Result<Option<Collections>> {
         let count = books.len();
-        let collections = compute_collections(all_books, if newly_sent { books } else { &[] })?;
+        let collections = compute_collections(all_books, if from_library { books } else { &[] })?;
         self.write(
             7,
             json!({"count":count,"collections":collections.as_ref().unwrap_or(&Collections::new()),"willStreamMetadata":true,"supportsSync":self.sync.read()}),
@@ -1003,7 +1031,7 @@ impl Peer {
             }
         }
         if !refreshed.is_empty() {
-            self.send_metadata(&refreshed, inventory.iter(), false)?;
+            self.send_metadata(&refreshed, inventory.iter(), true)?;
         }
         if let Some(err) = refused {
             return Err(err);
@@ -1064,7 +1092,7 @@ impl Peer {
     ) -> io::Result<Value> {
         let mut file = File::open(&prepared.path)?;
         let mut metadata = prepared.metadata;
-        self.decorate_metadata(book_file, &mut metadata);
+        self.decorate_metadata(book_file.parent(), &mut metadata);
         if self.sync.formats() {
             metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
         }

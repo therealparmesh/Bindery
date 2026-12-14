@@ -261,7 +261,7 @@ fn wireless_stops_accepting_handshakes_after_five_failures() {
         Options {
             bind: Ipv4Addr::LOCALHOST,
             port: 0,
-            password: String::new(),
+            password: "test password".into(),
             library: LibraryIdentity::default(),
         },
         Arc::new(|| {}),
@@ -274,10 +274,24 @@ fn wireless_stops_accepting_handshakes_after_five_failures() {
             .unwrap();
         BufReader::new(stream)
     };
-    for _ in 0..5 {
+    for attempt in 0..5 {
         let mut client = connect();
         assert_eq!(read_wireless_frame(&mut client).0, 9);
-        write_wireless_frame(client.get_mut(), 0, json!({"versionOK": false}));
+        let mut reply = json!({
+            "versionOK":attempt < 2, "canStreamBooks":true, "canStreamMetadata":true,
+            "canReceiveBookBinary":true, "canDeleteMultipleBooks":true,
+            "maxBookContentPacketLen":4096, "acceptedExtensions":["epub"]
+        });
+        if attempt == 1 {
+            reply["passwordHash"] = json!("wrong");
+        }
+        write_wireless_frame(client.get_mut(), 0, reply);
+        if attempt == 1 {
+            let (op, error) = read_wireless_frame(&mut client);
+            assert_eq!(op, 17);
+            assert_eq!(error["messageKind"], 1);
+            write_wireless_frame(client.get_mut(), 0, json!({}));
+        }
         assert!(matches!(
             server.events.recv_timeout(Duration::from_secs(5)),
             Ok(Event::Disconnected(_))
@@ -359,7 +373,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         Options {
             bind: Ipv4Addr::LOCALHOST,
             port: 0,
-            password: String::new(),
+            password: "réader".into(),
             library: LibraryIdentity {
                 name: "TestLib".into(),
                 uuid: folder::library_uuid(&lib).unwrap(),
@@ -387,6 +401,11 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
             match code {
                 9 => {
                     // GET_INITIALIZATION_INFO
+                    use sha1::{Digest, Sha1};
+                    let challenge = body["passwordChallenge"].as_str().unwrap();
+                    chrono::DateTime::parse_from_rfc3339(challenge).unwrap();
+                    let hash = format!("{:x}", Sha1::digest(format!("réader{challenge}")));
+                    assert_eq!(body["calibre_version"], json!([9, 20, 0]));
                     assert_eq!(body["pubdateFormat"], "yyyy");
                     assert_eq!(body["timestampFormat"], "yyyy-MM-dd");
                     assert_eq!(body["lastModifiedFormat"], "dd MMM yyyy");
@@ -398,6 +417,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                         0,
                         json!({
                             "versionOK": true,
+                            "passwordHash": hash,
                             "canStreamBooks": true,
                             "canStreamMetadata": true,
                             "canReceiveBookBinary": true,
@@ -486,7 +506,17 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                     }
                 }
                 8 => {
-                    // SEND_BOOK
+                    // SEND_BOOK flags recorded from SMART_DEVICE_APP._put_file.
+                    for key in [
+                        "willStreamBooks",
+                        "willStreamBinary",
+                        "wantsSendOkToSendbook",
+                        "canSupportLpathChanges",
+                    ] {
+                        assert_eq!(body[key], true, "{key}");
+                    }
+                    assert_eq!(body["length"], body["metadata"]["size"]);
+                    assert_eq!(body["metadata"]["thumbnail"][1], 160);
                     let len = body["length"].as_u64().unwrap() as usize;
                     write_wireless_frame(reader.get_mut(), 0, json!({}));
                     let mut payload = vec![0u8; len];
@@ -595,6 +625,72 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     // Eject sends NOOP {"ejecting": true}
     server.connection.eject().unwrap();
     client_thread.join().unwrap();
+
+    // Reconnect without read columns or format updates. Calibre still sends
+    // changed library metadata, preserving the reader's path and file size.
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let (op, init) = read_wireless_frame(&mut reader);
+    assert_eq!(op, 9);
+    use sha1::{Digest, Sha1};
+    let challenge = init["passwordChallenge"].as_str().unwrap();
+    let hash = format!("{:x}", Sha1::digest(format!("réader{challenge}")));
+    write_wireless_frame(
+        reader.get_mut(),
+        0,
+        json!({
+            "versionOK":true, "passwordHash":hash, "canStreamBooks":true,
+            "canStreamMetadata":true, "canReceiveBookBinary":true, "canDeleteMultipleBooks":true,
+            "maxBookContentPacketLen":4096, "deviceName":"Tablet", "acceptedExtensions":["txt"],
+            "appName":"CalibreCompanion", "ccVersionNumber":127, "coverWidth":90, "coverHeight":150
+        }),
+    );
+    assert_eq!(
+        read_wireless_frame(&mut reader),
+        (17, json!({"messageKind":2,"lastestKnownAppVersion":128}))
+    );
+    write_wireless_frame(reader.get_mut(), 0, json!({}));
+    assert_eq!(read_wireless_frame(&mut reader).0, 3);
+    write_wireless_frame(reader.get_mut(), 0, json!({"device_info":{}}));
+    let (op, drive) = read_wireless_frame(&mut reader);
+    assert_eq!(op, 1);
+    assert_eq!(drive["device_name"], "Wireless device: Tablet");
+    write_wireless_frame(reader.get_mut(), 0, json!({}));
+    assert_eq!(read_wireless_frame(&mut reader).0, 6);
+    let local = TransferBook::from_wireless_library(&lib, id1, &["txt".into()]).unwrap();
+    image::RgbImage::new(300, 300)
+        .save(local.file.with_file_name("cover.jpg"))
+        .unwrap();
+    write_wireless_frame(reader.get_mut(), 0, json!({"count":2}));
+    for (path, uuid) in [
+        ("renamed.txt", local.metadata["uuid"].clone()),
+        ("other.txt", json!("unknown")),
+    ] {
+        write_wireless_frame(
+            reader.get_mut(),
+            0,
+            json!({
+                "title":"Old title", "authors":["Alice"], "uuid":uuid, "application_id":id1,
+                "lpath":path, "size":123, "last_modified":"2000-01-01T00:00:00Z"
+            }),
+        );
+    }
+    let (op, list) = read_wireless_frame(&mut reader);
+    assert_eq!(op, 7);
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["collections"]["SciFi"], json!(["renamed.txt"]));
+    let (op, update) = read_wireless_frame(&mut reader);
+    assert_eq!(op, 16);
+    assert_eq!(update["data"]["title"], "Batch Book One");
+    assert_eq!(update["data"]["lpath"], "renamed.txt");
+    assert_eq!(update["data"]["size"], 123);
+    assert_eq!(update["data"]["thumbnail"][0], 90);
+    assert_eq!(update["data"]["thumbnail"][1], 150);
+    assert_eq!(read_wireless_frame(&mut reader).0, 12);
+    write_wireless_frame(reader.get_mut(), 0, json!({}));
 
     let ops = observed_opcodes.lock().unwrap();
     // GET_BOOK_COUNT (6) was called ONLY ONCE (at initial connect), never re-fetched on upload/delete!
@@ -1882,6 +1978,10 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                                 }),
                             );
                         }
+                    }
+                    7 => {
+                        assert_eq!(body["count"], 0);
+                        assert_eq!(body["willStreamMetadata"], true);
                     }
                     4 => write_wireless_frame(
                         reader.get_mut(),

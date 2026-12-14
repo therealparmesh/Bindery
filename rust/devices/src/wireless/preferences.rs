@@ -44,7 +44,20 @@ pub fn set_ignore_free_space(value: bool) -> io::Result<()> {
     })
 }
 pub fn set_connection(password: &str, port: &str, bind: &str) -> io::Result<()> {
+    save_connection(password, port, bind, false)
+}
+
+/// Persist the password and bind address in the same write that enables startup.
+pub fn save_connection(
+    password: &str,
+    port: &str,
+    bind: &str,
+    enable_startup: bool,
+) -> io::Result<()> {
     edit_extra_customization(11, |opts| {
+        if enable_startup {
+            opts[0] = true.into();
+        }
         let port_trimmed = port.trim();
         let use_fixed_port = !port_trimmed.is_empty() && port_trimmed != "0";
         opts[2] = password.into();
@@ -52,4 +65,22 @@ pub fn set_connection(password: &str, port: &str, bind: &str) -> io::Result<()> 
         opts[5] = if use_fixed_port { port_trimmed } else { "9090" }.into();
         opts[11] = bind.trim().into();
     })
+}
+
+// Calibre includes its configured content-server port even when the server is
+// stopped. SmartDevice clients use the second port for book transfers.
+pub(super) fn content_server_port() -> u16 {
+    bindery_catalogue::preferences::config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("server-config.txt")).ok())
+        .and_then(|raw| {
+            raw.lines().rev().find_map(|line| {
+                let (key, value) = line.trim().split_once(' ')?;
+                if key == "port" {
+                    value.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(8080)
 }

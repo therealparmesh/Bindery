@@ -253,7 +253,9 @@ impl Wireless {
         let worker = thread::spawn(move || {
             let discovery = udp.map(|s| {
                 let stop = stopped.clone();
-                let message = format!("calibre wireless device client (on {host});,{port}");
+                let content_port = preferences::content_server_port();
+                let message =
+                    format!("calibre wireless device client (on {host});{content_port},{port}");
                 thread::spawn(move || {
                     let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
                     let mut packet = [0u8; 100];
@@ -277,9 +279,11 @@ impl Wireless {
                 if let Ok((mut incoming, remote)) = listener.accept() {
                     if let Some(p) = &peer {
                         use std::io::Write;
-                        let bytes =
-                            serde_json::to_vec(&(18, serde_json::json!({"otherDevice":p.name})))
-                                .unwrap_or_default();
+                        let bytes = serde_json::to_vec(&(
+                            18,
+                            serde_json::json!({"otherDevice":p.gui_name()}),
+                        ))
+                        .unwrap_or_default();
                         let _ = incoming.set_write_timeout(Some(Duration::from_secs(1)));
                         let _ = write!(incoming, "{}", bytes.len())
                             .and_then(|()| incoming.write_all(&bytes));
@@ -428,7 +432,7 @@ impl Wireless {
                         "Auto-disconnected after idle timeout".into(),
                     ));
                     heartbeat = Instant::now();
-                } else if heartbeat.elapsed() > Duration::from_secs(8) {
+                } else if heartbeat.elapsed() >= Duration::from_secs(5) {
                     if let Some(p) = &mut peer
                         && let Err(e) = p.keepalive()
                     {

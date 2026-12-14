@@ -2503,8 +2503,8 @@ pub fn config_file(name: &str) -> io::Result<Value> {
     let Some(dir) = bindery_catalogue::preferences::config_dir() else {
         return Ok(Value::Null);
     };
-    let read_one = |filename: &str| -> io::Result<Option<Value>> {
-        match fs::read(dir.join(filename)) {
+    let read_one = |path: PathBuf| -> io::Result<Option<Value>> {
+        match fs::read(path) {
             Ok(v) if v.iter().all(u8::is_ascii_whitespace) => {
                 Ok(Some(Value::Object(serde_json::Map::new())))
             }
@@ -2519,8 +2519,18 @@ pub fn config_file(name: &str) -> io::Result<Value> {
             Err(e) => Err(e),
         }
     };
-    if let Some(val) = read_one(name)? {
+    if let Some(val) = read_one(dir.join(name))? {
         return Ok(val);
+    }
+    // Bindery's locks and search index can create its directory before any
+    // settings exist. Inherit the entire SmartDevice profile (including its
+    // password and bind address) until the user saves a local override.
+    if name == crate::wireless::preferences::FILE
+        && std::env::var_os("BINDERY_CONFIG_DIRECTORY").is_none_or(|p| p.is_empty())
+        && let Some(calibre) = bindery_catalogue::preferences::detected_calibre_config_dir()
+        && calibre != dir
+    {
+        return Ok(read_one(calibre.join(name))?.unwrap_or(Value::Null));
     }
     let fallback = match name {
         "device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json" => {
@@ -2530,7 +2540,7 @@ pub fn config_file(name: &str) -> io::Result<Value> {
         _ => None,
     };
     if let Some(alt) = fallback
-        && let Some(val) = read_one(alt)?
+        && let Some(val) = read_one(dir.join(alt))?
     {
         return Ok(val);
     }

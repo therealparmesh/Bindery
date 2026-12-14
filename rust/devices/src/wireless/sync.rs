@@ -1,7 +1,6 @@
 //! Apply negotiated reader changes only after the configured handshake succeeds.
 use super::{Event, LibraryIdentity, peer::Peer};
 use crate::{DeviceBook, TransferBook};
-use base64::Engine;
 use bindery_catalogue::{custom, wireless_sync};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -61,13 +60,14 @@ impl Sync {
 }
 
 impl Peer {
-    pub(super) fn synchronize(&mut self, inventory: &mut [Value]) -> io::Result<()> {
+    pub(super) fn synchronize(
+        &mut self,
+        inventory: &mut [Value],
+        sent_sideloads: bool,
+    ) -> io::Result<()> {
         let Some(root) = self.sync.root.clone() else {
             return Ok(());
         };
-        if !self.sync.read() && !self.sync.formats() {
-            return Ok(());
-        }
         let now = Utc::now();
         let mut changed = false;
         let mut marks_changed = false;
@@ -77,15 +77,15 @@ impl Peer {
         for item in inventory.iter() {
             DeviceBook::from_metadata(item)?;
         }
-        for (index, item) in inventory.iter_mut().enumerate() {
-            let decision = wireless_sync::synchronize(
-                &root,
-                Some(&self.sync.library),
-                &self.sync.options,
-                item,
-                now,
-            )
-            .map_err(io::Error::other)?;
+        let decisions = wireless_sync::synchronize_inventory(
+            &root,
+            Some(&self.sync.library),
+            &self.sync.options,
+            inventory,
+            now,
+        )
+        .map_err(io::Error::other)?;
+        for (index, (item, decision)) in inventory.iter_mut().zip(decisions).enumerate() {
             let Some(id) = decision.id else { continue };
             changed |= decision.changed;
             if self.sync.read()
@@ -112,7 +112,15 @@ impl Peer {
                     self.call(17, json!({"messageKind":3,"message":msg}))?;
                 }
             }
-            if decision.format.is_none() && !decision.metadata_due {
+            let cover_changed = item["thumbnail"].as_array().is_some_and(|dims| {
+                let width = dims.first().and_then(Value::as_u64);
+                let height = dims.get(1).and_then(Value::as_u64);
+                match self.cover_width {
+                    Some(w) => width != Some(w.into()) || height != Some(self.cover_height.into()),
+                    None => width.max(height) != Some(self.cover_height.into()),
+                }
+            });
+            if decision.format.is_none() && !decision.metadata_due && !cover_changed {
                 continue;
             }
             let path = item["lpath"].as_str().unwrap_or_default().to_owned();
@@ -124,9 +132,7 @@ impl Peer {
             if decision.format.is_none() {
                 accepted.extend(self.formats.iter().cloned());
             }
-            let user_metadata =
-                Value::Object(custom::device_fields(&root, Some(id)).map_err(io::Error::other)?);
-            let candidate = TransferBook::from_library(&root, id, &accepted);
+            let candidate = TransferBook::from_wireless_library(&root, id, &accepted);
             if candidate
                 .as_ref()
                 .is_ok_and(|b| b.metadata["uuid"] != item["uuid"])
@@ -144,11 +150,10 @@ impl Peer {
                 {
                     continue;
                 }
-                book.metadata["user_metadata"] = user_metadata;
                 self.sync.apply_read_state(&mut book.metadata);
                 files.push((index, path, book));
             } else {
-                let mut fresh = match candidate {
+                let fresh = match candidate {
                     Ok(book) => self.metadata(&book),
                     Err(_) => {
                         // A reader can retain a book after its format was removed locally.
@@ -157,7 +162,7 @@ impl Peer {
                         if library["uuid"] != item["uuid"] {
                             continue;
                         }
-                        let mut m = json!({});
+                        let mut m = json!({"user_metadata": custom::device_fields(&root, Some(id)).map_err(io::Error::other)?});
                         for key in [
                             "title",
                             "authors",
@@ -193,26 +198,14 @@ impl Peer {
                             Some(r) if r.is_finite() && r > 0.0 => json!(r * 2.0),
                             _ => Value::Null,
                         };
-                        if let Some(rel_dir) = library["path"].as_str()
-                            && let Ok(dir) =
-                                crate::folder::verify_no_symlinks_within(&root, &root.join(rel_dir))
-                            && let Ok(Some(cover)) = crate::covers::thumbnail_fit_from_dir(
-                                &dir,
-                                self.cover_width,
-                                self.cover_height,
-                                self.cover_quality,
-                            )
-                        {
-                            m["thumbnail"] = json!([
-                                cover.width,
-                                cover.height,
-                                base64::engine::general_purpose::STANDARD.encode(&cover.jpeg)
-                            ]);
-                        }
+                        let dir = library["path"].as_str().and_then(|rel_dir| {
+                            crate::folder::verify_no_symlinks_within(&root, &root.join(rel_dir))
+                                .ok()
+                        });
+                        self.decorate_metadata(dir.as_deref(), &mut m);
                         m
                     }
                 };
-                fresh["user_metadata"] = user_metadata;
                 for (key, value) in fresh.as_object().into_iter().flatten() {
                     if !matches!(
                         key.as_str(),
@@ -226,8 +219,10 @@ impl Peer {
                 updates.push(item.clone());
             }
         }
-        if !updates.is_empty() {
-            self.send_metadata(&updates, inventory.iter(), false)?;
+        // A zero-count SEND_BOOKLISTS still closes the inventory exchange
+        // and carries collections when every cached record is current.
+        if !updates.is_empty() || !sent_sideloads {
+            self.send_metadata(&updates, inventory.iter(), true)?;
         }
         let transfer_error = match self.refresh_formats(files, inventory) {
             Ok(()) => None,

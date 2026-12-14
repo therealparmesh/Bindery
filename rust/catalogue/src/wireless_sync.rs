@@ -132,14 +132,44 @@ pub fn synchronize(
     book: &Value,
     now: DateTime<Utc>,
 ) -> Result<Decision> {
-    let mut result = Decision::default();
-    let Some(uuid) = book["uuid"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(result);
+    let mut decisions = synchronize_inventory(
+        root,
+        expected_library,
+        device,
+        std::slice::from_ref(book),
+        now,
+    )?;
+    Ok(decisions.pop().unwrap_or_default())
+}
+
+/// Compare the entire inventory against one library snapshot. Ordinary readers
+/// only need a read transaction. Only negotiated read columns can write back.
+pub fn synchronize_inventory(
+    root: &Path,
+    expected_library: Option<&str>,
+    device: &Value,
+    books: &[Value],
+    now: DateTime<Utc>,
+) -> Result<Vec<Decision>> {
+    if books.is_empty() {
+        return Ok(Vec::new());
+    }
+    let writing = ["isReadSyncCol", "isReadDateSyncCol"]
+        .iter()
+        .any(|key| device[key].as_str().is_some_and(|s| !s.is_empty()));
+    let _lock;
+    let mut db = if writing {
+        journal::recover(root)?;
+        _lock = journal::LibraryLock::take(root)?;
+        connect(root)?
+    } else {
+        crate::connect_read(root)?
     };
-    journal::recover(root)?;
-    let _lock = journal::LibraryLock::take(root)?;
-    let mut db = connect(root)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db.transaction_with_behavior(if writing {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
+    })?;
     if let Some(expected) = expected_library {
         let actual: String =
             tx.query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| r.get(0))?;
@@ -147,19 +177,43 @@ pub fn synchronize(
             return Err("The wireless connection’s library has changed".into());
         }
     }
+    let columns = if writing {
+        custom::columns(&tx)?
+    } else {
+        Vec::new()
+    };
+    let decisions = books
+        .iter()
+        .map(|book| decide(root, &tx, &columns, device, book, now))
+        .collect::<Result<Vec<_>>>()?;
+    tx.commit()?;
+    Ok(decisions)
+}
+
+fn decide(
+    root: &Path,
+    tx: &rusqlite::Connection,
+    columns: &[custom::Column],
+    device: &Value,
+    book: &Value,
+    now: DateTime<Utc>,
+) -> Result<Decision> {
+    let mut result = Decision::default();
+    let Some(uuid) = book["uuid"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(result);
+    };
     let Some((id, modified)) = tx
-        .query_row(
-            "SELECT id,last_modified FROM books WHERE uuid=?",
-            [uuid],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )
+        .prepare_cached("SELECT id,last_modified FROM books WHERE uuid=?")?
+        .query_row([uuid], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
         .optional()?
     else {
         return Ok(result);
     };
     result.id = Some(id);
     if device["willAskForUpdateBooks"] == true {
-        check_format(root, &tx, id, book, now, &mut result)?;
+        check_format(root, tx, id, book, now, &mut result)?;
     }
     let mut fields = Vec::new();
     let configured = [
@@ -171,7 +225,6 @@ pub fn synchronize(
             "read date",
         ),
     ];
-    let columns = custom::columns(&tx)?;
     for (setting, attr, kind, label) in configured {
         let Some(key) = device[setting].as_str().filter(|v| !v.is_empty()) else {
             continue;
@@ -196,7 +249,7 @@ pub fn synchronize(
                 let Some(reader) = book.get(attr).and_then(|v| field_value(v, kind)) else {
                     continue;
                 };
-                let current = field_value(&column.read(&tx, id)?.0, kind);
+                let current = field_value(&column.read(tx, id)?.0, kind);
                 let previous = field_value(&book["user_metadata"][&column.key]["#value#"], kind);
                 if mode == Some(2) && reader.is_null() {
                     result.force |= current.is_some_and(|v| !v.is_null());
@@ -213,14 +266,13 @@ pub fn synchronize(
             }
         }
         if !writes.is_empty() {
-            crate::metadata::apply(&tx, id, &writes)?;
+            crate::metadata::apply(tx, id, &writes)?;
             result.changed = true;
         }
-        result.metadata_due = result.force
-            || result.changed
-            || timestamp(&modified) != datetime_str(&book["last_modified"]).and_then(timestamp);
     }
-    tx.commit()?;
+    result.metadata_due = result.force
+        || result.changed
+        || timestamp(&modified) != datetime_str(&book["last_modified"]).and_then(timestamp);
     Ok(result)
 }
 

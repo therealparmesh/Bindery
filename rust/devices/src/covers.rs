@@ -26,37 +26,6 @@ pub(crate) fn thumbnail_from_dir(
     height: u32,
     quality: u8,
 ) -> io::Result<Option<Thumbnail>> {
-    render_thumbnail(dir, width, height, quality, false)
-}
-
-pub(crate) fn thumbnail_fit(
-    book: &Path,
-    width: Option<u32>,
-    height: u32,
-    quality: u8,
-) -> io::Result<Option<Thumbnail>> {
-    let Some(dir) = book.parent() else {
-        return Ok(None);
-    };
-    thumbnail_fit_from_dir(dir, width, height, quality)
-}
-
-pub(crate) fn thumbnail_fit_from_dir(
-    dir: &Path,
-    width: Option<u32>,
-    height: u32,
-    quality: u8,
-) -> io::Result<Option<Thumbnail>> {
-    render_thumbnail(dir, width, height, quality, true)
-}
-
-fn render_thumbnail(
-    dir: &Path,
-    width: Option<u32>,
-    height: u32,
-    quality: u8,
-    preserve_aspect: bool,
-) -> io::Result<Option<Thumbnail>> {
     let cover = dir.join("cover.jpg");
     let attr = match fs::symlink_metadata(&cover) {
         Ok(v) => v,
@@ -70,32 +39,41 @@ fn render_thumbnail(
         .with_guessed_format()?
         .decode()
         .map_err(io::Error::other)?;
-    encode_thumbnail(img, width, height, quality, preserve_aspect).map(Some)
+    encode_thumbnail(img, width, height, quality).map(Some)
 }
 
-pub(crate) fn encode_thumbnail(
+/// The device manager supplies generated artwork for a missing library cover.
+/// A broken cover must not prevent a reader from connecting.
+pub(crate) fn library_thumbnail(
+    dir: &Path,
+    title: &str,
+    authors: &str,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+) -> Option<Thumbnail> {
+    match thumbnail_from_dir(dir, width, height, quality).ok()? {
+        Some(thumb) => Some(thumb),
+        None => {
+            let image = bindery_formats::cover::generate(title, authors).ok()?;
+            encode_thumbnail(image.into(), width, height, quality).ok()
+        }
+    }
+}
+
+fn encode_thumbnail(
     mut img: DynamicImage,
     width: Option<u32>,
     height: u32,
     quality: u8,
-    preserve_aspect: bool,
 ) -> io::Result<Thumbnail> {
     let height = height.clamp(1, 2048);
-    img = if preserve_aspect {
-        let max_w = width.map(|w| w.clamp(1, 2048)).unwrap_or(height);
-        if img.width() > max_w || img.height() > height {
-            img.resize(max_w, height, FilterType::Lanczos3)
-        } else {
-            img
+    img = match width {
+        Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
+        None if img.width().max(img.height()) > height => {
+            img.resize(height, height, FilterType::Lanczos3)
         }
-    } else {
-        match width {
-            Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
-            None if img.width().max(img.height()) > height => {
-                img.resize(height, height, FilterType::Lanczos3)
-            }
-            None => img,
-        }
+        None => img,
     };
     let (width, height) = (img.width(), img.height());
     let mut jpeg = Vec::new();
@@ -127,13 +105,13 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_fit_preserves_aspect_ratio_within_bounding_box() {
+    fn thumbnail_without_width_preserves_aspect_ratio() {
         let dir = tempfile::tempdir().unwrap();
         let cover = dir.path().join("cover.jpg");
         let img = ImageBuffer::<Rgb<u8>, _>::from_pixel(400, 800, Rgb([10, 20, 30]));
         img.save(&cover).unwrap();
         let book = dir.path().join("book.epub");
-        let thumb = thumbnail_fit(&book, Some(300), 400, 80).unwrap().unwrap();
+        let thumb = thumbnail(&book, None, 400, 80).unwrap().unwrap();
         assert_eq!((thumb.width, thumb.height), (200, 400));
         assert!(!thumb.jpeg.is_empty());
     }

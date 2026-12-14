@@ -16,6 +16,10 @@
 | **XTEINK X4 & X4 Pro** | Dedicated X4 HTTP file manager (auto-discovery or manual IP, destination folder, send selected or checked books as EPUB or TXT with conversion when needed, overwrite checks and read-back verification per book, browse/import/delete/eject). X4 Pro uses **Wireless reader** | Ported from the first-party XTEINK plugin. |
 | **Local Folder** | Connect any folder as a reader drive to browse, send, save, import, or remove books with metadata embedding and plugboards | Uses calibre’s `FOLDER_DEVICE` metadata and path conventions. |
 
+For X4 Pro, turn on **Start at launch** under **Wireless reader** or use the same switch in the XTEINK panel. Enabling it starts the listener as soon as a library is open. Disabling it changes future launches and leaves the current session running. Use **Stop wireless connection** to stop it now. On the Pro, open **Calibre Transfer → Search** and choose this computer.
+
+When Bindery has no wireless profile, it reads Calibre’s SmartDevice settings, including the password, bind address and port. A saved Bindery profile takes precedence. An explicit `BINDERY_CONFIG_DIRECTORY` stays isolated. Use a password on shared networks.
+
 ## Key Behaviors
 
 - **Find USB and MTP readers** — On Linux, Bindery can ask UDisks to mount storage when one enabled USB storage profile matches. It skips MTP devices and volumes already mounted, including read-only mounts. Ejecting a reader never triggers mounting. On macOS, automatic discovery looks for writable, ejectable leaf volumes.

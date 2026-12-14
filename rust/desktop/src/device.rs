@@ -80,6 +80,7 @@ pub(crate) struct Devices {
     pub(crate) mounted_filter: TextEdit,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
+    stopping: Option<std::thread::JoinHandle<()>>,
     wireless_autostart: bool,
     pub(crate) ignore_reader_space: bool,
     startup_library: Option<PathBuf>,
@@ -122,6 +123,7 @@ impl Default for Devices {
             mounted_filter: TextEdit::new(""),
             waker: None,
             wireless: None,
+            stopping: None,
             wireless_autostart: false,
             ignore_reader_space: false,
             startup_library: None,
@@ -146,9 +148,10 @@ impl Default for Devices {
 impl Devices {
     pub(crate) fn disconnect(&mut self) {
         if let Some(w) = self.wireless.take() {
-            let _ = std::thread::Builder::new()
+            self.stopping = std::thread::Builder::new()
                 .name("wireless-stop".into())
-                .spawn(move || drop(w));
+                .spawn(move || drop(w))
+                .ok();
         }
         self.conversion = None;
         self.generation = self.generation.wrapping_add(1);
@@ -369,14 +372,16 @@ impl State {
             if let Some(p) = prefs.get(2).and_then(|v| v.as_str()) {
                 self.devices.password = TextEdit::new(p).secure();
             }
-            if prefs.get(4).and_then(|v| v.as_bool()) == Some(true)
-                && let Some(p) = prefs.get(5).and_then(|v| {
-                    v.as_str()
-                        .and_then(|s| s.trim().parse::<u16>().ok())
-                        .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
-                })
-            {
-                self.devices.port = NumberFieldState::new(Some(f64::from(p)));
+            if prefs.get(4).and_then(|v| v.as_bool()) == Some(true) {
+                let port = prefs
+                    .get(5)
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                    })
+                    .filter(|&p| p != 0);
+                self.devices.port = NumberFieldState::new(port.map(f64::from));
             }
             if let Some(p) = prefs
                 .get(11)
@@ -395,7 +400,7 @@ impl State {
         self.library_device_connections();
     }
     pub(crate) fn library_device_connections(&mut self) {
-        if self.devices.waker.is_none() || !self.devices.wireless_autostart {
+        if self.busy || self.devices.waker.is_none() || !self.devices.wireless_autostart {
             return;
         }
         let Some(root) = self.root() else { return };
@@ -411,26 +416,35 @@ impl State {
     }
     fn toggle_wireless_startup(&mut self) {
         let desired = !self.devices.wireless_autostart;
+        let settings = if desired && self.devices.wireless.is_none() {
+            match self.wireless_settings() {
+                Ok(settings) => Some(settings),
+                Err(e) => return self.set_error(e),
+            }
+        } else {
+            None
+        };
         self.run("Saving wireless startup setting…", move || {
-            bindery_devices::wireless::preferences::set_autostart(desired)
-                .map_err(|e| e.to_string())?;
+            use bindery_devices::wireless::preferences;
+            if let Some((bind, port, password)) = settings {
+                preferences::save_connection(&password, &port.to_string(), &bind.to_string(), true)
+            } else {
+                preferences::set_autostart(desired)
+            }
+            .map_err(|e| e.to_string())?;
             Ok(Update::WirelessAutostart(desired))
         });
     }
-    pub(crate) fn on_wireless_started(&mut self, service: Wireless, autostart: bool) {
+    pub(crate) fn on_wireless_started(&mut self, service: Wireless) {
         self.devices.status.clear();
         self.devices.wireless = Some(service);
-        if !autostart {
-            self.clear_message();
-        }
+        self.clear_message();
     }
     pub(crate) fn apply_wireless_autostart(&mut self, desired: bool) {
         self.devices.wireless_autostart = desired;
         self.devices.startup_library = None;
         self.clear_message();
-        if desired {
-            self.library_device_connections();
-        }
+        self.library_device_connections();
     }
     pub fn poll_devices(&mut self) -> bool {
         let xteink_changed = self.poll_xteink();
@@ -501,27 +515,39 @@ impl State {
         }
         changed
     }
-    fn start_wireless(&mut self, autostart: bool) -> Result<(), String> {
-        let bind_text = self.devices.bind.text.clone();
-        let port_text = self.devices.port.text().to_owned();
-        let bind = bind_text
+    fn wireless_settings(&self) -> Result<(Ipv4Addr, u16, String), String> {
+        let bind = self
+            .devices
+            .bind
+            .text
             .trim()
             .parse::<Ipv4Addr>()
             .map_err(|_| "Enter a local IPv4 address or 0.0.0.0.")?;
-        let port = port_text
+        let port = self
+            .devices
+            .port
+            .text()
             .trim()
             .parse::<u16>()
             .map_err(|_| "Enter a port between 0 and 65535.")?;
+        Ok((bind, port, self.devices.password.text.clone()))
+    }
+    fn start_wireless(&mut self, autostart: bool) -> Result<(), String> {
+        let (bind, port, password) = self.wireless_settings()?;
         let root = self
             .root()
             .ok_or("Open a library before connecting a wireless reader.")?;
-        let password = self.devices.password.text.clone();
         let waker = self
             .devices
             .waker
             .clone()
             .unwrap_or_else(|| Arc::new(|| {}));
+        let stopping = self.devices.stopping.take();
         self.run("Starting wireless connection…", move || {
+            // A library switch may reuse the same fixed port.
+            if let Some(previous) = stopping {
+                let _ = previous.join();
+            }
             let library = LibraryIdentity {
                 name: root
                     .file_name()
@@ -543,10 +569,15 @@ impl State {
                 waker,
             )
             .map_err(|e| e.to_string())?;
-            let _ = bindery_devices::wireless::preferences::set_connection(
-                &password, &port_text, &bind_text,
-            );
-            Ok(Update::WirelessStarted(Box::new(service), autostart))
+            if !autostart {
+                bindery_devices::wireless::preferences::set_connection(
+                    &password,
+                    &port.to_string(),
+                    &bind.to_string(),
+                )
+                .map_err(|e| format!("Could not save wireless settings: {e}"))?;
+            }
+            Ok(Update::WirelessStarted(Box::new(service)))
         });
         Ok(())
     }
@@ -2147,6 +2178,98 @@ mod transfer_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("Device job timed out")
+    }
+
+    #[test]
+    fn x4_pro_inherits_startup_and_respects_local_override() {
+        use bindery_catalogue::preferences;
+        use bindery_devices::wireless::preferences::FILE;
+        use std::net::{TcpListener, UdpSocket};
+        use std::time::Duration;
+        use std::{env, process::Command};
+
+        let child = "BINDERY_WIRELESS_START_TEST";
+        if env::var_os(child).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "device::transfer_tests::x4_pro_inherits_startup_and_respects_local_override",
+                ])
+                .env(child, "1")
+                .env_remove("BINDERY_CONFIG_DIRECTORY")
+                .env_remove("CALIBRE_CONFIG_DIRECTORY")
+                .env("HOME", home.path())
+                .env("APPDATA", home.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let local = preferences::bindery_config_dir().unwrap();
+        let stock = local.with_file_name("calibre");
+        fs::create_dir_all(&stock).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let profile = serde_json::json!({"extra_customization":[true,"","test password","",true,port.to_string(),false,"","","",false,"127.0.0.1"]}).to_string();
+        fs::write(stock.join(FILE), &profile).unwrap();
+        fs::write(local.join("server-config.txt"), "port 8181\n").unwrap();
+        let mut s = State::default();
+        s.devices.waker = Some(Arc::new(|| {}));
+        s.init_device_connections();
+        assert!(s.devices.wireless_autostart);
+        assert!(!s.busy);
+        assert_eq!(s.devices.password.text, "test password");
+        for name in ["First", "Second"] {
+            let lib = local.join(name);
+            bindery_catalogue::create(&lib).unwrap();
+            s.set_library(Library::open(&lib).unwrap());
+            let update = wait_job(&mut s);
+            s.apply_update(Ok(update), None);
+            let service = s.devices.wireless.as_ref().unwrap();
+            assert_eq!(service.port, port);
+            assert_eq!(service.addresses, [Ipv4Addr::LOCALHOST]);
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            client
+                .send_to(
+                    b"hi there",
+                    (Ipv4Addr::LOCALHOST, service.udp_port.unwrap()),
+                )
+                .unwrap();
+            let mut bytes = [0; 512];
+            let n = client.recv(&mut bytes).unwrap();
+            let response = std::str::from_utf8(&bytes[..n]).unwrap();
+            assert!(response.starts_with("calibre wireless device client (on "));
+            assert!(response.ends_with(&format!(";8181,{port}")));
+            s.library_device_connections();
+            assert!(!s.busy);
+        }
+        assert!(!local.join(FILE).exists());
+        s.toggle_wireless_startup();
+        let update = wait_job(&mut s);
+        s.apply_update(Ok(update), None);
+        assert!(s.devices.wireless.is_some());
+        drop(s);
+        let mut next = State::default();
+        next.set_library(Library::open(&local.join("First")).unwrap());
+        next.devices.waker = Some(Arc::new(|| {}));
+        next.init_device_connections();
+        assert!(!next.devices.wireless_autostart && !next.busy);
+        next.toggle_wireless_startup();
+        for _ in 0..2 {
+            let update = wait_job(&mut next);
+            next.apply_update(Ok(update), None);
+        }
+        assert_eq!(next.devices.wireless.as_ref().unwrap().port, port);
+        assert_eq!(fs::read_to_string(stock.join(FILE)).unwrap(), profile);
     }
 
     fn sample_library_book(
