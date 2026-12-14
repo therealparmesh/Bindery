@@ -16,7 +16,7 @@ fn edit_extra_customization(
         prefs = serde_json::json!({})
     }
     let defaults = serde_json::json!([
-        false, "", "", "", false, "9090", false, "", "", "", false, "", true, "75", true, "", "",
+        true, "", "", "", false, "9090", false, "", "", "", false, "", true, "75", true, "", "",
         false
     ]);
     if !prefs.is_object() {

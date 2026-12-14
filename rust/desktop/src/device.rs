@@ -367,8 +367,17 @@ impl State {
                 [bindery_devices::wireless::preferences::IGNORE_FREE_SPACE]
                 .as_bool()
                 .unwrap_or(false);
-            self.devices.wireless_autostart =
-                prefs.get(0).and_then(|v| v.as_bool()).unwrap_or(false);
+            // A missing profile enables startup. Invalid credentials must
+            // never turn a configured listener into a passwordless one.
+            self.devices.wireless_autostart = match v.get("extra_customization") {
+                None => v.is_null() || v.is_object(),
+                Some(serde_json::Value::Array(opts)) => {
+                    opts.first().is_none_or(|v| v.as_bool() == Some(true))
+                        && opts.get(2).is_none_or(serde_json::Value::is_string)
+                        && opts.get(11).is_none_or(serde_json::Value::is_string)
+                }
+                _ => false,
+            };
             if let Some(p) = prefs.get(2).and_then(|v| v.as_str()) {
                 self.devices.password = TextEdit::new(p).secure();
             }
@@ -1198,6 +1207,12 @@ fn wireless_card(s: &State, p: Palette) -> El {
             .collect::<Vec<_>>()
             .join(", ");
         card_el = card_el.child(muted(format!("Connect from your reader to {addresses}"), p));
+        if d.password.text.is_empty() {
+            card_el = card_el.child(muted(
+                "No password is set. Stop the wireless connection to set one before using a shared network.",
+                p,
+            ));
+        }
         if let Some(warning) = &w.advertisement_warning {
             card_el = card_el.child(muted(warning, p));
         }
@@ -2181,7 +2196,7 @@ mod transfer_tests {
     }
 
     #[test]
-    fn x4_pro_inherits_startup_and_respects_local_override() {
+    fn wireless_starts_by_default_and_respects_saved_profiles() {
         use bindery_catalogue::preferences;
         use bindery_devices::wireless::preferences::FILE;
         use std::net::{TcpListener, UdpSocket};
@@ -2194,7 +2209,7 @@ mod transfer_tests {
             let status = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "device::transfer_tests::x4_pro_inherits_startup_and_respects_local_override",
+                    "device::transfer_tests::wireless_starts_by_default_and_respects_saved_profiles",
                 ])
                 .env(child, "1")
                 .env_remove("BINDERY_CONFIG_DIRECTORY")
@@ -2211,6 +2226,38 @@ mod transfer_tests {
         let stock = local.with_file_name("calibre");
         fs::create_dir_all(&stock).unwrap();
         fs::create_dir_all(&local).unwrap();
+        let fresh = local.join("Fresh");
+        bindery_catalogue::create(&fresh).unwrap();
+        let mut first = State::default();
+        first.set_library(Library::open(&fresh).unwrap());
+        first.devices.waker = Some(Arc::new(|| {}));
+        first.devices.bind = TextEdit::new("127.0.0.1");
+        first.init_device_connections();
+        assert!(first.devices.wireless_autostart);
+        let update = wait_job(&mut first);
+        first.apply_update(Ok(update), None);
+        assert!(first.devices.wireless.is_some());
+        drop(first);
+        assert!(!local.join(FILE).exists());
+        bindery_devices::wireless::preferences::set_ignore_free_space(true).unwrap();
+        let mut saved = State::default();
+        saved.load_device_settings();
+        assert!(saved.devices.wireless_autostart && saved.devices.ignore_reader_space);
+        fs::remove_file(local.join(FILE)).unwrap();
+        for options in [
+            serde_json::json!([false]),
+            serde_json::json!([true, "", 42]),
+            serde_json::json!([true, "", "", "", false, "", false, "", "", "", false, 42]),
+        ] {
+            fs::write(
+                stock.join(FILE),
+                serde_json::json!({"extra_customization": options}).to_string(),
+            )
+            .unwrap();
+            let mut disabled = State::default();
+            disabled.load_device_settings();
+            assert!(!disabled.devices.wireless_autostart);
+        }
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
             .local_addr()

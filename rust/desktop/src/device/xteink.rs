@@ -718,15 +718,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         section_body = section_body.child(connected.child(browser));
     }
-    section_body = section_body.child(crate::theme::switch_control(
-        "xteink-pro-autostart",
-        "X4 Pro · Start wireless at launch",
-        s.devices.wireless_autostart,
-        p,
-        !s.busy,
-        |s| s.toggle_wireless_startup(),
-    )).child(row().key("xteink-pro-hint").child(muted(
-        "X4 Pro uses the wireless connection on this page. Open Calibre Transfer → Search on the Pro and select this computer.",
+    section_body = section_body.child(row().key("xteink-pro-hint").child(muted(
+        "X4 Pro shares the Wireless reader settings. On the Pro, open Calibre Transfer → Search and select this computer.",
         p,
     )));
     let panel = rune_kit::Collapsible::new("XTEINK X4 · PC Transfer", x.expanded)
