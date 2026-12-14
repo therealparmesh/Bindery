@@ -1,3 +1,17 @@
+Bindery
+Copyright (C) 2026 Parmesh Krishen and Bindery contributors
+License: GPL-3.0-only (see LICENSE)
+
+Bindery is a Rust adaptation of Calibre 9.20.0. The desktop, library,
+conversion and device implementations have been modified for Bindery.
+The SQLite initialization schema in rust/catalogue/assets/metadata_sqlite.sql
+comes from Calibre's resources/metadata_sqlite.sql. The migrations and
+custom-column definitions also follow Calibre's library format.
+
+Upstream source: https://github.com/kovidgoyal/calibre/tree/v9.20.0
+The original Calibre copyright notices follow. Their paths refer to the
+upstream source tree, including components not shipped with Bindery.
+
 Files: *
 Copyright: Copyright (C) 2008-2026 Kovid Goyal <kovid@kovidgoyal.net>
 License: GPL-3

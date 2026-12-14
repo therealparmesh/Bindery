@@ -169,7 +169,10 @@ pub(crate) fn write_notices(
     });
 
     let mut out = fs::File::create(destination).map_err(|e| e.to_string())?;
-    writeln!(out, "Bindery dependency notices\n").map_err(|e| e.to_string())?;
+    let copyright = rust_dir.join("../COPYRIGHT");
+    let credits = fs::read_to_string(&copyright)
+        .map_err(|e| format!("failed to read {}: {e}", copyright.display()))?;
+    writeln!(out, "{credits}\nBindery dependency notices\n").map_err(|e| e.to_string())?;
     writeln!(
         out,
         "Ebook Metadata Repair — Parmesh, https://github.com/therealparmesh/calibre-plugins"

@@ -48,4 +48,7 @@ cargo run --locked --manifest-path rust/packager/Cargo.toml -- linux --target x8
 
 ## License
 
-[GPL-3.0-only](LICENSE). See [COPYRIGHT](COPYRIGHT) for attribution.
+Bindery is distributed under [GPL-3.0-only](LICENSE). New libraries use
+[Calibre 9.20.0’s SQLite schema](rust/catalogue/assets/metadata_sqlite.sql)
+so both applications can open the same library. See [COPYRIGHT](COPYRIGHT)
+for Bindery and upstream credits.
