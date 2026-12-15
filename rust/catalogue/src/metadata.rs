@@ -271,7 +271,7 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             }
             "timestamp" => {
                 let s = v.trim();
-                let normalized = if s.is_empty() || s.starts_with("0101-") {
+                let normalized = if is_undefined_datetime(s) {
                     UNDEFINED_DATE.to_owned()
                 } else {
                     normalize_datetime(s)?
@@ -1322,7 +1322,7 @@ pub fn local_today() -> String {
 /// Empty or `0101-*` inputs map to `UNDEFINED_DATE`.
 pub fn normalize_pubdate(raw: &str) -> Result<String> {
     let s = raw.trim();
-    if s.is_empty() || s.starts_with("0101-") {
+    if is_undefined_datetime(s) {
         return Ok(UNDEFINED_DATE.to_owned());
     }
     normalize_datetime_inner(s, true)
@@ -1353,7 +1353,7 @@ pub fn normalize_datetime(raw: &str) -> Result<String> {
 }
 
 fn normalize_datetime_inner(raw: &str, shift_utc_midnight: bool) -> Result<String> {
-    use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
     let s = raw.trim();
     if s.is_empty() {
         return Err("Enter an ISO date or timestamp".into());
@@ -1383,7 +1383,7 @@ fn normalize_datetime_inner(raw: &str, shift_utc_midnight: bool) -> Result<Strin
             && utc.hour() == 0
             && utc.minute() == 0
             && utc.second() == 0
-            && !utc.format("%Y-").to_string().starts_with("0101-")
+            && utc.year() > 101
         {
             return Ok(format!("{} 12:00:00+00:00", utc.format("%Y-%m-%d")));
         }
@@ -1510,7 +1510,7 @@ impl Import {
 
 #[cfg(test)]
 mod tests {
-    use super::{UNDEFINED_DATE, display_date, is_undefined_datetime};
+    use super::{UNDEFINED_DATE, display_date, is_undefined_datetime, normalize_pubdate};
 
     #[test]
     fn is_undefined_datetime_and_display_date_handle_shifted_and_short_sentinels() {
@@ -1519,8 +1519,10 @@ mod tests {
             "None",
             "none",
             UNDEFINED_DATE,
+            "0101",
             "0101-01-01",
             "0101-01-01T00:00:00Z",
+            "0100-12-31T00:00:00Z",
             "0100-12-31T18:00:00-06:00",
             "0100-12-31 18:00:00-06:00",
             "0100-12-31 18:00:00-0600",
@@ -1530,6 +1532,11 @@ mod tests {
         ] {
             assert!(is_undefined_datetime(sentinel), "input={sentinel:?}");
             assert_eq!(display_date(sentinel), "", "input={sentinel:?}");
+            assert_eq!(
+                normalize_pubdate(sentinel).unwrap(),
+                UNDEFINED_DATE,
+                "normalize_pubdate({sentinel:?})"
+            );
         }
         for real in [
             "1965-08-01T00:00:00Z",

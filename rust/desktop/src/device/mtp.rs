@@ -528,25 +528,30 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     if let Some(name) = browser.device.storage_name(volume.id) {
         section_ui = section_ui.child(muted(format!("Storage name: {name}"), p));
         if let Some(edit) = &panel.rename {
+            let kit = crate::theme::kit_ref(p);
             section_ui = section_ui.child(
                 row()
+                    .key("mtp-storage-edit-row")
                     .w_full()
                     .flex_wrap()
                     .gap(6.)
-                    .center_y()
+                    .items_end()
                     .child(
-                        text_field(
-                            edit,
-                            "mtp-storage-name",
-                            "Storage name",
-                            "Storage name…",
-                            p,
-                            !s.busy,
-                            |s: &mut State| {
-                                s.devices.mtp.rename.as_mut().unwrap_or(&mut s.scratch_edit)
-                            },
-                        )
-                        .w(200.),
+                        rune_kit::Field::new()
+                            .label("Storage name")
+                            .control(text_field(
+                                edit,
+                                "mtp-storage-name",
+                                "Storage name",
+                                "Storage name…",
+                                p,
+                                !s.busy,
+                                |s: &mut State| {
+                                    s.devices.mtp.rename.as_mut().unwrap_or(&mut s.scratch_edit)
+                                },
+                            ))
+                            .build(kit)
+                            .w(200.),
                     )
                     .child(button("mtp-cancel-name", "Cancel", p, !s.busy, |s, _| {
                         s.devices.mtp.rename = None

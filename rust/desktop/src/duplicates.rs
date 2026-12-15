@@ -237,7 +237,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             .w_full()
             .padding(20.)
             .gap(6.)
-            .child(heading(&input.title, 19., p))
+            .child(heading(&input.title, 19., p).wrap())
             .child(muted(author_line, p))
             .child(muted(input.file.display().to_string(), p))
             .child(

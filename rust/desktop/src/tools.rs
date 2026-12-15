@@ -744,6 +744,7 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
             row()
                 .w_full()
                 .center_y()
+                .flex_wrap()
                 .gap(8.)
                 .child(heading("Generate catalogue", 18., p).grow(1.))
                 .child(badge(

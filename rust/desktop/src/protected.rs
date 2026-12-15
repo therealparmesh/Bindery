@@ -108,7 +108,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 .min_w(0.)
                 .padding(18.)
                 .gap(12.)
-                .child(heading(title, 17., p))
+                .child(heading(title, 17., p).wrap())
                 .child(muted(description, p))
         }
     };

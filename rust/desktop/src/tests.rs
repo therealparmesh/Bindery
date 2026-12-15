@@ -5100,3 +5100,384 @@ fn round5_responsive_780x520_welcome_and_narrow_layouts() {
     );
     rt.state.annotations = None;
 }
+
+#[test]
+fn round6_hidden_details_attachments_escape_and_format_switch() {
+    let (dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book_id = rt.state.selected.unwrap();
+
+    // 1. open_attachments clears conversion_editor, convert_target_combo, and focused_inputs.
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.state
+        .convert_target_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(rt.state.convert_target_combo.is_open());
+    rt.state.set_input_focus("conv-title", true);
+    rt.state.open_attachments();
+    drain_job(&mut rt.state);
+    assert!(rt.state.attachments.is_some());
+    assert!(rt.state.conversion_editor.is_none());
+    assert!(!rt.state.convert_target_combo.is_open());
+    assert!(!rt.state.has_focused_library_input());
+
+    // 2. When attachments is open (confirm=false) alongside a stale conversion_editor,
+    //    Escape closes attachments directly instead of being swallowed by hidden conversion_editor.
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.attachments.is_none(),
+        "Escape must close visible attachments pane instead of only clearing hidden conversion_editor"
+    );
+    assert!(rt.state.conversion_editor.is_none());
+
+    // 3. toggle_details_pane hiding Details clears conversion_editor, confirming_removal,
+    //    format_change, and attachments.confirm.
+    let mut att = crate::attachments::Pane::default();
+    att.confirm = true;
+    rt.state.attachments = Some(att);
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.state.confirming_removal = true;
+    rt.state.format_change = Some(crate::attachments::FormatChange::Remove {
+        root: lib_path.clone(),
+        id: book_id,
+        fmt: "TXT".into(),
+    });
+    rt.state.toggle_details_pane();
+    assert!(!rt.state.details_visible);
+    assert!(rt.state.conversion_editor.is_none());
+    assert!(!rt.state.confirming_removal);
+    assert!(rt.state.format_change.is_none());
+    assert!(
+        rt.state.attachments.as_ref().is_some_and(|a| !a.confirm),
+        "hiding Details must clear armed attachments.confirm"
+    );
+
+    // 4. Hidden Details sub-states must not swallow Escape when bulk_panel is open.
+    if let Some(a) = rt.state.attachments.as_mut() {
+        a.confirm = true;
+    }
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.state.bulk_panel = Some(BulkPanel::Remove);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.bulk_panel.is_none(),
+        "hidden Details sub-state must not swallow Escape meant for visible bulk_panel"
+    );
+
+    // 5. Switching detail-formats to a non-convertible format clears conversion_editor & combo,
+    //    and Escape is not swallowed by a stale conversion_editor on a non-convertible format.
+    let djvu = dir.path().join("extra.djvu");
+    fs::write(&djvu, b"AT&TFORM").unwrap();
+    bindery_catalogue::attach_format(&lib_path, book_id, &djvu, true).unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.details_visible = true;
+    let non_conv_idx = rt
+        .state
+        .book()
+        .unwrap()
+        .formats
+        .iter()
+        .position(|f| f.name.eq_ignore_ascii_case("DJVU"))
+        .expect("djvu format present");
+    let conv_idx = 1 - non_conv_idx;
+    rt.state.format = conv_idx;
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let fmt_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("detail-formats"))
+        .expect("detail-formats segmented control")
+        .rect;
+    let fx = fmt_rect[0] + fmt_rect[2] * (non_conv_idx as f32 + 0.5) / 2.0;
+    let fy = fmt_rect[1] + fmt_rect[3] * 0.5;
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.5);
+    assert_eq!(rt.state.format, non_conv_idx);
+    assert!(
+        rt.state.conversion_editor.is_none(),
+        "switching to non-convertible format must clear conversion_editor"
+    );
+    assert!(
+        !rt.state.convert_target_combo.is_open(),
+        "switching to non-convertible format must close convert_target_combo"
+    );
+
+    // Stale conversion_editor while non-convertible format is selected must not swallow Escape.
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.state.saved_searches_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.saved_searches_open,
+        "hidden conversion_editor on non-convertible format must not swallow Escape"
+    );
+    assert!(!rt.state.conversion_visible);
+    assert!(rt.state.conversion_editor.is_none());
+}
+
+#[test]
+fn round6_close_devices_auto_convert_toast_and_kobo_noop_level() {
+    let (_dir, lib_path) = make_library(1);
+    let device_dir = tempfile::tempdir().unwrap();
+    fs::write(device_dir.path().join("one.epub"), b"epub1").unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. close_devices() clears armed confirmations and inline editors consistently.
+    rt.state.devices.visible = true;
+    let mut profile = bindery_devices::folder::Profile::folder();
+    profile.config = "ROUND6_CLOSE_DEVICES".into();
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![bindery_devices::DeviceBook {
+            title: "Book One".into(),
+            authors: vec!["Author".into()],
+            path: "one.epub".into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }],
+        Some(crate::device::Mounted {
+            name: "Pocket Reader".into(),
+            profile: Box::new(profile),
+            storage: bindery_devices::folder::Storage::Main,
+        }),
+    );
+    rt.state.devices.mounted_selected = Some(0);
+    rt.state.devices.storage_edit = Some(TextEdit::new("Renamed"));
+    rt.state.devices.kobo_visibility = Some(Default::default());
+    rt.state.devices.arm_xteink_test_confirm(true);
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (rx, ry) = rt.find("mounted-remove").expect("mounted-remove");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert!(rt.find("mounted-confirm-remove-box").is_some());
+
+    rt.state.close_devices();
+    assert!(!rt.state.devices.visible);
+    assert!(rt.state.devices.storage_edit.is_none());
+    assert!(rt.state.devices.kobo_visibility.is_none());
+    assert!(!rt.state.devices.has_xteink_confirm());
+    rt.state.devices.visible = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("mounted-confirm-remove-box").is_none(),
+        "close_devices must clear armed mounted removal confirmation"
+    );
+
+    // 2. AutoConvertChanged emits explicit Success status messages for both on and off.
+    rt.state
+        .apply_update(Ok(crate::Update::AutoConvertChanged(true)), None);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(
+        rt.state.message,
+        "Automatic conversion before sending turned on."
+    );
+    rt.state
+        .apply_update(Ok(crate::Update::AutoConvertChanged(false)), None);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(
+        rt.state.message,
+        "Bindery will ask before converting books for a reader."
+    );
+
+    // 3. Kobo shelf no-op uses StatusLevel::Info, actual edits use StatusLevel::Success.
+    let (msg, level) = crate::device::kobo::shelf_edit_feedback(
+        bindery_devices::kobo_shelves::Action::Remove,
+        0,
+        "Dune",
+        "Sci-Fi",
+    );
+    assert_eq!(msg, "This book is not on that shelf.");
+    assert_eq!(level, crate::theme::StatusLevel::Info);
+
+    let (msg, level) = crate::device::kobo::shelf_edit_feedback(
+        bindery_devices::kobo_shelves::Action::Configured,
+        0,
+        "Dune",
+        "Sci-Fi",
+    );
+    assert_eq!(msg, "No matching configured shelves for this book.");
+    assert_eq!(level, crate::theme::StatusLevel::Info);
+
+    let (msg, level) = crate::device::kobo::shelf_edit_feedback(
+        bindery_devices::kobo_shelves::Action::Remove,
+        1,
+        "Dune",
+        "Sci-Fi",
+    );
+    assert_eq!(msg, "Removed “Dune” from “Sci-Fi”.");
+    assert_eq!(level, crate::theme::StatusLevel::Success);
+
+    let (msg, level) = crate::device::kobo::shelf_edit_feedback(
+        bindery_devices::kobo_shelves::Action::Configured,
+        2,
+        "Dune",
+        "Sci-Fi",
+    );
+    assert_eq!(msg, "Updated 2 shelves for “Dune”.");
+    assert_eq!(level, crate::theme::StatusLevel::Success);
+}
+
+#[test]
+fn round6_responsive_780x520_headers_and_format_remove_confirm() {
+    let (_dir, lib_path) = make_library(2);
+    let device_dir = tempfile::tempdir().unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book_id = rt.state.selected.unwrap();
+
+    // 1. Details -> Remove format confirmation fits cleanly in narrow 280px details pane.
+    rt.state.details_visible = true;
+    rt.state.details_split = 0.64;
+    rt.state.format_change = Some(crate::attachments::FormatChange::Remove {
+        root: lib_path,
+        id: book_id,
+        fmt: "TXT".into(),
+    });
+    rt.invalidate();
+    rt.frame(0.5);
+    let elements = rt.elements();
+    let box_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("format-change-box"))
+        .expect("format-change-box")
+        .rect;
+    let confirm_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("format-confirm"))
+        .expect("format-confirm")
+        .rect;
+    assert!(
+        confirm_rect[0] + confirm_rect[2] <= box_rect[0] + box_rect[2] + 1.0,
+        "format-confirm ({confirm_rect:?}) must stay inside format-change-box ({box_rect:?})"
+    );
+    rt.state.format_change = None;
+
+    // 2. Tools -> Generate catalogue header wraps cleanly within 780px.
+    rt.state.open_tools();
+    rt.state.tools.set_tab(crate::tools::Tab::Catalogue);
+    rt.invalidate();
+    rt.frame(0.5);
+    let leave_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("leave-catalogue"))
+        .expect("leave-catalogue")
+        .rect;
+    assert!(
+        leave_rect[0] + leave_rect[2] <= 781.0,
+        "leave-catalogue ({leave_rect:?}) must stay within 780px width"
+    );
+
+    // 3. Tools -> Bulk metadata edit header wraps cleanly within 780px.
+    rt.state.tools.set_tab(crate::tools::Tab::Bulk);
+    rt.invalidate();
+    rt.frame(0.5);
+    let bulk_card = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bulk-editor-card"))
+        .expect("bulk-editor-card")
+        .rect;
+    assert!(
+        bulk_card[0] + bulk_card[2] <= 781.0,
+        "bulk-editor-card ({bulk_card:?}) must stay within 780px width"
+    );
+    rt.state.close_tools();
+
+    // 4. Protected import cards wrap cleanly within 780px.
+    rt.state.open_protected();
+    rt.invalidate();
+    rt.frame(0.5);
+    for el in rt.elements() {
+        assert!(
+            el.rect[0] + el.rect[2] <= 781.0,
+            "protected import element {:?} ({:?}) must stay within 780px width",
+            el.key,
+            el.rect
+        );
+    }
+    rt.state.protected = Default::default();
+
+    // 5. Devices at 780x520 with long storage name and rename input stays within 780px.
+    rt.state.devices.visible = true;
+    let mut profile = bindery_devices::folder::Profile::folder();
+    profile.config = "ROUND6_NARROW_DEVICES".into();
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![],
+        Some(crate::device::Mounted {
+            name: "Extraordinarily Long Connected E-Reader Storage Destination Name".into(),
+            profile: Box::new(profile),
+            storage: bindery_devices::folder::Storage::Main,
+        }),
+    );
+    rt.state.devices.storage_edit = Some(TextEdit::new("My E-Reader"));
+    rt.invalidate();
+    rt.frame(0.5);
+    let elements = rt.elements();
+    for key in ["mounted-storage-name", "mounted-save-name"] {
+        let rect = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} missing"))
+            .rect;
+        assert!(
+            rect[0] + rect[2] <= 781.0,
+            "{key} ({rect:?}) must stay within 780px width"
+        );
+    }
+    rt.state.close_devices();
+}

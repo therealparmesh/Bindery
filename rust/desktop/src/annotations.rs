@@ -635,11 +635,7 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
         .key("ann-add-card")
         .padding(16.)
         .gap(8.)
-        .child(heading(
-            format!("Add annotation to “{}”", book.title),
-            15.,
-            p,
-        ))
+        .child(heading(format!("Add annotation to “{}”", book.title), 15., p).wrap())
         .child(meta_row)
         .child({
             let text_label = if pane.new_type == 1 {

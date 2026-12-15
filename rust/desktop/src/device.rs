@@ -211,7 +211,7 @@ impl Devices {
         self.kobo_visibility = None;
         self.confirm_mounted = None;
     }
-    fn dismiss_inline_state(&mut self) -> bool {
+    pub(crate) fn dismiss_inline_state(&mut self) -> bool {
         let mut dismissed = false;
         if self.confirm_delete {
             self.confirm_delete = false;
@@ -1320,8 +1320,9 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 row()
                     .w_full()
                     .center_y()
+                    .flex_wrap()
                     .gap(8.)
-                    .child(heading(name, 16., p))
+                    .child(heading(name, 16., p).min_w(0.).truncate())
                     .child(badge(
                         crate::theme::plural(d.remote.len(), "book", "books"),
                         BadgeTone::Neutral,
@@ -1652,11 +1653,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
         .unwrap_or("Folder");
     let mut box_el = crate::theme::inset_panel(p)
         .key("device-driver-editor")
-        .child(heading(
-            format!("Transfer settings ({driver_name})"),
-            15.,
-            p,
-        ))
+        .child(heading(format!("Transfer settings ({driver_name})"), 15., p).wrap())
         .child(
             Field::new()
                 .label("Accepted formats (priority order)")
@@ -1781,8 +1778,9 @@ fn folder_card(s: &State, p: Palette) -> El {
             row()
                 .w_full()
                 .center_y()
+                .flex_wrap()
                 .gap(8.)
-                .child(heading(destination, 15., p))
+                .child(heading(destination, 15., p).min_w(0.).truncate())
                 .child(badge(count, BadgeTone::Neutral, p)),
         )
         .child(
@@ -1842,25 +1840,29 @@ fn folder_card(s: &State, p: Palette) -> El {
     {
         card_el = card_el.child(
             row()
+                .key("mounted-storage-edit-row")
                 .gap(6.)
-                .center_y()
+                .items_end()
                 .flex_wrap()
                 .child(
-                    text_field(
-                        edit,
-                        "mounted-storage-name",
-                        "Storage name",
-                        "Storage name…",
-                        p,
-                        !s.busy,
-                        |s: &mut State| {
-                            s.devices
-                                .storage_edit
-                                .as_mut()
-                                .unwrap_or(&mut s.scratch_edit)
-                        },
-                    )
-                    .w(200.),
+                    Field::new()
+                        .label("Storage name")
+                        .control(text_field(
+                            edit,
+                            "mounted-storage-name",
+                            "Storage name",
+                            "Storage name…",
+                            p,
+                            !s.busy,
+                            |s: &mut State| {
+                                s.devices
+                                    .storage_edit
+                                    .as_mut()
+                                    .unwrap_or(&mut s.scratch_edit)
+                            },
+                        ))
+                        .build(kit)
+                        .w(200.),
                 )
                 .child(button(
                     "mounted-cancel-name",
@@ -2159,16 +2161,20 @@ pub(crate) fn format_driver_name(driver: &Driver) -> String {
 fn advanced_device_settings_card(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
-    let mut list = col().w_full().pt(6.).gap(4.);
+    let mut list = col().w_full().pt(6.).gap(6.);
     for driver in &d.drivers {
-        list = list.child(muted(
-            format!(
-                "{} — {}",
-                format_driver_name(driver),
-                format_driver_transport(&driver.transport)
-            ),
-            p,
-        ));
+        list = list.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(muted(format_driver_name(driver), p).grow(1.).min_w(0.))
+                .child(badge(
+                    format_driver_transport(&driver.transport),
+                    BadgeTone::Neutral,
+                    p,
+                )),
+        );
     }
     let drivers_section = crate::theme::inset_panel(p).child(
         Collapsible::new(

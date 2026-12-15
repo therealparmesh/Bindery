@@ -469,7 +469,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             .grow(1.)
                             .min_w(0.)
                             .gap(2.)
-                            .child(heading(&preview.title, 16., p))
+                            .child(heading(&preview.title, 16., p).wrap())
                             .child(muted(
                                 format!("Book {} of {}", page + 1, pane.previews.len()),
                                 p,

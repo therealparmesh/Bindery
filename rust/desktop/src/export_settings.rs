@@ -436,7 +436,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             .key("export-plugboard-card")
             .padding(20.)
             .gap(12.)
-            .child(heading("Export metadata rules (plugboards)", 17., p))
+            .child(heading("Export metadata rules", 17., p))
             .child(muted(
                 "Rewrite fields like title or series automatically when exporting or sending to a reader.",
                 p,

@@ -58,7 +58,7 @@ fn is_utc_midnight(raw: &str, time: DateTime<Utc>) -> bool {
 
 fn date(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with("0101-") {
+    if crate::is_undefined_datetime(trimmed) {
         return String::new();
     }
     let iso = trimmed.replacen(' ', "T", 1);
@@ -343,7 +343,7 @@ fn bibtex_strip_unmatched(text: &str, open: char, close: char) -> String {
 
 fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with("0101-") {
+    if crate::is_undefined_datetime(trimmed) {
         return None;
     }
     let iso = trimmed.replacen(' ', "T", 1);
@@ -771,5 +771,25 @@ mod tests {
         );
         assert!(out.contains("year = \"2024\""), "{out}");
         assert!(out.contains("month = \"Jan\""), "{out}");
+    }
+
+    #[test]
+    fn undefined_date_sentinels_are_suppressed_in_catalog_output() {
+        for sentinel in [
+            "",
+            "None",
+            "0101",
+            "0100-12-31",
+            "0100-12-31 18:00",
+            "0100-12-31 18:00:00-0600",
+            "0100-12-31T18:00:00-06:00",
+        ] {
+            assert_eq!(date(sentinel), "", "date({sentinel:?})");
+            assert_eq!(
+                parse_utc_datetime(sentinel),
+                None,
+                "parse_utc_datetime({sentinel:?})"
+            );
+        }
     }
 }

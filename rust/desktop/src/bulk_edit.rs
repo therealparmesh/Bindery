@@ -1623,6 +1623,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             row()
                 .w_full()
                 .center_y()
+                .flex_wrap()
                 .gap(8.)
                 .child(heading("Bulk metadata edit", 17., p).grow(1.))
                 .child(badge(scope_label, BadgeTone::Neutral, p)),

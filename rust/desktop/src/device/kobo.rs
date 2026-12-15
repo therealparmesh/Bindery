@@ -54,29 +54,43 @@ impl State {
             .map_err(|e| e.to_string())?;
             let books = folder::mounted_books(&root, &model.profile, model.storage)
                 .map_err(|e| e.to_string())?;
-            let msg = if matches!(action, Action::Remove) {
-                if n == 0 {
-                    "This book is not on that shelf.".into()
-                } else {
-                    format!("Removed “{}” from “{name}”.", book.title)
-                }
-            } else if n == 0 {
-                "No matching configured shelves for this book.".into()
-            } else {
-                format!(
-                    "Updated {} for “{}”.",
-                    crate::theme::plural(n, "shelf", "shelves"),
-                    book.title
-                )
-            };
-            Ok(Update::Folder(
-                root,
-                books,
-                Some(model),
-                msg,
-                crate::theme::StatusLevel::Success,
-            ))
+            let (msg, level) = shelf_edit_feedback(action, n, &book.title, &name);
+            Ok(Update::Folder(root, books, Some(model), msg, level))
         })
+    }
+}
+
+pub(crate) fn shelf_edit_feedback(
+    action: Action,
+    n: usize,
+    title: &str,
+    name: &str,
+) -> (String, crate::theme::StatusLevel) {
+    if matches!(action, Action::Remove) {
+        if n == 0 {
+            (
+                "This book is not on that shelf.".into(),
+                crate::theme::StatusLevel::Info,
+            )
+        } else {
+            (
+                format!("Removed “{title}” from “{name}”."),
+                crate::theme::StatusLevel::Success,
+            )
+        }
+    } else if n == 0 {
+        (
+            "No matching configured shelves for this book.".into(),
+            crate::theme::StatusLevel::Info,
+        )
+    } else {
+        (
+            format!(
+                "Updated {} for “{title}”.",
+                crate::theme::plural(n, "shelf", "shelves"),
+            ),
+            crate::theme::StatusLevel::Success,
+        )
     }
 }
 

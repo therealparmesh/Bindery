@@ -581,13 +581,19 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         return true;
     }
     if is_plain_escape(k) {
-        if let Some(a) = s.attachments.as_mut()
+        if s.details_visible
+            && let Some(a) = s.attachments.as_mut()
             && a.confirm
         {
             a.confirm = false;
             return true;
         }
-        if s.conversion_visible && s.conversion_editor.is_some() {
+        if s.details_visible
+            && s.attachments.is_none()
+            && s.conversion_visible
+            && s.conversion_editor.is_some()
+            && selected_format_convertible(s)
+        {
             s.conversion_editor = None;
             s.focused_inputs.clear();
             return true;
@@ -827,17 +833,21 @@ fn mount_cover_preview(
         .fill(kit.c.scrim),
     );
     let caption = row()
+        .center_y()
+        .gap(8.)
         .px(12.)
         .py(6.)
         .radius(10.)
         .fill(p.surface_container_low)
         .border(1., p.outline_variant)
         .child(
-            text(format!("{} — {authors}", book.title))
+            text(&book.title)
                 .font(TextStyle::new(12.5, 560.))
                 .color(p.on_surface)
+                .min_w(0.)
                 .truncate(),
-        );
+        )
+        .child(muted(&authors, p).min_w(0.).truncate());
     let image_el = el()
         .key("cover-lightbox")
         .role("img")
@@ -2802,6 +2812,17 @@ fn details_metadata_section(
     Some(meta_box)
 }
 
+fn selected_format_convertible(s: &State) -> bool {
+    s.book().is_some_and(|book| {
+        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
+        book.formats.get(fmt_idx).is_some_and(|f| {
+            bindery_formats::INPUT_FORMATS
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(&f.name))
+        })
+    })
+}
+
 fn details_formats_section(
     s: &State,
     book: &crate::Book,
@@ -2823,7 +2844,13 @@ fn details_formats_section(
             fmt_idx,
             p,
             !s.busy,
-            |s, idx, _| s.format = idx,
+            |s, idx, _| {
+                s.format = idx;
+                if !selected_format_convertible(s) {
+                    s.conversion_editor = None;
+                    s.convert_target_combo.close();
+                }
+            },
         );
         let selected_fmt = book
             .formats
@@ -2941,7 +2968,7 @@ fn details_formats_section(
     if let Some(change) = &s.format_change {
         let confirm_label = match change {
             crate::attachments::FormatChange::Replace { .. } => "Replace format",
-            crate::attachments::FormatChange::Remove { .. } => "Move to library trash",
+            crate::attachments::FormatChange::Remove { .. } => "Move to trash",
         };
         items.push(
             col()
@@ -2993,15 +3020,21 @@ fn details_formats_section(
         if let Some(format) = book.formats.get(fmt_idx) {
             let fmt = format.name.clone();
             fmt_row = fmt_row.child(
-                button("remove-format", "Remove format", p, !s.busy, move |s, _| {
-                    if let (Some(root), Some(id)) = (s.root(), s.selected) {
-                        s.format_change = Some(crate::attachments::FormatChange::Remove {
-                            root,
-                            id,
-                            fmt: fmt.clone(),
-                        });
-                    }
-                })
+                button(
+                    "remove-format",
+                    "Remove format…",
+                    p,
+                    !s.busy,
+                    move |s, _| {
+                        if let (Some(root), Some(id)) = (s.root(), s.selected) {
+                            s.format_change = Some(crate::attachments::FormatChange::Remove {
+                                root,
+                                id,
+                                fmt: fmt.clone(),
+                            });
+                        }
+                    },
+                )
                 .grow(1.),
             );
         }

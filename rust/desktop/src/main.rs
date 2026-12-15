@@ -899,7 +899,11 @@ impl State {
                 self.prefs_loader.cancel();
                 self.devices.auto_convert = enabled;
                 self.tools.prefs.auto_convert = enabled;
-                self.clear_message();
+                self.set_success(if enabled {
+                    "Automatic conversion before sending turned on."
+                } else {
+                    "Bindery will ask before converting books for a reader."
+                });
             }
             Update::ReplaceDuplicateFormats(value) => {
                 self.prefs_loader.cancel();
@@ -1029,6 +1033,7 @@ impl State {
     pub(crate) fn close_devices(&mut self) {
         self.devices.visible = false;
         self.devices.clear_conversion();
+        self.devices.dismiss_inline_state();
     }
 
     pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
@@ -1059,6 +1064,12 @@ impl State {
         self.details_visible = !self.details_visible;
         if !self.details_visible {
             self.convert_target_combo.close();
+            self.conversion_editor = None;
+            self.confirming_removal = false;
+            self.format_change = None;
+            if let Some(a) = &mut self.attachments {
+                a.confirm = false;
+            }
         }
     }
 
