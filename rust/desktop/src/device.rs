@@ -162,6 +162,7 @@ impl Devices {
         self.sync_marks.clear();
         self.reader = None;
         self.remote.clear();
+        self.wireless_filter = TextEdit::new("");
         self.selected = None;
         self.confirm_delete = false;
         self.status.clear();
@@ -224,6 +225,9 @@ impl Devices {
         books: Vec<DeviceBook>,
         model: Option<Mounted>,
     ) {
+        if self.folder.as_ref() != Some(&dir) {
+            self.mounted_filter = TextEdit::new("");
+        }
         self.clear_mounted_editors();
         self.model = model;
         self.folder = Some(dir);
@@ -282,6 +286,7 @@ impl Devices {
         self.folder = None;
         self.model = None;
         self.books.clear();
+        self.mounted_filter = TextEdit::new("");
         self.clear_mounted_editors();
     }
     pub(crate) fn is_connected(&self) -> bool {
@@ -591,6 +596,7 @@ impl State {
                     self.devices.accepted = formats;
                     self.devices.selected = None;
                     self.devices.remote = books;
+                    self.devices.wireless_filter = TextEdit::new("");
                     self.devices.status.clear();
                     self.sync_on_device_filter();
                 }
@@ -632,6 +638,7 @@ impl State {
                 Event::Disconnected(reason) => {
                     self.devices.reader = None;
                     self.devices.remote.clear();
+                    self.devices.wireless_filter = TextEdit::new("");
                     self.devices.selected = None;
                     self.devices.status = reason;
                     self.sync_on_device_filter();
@@ -1334,24 +1341,25 @@ fn wireless_card(s: &State, p: Palette) -> El {
         ));
     }
     if let Some(w) = &d.wireless {
+        let mut active = col().key("wireless-active-body").w_full().gap(10.);
         let addresses = w
             .addresses
             .iter()
             .map(|ip| format!("{ip}:{}", w.port))
             .collect::<Vec<_>>()
             .join(", ");
-        card_el = card_el.child(muted(format!("Connect from your reader to {addresses}"), p));
+        active = active.child(muted(format!("Connect from your reader to {addresses}"), p));
         if d.password.text.is_empty() {
-            card_el = card_el.child(muted(
+            active = active.child(muted(
                 "No password is set. Stop the wireless connection to set one before using a shared network.",
                 p,
             ));
         }
         if let Some(warning) = &w.advertisement_warning {
-            card_el = card_el.child(muted(warning, p));
+            active = active.child(muted(warning, p));
         }
         if let Some(name) = &d.reader {
-            card_el = card_el.child(
+            active = active.child(
                 row()
                     .w_full()
                     .center_y()
@@ -1440,7 +1448,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                         |s, tx| s.receive_wireless(tx, true),
                     ));
             }
-            card_el = card_el.child(actions);
+            active = active.child(actions);
             let mut manage = row().gap(6.).flex_wrap().child(button(
                 "wireless-eject",
                 "Eject reader",
@@ -1468,11 +1476,11 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     |s, _| s.devices.confirm_delete = true,
                 ));
             }
-            card_el = card_el.child(manage);
+            active = active.child(manage);
             if d.confirm_delete
                 && let Some(book) = d.selected.and_then(|i| d.remote.get(i))
             {
-                card_el = card_el.child(
+                active = active.child(
                     col()
                         .key("wireless-confirm-delete-box")
                         .gap(6.)
@@ -1498,8 +1506,8 @@ fn wireless_card(s: &State, p: Palette) -> El {
                         ),
                 );
             }
-            if d.remote.len() > 5 {
-                card_el = card_el.child(text_field(
+            if d.remote.len() > 5 || !d.wireless_filter.text.is_empty() {
+                active = active.child(text_field(
                     &d.wireless_filter,
                     "wireless-book-filter",
                     "Filter wireless books",
@@ -1533,13 +1541,15 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 if !authors.is_empty() {
                     row_el = row_el.subtitle(authors);
                 }
-                card_el = card_el.child(row_el.build(kit).key(format!("reader-book-{i}")));
+                active = active.child(row_el.build(kit).key(format!("reader-book-{i}")));
             }
             if d.remote.is_empty() {
-                card_el = card_el.child(muted("No books on this reader yet.", p));
+                active =
+                    active.child(muted("No books on this reader yet.", p).key("wireless-empty"));
             } else if w_shown == 0 {
-                card_el = card_el.child(
+                active = active.child(
                     row()
+                        .key("wireless-no-matches")
                         .gap(8.)
                         .center_y()
                         .child(muted("No matching books on this reader.", p))
@@ -1553,12 +1563,15 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 );
             }
         } else {
-            card_el = card_el.child(muted(
-                "Waiting for a wireless reader (such as KOReader or XTEINK X4 Pro) to connect…",
-                p,
-            ));
+            active = active.child(
+                muted(
+                    "Waiting for a wireless reader (such as KOReader or XTEINK X4 Pro) to connect…",
+                    p,
+                )
+                .key("wireless-waiting"),
+            );
         }
-        card_el = card_el.child(danger_button(
+        active = active.child(danger_button(
             "stop-wireless",
             "Stop wireless connection",
             p,
@@ -1569,6 +1582,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 s.sync_on_device_filter();
             },
         ));
+        card_el = card_el.child(active);
     } else {
         let network_fields = row()
             .w_full()
@@ -1615,7 +1629,10 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     .build(kit)
                     .w(140.),
             );
-        card_el = card_el
+        let idle = col()
+            .key("wireless-idle-body")
+            .w_full()
+            .gap(10.)
             .child(
                 Field::new()
                     .label("Password (optional)")
@@ -1652,9 +1669,10 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     }
                 },
             )));
+        card_el = card_el.child(idle);
     }
     if !d.status.is_empty() {
-        card_el = card_el.child(muted(&d.status, p));
+        card_el = card_el.child(muted(&d.status, p).key("wireless-status"));
     }
     card_el
 }
@@ -1971,7 +1989,7 @@ fn folder_card(s: &State, p: Palette) -> El {
                         .w_full()
                         .gap(6.)
                         .child(field_label(&format!("{label}:"), p))
-                        .child(muted(v, p).grow(1.)),
+                        .child(muted(v, p).min_w(0.).wrap_anywhere().grow(1.)),
                 );
             }
         }
@@ -2046,7 +2064,7 @@ fn folder_card(s: &State, p: Palette) -> El {
         card_el = card_el.child(controls);
     }
     card_el = card_el.child(folder_driver_settings(s, p));
-    if d.books.len() > 5 {
+    if d.books.len() > 5 || !d.mounted_filter.text.is_empty() {
         card_el = card_el.child(text_field(
             &d.mounted_filter,
             "mounted-book-filter",
@@ -2090,10 +2108,12 @@ fn folder_card(s: &State, p: Palette) -> El {
         );
     }
     if d.books.is_empty() {
-        card_el = card_el.child(muted("No books found in this folder or reader.", p));
+        card_el = card_el
+            .child(muted("No books found in this folder or reader.", p).key("mounted-empty"));
     } else if m_shown == 0 {
         card_el = card_el.child(
             row()
+                .key("mounted-no-matches")
                 .gap(8.)
                 .center_y()
                 .child(muted("No matching books found.", p))

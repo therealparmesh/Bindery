@@ -137,6 +137,7 @@ impl BulkState {
                             "publisher" => self.clear_publisher,
                             "series" => self.clear_series,
                             "languages" => self.clear_languages,
+                            "remove_tags" => self.clear_tags,
                             _ => false,
                         };
                         !cleared && c.is_open()
@@ -310,9 +311,11 @@ impl BulkState {
         if !spec.add_tags.is_empty() {
             summary.push(format!("Add tags: {}", spec.add_tags.join(", ")));
         }
-        spec.remove_tags = split_csv(&self.remove_tags);
-        if !spec.remove_tags.is_empty() {
-            summary.push(format!("Remove tags: {}", spec.remove_tags.join(", ")));
+        if !self.clear_tags {
+            spec.remove_tags = split_csv(&self.remove_tags);
+            if !spec.remove_tags.is_empty() {
+                summary.push(format!("Remove tags: {}", spec.remove_tags.join(", ")));
+            }
         }
         if self.swap_title_author {
             summary.push("Swap title and author".into());
@@ -1009,7 +1012,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Remove tags",
                             placeholder: "Draft, Unread",
                             edit: &bulk.remove_tags,
-                            enabled: true,
+                            enabled: !bulk.clear_tags,
                             accessor: |s| &mut s.tools.bulk.remove_tags,
                         },
                         p,
@@ -1093,7 +1096,10 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .label("Clear tags")
                             .disabled(!ready)
                             .on_toggle(|s: &mut State| {
-                                s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags
+                                s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags;
+                                if s.tools.bulk.clear_tags {
+                                    s.tools.bulk.close_field_picker("remove_tags");
+                                }
                             })
                             .build(kit)
                             .key("bulk-clear-tags"),

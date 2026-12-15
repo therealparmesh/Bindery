@@ -86,7 +86,7 @@ impl Editor {
         Ok(prefs)
     }
 
-    fn page_preset(&self) -> Option<usize> {
+    pub(crate) fn page_preset(&self) -> Option<usize> {
         match (self.pdf_width.text().trim(), self.pdf_height.text().trim()) {
             ("", "") | ("612", "792") => Some(0),
             ("595.28", "841.89") | ("595", "842") => Some(1),
@@ -170,31 +170,35 @@ pub fn view(s: &State, p: Palette) -> El {
     }
 
     let kit = theme::kit_ref(p);
-    let pdf_presets = rune_kit::SegmentedControl::new(&["Letter", "A4", "6×9"], edit.page_preset())
-        .width(None)
-        .label("PDF page size")
-        .on_pick(|s: &mut State, idx, _| {
-            if let Some(ed) = s.conversion_editor.as_mut() {
-                match idx {
-                    0 => {
-                        ed.pdf_width.set_value(None);
-                        ed.pdf_height.set_value(None);
+    let mut pdf_presets_ctrl =
+        rune_kit::SegmentedControl::new(&["Letter", "A4", "6×9"], edit.page_preset())
+            .width(None)
+            .label("PDF page size")
+            .on_pick(|s: &mut State, idx, _| {
+                if let Some(ed) = s.conversion_editor.as_mut() {
+                    match idx {
+                        0 => {
+                            ed.pdf_width.set_value(None);
+                            ed.pdf_height.set_value(None);
+                        }
+                        1 => {
+                            ed.pdf_width.set_value(Some(595.28));
+                            ed.pdf_height.set_value(Some(841.89));
+                        }
+                        2 => {
+                            ed.pdf_width.set_value(Some(432.0));
+                            ed.pdf_height.set_value(Some(648.0));
+                        }
+                        _ => {}
                     }
-                    1 => {
-                        ed.pdf_width.set_value(Some(595.28));
-                        ed.pdf_height.set_value(Some(841.89));
-                    }
-                    2 => {
-                        ed.pdf_width.set_value(Some(432.0));
-                        ed.pdf_height.set_value(Some(648.0));
-                    }
-                    _ => {}
                 }
-            }
-        })
-        .build(kit)
-        .key("conv-pdf-preset")
-        .disabled(!ready);
+            });
+    if !ready {
+        for i in 0..3 {
+            pdf_presets_ctrl = pdf_presets_ctrl.segment_state(i, rune_kit::State::Disabled);
+        }
+    }
+    let pdf_presets = pdf_presets_ctrl.build(kit).key("conv-pdf-preset");
 
     struct PtFieldSpec {
         key: &'static str,

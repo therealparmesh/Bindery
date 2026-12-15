@@ -786,7 +786,7 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
             StatusLevel::Info => (p.surface_container_high, p.on_surface, p.outline_variant),
         }
     };
-    let mut content = row().w_full().center_y().gap(8.).shrink_by(0.);
+    let mut content = row().w_full().min_w(0.).center_y().gap(8.).shrink_by(0.);
     if busy {
         content = content.child(Loader::new().size(15.).color(fg).build(k));
     }
@@ -795,6 +795,8 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
             .font(TextStyle::new(13., 500.))
             .color(fg)
             .wrap()
+            .min_w(0.)
+            .wrap_anywhere()
             .grow(1.),
     );
     if !busy {

@@ -2090,14 +2090,22 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
             Some("copy") => s.copy_books_to_library(tx, s.selected_book_ids(), false),
             Some("move") => s.copy_books_to_library(tx, s.selected_book_ids(), true),
             Some("save") => s.bulk_save_to_disk(tx),
-            Some("send-device") => {
-                s.close_tools();
-                s.protected = Default::default();
-                s.show_devices();
-            }
+            Some("send-device") => open_devices_for_bulk_selection(s),
             _ => {}
         }
     });
+}
+
+fn open_devices_for_bulk_selection(s: &mut State) {
+    s.close_tools();
+    s.protected = Default::default();
+    if s.selected_books.len() == 1
+        && let Some(&id) = s.selected_books.iter().next()
+        && s.selected != Some(id)
+    {
+        s.select(Some(id));
+    }
+    s.show_devices();
 }
 
 fn bulk_actions(s: &State, p: Palette) -> El {
@@ -2128,11 +2136,7 @@ fn bulk_actions(s: &State, p: Palette) -> El {
             "Send to reader…",
             p,
             !s.busy && s.any_selected_book_has_formats(),
-            |s, _| {
-                s.close_tools();
-                s.protected = Default::default();
-                s.show_devices();
-            },
+            |s, _| open_devices_for_bulk_selection(s),
         ));
     }
     actions_row
@@ -2763,6 +2767,8 @@ fn details_metadata_section(
                         .font(TextStyle::new(12., 440.))
                         .color(p.on_surface)
                         .wrap()
+                        .min_w(0.)
+                        .wrap_anywhere()
                         .grow(1.),
                 ),
         );

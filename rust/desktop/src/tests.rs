@@ -7733,3 +7733,493 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
     assert!(can_focus_input(&mut rt, "bulk-input-publisher"));
     assert!(is_focusable(&rt, "bulk-pick-toggle-publisher"));
 }
+
+#[test]
+fn round12_devices_filters_stay_visible_when_active_and_clear_on_disconnect_or_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let folder_a = dir.path().join("reader_a");
+    let folder_b = dir.path().join("reader_b");
+    fs::create_dir_all(&folder_a).unwrap();
+    fs::create_dir_all(&folder_b).unwrap();
+
+    let make_book = |title: &str, path: &str| bindery_devices::DeviceBook {
+        title: title.into(),
+        authors: vec!["Author".into()],
+        path: path.into(),
+        uuid: None,
+        application_id: None,
+        collections: vec![],
+        kobo: None,
+    };
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.devices.visible = true;
+
+    // 1. Wireless filter: hidden when <= 5 books and empty, visible when <= 5 books and non-empty.
+    rt.state.devices.set_test_wireless_reader("Test Reader");
+    rt.state.devices.set_test_wireless_books(vec![
+        make_book("Alpha", "a.epub"),
+        make_book("Beta", "b.epub"),
+    ]);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("wireless-book-filter").is_none(),
+        "empty wireless filter stays hidden with <= 5 books"
+    );
+
+    rt.state.devices.wireless_filter = TextEdit::new("Alpha");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("wireless-book-filter").is_some(),
+        "active wireless filter must stay visible even with <= 5 books"
+    );
+    assert!(rt.find("reader-book-0").is_some());
+    assert!(rt.find("reader-book-1").is_none());
+
+    // disconnect() clears wireless_filter.
+    rt.state.devices.disconnect();
+    assert!(
+        rt.state.devices.wireless_filter.text.is_empty(),
+        "disconnect() must clear wireless_filter"
+    );
+
+    // 2. Mounted filter: hidden when <= 5 books and empty, visible when <= 5 books and non-empty.
+    rt.state.devices.set_mounted_folder(
+        folder_a.clone(),
+        vec![make_book("One", "one.epub"), make_book("Two", "two.epub")],
+        None,
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("mounted-book-filter").is_none(),
+        "empty mounted filter stays hidden with <= 5 books"
+    );
+
+    rt.state.devices.mounted_filter = TextEdit::new("One");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("mounted-book-filter").is_some(),
+        "active mounted filter must stay visible even with <= 5 books"
+    );
+    assert!(rt.find("mounted-book-0").is_some());
+    assert!(rt.find("mounted-book-1").is_none());
+
+    // Refreshing the same mounted folder preserves mounted_filter.
+    rt.state
+        .devices
+        .set_mounted_folder(folder_a, vec![make_book("One", "one.epub")], None);
+    assert_eq!(rt.state.devices.mounted_filter.text, "One");
+
+    // Switching to a different mounted folder clears mounted_filter.
+    rt.state
+        .devices
+        .set_mounted_folder(folder_b, vec![make_book("Three", "three.epub")], None);
+    assert!(
+        rt.state.devices.mounted_filter.text.is_empty(),
+        "switching mounted folders must clear mounted_filter"
+    );
+
+    // disconnect_folder() also clears mounted_filter.
+    rt.state.devices.mounted_filter = TextEdit::new("Three");
+    rt.state.devices.disconnect_folder();
+    assert!(
+        rt.state.devices.mounted_filter.text.is_empty(),
+        "disconnect_folder() must clear mounted_filter"
+    );
+}
+
+#[test]
+fn round12_status_banner_wraps_long_unbroken_path_and_keeps_dismiss_on_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+
+    let long_path = format!(
+        "Saved copy to /Volumes/ExternalDrive/{}/{}",
+        "very_long_unbroken_directory_segment_for_status_banner_wrap_0123456789abcdef",
+        "very_long_unbroken_filename_segment_for_status_banner_wrap_0123456789abcdef.epub"
+    );
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.message = long_path.clone();
+    rt.state.message_level = crate::theme::StatusLevel::Success;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let msg_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_path.as_str()))
+        .expect("status banner text")
+        .rect;
+    let dismiss_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("status-dismiss"))
+        .expect("status-dismiss button")
+        .rect;
+    assert!(
+        msg_rect[0] + msg_rect[2] <= 781.0,
+        "status banner message ({msg_rect:?}) must wrap within 780px"
+    );
+    assert!(
+        dismiss_rect[0] + dismiss_rect[2] <= 781.0,
+        "status-dismiss ({dismiss_rect:?}) must remain on-screen at 780px"
+    );
+    assert!(
+        dismiss_rect[2] >= 20.0,
+        "status-dismiss ({dismiss_rect:?}) must not be squished"
+    );
+}
+
+#[test]
+fn round12_bulk_send_to_reader_syncs_single_checked_book_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let a_file = dir.path().join("alpha.txt");
+    let b_file = dir.path().join("beta.txt");
+    fs::write(&a_file, b"Alpha body").unwrap();
+    fs::write(&b_file, b"Beta body").unwrap();
+    let (book_a, _) = bindery_catalogue::import_file(&lib_path, &a_file).unwrap();
+    let (book_b, _) = bindery_catalogue::import_file(&lib_path, &b_file).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Disconnected: selected=book_a, checked={book_b} -> More… -> Send to reader… syncs selected to book_b.
+    rt.state.select(Some(book_a));
+    rt.state.selected_books.insert(book_b);
+    rt.invalidate();
+    rt.frame(0.5);
+    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    rt.resolve_popup(Some("send-device")).unwrap();
+    rt.frame(0.5);
+    assert!(rt.state.devices.visible);
+    assert_eq!(
+        rt.state.selected,
+        Some(book_b),
+        "More… -> Send to reader… with 1 checked book must sync s.selected"
+    );
+
+    // 2. Connected: selected=book_a, checked={book_b} -> bulk-send-device syncs selected to book_b.
+    rt.state.devices.visible = false;
+    rt.state.select(Some(book_a));
+    let reader_dir = dir.path().join("reader");
+    fs::create_dir_all(&reader_dir).unwrap();
+    rt.state
+        .devices
+        .set_mounted_folder(reader_dir, vec![], None);
+    rt.invalidate();
+    rt.frame(0.5);
+    let (sx, sy) = rt.find("bulk-send-device").expect("bulk-send-device");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(rt.state.devices.visible);
+    assert_eq!(
+        rt.state.selected,
+        Some(book_b),
+        "bulk-send-device with 1 checked book must sync s.selected"
+    );
+
+    // 3. Multiple checked books: keeps existing s.selected intact.
+    rt.state.devices.visible = false;
+    rt.state.select(Some(book_a));
+    rt.state.selected_books.insert(book_a);
+    rt.invalidate();
+    rt.frame(0.5);
+    let (sx, sy) = rt.find("bulk-send-device").expect("bulk-send-device");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(rt.state.devices.visible);
+    assert_eq!(rt.state.selected, Some(book_a));
+}
+
+#[test]
+fn round12_bulk_edit_clear_tags_disables_remove_tags_and_skips_in_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let book_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Tagged Book".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("tags".into(), "Fiction, Draft".into());
+    bindery_catalogue::edit(&lib_path, book_id, &fields, None).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 950.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.clear_fields_open = true;
+    rt.state.tools.bulk.add_tags = TextEdit::new("Archive");
+    rt.state.tools.bulk.focused_field = Some("remove_tags".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .focusable
+    };
+    let can_focus_input = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.state.focused_inputs.clear();
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        rt.state.focused_inputs.contains(key)
+    };
+
+    assert!(is_focusable(&rt, "bulk-pick-toggle-remove_tags"));
+    assert!(rt.find("bulk-tray-remove_tags").is_some());
+    rt.state.tools.bulk.remove_tags = TextEdit::new("Draft");
+    let (spec_before, summary_before) = rt.state.tools.bulk.build_spec();
+    assert_eq!(spec_before.remove_tags, vec!["Draft".to_owned()]);
+    assert!(summary_before.iter().any(|s| s.contains("Remove tags")));
+
+    // Check Clear tags -> closes remove_tags picker/tray, disables remove_tags input/picker, keeps add_tags enabled.
+    let (cx, cy) = rt.find("bulk-clear-tags").expect("bulk-clear-tags");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+    assert!(rt.state.tools.bulk.clear_tags);
+    assert!(rt.find("bulk-tray-remove_tags").is_none());
+    assert!(!can_focus_input(&mut rt, "bulk-input-remove_tags"));
+    assert!(!is_focusable(&rt, "bulk-pick-toggle-remove_tags"));
+    assert!(can_focus_input(&mut rt, "bulk-input-add_tags"));
+
+    // Even if remove_tags combo state were open while clear_tags is true, has_open_popover stays false
+    // and close_field_picker closes it cleanly.
+    rt.state
+        .tools
+        .bulk
+        .pick_combos
+        .entry("remove_tags".into())
+        .or_default()
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(!rt.state.tools.bulk.has_open_popover());
+    rt.state.tools.bulk.close_field_picker("remove_tags");
+    assert!(
+        !rt.state
+            .tools
+            .bulk
+            .pick_combos
+            .get("remove_tags")
+            .is_some_and(rune_kit::ComboboxState::is_open),
+        "close_field_picker must close remove_tags combobox"
+    );
+
+    // build_spec skips remove_tags when clear_tags is true, while preserving add_tags.
+    let (spec_cleared, summary_cleared) = rt.state.tools.bulk.build_spec();
+    assert!(spec_cleared.clear_tags);
+    assert_eq!(spec_cleared.add_tags, vec!["Archive".to_owned()]);
+    assert!(spec_cleared.remove_tags.is_empty());
+    assert!(!summary_cleared.iter().any(|s| s.contains("Remove tags")));
+
+    // Unchecking Clear tags re-enables remove_tags and includes it in build_spec again.
+    let (cx, cy) = rt.find("bulk-clear-tags").expect("bulk-clear-tags");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+    assert!(!rt.state.tools.bulk.clear_tags);
+    assert!(can_focus_input(&mut rt, "bulk-input-remove_tags"));
+    assert!(is_focusable(&rt, "bulk-pick-toggle-remove_tags"));
+    let (spec_after, _) = rt.state.tools.bulk.build_spec();
+    assert_eq!(spec_after.remove_tags, vec!["Draft".to_owned()]);
+}
+
+#[test]
+fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
+    let (_dir, lib) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 1200.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let segment_focusable = |rt: &rune::Runtime<State>, suffix: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing {suffix}"))
+            .focusable
+    };
+
+    // Ready: all 3 preset segments are enabled and clicking A4 updates page size.
+    for i in 0..3 {
+        assert!(segment_focusable(
+            &rt,
+            &format!("/conv-pdf-preset/segment{i}")
+        ));
+    }
+    let (x1, y1) = rt
+        .find("conv-pdf-preset/segment1")
+        .expect("conv-pdf-preset/segment1");
+    rt.pointer_down(x1, y1);
+    rt.pointer_up(x1, y1);
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.conversion_editor.as_ref().unwrap().page_preset(),
+        Some(1)
+    );
+
+    // Busy: all 3 preset segments are disabled and clicking segment2 does nothing.
+    rt.state.busy = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    for i in 0..3 {
+        assert!(
+            !segment_focusable(&rt, &format!("/conv-pdf-preset/segment{i}")),
+            "conv-pdf-preset/segment{i} must be disabled while busy"
+        );
+    }
+    let (x2, y2) = rt
+        .find("conv-pdf-preset/segment2")
+        .expect("conv-pdf-preset/segment2");
+    rt.pointer_down(x2, y2);
+    rt.pointer_up(x2, y2);
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.conversion_editor.as_ref().unwrap().page_preset(),
+        Some(1),
+        "disabled PDF preset segment must ignore clicks while busy"
+    );
+}
+
+#[test]
+fn round12_details_and_kobo_metadata_wrap_unbroken_tokens_at_780px() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let long_token = "unbreakable_metadata_token_for_round12_wrap_anywhere_testing_0123456789abcdef0123456789abcdef";
+    let book_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Long Meta Book".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let mut fields = std::collections::BTreeMap::new();
+    let long_identifier = format!("isbn:{long_token}");
+    fields.insert("identifiers".into(), long_identifier.clone());
+    bindery_catalogue::edit(&lib_path, book_id, &fields, None).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 600.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.select(Some(book_id));
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Book Details metadata row wraps within the 780px viewport.
+    let detail_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_identifier.as_str()))
+        .expect("details identifiers text")
+        .rect;
+    assert!(
+        detail_rect[0] + detail_rect[2] <= 781.0,
+        "Book details metadata ({detail_rect:?}) must stay within 780px"
+    );
+
+    // 2. Kobo metadata row in Devices wraps within the 780px viewport.
+    let kobo_dir = dir.path().join("kobo");
+    fs::create_dir_all(&kobo_dir).unwrap();
+    let mut kobo_meta = std::collections::BTreeMap::new();
+    kobo_meta.insert("Publisher".into(), long_token.into());
+    rt.state.devices.set_mounted_folder(
+        kobo_dir,
+        vec![bindery_devices::DeviceBook {
+            title: "Kobo Book".into(),
+            authors: vec!["Author".into()],
+            path: "kobo.kepub.epub".into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: Some(Box::new(bindery_devices::kobo_catalogue::KoboBook {
+                content_id: "file:///mnt/onboard/kobo.kepub.epub".into(),
+                mime: "application/epub+zip".into(),
+                available_file: true,
+                sideloaded: true,
+                allows_shelves: true,
+                metadata: kobo_meta,
+            })),
+        }],
+        None,
+    );
+    rt.state.devices.mounted_selected = Some(0);
+    rt.state.devices.visible = true;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let kobo_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_token))
+        .expect("kobo publisher text")
+        .rect;
+    assert!(
+        kobo_rect[0] + kobo_rect[2] <= 781.0,
+        "Kobo metadata ({kobo_rect:?}) must stay within 780px"
+    );
+}
