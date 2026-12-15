@@ -10,8 +10,8 @@ bindery-providers = { path = "../providers" }
 bindery-formats = { path = "../formats" }
 bindery-catalogue = { path = "../catalogue" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "b9ddb13e25a0a859f0fca990a236d8558ae56687", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "b9ddb13e25a0a859f0fca990a236d8558ae56687", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e7e610c7c8de2fa0603193dbc2730f2590a78f6b", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e7e610c7c8de2fa0603193dbc2730f2590a78f6b", default-features = false }
 bindery-devices = { path = "../devices" }
 tempfile = "3"
 serde_json = "1"
@@ -20,9 +20,9 @@ serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "b9ddb13e25a0a859f0fca990a236d8558ae56687" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "b9ddb13e25a0a859f0fca990a236d8558ae56687" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "b9ddb13e25a0a859f0fca990a236d8558ae56687" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e7e610c7c8de2fa0603193dbc2730f2590a78f6b" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e7e610c7c8de2fa0603193dbc2730f2590a78f6b" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "e7e610c7c8de2fa0603193dbc2730f2590a78f6b" }
 
 [profile.dev]
 debug = 0
