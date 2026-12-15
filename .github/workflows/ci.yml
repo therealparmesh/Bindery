@@ -98,6 +98,12 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
 
+      # The packager's offline notices test reads Cargo metadata for desktop,
+      # including the pinned Rune git dependency. Populate Cargo's source cache
+      # before the crate-by-crate test loop reaches the packager.
+      - name: Fetch locked desktop dependency sources
+        run: cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
+
       - name: Run library and packager test suites (Unix)
         if: runner.os != 'Windows'
         run: |
