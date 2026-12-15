@@ -136,7 +136,7 @@ pub fn view(s: &State, p: Palette) -> El {
             }
             false
         })
-        .child(
+        .child(crate::theme::top_bar(
             row()
                 .w_full()
                 .center_y()
@@ -150,8 +150,7 @@ pub fn view(s: &State, p: Palette) -> El {
                     |s, _| {
                         s.protected = Pane::default();
                     },
-                )),
-        )
+                )), p))
         .child(
             row()
                 .w_full()

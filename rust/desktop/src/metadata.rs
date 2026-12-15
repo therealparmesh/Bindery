@@ -2518,7 +2518,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .child(
                     Card::new()
                         .accent(p.error)
-                        .title("Discard unsaved changes?", Some(&theme::WARNING_ICON))
+                        .title("Discard unsaved changes?", Some(&rune_kit::glyphs::WARNING))
                         .description("Your changes to this book’s metadata and cover will be lost.")
                         .action(button(
                             "metadata-discard-no",

@@ -311,15 +311,13 @@ pub(super) fn mount_dialog(prompt: &Prompt, busy: bool, p: Palette, overlays: &m
         .description(question)
         .close_disabled(busy)
         .on_close(|s: &mut State| s.devices.conversion = None)
-        .child(
+        .footer(
             row()
                 .key("device-convert-actions")
                 .w_full()
-                .px(18.)
-                .pb(16.)
                 .gap(8.)
                 .flex_wrap()
-                .child(rune::el().grow(1.))
+                .justify_end()
                 .child(button(
                     "device-convert-cancel",
                     "Cancel",

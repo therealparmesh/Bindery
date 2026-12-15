@@ -2,7 +2,7 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading, muted,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted,
         segmented_control, text_field, title_sm, tonal_button,
     },
 };
@@ -474,10 +474,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         return section_ui;
     };
     if let Some(warning) = &browser.catalogue_warning {
-        section_ui = section_ui.child(muted(warning.clone(), p).w_full().min_w(0.).wrap_anywhere());
+        section_ui = section_ui.child(crate::theme::reader_warning(warning, p));
     }
     if let Some(warning) = &browser.device.cover_warning {
-        section_ui = section_ui.child(muted(warning.clone(), p).w_full().min_w(0.).wrap_anywhere());
+        section_ui = section_ui.child(crate::theme::reader_warning(warning, p));
     }
     let mut conn_actions = row().gap(6.).flex_wrap().child(danger_button(
         "mtp-disconnect",
@@ -668,20 +668,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "Send to reader"
         };
         section_ui = section_ui
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.)
-                    .child(field_label("Selected book:", p))
-                    .child(
-                        muted(&book.title, p)
-                            .min_w(0.)
-                            .truncate()
-                            .grow(1.)
-                            .help(&book.title),
-                    ),
-            )
+            .child(super::selected_book_row(&book.title, p))
             .child(filled_button(
                 "mtp-send",
                 dest_label,
@@ -834,70 +821,53 @@ pub(super) fn view(s: &State, p: Palette) -> El {
 }
 
 pub(crate) fn confirm_remove_box(id: u64, display_name: &str, busy: bool, p: Palette) -> El {
-    col()
-        .key("mtp-confirm-remove-box")
-        .w_full()
-        .min_w(0.)
-        .gap(6.)
-        .child(
-            muted(format!("Remove “{display_name}” from reader?"), p)
-                .min_w(0.)
-                .wrap_anywhere(),
-        )
-        .child(
-            row()
-                .gap(6.)
-                .child(button(
-                    &format!("mtp-keep-{id}"),
-                    "Cancel",
-                    p,
-                    !busy,
-                    |s, _| {
-                        if let Some(b) = s.devices.mtp.live.as_mut() {
-                            b.pending_remove = None;
-                        }
-                    },
-                ))
-                .child(danger_button(
-                    &format!("mtp-confirm-{id}"),
-                    "Remove",
-                    p,
-                    !busy,
-                    true,
-                    move |s, _| {
-                        let Some(browser) = s.devices.mtp.live.clone() else {
-                            return;
-                        };
-                        let Some(entry) = browser.entries.iter().find(|e| e.id == id).cloned()
-                        else {
-                            return;
-                        };
-                        let Some(volume) = browser.volume.as_ref() else {
-                            return;
-                        };
-                        let volume = volume.id;
-                        let removed_label = browser
-                            .books
-                            .iter()
-                            .find(|b| b.entry.id == entry.id)
-                            .map(|b| b.title.clone())
-                            .unwrap_or_else(|| entry.name.clone());
-                        s.run("Removing book from reader…", move || {
-                            let folders = browser
-                                .books
-                                .iter()
-                                .find(|b| b.entry.id == entry.id)
-                                .map(|b| b.folders.as_slice())
-                                .unwrap_or(&browser.path);
-                            browser
-                                .device
-                                .remove(volume, folders, &entry)
-                                .map_err(|e| e.to_string())?;
-                            browser.reload_with_notice(Some(format!(
-                                "Removed “{removed_label}” from reader."
-                            )))
-                        });
-                    },
-                )),
-        )
+    crate::theme::confirmation(
+        format!("Remove “{display_name}” from reader?"),
+        button(&format!("mtp-keep-{id}"), "Cancel", p, !busy, |s, _| {
+            if let Some(b) = s.devices.mtp.live.as_mut() {
+                b.pending_remove = None;
+            }
+        }),
+        danger_button(
+            &format!("mtp-confirm-{id}"),
+            "Remove",
+            p,
+            !busy,
+            true,
+            move |s, _| {
+                let Some(browser) = s.devices.mtp.live.clone() else {
+                    return;
+                };
+                let Some(entry) = browser.entries.iter().find(|e| e.id == id).cloned() else {
+                    return;
+                };
+                let Some(volume) = browser.volume.as_ref() else {
+                    return;
+                };
+                let volume = volume.id;
+                let removed_label = browser
+                    .books
+                    .iter()
+                    .find(|b| b.entry.id == entry.id)
+                    .map(|b| b.title.clone())
+                    .unwrap_or_else(|| entry.name.clone());
+                s.run("Removing book from reader…", move || {
+                    let folders = browser
+                        .books
+                        .iter()
+                        .find(|b| b.entry.id == entry.id)
+                        .map(|b| b.folders.as_slice())
+                        .unwrap_or(&browser.path);
+                    browser
+                        .device
+                        .remove(volume, folders, &entry)
+                        .map_err(|e| e.to_string())?;
+                    browser
+                        .reload_with_notice(Some(format!("Removed “{removed_label}” from reader.")))
+                });
+            },
+        ),
+        p,
+    )
+    .key("mtp-confirm-remove-box")
 }

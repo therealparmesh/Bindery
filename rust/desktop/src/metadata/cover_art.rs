@@ -7,7 +7,7 @@ use crate::{
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, danger_button, muted, section, segmented_control,
-        text_field, title_sm, tonal_button,
+        text_field, tonal_button,
     },
 };
 use rune::{El, Tx, col, el, row};
@@ -258,27 +258,18 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
                 .chain(edition.identifiers.get("isbn").map(String::as_str))
                 .filter(|s| !s.is_empty())
                 .collect();
-            let mut row_el = col()
+            let row_el = rune_kit::ListRow::new(title)
                 .key(format!("metadata-edition-{index}"))
-                .role("button")
-                .label(title.to_owned())
-                .focusable(ready)
-                .focus_highlight(p.primary)
-                .w_full()
-                .padding(10.)
-                .gap(2.)
-                .radius(10.)
-                .fill(p.surface_container)
-                .hover(p.surface_container_high)
+                .description(details.join(", "))
+                .disabled(!ready)
                 .on_press(move |s: &mut State| {
                     if !s.busy {
                         s.select_edition(index);
                     }
                 })
-                .child(title_sm(title, p).truncate());
-            if !details.is_empty() {
-                row_el = row_el.child(muted(details.join(", "), p).truncate());
-            }
+                .build(kit)
+                .role("button")
+                .fill(p.surface_container);
             list = list.child(row_el);
         }
         art = art.child(list);
@@ -296,34 +287,25 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
             let title = format!("Kindle cover {}", i + 1);
             let (w, h) = edition.dimensions;
             let detail = format!("{w} × {h} px ({})", edition.asin);
-            let row_el = col()
+            let row_el = rune_kit::ListRow::new(&title)
                 .key(format!("kindle-edition-{i}"))
-                .role("button")
-                .label(format!("{title}, {w} by {h} pixels"))
-                .help(format!("ASIN: {}", edition.asin))
-                .focusable(ready)
-                .focus_highlight(p.primary)
-                .w_full()
-                .padding(10.)
-                .gap(2.)
-                .radius(10.)
-                .fill(if active {
-                    p.primary_container
-                } else {
-                    p.surface_container
-                })
-                .hover(if active {
-                    p.primary_container
-                } else {
-                    p.surface_container_high
-                })
+                .description(detail)
+                .selected(active)
+                .disabled(!ready)
                 .on_press(move |s: &mut State| {
                     if !s.busy {
                         let _ = s.set_cover_draft(Some(selected.clone()));
                     }
                 })
-                .child(title_sm(title, p).truncate())
-                .child(muted(detail, p).truncate());
+                .build(kit)
+                .role("button")
+                .label(format!("{title}, {w} by {h} pixels"))
+                .help(format!("ASIN: {}", edition.asin))
+                .fill(if active {
+                    p.primary_container
+                } else {
+                    p.surface_container
+                });
             list = list.child(row_el);
         }
         art = art.child(list);

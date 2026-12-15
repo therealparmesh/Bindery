@@ -1656,7 +1656,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     };
 
     if let Some((ids, _, summary)) = &bulk.confirm {
-        let mut bullets = col().w_full().px(18.).pb(12.).gap(4.);
+        let mut bullets = col().w_full().shrink_by(0.).gap(4.);
         for item in summary {
             bullets = bullets.child(muted(format!("• {item}"), p).min_w(0.).wrap_anywhere());
         }
@@ -1671,15 +1671,16 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             ))
             .close_disabled(s.busy)
             .on_close(|s: &mut State| s.tools.bulk.confirm = None)
+            .body_padded(true)
+            .body_scrollable(true)
             .child(bullets)
-            .child(
+            .footer(
                 row()
                     .key("bulk-confirm-card")
                     .w_full()
-                    .px(18.)
-                    .pb(16.)
                     .gap(8.)
-                    .child(rune::el().grow(1.))
+                    .flex_wrap()
+                    .justify_end()
                     .child(button("cancel-bulk", "Cancel", p, ready, |s, _| {
                         s.tools.bulk.confirm = None
                     }))

@@ -158,34 +158,35 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .map(|b| b.title.as_str())
                 .unwrap_or("Untitled book");
             let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            let content = col()
+                .w_full()
+                .gap(6.)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(title_sm(title, p).min_w(0.).truncate().grow(1.))
+                        .child(badge(&hit.format, BadgeTone::Subtle, p)),
+                )
+                .child(muted(&snippet, p).min_w(0.).wrap_anywhere());
             list_inner = list_inner.child(
-                col()
+                rune_kit::ListRow::new(title)
                     .key(format!("text-hit-{id}-{}", hit.format))
-                    .role("button")
-                    .label(title.to_owned())
-                    .focusable(ready)
-                    .focus_highlight(p.primary)
-                    .w_full()
-                    .padding(14.)
-                    .gap(6.)
-                    .radius(12.)
-                    .fill(p.surface_container_low)
-                    .border(1., p.outline_variant)
-                    .hover(p.surface_container_high)
+                    .title_with(move |_, _| content)
+                    .disabled(!ready)
                     .on_press(move |s: &mut State| {
                         if !s.busy {
                             s.reveal_library_book(id);
                         }
                     })
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(8.)
-                            .child(title_sm(title, p).min_w(0.).truncate().grow(1.))
-                            .child(badge(&hit.format, BadgeTone::Subtle, p)),
-                    )
-                    .child(muted(snippet, p).min_w(0.).wrap_anywhere()),
+                    .build(theme::kit_ref(p))
+                    .role("button")
+                    .description(format!("{} — {snippet}", hit.format))
+                    .padding(14.)
+                    .radius(12.)
+                    .fill(p.surface_container_low)
+                    .border(1., p.outline_variant),
             );
         }
         if results.hits.is_empty() {

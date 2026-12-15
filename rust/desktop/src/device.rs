@@ -6,8 +6,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading,
-        headline, muted, text_field, tonal_button,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
+        text_field, tonal_button,
     },
 };
 use bindery_devices::{
@@ -1371,7 +1371,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
             ));
         }
         if let Some(warning) = &w.advertisement_warning {
-            active = active.child(muted(warning, p).w_full().min_w(0.).wrap_anywhere());
+            active = active.child(crate::theme::reader_warning(warning, p));
         }
         if let Some(name) = &d.reader {
             active = active.child(
@@ -1496,35 +1496,22 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 && let Some(book) = d.selected.and_then(|i| d.remote.get(i))
             {
                 active = active.child(
-                    col()
-                        .key("wireless-confirm-delete-box")
-                        .w_full()
-                        .min_w(0.)
-                        .gap(6.)
-                        .child(
-                            muted(format!("Remove “{}” from reader?", book.title), p)
-                                .min_w(0.)
-                                .wrap_anywhere(),
-                        )
-                        .child(
-                            row()
-                                .gap(6.)
-                                .child(button(
-                                    "wireless-cancel-delete",
-                                    "Cancel",
-                                    p,
-                                    true,
-                                    |s, _| s.devices.confirm_delete = false,
-                                ))
-                                .child(danger_button(
-                                    "wireless-confirm-delete",
-                                    "Remove",
-                                    p,
-                                    !s.busy,
-                                    true,
-                                    |s, _| s.delete_wireless(),
-                                )),
+                    crate::theme::confirmation(
+                        format!("Remove “{}” from reader?", book.title),
+                        button("wireless-cancel-delete", "Cancel", p, true, |s, _| {
+                            s.devices.confirm_delete = false
+                        }),
+                        danger_button(
+                            "wireless-confirm-delete",
+                            "Remove",
+                            p,
+                            !s.busy,
+                            true,
+                            |s, _| s.delete_wireless(),
                         ),
+                        p,
+                    )
+                    .key("wireless-confirm-delete-box"),
                 );
             }
             if d.remote.len() > 5 || !d.wireless_filter.text.is_empty() {
@@ -1833,6 +1820,15 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
     )
 }
 
+fn selected_book_row(title: &str, p: Palette) -> El {
+    rune_kit::DescriptionList::new()
+        .item_el(
+            "Selected book:",
+            muted(title, p).min_w(0.).w_full().truncate().help(title),
+        )
+        .build(crate::theme::kit_ref(p))
+}
+
 fn folder_card(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
@@ -1968,20 +1964,7 @@ fn folder_card(s: &State, p: Palette) -> El {
         } else {
             "folder"
         };
-        card_el = card_el.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(6.)
-                .child(field_label("Selected book:", p))
-                .child(
-                    muted(&b.title, p)
-                        .min_w(0.)
-                        .truncate()
-                        .grow(1.)
-                        .help(&b.title),
-                ),
-        );
+        card_el = card_el.child(selected_book_row(&b.title, p));
         send_row = send_row.child(filled_button(
             "send",
             &format!("Send to {dest_label}"),
@@ -2004,6 +1987,7 @@ fn folder_card(s: &State, p: Palette) -> El {
     }
     let selected = d.mounted_selected.and_then(|i| d.books.get(i));
     if let Some(info) = selected.and_then(|b| b.kobo.as_deref()) {
+        let mut rows = Vec::new();
         for (key, label) in [
             ("Series", "Series"),
             ("SeriesNumber", "Number"),
@@ -2017,14 +2001,11 @@ fn folder_card(s: &State, p: Palette) -> El {
             ("Description", "Description"),
         ] {
             if let Some(v) = info.metadata.get(key).filter(|s| !s.is_empty()) {
-                card_el = card_el.child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .child(field_label(&format!("{label}:"), p))
-                        .child(muted(v, p).min_w(0.).wrap_anywhere().grow(1.)),
-                );
+                rows.push((label.to_owned(), v.clone()));
             }
+        }
+        if !rows.is_empty() {
+            card_el = card_el.child(crate::theme::metadata_list(rows, p));
         }
         if !info.available_file {
             card_el = card_el.child(muted(
@@ -2062,31 +2043,22 @@ fn folder_card(s: &State, p: Palette) -> El {
         let path = folder.join(&book.path);
         if d.confirm_mounted.as_ref() == Some(&path) {
             card_el = card_el.child(
-                col()
-                    .key("mounted-confirm-remove-box")
-                    .w_full()
-                    .min_w(0.)
-                    .gap(6.)
-                    .child(
-                        muted(format!("Remove “{}” from reader?", book.title), p)
-                            .min_w(0.)
-                            .wrap_anywhere(),
-                    )
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child(button("mounted-keep", "Cancel", p, !s.busy, |s, _| {
-                                s.devices.confirm_mounted = None
-                            }))
-                            .child(danger_button(
-                                "mounted-confirm-remove",
-                                "Remove",
-                                p,
-                                !s.busy,
-                                true,
-                                |s, _| s.remove_mounted(),
-                            )),
+                crate::theme::confirmation(
+                    format!("Remove “{}” from reader?", book.title),
+                    button("mounted-keep", "Cancel", p, !s.busy, |s, _| {
+                        s.devices.confirm_mounted = None
+                    }),
+                    danger_button(
+                        "mounted-confirm-remove",
+                        "Remove",
+                        p,
+                        !s.busy,
+                        true,
+                        |s, _| s.remove_mounted(),
                     ),
+                    p,
+                )
+                .key("mounted-confirm-remove-box"),
             );
         } else {
             card_el = card_el.child(danger_button(

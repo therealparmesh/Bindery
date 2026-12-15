@@ -24,7 +24,7 @@ fn mount_overlays(
 ) -> El {
     let kit = theme::kit_ref(p);
     if s.shortcuts_open {
-        mount_shortcuts_dialog(p, kit, cx.window_size().1, &mut overlays);
+        mount_shortcuts_dialog(p, kit, &mut overlays);
     }
     if allow_cover_preview
         && s.cover_lightbox
@@ -707,7 +707,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     }
 }
 
-fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, height: f32, overlays: &mut Vec<El>) {
+fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El>) {
     type ShortcutGroup<'a> = (&'a str, &'a [(&'a [&'a str], &'a str)]);
     let modifier = if cfg!(target_os = "macos") {
         "Cmd"
@@ -774,37 +774,16 @@ fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, height: f32, overlays
             );
         }
     }
-    let body = col()
-        .key("shortcuts-overlay")
-        .w_full()
-        .px(18.)
-        .pb(16.)
-        .gap(10.)
-        .child(
-            col()
-                .key("shortcuts-scroll")
-                .w_full()
-                .max_h((height - 204.).clamp(160., 440.))
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(rows)
-                .scroll_bar(kit),
-        )
-        .child(row().w_full().pt(4.).child(el().grow(1.)).child(button(
-            "close-shortcuts",
-            "Close",
-            p,
-            true,
-            |s, _| s.shortcuts_open = false,
-        )));
     rune_kit::Dialog::new("shortcuts", "Keyboard shortcuts & gestures")
         .description("Drag books out of Bindery to export files, or drop ebooks and covers directly onto the window.")
         .open(true)
         .width(560.)
         .fit()
         .on_close(|s: &mut State| s.shortcuts_open = false)
-        .child(body)
+        .body_scrollable(true)
+        .body_padded(true)
+        .child(rows.key("shortcuts-overlay"))
+        .footer(button("close-shortcuts", "Close", p, true, |s, _| s.shortcuts_open = false))
         .build(kit, overlays);
 }
 
@@ -1476,32 +1455,9 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
         } else {
             book.authors.join(" & ")
         };
-        let mut card_item = col()
-            .key(format!("book-{id}"))
-            .role("button")
-            .label(book.title.clone())
-            .focusable(true)
-            .focus_highlight(p.primary)
-            .w(140.)
-            .padding(10.)
+        let mut content = col()
+            .w_full()
             .gap(6.)
-            .radius(12.)
-            .fill(if chosen {
-                p.primary_container
-            } else if checked {
-                p.secondary_container.alpha(0.55)
-            } else {
-                p.surface_container_low
-            })
-            .border(
-                if chosen { 2. } else { 1. },
-                if chosen { p.primary } else { p.outline_variant },
-            )
-            .hover(if chosen {
-                p.primary_container
-            } else {
-                p.surface_container_high
-            })
             .child(cover_el)
             .child(
                 text(&book.title)
@@ -1514,7 +1470,7 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
                     .truncate(),
             )
             .child(
-                text(author_line)
+                text(&author_line)
                     .font(TextStyle::new(11., 440.))
                     .color(if chosen {
                         p.on_primary_container.alpha(0.8)
@@ -1524,9 +1480,12 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
                     .truncate(),
             );
         if on_dev {
-            card_item = card_item.child(badge("On device", BadgeTone::Success, p));
+            content = content.child(badge("On device", BadgeTone::Success, p));
         }
-        card_item = card_item
+        let card_item = rune_kit::ListRow::new(&book.title)
+            .key(format!("book-{id}"))
+            .selected(chosen || checked)
+            .title_with(move |_, _| content)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if !s.busy {
                     let mods = tx.mods();
@@ -1539,6 +1498,27 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
                     }
                 }
             })
+            .build(kit)
+            .role("button")
+            .description(if on_dev {
+                format!("{author_line}, On device")
+            } else {
+                author_line
+            })
+            .w(140.)
+            .padding(10.)
+            .radius(12.)
+            .fill(if chosen {
+                p.primary_container
+            } else if checked {
+                p.secondary_container.alpha(0.55)
+            } else {
+                p.surface_container_low
+            })
+            .border(
+                if chosen { 2. } else { 1. },
+                if chosen { p.primary } else { p.outline_variant },
+            )
             .on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if !s.busy {
                     s.select(Some(id));
@@ -2200,7 +2180,7 @@ fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
         .accent(p.primary)
         .title(
             format!("Merge {}?", theme::plural(n, "book", "books")),
-            Some(&theme::INFO_ICON),
+            Some(&glyphs::INFO),
         )
         .description(format!(
             "Merge {} into “{target_title}”?",
@@ -2283,7 +2263,7 @@ fn removal_confirmation(s: &State, p: Palette) -> El {
         .accent(p.error)
         .title(
             format!("Remove {}?", theme::plural(n, "book", "books")),
-            Some(&theme::WARNING_ICON),
+            Some(&glyphs::WARNING),
         )
         .description(format!(
             "Move {} to library trash?",
@@ -2580,28 +2560,23 @@ fn catalogue(
 fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let cover_thumb = if let Some(cover) = &s.cover {
-        col()
-            .key("cover-preview-trigger")
-            .role("button")
-            .label("Preview cover full size")
-            .focusable(true)
-            .focus_highlight(p.primary)
-            .w(88.)
-            .h(132.)
-            .radius(8.)
-            .fill(p.surface_container_highest)
-            .border(1., p.outline_variant)
-            .shadow(2., 8., p.shadow)
-            .on_press(|s: &mut State| s.open_cover_lightbox())
-            .child(
-                el().key("cover")
-                    .role("img")
-                    .label("Book cover")
-                    .w(88.)
-                    .h(132.)
-                    .radius(8.)
-                    .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit),
-            )
+        IconButton::from_el(
+            el().key("cover")
+                .w(88.)
+                .h(132.)
+                .radius(8.)
+                .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit),
+        )
+        .variant(IconButtonVariant::Ghost)
+        .size_px(88., 132.)
+        .label("Preview cover full size")
+        .on_press(|s: &mut State| s.open_cover_lightbox())
+        .build(kit)
+        .key("cover-preview-trigger")
+        .radius(8.)
+        .fill(p.surface_container_highest)
+        .border(1., p.outline_variant)
+        .shadow(2., 8., p.shadow)
     } else {
         col()
             .w(88.)
@@ -2782,26 +2757,8 @@ fn details_metadata_section(
         .gap(6.)
         .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Book details", p));
-    for (k, v) in info_rows {
-        meta_box = meta_box.child(
-            row()
-                .w_full()
-                .gap(8.)
-                .child(
-                    text(format!("{k}:"))
-                        .font(TextStyle::new(12., 600.))
-                        .color(p.on_surface_variant),
-                )
-                .child(
-                    text(v)
-                        .font(TextStyle::new(12., 440.))
-                        .color(p.on_surface)
-                        .wrap()
-                        .min_w(0.)
-                        .wrap_anywhere()
-                        .grow(1.),
-                ),
-        );
+    if !info_rows.is_empty() {
+        meta_box = meta_box.child(theme::metadata_list(info_rows, p));
     }
     if let Some(text_body) = desc {
         let char_count = text_body.chars().count();
@@ -3007,7 +2964,7 @@ fn details_formats_section(
                 .child(
                     Card::new()
                         .accent(p.error)
-                        .title("Confirm format change", Some(&theme::WARNING_ICON))
+                        .title("Confirm format change", Some(&glyphs::WARNING))
                         .description(change.question())
                         .action(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
                             s.format_change = None
@@ -3253,7 +3210,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         panel.child(
             Card::new()
                 .accent(p.error)
-                .title("Remove book?", Some(&theme::WARNING_ICON))
+                .title("Remove book?", Some(&glyphs::WARNING))
                 .description(format!(
                     "Move “{}” and its formats to the library trash?",
                     book.title

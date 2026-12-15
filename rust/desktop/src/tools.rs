@@ -477,36 +477,17 @@ fn open_recover_dialog(_: &mut State, tx: &mut rune::Tx) {
 }
 
 fn recover_confirmation(path: &std::path::Path, ready: bool, p: Palette) -> El {
-    col()
-        .w_full()
+    rune_kit::Callout::warning()
+        .child(muted(format!(
+            "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
+            path.display()
+        ), p).w_full().min_w(0.).wrap_anywhere())
+        .action(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
+            s.tools.recover_folder = None
+        }))
+        .action(filled_button("confirm-rebuild", "Rebuild database", p, ready, |s, _| s.rebuild_library()))
+        .build(theme::kit_ref(p))
         .min_w(0.)
-        .gap(10.)
-        .child(
-            muted(
-                format!(
-                    "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
-                    path.display()
-                ),
-                p,
-            )
-            .w_full()
-            .min_w(0.)
-            .wrap_anywhere(),
-        )
-        .child(
-            row()
-                .gap(8.)
-                .child(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
-                    s.tools.recover_folder = None
-                }))
-                .child(filled_button(
-                    "confirm-rebuild",
-                    "Rebuild database",
-                    p,
-                    ready,
-                    |s, _| s.rebuild_library(),
-                )),
-        )
 }
 
 fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
@@ -1716,31 +1697,22 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
             let confirming_delete = !current_old.is_empty()
                 && s.tools.confirm_delete_category.as_deref() == Some(current_old);
             if confirming_delete {
-                col()
-                    .key("cat-confirm-delete")
-                    .w_full()
-                    .min_w(0.)
-                    .gap(8.)
-                    .child(
-                        muted(format!("Delete “{current_old}” from all books?"), p)
-                            .min_w(0.)
-                            .wrap_anywhere(),
-                    )
-                    .child(
-                        row()
-                            .gap(8.)
-                            .child(button("cat-delete-cancel", "Cancel", p, ready, |s, _| {
-                                s.tools.confirm_delete_category = None;
-                            }))
-                            .child(danger_button(
-                                "cat-delete-confirm",
-                                "Delete from library",
-                                p,
-                                ready,
-                                true,
-                                |s, _| s.apply_category_change(true),
-                            )),
-                    )
+                crate::theme::confirmation(
+                    format!("Delete “{current_old}” from all books?"),
+                    button("cat-delete-cancel", "Cancel", p, ready, |s, _| {
+                        s.tools.confirm_delete_category = None;
+                    }),
+                    danger_button(
+                        "cat-delete-confirm",
+                        "Delete from library",
+                        p,
+                        ready,
+                        true,
+                        |s, _| s.apply_category_change(true),
+                    ),
+                    p,
+                )
+                .key("cat-confirm-delete")
             } else {
                 row()
                     .gap(8.)

@@ -3,7 +3,7 @@
 
 use crate::State;
 use rune::{
-    Color, El, Icon, ScrollSpec, TextEdit, Tx, col, row, text,
+    Color, El, ScrollSpec, TextEdit, Tx, col, row, text,
     tok::{TextStyle, type_},
 };
 use rune_kit::{
@@ -12,42 +12,6 @@ use rune_kit::{
     SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput,
 };
 use std::sync::OnceLock;
-
-/// Warning triangle glyph for destructive confirmation cards.
-pub static WARNING_ICON: Icon = Icon {
-    name: "bindery-warning",
-    view: 16.0,
-    body: r#"<path d="M8 2.25L14.25 13.25H1.75L8 2.25Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M8 6.25V9.5M8 11.4V11.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
-};
-
-/// Information circle glyph for neutral confirmation and notice cards.
-pub static INFO_ICON: Icon = Icon {
-    name: "bindery-info",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.25"/><path d="M8 7.25V11.25M8 4.8V5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
-};
-
-/// Convert an sRGB channel (`0..=255`) into linear sRGB for Rune's [`Color`].
-#[inline]
-fn srgb_channel(byte: u8) -> f32 {
-    let c = f32::from(byte) / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// Construct a Rune linear-sRGB [`Color`] from a hex color (`0xRRGGBB`).
-#[inline]
-pub fn hex(rgb: u32) -> Color {
-    Color {
-        r: srgb_channel(((rgb >> 16) & 0xFF) as u8),
-        g: srgb_channel(((rgb >> 8) & 0xFF) as u8),
-        b: srgb_channel((rgb & 0xFF) as u8),
-        a: 1.0,
-    }
-}
 
 /// Complete tonal color scheme (Editorial Indigo seed `#3B5BA9`).
 #[derive(Clone, Copy, Debug)]
@@ -84,59 +48,59 @@ pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             dark: true,
-            surface: hex(0x121318),
-            surface_container_lowest: hex(0x0D0E13),
-            surface_container_low: hex(0x1A1B21),
-            surface_container: hex(0x1E1F26),
-            surface_container_high: hex(0x282A31),
-            surface_container_highest: hex(0x33353D),
-            on_surface: hex(0xE3E2E9),
-            on_surface_variant: hex(0xC6C5D0),
-            outline: hex(0x90909A),
-            outline_variant: hex(0x45464F),
-            primary: hex(0xB2C5FF),
-            on_primary: hex(0x002B73),
-            primary_container: hex(0x21428F),
-            on_primary_container: hex(0xDAE2FF),
-            secondary_container: hex(0x3E4659),
-            on_secondary_container: hex(0xDDE2F9),
-            tertiary_container: hex(0x553F5D),
-            on_tertiary_container: hex(0xF7D8FF),
-            error: hex(0xFFB4AB),
-            on_error: hex(0x690005),
-            error_container: hex(0x93000A),
-            on_error_container: hex(0xFFDAD6),
-            success_container: hex(0x00522A),
-            on_success_container: hex(0xC8F2D3),
+            surface: Color::srgb(0x121318),
+            surface_container_lowest: Color::srgb(0x0D0E13),
+            surface_container_low: Color::srgb(0x1A1B21),
+            surface_container: Color::srgb(0x1E1F26),
+            surface_container_high: Color::srgb(0x282A31),
+            surface_container_highest: Color::srgb(0x33353D),
+            on_surface: Color::srgb(0xE3E2E9),
+            on_surface_variant: Color::srgb(0xC6C5D0),
+            outline: Color::srgb(0x90909A),
+            outline_variant: Color::srgb(0x45464F),
+            primary: Color::srgb(0xB2C5FF),
+            on_primary: Color::srgb(0x002B73),
+            primary_container: Color::srgb(0x21428F),
+            on_primary_container: Color::srgb(0xDAE2FF),
+            secondary_container: Color::srgb(0x3E4659),
+            on_secondary_container: Color::srgb(0xDDE2F9),
+            tertiary_container: Color::srgb(0x553F5D),
+            on_tertiary_container: Color::srgb(0xF7D8FF),
+            error: Color::srgb(0xFFB4AB),
+            on_error: Color::srgb(0x690005),
+            error_container: Color::srgb(0x93000A),
+            on_error_container: Color::srgb(0xFFDAD6),
+            success_container: Color::srgb(0x00522A),
+            on_success_container: Color::srgb(0xC8F2D3),
             shadow: Color::BLACK.alpha(0.32),
         }
     } else {
         Palette {
             dark: false,
-            surface: hex(0xFAF9FD),
-            surface_container_lowest: hex(0xFFFFFF),
-            surface_container_low: hex(0xF4F3FA),
-            surface_container: hex(0xEEEDF4),
-            surface_container_high: hex(0xE8E7EF),
-            surface_container_highest: hex(0xE2E1EA),
-            on_surface: hex(0x1A1B21),
-            on_surface_variant: hex(0x45464F),
-            outline: hex(0x767680),
-            outline_variant: hex(0xC6C5D0),
-            primary: hex(0x3B5BA9),
-            on_primary: hex(0xFFFFFF),
-            primary_container: hex(0xDAE2FF),
-            on_primary_container: hex(0x001946),
-            secondary_container: hex(0xDDE2F9),
-            on_secondary_container: hex(0x141B2C),
-            tertiary_container: hex(0xF7D8FF),
-            on_tertiary_container: hex(0x27132F),
-            error: hex(0xBA1A1A),
-            on_error: hex(0xFFFFFF),
-            error_container: hex(0xFFDAD6),
-            on_error_container: hex(0x410002),
-            success_container: hex(0xC8F2D3),
-            on_success_container: hex(0x00210E),
+            surface: Color::srgb(0xFAF9FD),
+            surface_container_lowest: Color::srgb(0xFFFFFF),
+            surface_container_low: Color::srgb(0xF4F3FA),
+            surface_container: Color::srgb(0xEEEDF4),
+            surface_container_high: Color::srgb(0xE8E7EF),
+            surface_container_highest: Color::srgb(0xE2E1EA),
+            on_surface: Color::srgb(0x1A1B21),
+            on_surface_variant: Color::srgb(0x45464F),
+            outline: Color::srgb(0x767680),
+            outline_variant: Color::srgb(0xC6C5D0),
+            primary: Color::srgb(0x3B5BA9),
+            on_primary: Color::srgb(0xFFFFFF),
+            primary_container: Color::srgb(0xDAE2FF),
+            on_primary_container: Color::srgb(0x001946),
+            secondary_container: Color::srgb(0xDDE2F9),
+            on_secondary_container: Color::srgb(0x141B2C),
+            tertiary_container: Color::srgb(0xF7D8FF),
+            on_tertiary_container: Color::srgb(0x27132F),
+            error: Color::srgb(0xBA1A1A),
+            on_error: Color::srgb(0xFFFFFF),
+            error_container: Color::srgb(0xFFDAD6),
+            on_error_container: Color::srgb(0x410002),
+            success_container: Color::srgb(0xC8F2D3),
+            on_success_container: Color::srgb(0x00210E),
             shadow: Color::BLACK.alpha(0.08),
         }
     }
@@ -203,6 +167,12 @@ fn build_kits(dark: bool) -> CachedKits {
     base.c.border_hover = p.outline;
     base.c.std_text = p.on_surface;
     base.c.std_icon = p.on_surface;
+    base.c.info = StateColors {
+        bg: p.primary_container,
+        fg: p.on_primary_container,
+        border: p.primary.alpha(0.35),
+        icon: p.primary,
+    };
     base.c.danger = StateColors {
         bg: p.error_container,
         fg: p.on_error_container,
@@ -381,13 +351,12 @@ pub fn top_bar(content: El, p: Palette) -> El {
         .w_full()
         .fill(p.surface_container_low)
         .child(
-            row()
-                .w_full()
+            rune_kit::Toolbar::new()
+                .label("Page actions")
+                .center(content.min_w(0.))
+                .build(kit_ref(p))
                 .h(56.)
-                .px(20.)
-                .center_y()
-                .gap(10.)
-                .child(content),
+                .px(12.),
         )
         .child(Divider::horizontal().build(kit_ref(p)))
 }
@@ -448,6 +417,41 @@ pub fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
         BadgeTone::Tertiary => (&kits.badge_tertiary, BadgeVariant::Accent),
     };
     Badge::new(label).standard().variant(variant).build(kit)
+}
+
+pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
+    let mut list = rune_kit::DescriptionList::new()
+        .label_width(92.)
+        .column_gap(8.)
+        .row_gap(6.);
+    for (label, value) in rows {
+        list = list.item_el(
+            format!("{label}:"),
+            text(value)
+                .font(TextStyle::new(12., 440.))
+                .color(p.on_surface)
+                .wrap()
+                .wrap_anywhere()
+                .w_full()
+                .selectable(true),
+        );
+    }
+    list.build(kit_ref(p))
+}
+
+pub(crate) fn confirmation(message: String, cancel: El, confirm: El, p: Palette) -> El {
+    rune_kit::Callout::danger()
+        .child(muted(message, p).w_full().min_w(0.).wrap_anywhere())
+        .action(cancel)
+        .action(confirm)
+        .build(kit_ref(p))
+        .min_w(0.)
+}
+
+pub(crate) fn reader_warning(message: &str, p: Palette) -> El {
+    rune_kit::Callout::warning()
+        .child(muted(message, p).w_full().min_w(0.).wrap_anywhere())
+        .build(kit_ref(p))
 }
 
 pub fn card(p: Palette) -> El {
@@ -769,69 +773,49 @@ pub enum StatusLevel {
 /// [`rune_kit::Loader`] spinner when a background job is running.
 pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) -> El {
     let k = kit_ref(p);
-    let (fill, fg, border) = if busy {
-        (
-            p.primary_container,
-            p.on_primary_container,
-            p.primary.alpha(0.35),
-        )
+    let (mut banner, fg) = if busy {
+        (rune_kit::Callout::info(), p.on_primary_container)
     } else {
         match level {
-            StatusLevel::Error => (p.error_container, p.on_error_container, p.error.alpha(0.4)),
-            StatusLevel::Success => (
-                p.success_container,
-                p.on_success_container,
-                p.on_success_container.alpha(0.2),
-            ),
-            StatusLevel::Info => (p.surface_container_high, p.on_surface, p.outline_variant),
+            StatusLevel::Error => (rune_kit::Callout::danger(), p.on_error_container),
+            StatusLevel::Success => (rune_kit::Callout::success(), p.on_success_container),
+            StatusLevel::Info => (rune_kit::Callout::neutral(), p.on_surface),
         }
     };
-    let mut content = row().w_full().min_w(0.).center_y().gap(8.).shrink_by(0.);
     if busy {
-        content = content.child(Loader::new().size(15.).color(fg).build(k));
-    }
-    content = content.child(
-        text(message.to_owned())
-            .font(TextStyle::new(13., 500.))
-            .color(fg)
-            .wrap()
-            .min_w(0.)
-            .wrap_anywhere()
-            .grow(1.),
-    );
-    if !busy {
-        content = content.child(
-            row()
-                .key("status-dismiss")
-                .role("button")
+        banner = banner.leading(Loader::new().size(15.).color(fg).build(k));
+    } else {
+        banner = banner.hide_icon().trailing(
+            rune_kit::IconButton::new(k.glyph.close)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .side(28.)
                 .label("Dismiss message")
-                .focusable(true)
-                .focus_highlight(fg.alpha(0.2))
-                .w(28.)
-                .h(28.)
-                .radius(6.)
-                .center()
-                .hover(fg.alpha(0.14))
-                .on_press(|s: &mut State| {
-                    s.clear_message();
-                })
-                .child(rune::icon(k.glyph.close, 12.).color(fg)),
+                .skin_with(move |skin| skin.icon(fg).hover(fg.alpha(0.14)))
+                .on_press(|s: &mut State| s.clear_message())
+                .build(k)
+                .key("status-dismiss"),
         );
     }
-    col()
-        .key("status")
+    banner
         .role("status")
-        .w_full()
+        .child(
+            text(message)
+                .font(TextStyle::new(13., 500.))
+                .color(fg)
+                .wrap()
+                .w_full()
+                .wrap_anywhere(),
+        )
+        .build(k)
+        .key("status")
+        .center_y()
         .max_h(88.)
         .px(14.)
         .py(9.)
         .radius(10.)
-        .fill(fill)
-        .border(1., border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(content)
         .scroll_bar(k)
 }
 

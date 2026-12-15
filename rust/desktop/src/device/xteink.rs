@@ -762,47 +762,35 @@ pub(super) fn view(s: &State, p: Palette) -> El {
 pub(crate) fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
     let dir = dir.to_owned();
     let entry = e.clone();
-    col()
-        .key("xteink-confirm-box")
-        .w_full()
-        .min_w(0.)
-        .gap(8.)
-        .child(
-            muted(
-                format!(
-                    "Remove {}{} from this reader?",
-                    e.name,
-                    if e.folder {
-                        " and everything inside it"
-                    } else {
-                        ""
-                    }
-                ),
-                p,
-            )
-            .min_w(0.)
-            .wrap_anywhere(),
-        )
-        .child(
-            row()
-                .gap(6.)
-                .child(button("xteink-keep", "Cancel", p, !busy, |s, _| {
-                    s.devices.xteink.confirm = None
-                }))
-                .child(danger_button(
-                    "xteink-confirm",
-                    "Remove from reader",
-                    p,
-                    !busy,
-                    true,
-                    move |s, _| {
-                        let dir = dir.clone();
-                        let entry = entry.clone();
-                        s.xteink_work("Removing from X4…", None, move |r| {
-                            r.remove(&dir, &entry).map_err(|e| e.to_string())?;
-                            Ok(format!("Removed {}.", entry.name))
-                        });
-                    },
-                )),
-        )
+    crate::theme::confirmation(
+        format!(
+            "Remove {}{} from this reader?",
+            e.name,
+            if e.folder {
+                " and everything inside it"
+            } else {
+                ""
+            }
+        ),
+        button("xteink-keep", "Cancel", p, !busy, |s, _| {
+            s.devices.xteink.confirm = None
+        }),
+        danger_button(
+            "xteink-confirm",
+            "Remove from reader",
+            p,
+            !busy,
+            true,
+            move |s, _| {
+                let dir = dir.clone();
+                let entry = entry.clone();
+                s.xteink_work("Removing from X4…", None, move |r| {
+                    r.remove(&dir, &entry).map_err(|e| e.to_string())?;
+                    Ok(format!("Removed {}.", entry.name))
+                });
+            },
+        ),
+        p,
+    )
+    .key("xteink-confirm-box")
 }
