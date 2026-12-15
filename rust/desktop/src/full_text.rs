@@ -181,7 +181,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             .w_full()
                             .center_y()
                             .gap(8.)
-                            .child(title_sm(title, p).truncate().grow(1.))
+                            .child(title_sm(title, p).min_w(0.).truncate().grow(1.))
                             .child(badge(&hit.format, BadgeTone::Subtle, p)),
                     )
                     .child(muted(snippet, p)),

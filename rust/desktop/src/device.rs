@@ -1947,7 +1947,13 @@ fn folder_card(s: &State, p: Palette) -> El {
                 .center_y()
                 .gap(6.)
                 .child(field_label("Selected book:", p))
-                .child(muted(&b.title, p).truncate().grow(1.)),
+                .child(
+                    muted(&b.title, p)
+                        .min_w(0.)
+                        .truncate()
+                        .grow(1.)
+                        .help(&b.title),
+                ),
         );
         send_row = send_row.child(filled_button(
             "send",

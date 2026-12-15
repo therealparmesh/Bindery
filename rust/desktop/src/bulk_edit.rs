@@ -175,7 +175,9 @@ impl BulkState {
     }
 
     pub(crate) fn reset_fields(&mut self) {
+        let tab = self.tab;
         *self = Self::default();
+        self.tab = tab;
     }
 
     pub(crate) fn sync_custom_columns(
@@ -897,7 +899,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     "Auto-number series",
                     bulk.auto_number_series,
                     p,
-                    ready && !bulk.clear_series,
+                    ready && !bulk.clear_series && !bulk.series.text.trim().is_empty(),
                     |s| s.tools.bulk.auto_number_series = !s.tools.bulk.auto_number_series,
                 ))
                 .child(theme::switch_control(
@@ -925,7 +927,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     |s| s.tools.bulk.swap_title_author = !s.tools.bulk.swap_title_author,
                 )),
         );
-    if bulk.auto_number_series && !bulk.clear_series {
+    if bulk.auto_number_series && !bulk.clear_series && !bulk.series.text.trim().is_empty() {
         tab_body = tab_body.child(
             row()
                 .key("bulk-series-numbering-row")
@@ -1721,6 +1723,9 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 ))
                 .child(button("reset-bulk", "Clear fields", p, ready, |s, _| {
                     s.tools.bulk.reset_fields();
+                    if let Some(lib) = &s.library {
+                        s.tools.bulk.sync_custom_columns(&lib.custom_columns);
+                    }
                 })),
         )
 }

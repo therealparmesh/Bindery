@@ -227,6 +227,11 @@ impl State {
         self.preview_repair();
     }
     #[cfg(test)]
+    pub(crate) fn test_set_repair_previews(&mut self, rows: Vec<Preview>) {
+        self.tools.repair.previews = rows;
+        self.repair_page(0);
+    }
+    #[cfg(test)]
     pub(crate) fn test_commit_repair(&mut self) {
         self.commit_repair();
     }
@@ -539,7 +544,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .center_y()
                     .gap(8.)
                     .child(badge("Skipped", BadgeTone::Error, p))
-                    .child(muted(reason, p).grow(1.)),
+                    .child(muted(reason, p).min_w(0.).wrap_anywhere().grow(1.)),
             );
         } else if !preview.actionable() {
             results = results.child(badge("Up to date", BadgeTone::Success, p));

@@ -1006,6 +1006,8 @@ fn duplicate_groups(
                             ),
                             p,
                         )
+                        .min_w(0.)
+                        .wrap_anywhere()
                         .grow(1.),
                     )
                     .child(tonal_button(
@@ -1421,7 +1423,7 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 s.filter();
                             },
                         ))
-                        .child(muted(query, p).truncate().grow(1.))
+                        .child(muted(query, p).min_w(0.).truncate().grow(1.).help(query))
                         .child(button(
                             &format!("edit-search-{idx}"),
                             "Edit",
@@ -1923,7 +1925,7 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 .build(kit)
                                 .key(format!("open-vl-{idx}")),
                         )
-                        .child(muted(query, p).truncate().grow(1.))
+                        .child(muted(query, p).min_w(0.).truncate().grow(1.).help(query))
                         .child(button(
                             &format!("edit-vl-{idx}"),
                             "Edit",

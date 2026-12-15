@@ -8223,3 +8223,443 @@ fn round12_details_and_kobo_metadata_wrap_unbroken_tokens_at_780px() {
         "Kobo metadata ({kobo_rect:?}) must stay within 780px"
     );
 }
+
+#[test]
+fn round13_truncated_flex_rows_stay_within_780px_and_keep_actions_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let long_token = "unbreakable_round13_truncated_flex_row_token_0123456789abcdef0123456789abcdef0123456789abcdef";
+    let long_query = format!("title:{long_token}");
+    let book_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: long_token.into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    bindery_catalogue::saved::update(&lib_path, "LongSearch", Some(long_query.as_str())).unwrap();
+    bindery_catalogue::saved::update_virtual_library(
+        &lib_path,
+        "LongVL",
+        Some(long_query.as_str()),
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 640.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.select(Some(book_id));
+
+    // 1. Saved searches row keeps truncated query and Edit button inside 780px.
+    rt.state.tools_visible = true;
+    rt.state.tools.open_saved_searches_tab("");
+    rt.invalidate();
+    rt.frame(0.5);
+    let edit_search = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("edit-search-0"))
+        .expect("edit-search-0 button")
+        .rect;
+    assert!(
+        edit_search[0] + edit_search[2] <= 781.0,
+        "edit-search-0 ({edit_search:?}) must stay within 780px"
+    );
+    let search_query_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_query.as_str()))
+        .expect("saved search query text")
+        .rect;
+    assert!(
+        search_query_rect[0] + search_query_rect[2] <= edit_search[0] + 1.0,
+        "saved search query ({search_query_rect:?}) must not overlap edit-search-0 ({edit_search:?})"
+    );
+
+    // 2. Virtual libraries row keeps truncated query and Edit button inside 780px.
+    rt.state.tools.open_virtual_libraries_tab("");
+    rt.invalidate();
+    rt.frame(0.5);
+    let edit_vl = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("edit-vl-0"))
+        .expect("edit-vl-0 button")
+        .rect;
+    assert!(
+        edit_vl[0] + edit_vl[2] <= 781.0,
+        "edit-vl-0 ({edit_vl:?}) must stay within 780px"
+    );
+    let vl_query_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_query.as_str()))
+        .expect("virtual library query text")
+        .rect;
+    assert!(
+        vl_query_rect[0] + vl_query_rect[2] <= edit_vl[0] + 1.0,
+        "virtual library query ({vl_query_rect:?}) must not overlap edit-vl-0 ({edit_vl:?})"
+    );
+    rt.state.close_tools();
+
+    // 3. Full-text search hit keeps truncated title and format badge inside 780px.
+    rt.state.full_text = Some(crate::full_text::Pane::default());
+    rt.state
+        .text_results(bindery_catalogue::full_text::Results {
+            hits: vec![bindery_catalogue::full_text::Hit {
+                book_id,
+                format: "EPUB".into(),
+                snippet: "Matched excerpt".into(),
+            }],
+            unreadable: 0,
+        });
+    rt.invalidate();
+    rt.frame(0.5);
+    let ft_title_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_token))
+        .expect("full-text hit title")
+        .rect;
+    assert!(
+        ft_title_rect[0] + ft_title_rect[2] <= 781.0,
+        "full-text hit title ({ft_title_rect:?}) must stay within 780px"
+    );
+    rt.state.full_text = None;
+
+    // 4. Metadata lookup diff card keeps diff summary inside 780px.
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .expect("metadata editor")
+        .test_set_lookup_diff(vec![(
+            "publisher".into(),
+            "Publisher".into(),
+            "OldPublisherName".into(),
+            long_token.into(),
+        )]);
+    rt.invalidate();
+    rt.frame(0.5);
+    let diff_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref().is_some_and(|t| t.contains("→")))
+        .expect("lookup diff text")
+        .rect;
+    assert!(
+        diff_text[0] + diff_text[2] <= 781.0,
+        "lookup diff text ({diff_text:?}) must stay within 780px"
+    );
+    rt.state.editor = None;
+
+    // 5. Device folder card "Selected book:" keeps truncated title inside 780px.
+    let folder = dir.path().join("reader");
+    fs::create_dir_all(&folder).unwrap();
+    rt.state.devices.set_mounted_folder(folder, vec![], None);
+    rt.state.devices.visible = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    let sel_title = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_token))
+        .expect("selected book title in device folder card")
+        .rect;
+    assert!(
+        sel_title[0] + sel_title[2] <= 781.0,
+        "selected book title ({sel_title:?}) must stay within 780px"
+    );
+}
+
+#[test]
+fn round13_wrapped_dynamic_text_elements_wrap_anywhere_at_780px() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let long_title = "unbreakable_round13_hero_and_duplicate_title_0123456789abcdef0123456789abcdef0123456789abcdef";
+    let long_reason = "unbreakable_round13_repair_skipped_reason_0123456789abcdef0123456789abcdef0123456789abcdef";
+    let book_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: long_title.into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 640.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.select(Some(book_id));
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Details hero book title wraps within the 780px viewport.
+    let hero_title_rect = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.text.as_deref() == Some(long_title))
+        .max_by(|a, b| a.rect[0].total_cmp(&b.rect[0]))
+        .expect("details hero title")
+        .rect;
+    assert!(
+        hero_title_rect[0] + hero_title_rect[2] <= 781.0,
+        "details hero title ({hero_title_rect:?}) must stay within 780px"
+    );
+
+    // 2. Duplicate groups row wraps unbroken titles and keeps "Select to merge" inside 780px.
+    rt.state.tools_visible = true;
+    rt.state.tools.duplicate_groups = Some(vec![bindery_catalogue::bulk::DuplicateGroup {
+        reason: "Matching title".into(),
+        book_ids: vec![book_id],
+    }]);
+    rt.invalidate();
+    rt.frame(0.5);
+    let dup_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("dup-select-0"))
+        .expect("dup-select-0 button")
+        .rect;
+    assert!(
+        dup_btn[0] + dup_btn[2] <= 781.0,
+        "dup-select-0 ({dup_btn:?}) must stay within 780px"
+    );
+    let dup_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref().is_some_and(|t| t.contains(long_title)))
+        .expect("duplicate group text")
+        .rect;
+    assert!(
+        dup_text[0] + dup_text[2] <= dup_btn[0] + 1.0,
+        "duplicate group text ({dup_text:?}) must stay left of dup-select-0 ({dup_btn:?})"
+    );
+
+    // 3. Edition Repair Skipped reason wraps within the 780px viewport.
+    let (rx, ry) = rt.find("edition-repair").expect("edition-repair button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    let mut rows = bindery_repair::preview(
+        &lib_path,
+        &[999_999],
+        bindery_repair::Mode::Merge,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    rows[0].skipped = Some(long_reason.into());
+    rt.state.test_set_repair_previews(rows);
+    rt.invalidate();
+    rt.frame(0.5);
+    let skip_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(long_reason))
+        .expect("repair skipped reason text")
+        .rect;
+    assert!(
+        skip_rect[0] + skip_rect[2] <= 781.0,
+        "repair skipped reason ({skip_rect:?}) must stay within 780px"
+    );
+}
+
+#[test]
+fn round13_bulk_edit_autonumber_series_requires_non_empty_series() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Book A".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 950.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .focusable
+    };
+
+    // Blank series: switch disabled, numbering row hidden even if flag is stale-true.
+    assert!(
+        !is_focusable(&rt, "bulk-autonumber-series"),
+        "bulk-autonumber-series must be disabled when series is empty"
+    );
+    rt.state.tools.bulk.auto_number_series = true;
+    rt.state.tools.bulk.series = TextEdit::new("   ");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        !is_focusable(&rt, "bulk-autonumber-series"),
+        "bulk-autonumber-series must stay disabled for whitespace-only series"
+    );
+    assert!(
+        rt.find("bulk-series-numbering-row").is_none(),
+        "bulk-series-numbering-row must stay hidden when series is blank"
+    );
+
+    // Non-empty series: switch enabled and clicking toggles numbering row.
+    rt.state.tools.bulk.auto_number_series = false;
+    rt.state.tools.bulk.series = TextEdit::new("Culture");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        is_focusable(&rt, "bulk-autonumber-series"),
+        "bulk-autonumber-series must be enabled when series is non-empty"
+    );
+    assert!(rt.find("bulk-series-numbering-row").is_none());
+
+    let (sx, sy) = rt
+        .find("bulk-autonumber-series")
+        .expect("bulk-autonumber-series");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(rt.state.tools.bulk.auto_number_series);
+    assert!(
+        rt.find("bulk-series-numbering-row").is_some(),
+        "bulk-series-numbering-row must appear once series is set and auto-number is on"
+    );
+
+    // Setting clear_series disables the switch and hides the numbering row.
+    rt.state.tools.bulk.clear_series = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(!is_focusable(&rt, "bulk-autonumber-series"));
+    assert!(rt.find("bulk-series-numbering-row").is_none());
+}
+
+#[test]
+fn round13_bulk_edit_clear_fields_preserves_tab_and_resyncs_custom_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "shelf",
+        "Shelf",
+        "text",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "read_on",
+        "Read on",
+        "datetime",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Book A".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 950.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Custom;
+    rt.state.tools.bulk.authors = TextEdit::new("Changed Author");
+    rt.state
+        .tools
+        .bulk
+        .custom_values
+        .insert("#shelf".into(), TextEdit::new("A-42"));
+    rt.state.tools.bulk.custom_clears.insert("#read_on".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (rx, ry) = rt.find("reset-bulk").expect("reset-bulk button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+
+    assert!(
+        rt.state.tools.bulk.tab == crate::bulk_edit::BulkTab::Custom,
+        "Clear fields must stay on the Custom columns tab"
+    );
+    assert!(rt.state.tools.bulk.authors.text.is_empty());
+    assert!(rt.state.tools.bulk.custom_clears.is_empty());
+    assert_eq!(
+        rt.state
+            .tools
+            .bulk
+            .custom_values
+            .get("#shelf")
+            .map(|t| t.text.as_str()),
+        Some(""),
+        "Clear fields must re-sync editable text custom column entries"
+    );
+    assert!(
+        rt.state.tools.bulk.custom_dates.contains_key("#read_on"),
+        "Clear fields must re-sync editable datetime custom column states"
+    );
+
+    // Also preserves Search & replace tab when cleared from there.
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.state.tools.bulk.sr_search = TextEdit::new("old");
+    rt.invalidate();
+    rt.frame(0.5);
+    let (rx, ry) = rt.find("reset-bulk").expect("reset-bulk button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools.bulk.tab == crate::bulk_edit::BulkTab::SearchReplace,
+        "Clear fields must stay on the Search & replace tab"
+    );
+    assert!(rt.state.tools.bulk.sr_search.text.is_empty());
+}

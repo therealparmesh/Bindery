@@ -772,6 +772,11 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_lookup_diff(&mut self, rows: Vec<(String, String, String, String)>) {
+        self.lookup_diff = rows;
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         if FIELDS.iter().zip(&self.fields).any(|((k, _), f)| {
             let orig = self.original.get(*k).map(String::as_str).unwrap_or("");
@@ -1970,6 +1975,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
                 ))
                 .child(
                     muted(format!("{} → {}", short(before), short(after)), p)
+                        .min_w(0.)
                         .truncate()
                         .grow(1.),
                 ),

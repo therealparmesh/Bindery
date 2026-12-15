@@ -2594,7 +2594,9 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         text(&book.title)
             .font(TextStyle::new(17.5, 650.))
             .color(p.on_surface)
-            .wrap(),
+            .wrap()
+            .min_w(0.)
+            .wrap_anywhere(),
     );
 
     if book.authors.is_empty() {

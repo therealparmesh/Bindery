@@ -674,7 +674,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .center_y()
                     .gap(6.)
                     .child(field_label("Selected book:", p))
-                    .child(muted(&book.title, p).truncate().grow(1.)),
+                    .child(
+                        muted(&book.title, p)
+                            .min_w(0.)
+                            .truncate()
+                            .grow(1.)
+                            .help(&book.title),
+                    ),
             )
             .child(filled_button(
                 "mtp-send",
