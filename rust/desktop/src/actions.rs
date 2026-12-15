@@ -33,19 +33,9 @@ pub fn set_fields(dir: &Path, id: i64, changes: &[std::ffi::OsString]) -> Result
 }
 
 pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
-    let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
-    let parent = destination
-        .parent()
-        .ok_or("Invalid output path")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    if parent.starts_with(&canon_root) {
-        return Err(
-            "Save the converted file outside the managed library. Use Add books to import it."
-                .into(),
-        );
-    }
-    bindery_catalogue::conversion::convert(root, id, source, destination).map_err(|e| e.to_string())
+    let destination = export_destination(Some(root), destination)?;
+    bindery_catalogue::conversion::convert(root, id, source, &destination)
+        .map_err(|e| e.to_string())
 }
 
 pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {

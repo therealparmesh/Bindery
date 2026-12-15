@@ -356,7 +356,9 @@ impl State {
                     let remembered = bindery_catalogue::preferences::remember(&lib.root);
                     state.set_library(lib);
                     if let Err(e) = remembered {
-                        state.set_error(format!("Opened library. Could not remember it: {e}"));
+                        state.set_error(format!(
+                            "Library opened, but Bindery couldn’t save it to your recent list ({e})."
+                        ));
                     }
                 }
                 Err(e) => state.set_error(e),
@@ -522,11 +524,16 @@ impl State {
         self.library_device_connections();
         self.refresh_on_device_ids();
         self.tools.check_report = None;
+        self.tools.duplicate_groups = None;
         if self.tools_visible {
             self.refresh_trash();
         }
         self.editor = None;
+        let prev_selected = self.selected;
         self.filter();
+        if self.selected == prev_selected {
+            self.load_cover();
+        }
         if let Some(ed) = preserved_editor {
             self.editor = Some(ed);
         } else if let Some(target_id) = self.pending_edit_book.take()
@@ -721,11 +728,25 @@ impl State {
     pub(crate) fn poll_background_loads(&mut self) -> bool {
         let mut changed = self.poll_cover_loaders();
         if let Some(res) = self.trash_loader.take() {
-            self.apply_update(res, None);
+            match res {
+                Ok(Update::TrashLoaded(root, formats, ids)) => {
+                    if self.root().as_deref() == Some(root.as_path()) {
+                        self.tools.set_trash(formats, ids);
+                    }
+                }
+                Ok(_) => {}
+                Err(m) if !self.busy => self.set_error(m),
+                Err(_) => {}
+            }
             changed = true;
         }
         if let Some(res) = self.prefs_loader.take() {
-            self.apply_update(res, None);
+            match res {
+                Ok(Update::PrefsLoaded(loaded)) => self.apply_loaded_prefs(*loaded),
+                Ok(_) => {}
+                Err(m) if !self.busy => self.set_error(m),
+                Err(_) => {}
+            }
             changed = true;
         }
         if self.flush_pending_refresh() {
@@ -752,12 +773,14 @@ impl State {
             }
             Update::Catalogue(lib, message, level) => {
                 self.set_library(lib);
-                self.set_status(message, level);
+                if !(message.is_empty() && self.busy) {
+                    self.set_status(message, level);
+                }
             }
             Update::CreatedEmptyBook(lib, id) => {
                 self.pending_edit_book = Some(id);
                 self.set_library(lib);
-                self.set_success("Created empty book — edit its metadata and save.");
+                self.set_success("Empty book added. Edit its details and save changes.");
             }
             Update::LibraryCheck(report) => self.apply_library_check(report),
             Update::DeviceSendPrompt(prompt) => self.present_conversion_prompt(*prompt),
@@ -852,6 +875,8 @@ impl State {
                 self.clear_message();
             }
             Update::ReplaceDuplicateFormats(value) => {
+                self.prefs_loader.cancel();
+                self.tools.prefs.adding.replace_duplicate_formats = value;
                 if let Some(batch) = self.duplicate_review.as_mut() {
                     batch.set_replace(value);
                 }
@@ -1110,7 +1135,7 @@ impl State {
                     "Merged {} ({} added, {} moved to library trash).",
                     theme::plural(rep.merged_books, "book", "books"),
                     theme::plural(rep.added_formats, "format", "formats"),
-                    rep.removed_books
+                    theme::plural(rep.removed_books, "book", "books")
                 )
             } else {
                 format!(
@@ -1236,9 +1261,9 @@ impl State {
                     .map(|n| n.to_string_lossy().into_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "Library".into());
-                format!("Bindery · {name}")
+                format!("{name} — Bindery")
             }
-            None => "Bindery · Library".into(),
+            None => "Bindery".into(),
         };
         if title != self.last_window_title {
             self.last_window_title = title.clone();
@@ -1285,14 +1310,19 @@ impl State {
                 let rep = bindery_catalogue::bulk::embed_metadata(&root, &ids)
                     .map_err(|e| e.to_string())?;
                 let (msg, level) = if rep.errors.is_empty() {
-                    (
+                    let msg = if rep.skipped_formats == 0 {
                         format!(
-                            "Embedded metadata into {} ({} skipped).",
+                            "Embedded metadata into {}.",
+                            theme::plural(rep.updated_formats, "format", "formats")
+                        )
+                    } else {
+                        format!(
+                            "Embedded metadata into {} ({} unsupported).",
                             theme::plural(rep.updated_formats, "format", "formats"),
                             rep.skipped_formats
-                        ),
-                        theme::StatusLevel::Success,
-                    )
+                        )
+                    };
+                    (msg, theme::StatusLevel::Success)
                 } else {
                     (
                         format!(
@@ -1506,7 +1536,9 @@ impl State {
             let (message, level) = match bindery_catalogue::preferences::remember(&lib.root) {
                 Ok(()) => (String::new(), theme::StatusLevel::Info),
                 Err(e) => (
-                    format!("Opened library. Could not remember it: {e}"),
+                    format!(
+                        "Library opened, but Bindery couldn’t save it to your recent list ({e})."
+                    ),
                     theme::StatusLevel::Error,
                 ),
             };
@@ -1777,7 +1809,7 @@ impl State {
         self.bulk_panel = None;
         if candidates.is_empty() {
             self.set_error(format!(
-                "None of the selected books have a convertible source format lacking {}.",
+                "All selected books already have {} (or no convertible format).",
                 ext.to_uppercase()
             ));
             return;
@@ -1793,7 +1825,7 @@ impl State {
                 .collect();
             if jobs.is_empty() {
                 return Err(format!(
-                    "None of the selected books have a convertible source format lacking {}.",
+                    "All selected books already have {} (or no convertible format).",
                     ext.to_uppercase()
                 ));
             }
@@ -1932,7 +1964,7 @@ fn main() {
             s.sync_window(tx);
             zoom_changed || wireless_changed || job_changed || bg_changed
         }),
-        ..AppSpec::new("Bindery · Library", (1180.0, 760.0), State::init, ui::view)
+        ..AppSpec::new("Bindery", (1180.0, 760.0), State::init, ui::view)
     };
     let mut app = rune::App::new(spec)
         .on_popup_menu(|s: &mut State, req, _| {

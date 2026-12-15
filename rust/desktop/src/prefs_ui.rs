@@ -158,7 +158,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     let mode_row = row().child(segmented_control(
         "pref-automerge-mode",
         "When auto-merging an existing format",
-        &["Keep existing", "Overwrite", "New record"],
+        &["Keep existing", "Overwrite", "Add as new book"],
         automerge_selected,
         p,
         ready && st.adding.add_formats_to_existing,
@@ -176,10 +176,10 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .gap(12.)
         .child(heading("Adding books & devices", 18., p))
         .child(muted(
-            "Choose how to handle duplicate books and incompatible device formats.",
+            "Choose how to handle duplicate books and incompatible e-reader formats.",
             p,
         ))
-        .child(section("Duplicate handling on Add books", p))
+        .child(section("When adding duplicate books", p))
         .child(row().child(crate::theme::switch_control(
             "pref-automerge-toggle",
             "Auto-merge books with same author & title",
@@ -205,10 +205,10 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     };
     let adding_card = card_el
         .child(Divider::horizontal().build(kit).opacity(0.5))
-        .child(section("Device send behavior", p))
+        .child(section("Sending to e-readers", p))
         .child(row().child(crate::theme::switch_control(
             "pref-auto-convert-send",
-            "Auto-convert incompatible books before sending without asking",
+            "Automatically convert incompatible books before sending",
             st.auto_convert,
             p,
             ready,
@@ -284,20 +284,19 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         },
     ));
 
-    let source_note = match &st.calibre_dir {
-        Some(dir) => format!("Detected calibre settings folder: {}", dir.display()),
-        None => "Choose the folder that contains your calibre settings.".to_owned(),
+    let migrate_desc = match &st.calibre_dir {
+        Some(dir) => format!(
+            "Copy settings into Bindery without changing the original files. Detected Calibre settings folder: {}",
+            dir.display()
+        ),
+        None => "Copy settings into Bindery without changing the original files, or open existing Calibre libraries directly.".to_owned(),
     };
     let mut migrate_card = card(p)
         .key("prefs-migrate-calibre-card")
         .padding(20.)
         .gap(12.)
-        .child(heading("Migrate from calibre", 18., p))
-        .child(muted(
-            "Copy settings into Bindery without changing the original files. You can open existing calibre libraries directly.",
-            p,
-        ))
-        .child(muted(&source_note, p))
+        .child(heading("Migrate from Calibre", 18., p))
+        .child(muted(&migrate_desc, p))
         .child(migrate_actions);
 
     if !st.migrated_libraries.is_empty() {
@@ -326,7 +325,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         }
         migrate_card = migrate_card
             .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(section("calibre libraries found", p))
+            .child(section("Calibre libraries found", p))
             .child(libs_col);
     }
 
@@ -506,7 +505,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .gap(12.)
         .child(heading("Metadata & cover download", 18., p))
         .child(muted(
-            "Choose active online providers, Amazon store region, and merge behavior for Download metadata.",
+            "Choose which online catalogs to search when downloading book details and covers.",
             p,
         ))
         .child(section("Active metadata & cover sources", p))
@@ -518,7 +517,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .child(section("Result merging", p))
         .child(row().child(crate::theme::switch_control(
             "pref-md-append-comments",
-            "Append downloaded description to existing comments",
+            "Add downloaded descriptions below existing ones",
             m.append_comments,
             p,
             ready,
@@ -554,29 +553,27 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                 )
                 .build(kit),
         )
-        .child(
-            row().pt(4.).child(filled_button(
-                "pref-save-metadata",
-                "Save preferences",
-                p,
-                ready,
-                |s, _| {
-                    let max_tags: u32 = match s.tools.prefs.max_tags.text().trim().parse() {
-                        Ok(n) => n,
-                        Err(_) => {
-                            s.set_error("Maximum tags must be a non-negative whole number.");
-                            return;
-                        }
-                    };
-                    s.prefs_loader.cancel();
-                    s.tools.prefs.metadata.max_tags = max_tags;
-                    let metadata = s.tools.prefs.metadata.clone();
-                    s.run("Saving metadata download preferences…", move || {
-                        let providers = bindery_providers::Providers::new()?;
-                        metadata.save(&providers)?;
-                        Ok(Update::MetadataPrefsSaved)
-                    });
-                },
-            )),
-        )
+        .child(row().pt(4.).child(filled_button(
+            "pref-save-metadata",
+            "Save preferences",
+            p,
+            ready,
+            |s, _| {
+                let max_tags: u32 = match s.tools.prefs.max_tags.text().trim().parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        s.set_error("Maximum tags must be a non-negative whole number.");
+                        return;
+                    }
+                };
+                s.prefs_loader.cancel();
+                s.tools.prefs.metadata.max_tags = max_tags;
+                let metadata = s.tools.prefs.metadata.clone();
+                s.run("Saving metadata download preferences…", move || {
+                    let providers = bindery_providers::Providers::new()?;
+                    metadata.save(&providers)?;
+                    Ok(Update::MetadataPrefsSaved)
+                });
+            },
+        )))
 }

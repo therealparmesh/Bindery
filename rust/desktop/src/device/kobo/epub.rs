@@ -1,6 +1,7 @@
 //! KoboTouch preferences used while sending EPUBs.
 use super::*;
 use bindery_devices::kobo_send::Settings;
+use rune_kit::{NumberField, NumberFieldState};
 const LIMITS: [(&str, &str, u32); 4] = [
     ("kobo-hyphen-word", "Minimum word length (0 for off)", 0),
     (
@@ -17,7 +18,7 @@ const LIMITS: [(&str, &str, u32); 4] = [
 ];
 
 pub(crate) struct Editor {
-    limits: [TextEdit; 4],
+    limits: [NumberFieldState; 4],
     options: Settings,
     condition: TextEdit,
     formats: TextEdit,
@@ -42,7 +43,7 @@ impl Editor {
                 options.hyphenation_min_chars_after,
                 options.hyphenation_limit_lines,
             ]
-            .map(|v| TextEdit::new(v.to_string())),
+            .map(|v| NumberFieldState::new(Some(f64::from(v)))),
             condition: TextEdit::new(&options.template_for_kepubify),
             formats: TextEdit::new(options.format_map.as_deref().unwrap_or(defaults).join(", ")),
             css: edit("pid=-1"),
@@ -75,7 +76,7 @@ impl Editor {
             let mut limits = [0; 4];
             for (i, (_, label, min)) in LIMITS.iter().enumerate() {
                 limits[i] = self.limits[i]
-                    .text
+                    .text()
                     .trim()
                     .parse::<u32>()
                     .ok()
@@ -154,14 +155,14 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
             .flex_wrap()
             .child(toggle(
                 "kobo-kepubify",
-                "Convert EPUB to KEPUB",
+                "Convert EPUB to Kobo format (KEPUB)",
                 opts.kepubify,
                 true,
                 |o| &mut o.kepubify,
             ))
             .child(toggle(
                 "kobo-update-size",
-                "Update size when replacing",
+                "Update file size when replacing books",
                 opts.override_kobo_replace_existing,
                 true,
                 |o| &mut o.override_kobo_replace_existing,
@@ -194,12 +195,12 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     if opts.kepubify {
         controls = controls.child(
             rune_kit::Field::new()
-                .label("Conversion template (leave empty to convert all)")
+                .label("Only convert matching books (optional template)")
                 .control(text_field(
                     &e.condition,
                     "kobo-convert-condition",
-                    "Conversion template (empty converts all)",
-                    "",
+                    "Only convert matching books (optional template)",
+                    "Leave blank to convert all EPUBs",
                     p,
                     !s.busy,
                     |s: &mut State| {
@@ -230,19 +231,33 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
             ));
             if !opts.disable_hyphenation {
                 let mut limits = row().gap(12.).flex_wrap();
-                for (i, (key, label, _)) in LIMITS.into_iter().enumerate() {
+                for (i, (key, label, min)) in LIMITS.into_iter().enumerate() {
                     limits = limits.child(
                         rune_kit::Field::new()
                             .label(label)
                             .control(
-                                text_field(&e.limits[i], key, label, "", p, !s.busy, move |s| {
-                                    if let Some(ed) = s.devices.kobo_epub.as_mut() {
-                                        &mut ed.limits[i]
-                                    } else {
-                                        &mut s.scratch_edit
-                                    }
-                                })
-                                .w(120.),
+                                NumberField::new(&e.limits[i])
+                                    .label(label)
+                                    .integer()
+                                    .range(f64::from(min)..=20.0)
+                                    .allow_empty(false)
+                                    .step(1.0)
+                                    .stepper(true)
+                                    .width(Some(120.))
+                                    .caret_color(p.primary)
+                                    .disabled(s.busy)
+                                    .on_edit(move |s: &mut State| {
+                                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                                            &mut ed.limits[i]
+                                        } else {
+                                            &mut s.scratch_number
+                                        }
+                                    })
+                                    .on_focus_change(move |s: &mut State, focused, _| {
+                                        s.set_input_focus(key, focused)
+                                    })
+                                    .build(kit)
+                                    .key(key),
                             )
                             .build(kit)
                             .w(310.),
@@ -254,7 +269,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     }
     controls = controls.child(toggle(
         "kobo-modify-css",
-        "Use reader stylesheets",
+        "Apply custom styles (CSS)",
         opts.modify_css,
         true,
         |o| &mut o.modify_css,
@@ -309,6 +324,13 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
         row()
             .key("kobo-epub-actions")
             .gap(6.)
+            .child(button(
+                "kobo-cancel-epub-settings",
+                "Cancel",
+                p,
+                !s.busy,
+                |s, _| s.devices.kobo_epub = None,
+            ))
             .child(filled_button(
                 "kobo-save-epub-settings",
                 "Save transfer settings",
@@ -328,13 +350,6 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                         Err(msg) => s.set_error(msg),
                     }
                 },
-            ))
-            .child(button(
-                "kobo-cancel-epub-settings",
-                "Cancel",
-                p,
-                !s.busy,
-                |s, _| s.devices.kobo_epub = None,
             )),
     )
 }

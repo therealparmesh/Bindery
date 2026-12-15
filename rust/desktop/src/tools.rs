@@ -3,12 +3,12 @@ use crate::{
     BulkPanel, State, Update,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, elevated_card, filled_button, heading,
-        headline, muted, section, segmented_control, text_field, tonal_button,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
+        section, segmented_control, text_field, title_sm, tonal_button,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
-use rune_kit::{Field, ScrollBar, Sidebar, SidebarRow, SidebarSection};
+use rune_kit::{Divider, Field, ScrollBar, Sidebar, SidebarRow, SidebarSection};
 
 #[path = "repair_ui.rs"]
 mod repair_ui;
@@ -16,7 +16,8 @@ pub struct Tools {
     repair: repair_ui::RepairTools,
     catalog_title: TextEdit,
     catalog_fields: TextEdit,
-    catalog_sort: TextEdit,
+    catalog_sort: String,
+    catalog_sort_open: bool,
     label: TextEdit,
     name: TextEdit,
     kind: String,
@@ -24,6 +25,7 @@ pub struct Tools {
     kind_select_open: bool,
     multiple: bool,
     confirm_delete_column: Option<String>,
+    confirm_delete_category: Option<String>,
     cat_field: String,
     cat_old: TextEdit,
     cat_new: TextEdit,
@@ -61,7 +63,8 @@ impl Default for Tools {
             repair: Default::default(),
             catalog_title: TextEdit::new("My books"),
             catalog_fields: TextEdit::new("all"),
-            catalog_sort: TextEdit::new("id"),
+            catalog_sort: "id".into(),
+            catalog_sort_open: false,
             label: TextEdit::new(""),
             name: TextEdit::new(""),
             kind: "text".into(),
@@ -69,6 +72,7 @@ impl Default for Tools {
             kind_select_open: false,
             multiple: false,
             confirm_delete_column: None,
+            confirm_delete_category: None,
             cat_field: "tags".into(),
             cat_old: TextEdit::new(""),
             cat_new: TextEdit::new(""),
@@ -120,6 +124,7 @@ impl Tools {
         self.cat_field = field.to_owned();
         self.cat_old = TextEdit::new(value);
         self.cat_new = TextEdit::new("");
+        self.confirm_delete_category = None;
     }
     pub(crate) fn select_preferences_tab(&mut self) {
         self.tab = Tab::AddingPrefs;
@@ -139,6 +144,10 @@ impl State {
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
         self.tools.confirm_empty_trash = false;
+        self.tools.confirm_delete_column = None;
+        self.tools.confirm_delete_category = None;
+        self.tools.catalog_sort_open = false;
+        self.tools.kind_select_open = false;
         self.focused_inputs.clear();
         self.clear_message();
         if !self.tools.prefs.loaded {
@@ -190,6 +199,7 @@ impl State {
         self.tools.prefs.conversion_dirty = false;
         self.tools.prefs.metadata_dirty = false;
         self.tools.prefs.loaded = false;
+        self.devices.invalidate_settings_if_idle();
         self.reload_prefs();
         let msg = match (n_files, n_libs) {
             (0, 0) => "No calibre settings files or libraries were found to import.".into(),
@@ -363,6 +373,7 @@ impl State {
     }
     fn apply_category_change(&mut self, delete: bool) {
         let Some(root) = self.root() else { return };
+        self.tools.confirm_delete_category = None;
         let field = self.tools.cat_field.clone();
         let old = self.tools.cat_old.text.trim().to_owned();
         let new_val = (!delete)
@@ -414,6 +425,44 @@ fn tool_field(
         .build(kit)
 }
 
+fn open_recover_dialog(_: &mut State, tx: &mut rune::Tx) {
+    tx.open_folder(
+        crate::dialog("Choose the library folder to recover"),
+        |s: &mut State, answer, _| {
+            if let Some(path) = s.picked(answer) {
+                s.tools.recover_folder = Some(path);
+            }
+        },
+    );
+}
+
+fn recover_confirmation(path: &std::path::Path, ready: bool, p: Palette) -> El {
+    col()
+        .w_full()
+        .gap(10.)
+        .child(muted(
+            format!(
+                "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
+                path.display()
+            ),
+            p,
+        ))
+        .child(
+            row()
+                .gap(8.)
+                .child(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
+                    s.tools.recover_folder = None
+                }))
+                .child(filled_button(
+                    "confirm-rebuild",
+                    "Rebuild database",
+                    p,
+                    ready,
+                    |s, _| s.rebuild_library(),
+                )),
+        )
+}
+
 fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let mut recovery_card = card(p)
@@ -425,28 +474,7 @@ fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
             p,
         ));
     if let Some(path) = &s.tools.recover_folder {
-        recovery_card = recovery_card
-            .child(muted(
-                format!(
-                    "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
-                    path.display()
-                ),
-                p,
-            ))
-            .child(
-                row()
-                    .gap(8.)
-                    .child(filled_button(
-                        "confirm-rebuild",
-                        "Rebuild database",
-                        p,
-                        ready,
-                        |s, _| s.rebuild_library(),
-                    ))
-                    .child(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
-                        s.tools.recover_folder = None
-                    })),
-            );
+        recovery_card = recovery_card.child(recover_confirmation(path, ready, p));
     } else {
         recovery_card = recovery_card.child(
             row()
@@ -463,16 +491,7 @@ fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
                     "Recover library from backups…",
                     p,
                     ready,
-                    |_, tx| {
-                        tx.open_folder(
-                            crate::dialog("Choose the library folder to recover"),
-                            |s: &mut State, answer, _| {
-                                if let Some(path) = s.picked(answer) {
-                                    s.tools.recover_folder = Some(path);
-                                }
-                            },
-                        );
-                    },
+                    open_recover_dialog,
                 )),
         );
     }
@@ -517,128 +536,175 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
             }
         };
     let has_lib = s.library.is_some();
-    card(p).w(206.).min_h(0.).padding(4.).child(
-        Sidebar::new()
-            .label("Library tools")
-            .inset(6.0)
-            .row_gap(1.0)
-            .section(
-                SidebarSection::new("Organize & edit")
-                    .key("sec-organize")
-                    .row(nav_row(
-                        "bulk-edit",
-                        "Bulk metadata edit",
-                        s.tools.tab == Tab::Bulk,
-                        ready && has_lib,
-                        |s| {
-                            s.tools.bulk.confirm = None;
-                            s.tools.tab = Tab::Bulk;
-                        },
-                    ))
-                    .row(nav_row(
-                        "manage-categories",
-                        "Manage categories",
-                        s.tools.tab == Tab::Categories,
-                        ready && has_lib,
-                        |s| s.tools.tab = Tab::Categories,
-                    ))
-                    .row(nav_row(
-                        "virtual-libraries",
-                        "Virtual libraries",
-                        s.tools.tab == Tab::VirtualLibraries,
-                        ready && has_lib,
-                        |s| {
-                            let q = s.query.text.clone();
-                            s.tools.open_virtual_libraries_tab(&q);
-                        },
-                    ))
-                    .row(nav_row(
-                        "saved-searches",
-                        "Saved searches",
-                        s.tools.tab == Tab::Searches,
-                        ready && has_lib,
-                        |s| {
-                            s.tools.tab = Tab::Searches;
-                            s.tools.search_query = TextEdit::new(&s.query.text);
-                        },
-                    ))
-                    .row(nav_row(
-                        "custom-columns",
-                        "Custom columns",
-                        s.tools.tab == Tab::Columns,
-                        ready && has_lib,
-                        |s| {
-                            s.tools.confirm_delete_column = None;
-                            s.tools.tab = Tab::Columns;
-                        },
-                    )),
-            )
-            .section(
-                SidebarSection::new("Maintenance")
-                    .key("sec-maintenance")
-                    .row(nav_row(
-                        "library-settings",
-                        "Maintenance & integrity",
-                        matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
-                        ready,
-                        |s| {
-                            s.tools.tab = Tab::Library;
-                            s.refresh_trash();
-                        },
-                    )),
-            )
-            .section(
-                SidebarSection::new("Preferences")
-                    .key("sec-preferences")
-                    .row(nav_row(
-                        "prefs-adding",
-                        "Adding books",
-                        s.tools.tab == Tab::AddingPrefs,
-                        ready,
-                        |s| {
-                            if !s.tools.prefs.loaded {
-                                s.reload_prefs();
-                            }
-                            s.tools.tab = Tab::AddingPrefs;
-                        },
-                    ))
-                    .row(nav_row(
-                        "prefs-conversion",
-                        "Conversion",
-                        s.tools.tab == Tab::ConversionPrefs,
-                        ready,
-                        |s| {
-                            if !s.tools.prefs.loaded {
-                                s.reload_prefs();
-                            }
-                            s.tools.tab = Tab::ConversionPrefs;
-                        },
-                    ))
-                    .row(nav_row(
-                        "prefs-metadata",
-                        "Metadata download",
-                        s.tools.tab == Tab::MetadataPrefs,
-                        ready,
-                        |s| {
-                            if !s.tools.prefs.loaded {
-                                s.reload_prefs();
-                            }
-                            s.tools.tab = Tab::MetadataPrefs;
-                        },
-                    ))
-                    .row(nav_row(
-                        "export-settings",
-                        "Export & plugboards…",
-                        false,
-                        ready && s.library.is_some(),
-                        crate::export_settings::Editor::open,
-                    )),
-            )
-            .build(kit),
-    )
+    row()
+        .w(212.)
+        .min_h(0.)
+        .radius(12.)
+        .fill(p.surface_container_low)
+        .child(
+            col().grow(1.).min_w(0.).min_h(0.).padding(4.).child(
+                Sidebar::new()
+                    .label("Library tools")
+                    .inset(6.0)
+                    .row_gap(1.0)
+                    .section(
+                        SidebarSection::new("Organize & edit")
+                            .key("sec-organize")
+                            .row(nav_row(
+                                "bulk-edit",
+                                "Bulk metadata edit",
+                                s.tools.tab == Tab::Bulk,
+                                ready && has_lib,
+                                |s| {
+                                    s.tools.bulk.confirm = None;
+                                    s.tools.tab = Tab::Bulk;
+                                },
+                            ))
+                            .row(nav_row(
+                                "manage-categories",
+                                "Manage categories",
+                                s.tools.tab == Tab::Categories,
+                                ready && has_lib,
+                                |s| {
+                                    s.tools.confirm_delete_category = None;
+                                    s.tools.tab = Tab::Categories;
+                                },
+                            ))
+                            .row(nav_row(
+                                "virtual-libraries",
+                                "Virtual libraries",
+                                s.tools.tab == Tab::VirtualLibraries,
+                                ready && has_lib,
+                                |s| {
+                                    let q = s.query.text.clone();
+                                    s.tools.open_virtual_libraries_tab(&q);
+                                },
+                            ))
+                            .row(nav_row(
+                                "saved-searches",
+                                "Saved searches",
+                                s.tools.tab == Tab::Searches,
+                                ready && has_lib,
+                                |s| {
+                                    s.tools.tab = Tab::Searches;
+                                    if s.tools.search_query.text.trim().is_empty()
+                                        && !s.query.text.trim().is_empty()
+                                    {
+                                        s.tools.search_query = TextEdit::new(&s.query.text);
+                                    }
+                                },
+                            ))
+                            .row(nav_row(
+                                "custom-columns",
+                                "Custom columns",
+                                s.tools.tab == Tab::Columns,
+                                ready && has_lib,
+                                |s| {
+                                    s.tools.confirm_delete_column = None;
+                                    s.tools.tab = Tab::Columns;
+                                },
+                            )),
+                    )
+                    .section(
+                        SidebarSection::new("Maintenance")
+                            .key("sec-maintenance")
+                            .row(nav_row(
+                                "library-settings",
+                                "Maintenance & integrity",
+                                matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
+                                ready,
+                                |s| {
+                                    s.tools.tab = Tab::Library;
+                                    s.refresh_trash();
+                                },
+                            )),
+                    )
+                    .section(
+                        SidebarSection::new("Preferences")
+                            .key("sec-preferences")
+                            .row(nav_row(
+                                "prefs-adding",
+                                "Adding books",
+                                s.tools.tab == Tab::AddingPrefs,
+                                ready,
+                                |s| {
+                                    if !s.tools.prefs.loaded {
+                                        s.reload_prefs();
+                                    }
+                                    s.tools.tab = Tab::AddingPrefs;
+                                },
+                            ))
+                            .row(nav_row(
+                                "prefs-conversion",
+                                "Conversion",
+                                s.tools.tab == Tab::ConversionPrefs,
+                                ready,
+                                |s| {
+                                    if !s.tools.prefs.loaded {
+                                        s.reload_prefs();
+                                    }
+                                    s.tools.tab = Tab::ConversionPrefs;
+                                },
+                            ))
+                            .row(nav_row(
+                                "prefs-metadata",
+                                "Metadata download",
+                                s.tools.tab == Tab::MetadataPrefs,
+                                ready,
+                                |s| {
+                                    if !s.tools.prefs.loaded {
+                                        s.reload_prefs();
+                                    }
+                                    s.tools.tab = Tab::MetadataPrefs;
+                                },
+                            ))
+                            .row(nav_row(
+                                "export-settings",
+                                "Export & metadata rules…",
+                                false,
+                                ready && s.library.is_some(),
+                                crate::export_settings::Editor::open,
+                            )),
+                    )
+                    .build(kit),
+            ),
+        )
+        .child(Divider::vertical().build(kit).opacity(0.55))
 }
 
-fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
+const CATALOG_SORT_OPTIONS: [(&str, &str); 6] = [
+    ("timestamp", "Date added"),
+    ("title_sort", "Title"),
+    ("author_sort", "Author"),
+    ("rating", "Rating"),
+    ("size", "File size"),
+    ("id", "Book ID"),
+];
+
+fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>) -> El {
+    let kit = theme::kit_ref(p);
+    let sort_labels: [&str; 6] = CATALOG_SORT_OPTIONS.map(|(_, label)| label);
+    let current_sort_label = CATALOG_SORT_OPTIONS
+        .iter()
+        .find_map(|&(key, label)| (key == s.tools.catalog_sort).then_some(label))
+        .unwrap_or("Book ID");
+    let sort_select = rune_kit::Select::new("tools-catalog-sort", &sort_labels)
+        .label("Sort by")
+        .current(Some(current_sort_label))
+        .appearance(rune_kit::SelectAppearance::Field)
+        .width(180.)
+        .open(s.tools.catalog_sort_open)
+        .disabled(!ready)
+        .on_toggle(|s: &mut State| s.tools.catalog_sort_open = !s.tools.catalog_sort_open)
+        .on_close(|s: &mut State| s.tools.catalog_sort_open = false)
+        .on_choose(|s: &mut State, picked: &str, _| {
+            s.tools.catalog_sort_open = false;
+            if let Some(&(key, _)) = CATALOG_SORT_OPTIONS.iter().find(|&&(_, lbl)| lbl == picked) {
+                s.tools.catalog_sort = key.to_owned();
+            }
+        })
+        .build(kit, overlays);
+
     card(p)
         .padding(20.)
         .gap(12.)
@@ -670,34 +736,31 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
                         |s| &mut s.tools.catalog_title,
                         p,
                     )
-                    .grow(2.)
+                    .grow(1.)
                     .min_w(0.),
                 )
                 .child(
-                    tool_field(
-                        "tools-catalog-sort",
-                        "Sort by",
-                        &s.tools.catalog_sort,
-                        ready,
-                        |s| &mut s.tools.catalog_sort,
-                        p,
-                    )
-                    .grow(1.)
-                    .min_w(0.),
+                    Field::new()
+                        .label("Sort by")
+                        .control(sort_select)
+                        .build(kit)
+                        .w(180.),
                 ),
         )
-        .child(tool_field(
-            "tools-catalog-fields",
-            "Fields (all or comma-separated names)",
-            &s.tools.catalog_fields,
-            ready,
-            |s| &mut s.tools.catalog_fields,
-            p,
-        ))
-        .child(muted(
-            "Sort options: id, title_sort, author_sort, rating, size, or timestamp.",
-            p,
-        ))
+        .child(
+            Field::new()
+                .label("Included fields")
+                .control(text_field(
+                    &s.tools.catalog_fields,
+                    "tools-catalog-fields",
+                    "Included fields",
+                    "all, or e.g. title, authors, series, tags",
+                    p,
+                    ready,
+                    |s| &mut s.tools.catalog_fields,
+                ))
+                .build(kit),
+        )
         .child(
             row()
                 .gap(8.)
@@ -713,12 +776,10 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette) -> El {
                         let ids: Vec<_> = s.matches.iter().map(|&i| lib.books[i].id).collect();
                         let title = s.tools.catalog_title.text.clone();
                         let fields = s.tools.catalog_fields.text.clone();
-                        let sort = s.tools.catalog_sort.text.clone();
+                        let sort = s.tools.catalog_sort.clone();
                         let options = rune::FileDialogOptions {
                             file_name: Some("Catalogue.csv".to_owned()),
-                            ..crate::dialog(
-                                "Save catalogue as CSV, XML, BIB, EPUB, KEPUB, AZW3, MOBI, or PDF",
-                            )
+                            ..crate::dialog("Save book catalogue")
                         };
                         tx.save_file(options, move |s: &mut State, answer, _| {
                             if let Some(out) = s.picked(answer) {
@@ -764,7 +825,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
         .gap(12.)
         .child(heading("Maintenance & integrity", 17., p))
         .child(muted(
-            "Verify book files on disk, back up book metadata, generate catalogues, or repair bibliographic metadata.",
+            "Check library files, back up book details, export a book list, or repair metadata online.",
             p,
         ))
         .child(
@@ -775,7 +836,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     "catalogue",
                     "Generate catalogue…",
                     p,
-                    ready && s.library.is_some(),
+                    ready,
                     |s, _| s.tools.tab = Tab::Catalogue,
                 ))
                 .child(tonal_button(
@@ -818,7 +879,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     "check-library-files",
                     "Check library files",
                     p,
-                    ready && s.library.is_some(),
+                    ready,
                     |s, _| {
                         if let Some(root) = s.root() {
                             s.run("Checking library files…", move || {
@@ -833,7 +894,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     "find-duplicates",
                     "Find duplicate books",
                     p,
-                    ready && s.library.is_some(),
+                    ready,
                     |s, _| {
                         if let Some(lib) = &s.library {
                             let groups = bindery_catalogue::bulk::find_duplicates(lib);
@@ -856,7 +917,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
         );
 
     if let Some(groups) = &s.tools.duplicate_groups {
-        maint = maint.child(duplicate_groups(groups, ready, p));
+        maint = maint.child(duplicate_groups(s.library.as_ref(), groups, ready, p));
     }
     if let Some(report) = &s.tools.check_report {
         maint = maint.child(check_report(report, ready, p));
@@ -864,14 +925,21 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
     maint
 }
 
+fn book_label(lib: Option<&crate::Library>, id: i64) -> String {
+    lib.and_then(|l| l.books.iter().find(|b| b.id == id))
+        .map(|b| b.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("Book #{id}"))
+}
+
 fn duplicate_groups(
+    lib: Option<&crate::Library>,
     groups: &[bindery_catalogue::bulk::DuplicateGroup],
     ready: bool,
     p: Palette,
 ) -> El {
-    let mut dup_box = elevated_card(p)
+    let mut dup_box = theme::inset_panel(p)
         .key("duplicate-groups-box")
-        .w_full()
         .padding(14.)
         .gap(8.);
     if groups.is_empty() {
@@ -887,6 +955,7 @@ fn duplicate_groups(
         ));
         for (i, group) in groups.iter().take(20).enumerate() {
             let ids = group.book_ids.clone();
+            let titles: Vec<String> = ids.iter().map(|&id| book_label(lib, id)).collect();
             dup_box = dup_box.child(
                 row()
                     .key(format!("dup-group-{i}"))
@@ -899,10 +968,7 @@ fn duplicate_groups(
                                 "{} ({}: {})",
                                 group.reason,
                                 theme::plural(ids.len(), "book", "books"),
-                                ids.iter()
-                                    .map(|id| format!("#{id}"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
+                                titles.join(", ")
                             ),
                             p,
                         )
@@ -932,7 +998,7 @@ fn duplicate_groups(
 
 fn check_report(report: &bindery_catalogue::check::Report, ready: bool, p: Palette) -> El {
     let total: usize = report.values().map(Vec::len).sum();
-    let mut report_box = elevated_card(p).w_full().padding(14.).gap(6.);
+    let mut report_box = theme::inset_panel(p).padding(14.).gap(6.);
     if total == 0 {
         report_box = report_box.child(row().child(badge(
             "No problems found in library files.",
@@ -975,28 +1041,7 @@ fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
             p,
         ));
     if let Some(path) = &s.tools.recover_folder {
-        libraries_card = libraries_card
-            .child(muted(
-                format!(
-                    "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
-                    path.display()
-                ),
-                p,
-            ))
-            .child(
-                row()
-                    .gap(8.)
-                    .child(filled_button(
-                        "confirm-rebuild",
-                        "Rebuild database",
-                        p,
-                        ready,
-                        |s, _| s.rebuild_library(),
-                    ))
-                    .child(button("cancel-rebuild", "Cancel", p, ready, |s, _| {
-                        s.tools.recover_folder = None
-                    })),
-            );
+        libraries_card = libraries_card.child(recover_confirmation(path, ready, p));
     } else {
         libraries_card = libraries_card.child(
             row()
@@ -1004,9 +1049,9 @@ fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
                 .flex_wrap()
                 .child(button(
                     "import-folder-recursive",
-                    "Add folder recursively…",
+                    "Add books from folder…",
                     p,
-                    ready && s.library.is_some(),
+                    ready,
                     |_, tx| {
                         tx.open_folder(
                             crate::dialog("Choose a folder of ebooks to import recursively"),
@@ -1060,16 +1105,7 @@ fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
                     "Recover from backups…",
                     p,
                     ready,
-                    |_, tx| {
-                        tx.open_folder(
-                            crate::dialog("Choose the library folder to recover"),
-                            |s: &mut State, answer, _| {
-                                if let Some(path) = s.picked(answer) {
-                                    s.tools.recover_folder = Some(path);
-                                }
-                            },
-                        );
-                    },
+                    open_recover_dialog,
                 )),
         );
     }
@@ -1140,41 +1176,44 @@ impl State {
 fn trash_card(s: &State, ready: bool, p: Palette) -> El {
     if s.tools.removed_formats.is_empty() && s.tools.removed.is_empty() {
         return card(p)
-                .key("library-trash-empty")
-                .padding(18.)
-                .gap(6.)
-                .child(heading("Library trash is empty", 16., p))
-                .child(muted(
-                    "Removed books and formats appear here so you can restore or permanently purge them later.",
-                    p,
-                ));
+            .key("library-trash-empty")
+            .padding(18.)
+            .gap(6.)
+            .child(heading("Library trash is empty", 16., p))
+            .child(muted(
+                "Removed books and formats appear here so you can restore or permanently delete them later.",
+                p,
+            ));
     }
     let mut trash = card(p)
         .padding(18.)
         .gap(10.)
         .child(heading("Library trash", 17., p))
         .child(muted(
-            "Recently removed books and formats can be restored cleanly or permanently purged.",
+            "Recently removed books and formats can be restored or permanently deleted.",
             p,
         ));
     let mut items = row().w_full().gap(6.).flex_wrap();
     for (id, fmt) in &s.tools.removed_formats {
         let id = *id;
         let fmt = fmt.clone();
+        let title = book_label(s.library.as_ref(), id);
+        let notice_title = title.clone();
         items = items.child(tonal_button(
             &format!("restore-format-{id}-{fmt}"),
-            &format!("Restore {fmt} (book #{id})"),
+            &format!("Restore {fmt} ({title})"),
             p,
             ready,
             move |s, _| {
                 if let Some(root) = s.root() {
                     let fmt = fmt.clone();
+                    let notice_title = notice_title.clone();
                     s.run("Restoring format…", move || {
                         bindery_catalogue::restore_format(&root, id, &fmt)
                             .map_err(|e| e.to_string())?;
                         Ok(Update::Catalogue(
                             crate::Library::open(&root)?,
-                            format!("Restored {fmt} for book #{id}."),
+                            format!("Restored {fmt} for {notice_title}."),
                             theme::StatusLevel::Success,
                         ))
                     })
@@ -1183,9 +1222,10 @@ fn trash_card(s: &State, ready: bool, p: Palette) -> El {
         ));
     }
     for &id in &s.tools.removed {
+        let title = book_label(s.library.as_ref(), id);
         items = items.child(tonal_button(
             &format!("restore-{id}"),
-            &format!("Restore book #{id}"),
+            &format!("Restore {title}"),
             p,
             ready,
             move |s, _| s.restore_removed(id),
@@ -1197,6 +1237,9 @@ fn trash_card(s: &State, ready: bool, p: Palette) -> El {
             row()
                 .key("trash-confirm-empty")
                 .gap(8.)
+                .child(button("trash-empty-no", "Cancel", p, ready, |s, _| {
+                    s.tools.confirm_empty_trash = false
+                }))
                 .child(danger_button(
                     "trash-empty-yes",
                     "Permanently empty trash",
@@ -1206,10 +1249,7 @@ fn trash_card(s: &State, ready: bool, p: Palette) -> El {
                     |s, _| {
                         s.empty_library_trash();
                     },
-                ))
-                .child(button("trash-empty-no", "Cancel", p, ready, |s, _| {
-                    s.tools.confirm_empty_trash = false
-                })),
+                )),
         );
     } else {
         trash = trash.child(
@@ -1267,7 +1307,7 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .gap(12.)
         .child(heading("Saved searches", 17., p))
         .child(muted(
-            "Save frequently used library search expressions for one-click filtering.",
+            "Save frequently used search queries for one-click filtering.",
             p,
         ))
         .child(
@@ -1289,7 +1329,7 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 .child(
                     tool_field(
                         "tools-search-query",
-                        "Search expression",
+                        "Search query",
                         &s.tools.search_query,
                         ready,
                         |s| &mut s.tools.search_query,
@@ -1309,14 +1349,14 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     .key("saved-searches-empty")
                     .padding(18.)
                     .gap(6.)
-                    .child(section("Saved expressions", p))
+                    .child(section("Saved queries", p))
                     .child(muted(
-                        "No saved searches yet. Name a search expression above to save it for quick filtering.",
+                        "No saved searches yet. Name a search query above to save it for quick filtering.",
                         p,
                     )),
             );
         } else {
-            let mut list = card(p).padding(18.).child(section("Saved expressions", p));
+            let mut list = card(p).padding(18.).child(section("Saved queries", p));
             for (idx, (name, query)) in lib.saved_searches.iter().enumerate() {
                 let (label, value) = (name.clone(), query.clone());
                 let apply = query.clone();
@@ -1410,7 +1450,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
         .gap(12.)
         .child(heading("Create a custom metadata column", 17., p))
         .child(muted(
-            "Use a lowercase lookup name to refer to this column in searches and templates.",
+            "Pick a short lowercase lookup name (like shelf or status) to use in searches and templates.",
             p,
         ))
         .child(
@@ -1510,41 +1550,36 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                 let key_del = col_info.key.clone();
                 let confirming =
                     s.tools.confirm_delete_column.as_deref() == Some(col_info.key.as_str());
+                let type_badge = format!(
+                    "{}{}",
+                    custom_column_type_label(&col_info.kind),
+                    if col_info.multiple { " (multiple)" } else { "" }
+                );
                 let mut line = row()
                     .key(format!("col-row-{}", col_info.key))
                     .w_full()
                     .center_y()
                     .gap(8.)
-                    .child(badge(&col_info.key, BadgeTone::Neutral, p))
-                    .child(
-                        muted(
-                            format!(
-                                "{} · {}{}",
-                                col_info.name,
-                                custom_column_type_label(&col_info.kind),
-                                if col_info.multiple { " (multiple)" } else { "" }
-                            ),
-                            p,
-                        )
-                        .grow(1.),
-                    );
+                    .child(title_sm(&col_info.name, p))
+                    .child(badge(type_badge, BadgeTone::Neutral, p))
+                    .child(muted(&col_info.key, p).grow(1.));
                 if confirming {
                     let k = key_del;
                     line = line
-                        .child(danger_button(
-                            &format!("confirm-del-col-{}", col_info.key),
-                            "Confirm delete",
-                            p,
-                            ready,
-                            true,
-                            move |s, _| s.delete_column(k.clone()),
-                        ))
                         .child(button(
                             &format!("cancel-del-col-{}", col_info.key),
                             "Cancel",
                             p,
                             ready,
                             |s, _| s.tools.confirm_delete_column = None,
+                        ))
+                        .child(danger_button(
+                            &format!("confirm-del-col-{}", col_info.key),
+                            "Delete column",
+                            p,
+                            ready,
+                            true,
+                            move |s, _| s.delete_column(k.clone()),
                         ));
                 } else {
                     line = line.child(danger_button(
@@ -1584,6 +1619,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 s.tools.cat_field = k.to_owned();
                 s.tools.cat_old = TextEdit::new("");
                 s.tools.cat_new = TextEdit::new("");
+                s.tools.confirm_delete_category = None;
             }
         },
     ));
@@ -1616,7 +1652,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 .child(
                     tool_field(
                         "tools-cat-new",
-                        "New name (to rename)",
+                        "Rename to",
                         &s.tools.cat_new,
                         ready,
                         |s| &mut s.tools.cat_new,
@@ -1626,77 +1662,105 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     .min_w(0.),
                 ),
         )
-        .child(
-            row()
-                .gap(8.)
-                .child(filled_button(
-                    "cat-rename",
-                    "Rename across library",
-                    p,
-                    ready
-                        && !s.tools.cat_old.text.trim().is_empty()
-                        && !s.tools.cat_new.text.trim().is_empty(),
-                    |s, _| s.apply_category_change(false),
-                ))
-                .child(danger_button(
-                    "cat-delete",
-                    "Delete from library",
-                    p,
-                    ready && !s.tools.cat_old.text.trim().is_empty(),
-                    false,
-                    |s, _| s.apply_category_change(true),
-                )),
-        );
+        .child({
+            let current_old = s.tools.cat_old.text.trim();
+            let confirming_delete = !current_old.is_empty()
+                && s.tools.confirm_delete_category.as_deref() == Some(current_old);
+            if confirming_delete {
+                col()
+                    .key("cat-confirm-delete")
+                    .w_full()
+                    .gap(8.)
+                    .child(muted(format!("Remove “{current_old}” from all books?"), p))
+                    .child(
+                        row()
+                            .gap(8.)
+                            .child(button("cat-delete-cancel", "Cancel", p, ready, |s, _| {
+                                s.tools.confirm_delete_category = None;
+                            }))
+                            .child(danger_button(
+                                "cat-delete-confirm",
+                                "Remove everywhere",
+                                p,
+                                ready,
+                                true,
+                                |s, _| s.apply_category_change(true),
+                            )),
+                    )
+            } else {
+                row()
+                    .gap(8.)
+                    .child(filled_button(
+                        "cat-rename",
+                        "Rename across library",
+                        p,
+                        ready && !current_old.is_empty() && !s.tools.cat_new.text.trim().is_empty(),
+                        |s, _| s.apply_category_change(false),
+                    ))
+                    .child(danger_button(
+                        "cat-delete",
+                        "Delete from library",
+                        p,
+                        ready && !current_old.is_empty(),
+                        false,
+                        |s, _| {
+                            let val = s.tools.cat_old.text.trim().to_owned();
+                            if !val.is_empty() {
+                                s.tools.confirm_delete_category = Some(val);
+                            }
+                        },
+                    ))
+            }
+        });
     cards.push(form);
 
-    if s.library.is_some() {
-        let cats = s.all_categories();
-        let items = match s.tools.cat_field.as_str() {
-            "authors" => &cats.authors,
-            "series" => &cats.series,
-            "publisher" => &cats.publishers,
-            _ => &cats.tags,
-        };
-        if items.is_empty() {
-            cards.push(
-                card(p)
-                    .key("manage-categories-empty")
-                    .padding(18.)
-                    .gap(6.)
-                    .child(section("Existing values", p))
-                    .child(muted("No values found for this category yet.", p)),
-            );
-        } else {
-            let mut chips = row().w_full().gap(6.).flex_wrap();
-            for (i, (val, count)) in items.iter().take(60).enumerate() {
-                let picked = val.clone();
-                let active = s.tools.cat_old.text.trim().eq_ignore_ascii_case(val);
-                chips = chips.child(
-                    rune_kit::Button::new(format!("{val} ({count})"))
-                        .variant(if active {
-                            rune_kit::ButtonVariant::Neutral
-                        } else {
-                            rune_kit::ButtonVariant::Outline
-                        })
-                        .control_size(rune_kit::ControlSize::Small)
-                        .pressed(active)
-                        .disabled(!ready)
-                        .on_press(move |s: &mut State| {
-                            s.tools.cat_old = TextEdit::new(&picked);
-                        })
-                        .build(kit)
-                        .key(format!("cat-val-{i}")),
-                );
-            }
-            cards.push(
-                card(p)
-                    .key("manage-categories-list")
-                    .padding(18.)
-                    .gap(8.)
-                    .child(section("Existing values", p))
-                    .child(chips),
+    let cats = s.all_categories();
+    let items = match s.tools.cat_field.as_str() {
+        "authors" => &cats.authors,
+        "series" => &cats.series,
+        "publisher" => &cats.publishers,
+        _ => &cats.tags,
+    };
+    if items.is_empty() {
+        cards.push(
+            card(p)
+                .key("manage-categories-empty")
+                .padding(18.)
+                .gap(6.)
+                .child(section("Existing values", p))
+                .child(muted("No values found for this category yet.", p)),
+        );
+    } else {
+        let mut chips = row().w_full().gap(6.).flex_wrap();
+        for (i, (val, count)) in items.iter().take(60).enumerate() {
+            let picked = val.clone();
+            let active = s.tools.cat_old.text.trim().eq_ignore_ascii_case(val);
+            chips = chips.child(
+                rune_kit::Button::new(format!("{val} ({count})"))
+                    .variant(if active {
+                        rune_kit::ButtonVariant::Neutral
+                    } else {
+                        rune_kit::ButtonVariant::Outline
+                    })
+                    .control_size(rune_kit::ControlSize::Small)
+                    .pressed(active)
+                    .disabled(!ready)
+                    .on_press(move |s: &mut State| {
+                        s.tools.cat_old = TextEdit::new(&picked);
+                        s.tools.confirm_delete_category = None;
+                    })
+                    .build(kit)
+                    .key(format!("cat-val-{i}")),
             );
         }
+        cards.push(
+            card(p)
+                .key("manage-categories-list")
+                .padding(18.)
+                .gap(8.)
+                .child(section("Existing values", p))
+                .child(chips),
+        );
     }
     cards
 }
@@ -1732,7 +1796,7 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
         .gap(12.)
         .child(heading("Virtual libraries", 17., p))
         .child(muted(
-            "Create named subsets of your library using any search expression. Active virtual libraries scope both the book list and Tag browser.",
+            "Create named subsets of your library using any search query. Active virtual libraries filter both the book list and Tag browser.",
             p,
         ))
         .child(
@@ -1754,7 +1818,7 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 .child(
                     tool_field(
                         "tools-vl-query",
-                        "Search expression",
+                        "Search query",
                         &s.tools.vl_query,
                         ready,
                         |s| &mut s.tools.vl_query,
@@ -1831,6 +1895,39 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
     cards
 }
 
+fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool {
+    if s.busy
+        || s.shortcuts_open
+        || s.popup_menu.is_some()
+        || s.tools.kind_select_open
+        || s.tools.catalog_sort_open
+        || s.tools.prefs.amazon_domain_open
+        || s.tools.prefs.output_format_combo.is_open()
+        || s.tools.bulk.confirm.is_some()
+        || s.tools.bulk.case_select_open
+        || s.tools.bulk.cover_select_open
+    {
+        return false;
+    }
+    if matches!(k.key, rune::Key::Escape) {
+        if s.tools.confirm_empty_trash
+            || s.tools.confirm_delete_column.is_some()
+            || s.tools.confirm_delete_category.is_some()
+            || s.tools.recover_folder.is_some()
+        {
+            s.tools.confirm_empty_trash = false;
+            s.tools.confirm_delete_column = None;
+            s.tools.confirm_delete_category = None;
+            s.tools.recover_folder = None;
+            return true;
+        }
+        s.tools_visible = false;
+        s.focused_inputs.clear();
+        return true;
+    }
+    false
+}
+
 pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
@@ -1846,6 +1943,7 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .grow(1.)
             .min_h(0.)
             .gap(16.)
+            .key_layer(handle_tools_key)
             .child(sidebar)
             .child(empty_library_view(s, ready, p));
     }
@@ -1858,7 +1956,7 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .gap(14.);
 
     match s.tools.tab {
-        Tab::Catalogue => panel = panel.child(catalogue_tab_view(s, ready, p)),
+        Tab::Catalogue => panel = panel.child(catalogue_tab_view(s, ready, p, overlays)),
         Tab::Repair => panel = panel.child(repair_ui::view(s, p)),
         Tab::Library => panel = panel.children(library_maintenance_tab_view(s, ready, p)),
         Tab::Searches => panel = panel.children(saved_searches_tab_view(s, ready, p)),
@@ -1894,6 +1992,7 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .grow(1.)
         .min_h(0.)
         .gap(16.)
+        .key_layer(handle_tools_key)
         .child(sidebar)
         .child(content)
 }

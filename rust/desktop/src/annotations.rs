@@ -29,6 +29,7 @@ pub struct Pane {
     pub new_note: TextEdit,
     pub editing: Option<(i64, TextEdit)>,
     pub confirm_delete: Option<i64>,
+    pub add_open: bool,
 }
 
 const TYPE_FILTERS: [&str; 4] = ["All", "Highlights", "Bookmarks", "Notes"];
@@ -64,6 +65,7 @@ impl Pane {
             new_note: TextEdit::new(""),
             editing: None,
             confirm_delete: None,
+            add_open: false,
         }
     }
 
@@ -142,6 +144,7 @@ impl State {
                 pane.new_text = TextEdit::new("");
                 pane.new_location = TextEdit::new("");
                 pane.new_note = TextEdit::new("");
+                pane.add_open = false;
             }
         }
         if let Some(msg) = notice {
@@ -259,11 +262,10 @@ impl State {
             .map(|f| f.name.to_ascii_uppercase())
             .unwrap_or_else(|| "EPUB".to_owned());
         let fallback_filter = pane.reload_filter(Some(book_id));
-        let opts = dialog("Import annotations (PDF, Kindle Clippings, KOReader Lua, calibre JSON)")
-            .filter(
-                "Annotations",
-                &["pdf", "txt", "lua", "json", "calibre-annotations"],
-            );
+        let opts = dialog("Import annotations from file").filter(
+            "Annotations",
+            &["pdf", "txt", "lua", "json", "calibre-annotations"],
+        );
         tx.open_file(opts, move |s: &mut State, answer, _| {
             let Some(path) = s.picked(answer) else {
                 return;
@@ -333,13 +335,9 @@ impl State {
         let book_id = if pane.scope_all { None } else { pane.book_id };
         let (title, default_name, ext) = match kind {
             "md" => ("Export annotations as Markdown", "annotations.md", "md"),
-            "w3c" => (
-                "Export annotations as W3C Web Annotation JSON-LD",
-                "annotations.jsonld",
-                "jsonld",
-            ),
+            "w3c" => ("Export Web Annotations", "annotations.jsonld", "jsonld"),
             _ => (
-                "Export annotations as calibre JSON",
+                "Export Calibre annotation backup",
                 "annotations.calibre-annotations",
                 "calibre-annotations",
             ),
@@ -357,7 +355,8 @@ impl State {
                     "md" => bindery_catalogue::annotations::export_markdown(&root, book_id)
                         .map_err(|e| e.to_string())?,
                     "w3c" => {
-                        let bid = book_id.ok_or("Select a specific book for W3C export.")?;
+                        let bid =
+                            book_id.ok_or("Select a specific book to export Web Annotations.")?;
                         bindery_catalogue::annotations::export_w3c_json(&root, bid)
                             .map_err(|e| e.to_string())?
                     }
@@ -412,7 +411,7 @@ fn annotations_controls_card(
         )
         .child(theme::switch_control(
             "ann-stem",
-            "Word forms",
+            "Match word variations",
             pane.stemming,
             p,
             ready,
@@ -444,10 +443,19 @@ fn annotations_controls_card(
         ));
     }
 
+    let pdf_book_id = active_book
+        .filter(|b| b.formats.iter().any(|f| f.name.eq_ignore_ascii_case("pdf")))
+        .map(|b| b.id);
+    let has_book = active_book.is_some();
+    let reader_folder = s.devices.folder.clone();
+    let can_import = has_book || reader_folder.is_some();
+    let can_export = !pane.items.is_empty();
+    let can_export_w3c = can_export && !pane.scope_all && pane.book_id.is_some();
+
     let mut io_row = row()
         .w_full()
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .flex_wrap()
         .child(segmented_control(
             "ann-type-filter",
@@ -463,77 +471,111 @@ fn annotations_controls_card(
                 s.refresh_annotations();
             },
         ))
-        .child(button(
-            "ann-import-file",
-            "Import file…",
-            p,
-            ready && active_book.is_some(),
-            |s, tx| s.import_annotations_file(tx),
-        ));
+        .child(rune::el().grow(1.));
 
-    if let Some(b) = active_book
-        && b.formats.iter().any(|f| f.name.eq_ignore_ascii_case("pdf"))
-    {
-        let bid = b.id;
-        io_row = io_row.child(button(
-            "ann-scan-pdf",
-            "Scan attached PDF",
-            p,
-            ready,
-            move |s, _| {
-                let Some(root) = s.root() else { return };
-                let Some(filter) = s.annotations.as_ref().map(|a| a.reload_filter(Some(bid)))
-                else {
-                    return;
-                };
-                s.run("Extracting PDF annotations…", move || {
-                    let n = bindery_catalogue::annotations::import_book_embedded(&root, bid)
-                        .map_err(|e| e.to_string())?;
-                    let items = load_annotations(&root, &filter)?;
-                    Ok(Update::Annotations(
-                        items,
-                        Some(format!(
-                            "Imported {}.",
-                            theme::plural(n, "PDF annotation", "PDF annotations")
-                        )),
-                        false,
-                    ))
-                });
-            },
-        ));
-    }
-
-    if let Some(folder) = s.devices.folder.clone() {
+    if has_book {
         io_row = io_row.child(tonal_button(
-            "ann-import-reader",
-            "Import from connected reader",
+            "ann-add-toggle",
+            if pane.add_open {
+                "Close form"
+            } else {
+                "Add annotation"
+            },
             p,
             ready,
-            move |s, _| s.import_annotations_from_reader(folder.clone()),
+            |s, _| {
+                if let Some(a) = s.annotations.as_mut() {
+                    a.add_open = !a.add_open;
+                }
+            },
         ));
     }
 
     io_row = io_row
         .child(button(
-            "ann-export-md",
-            "Export Markdown…",
+            "ann-import-menu",
+            "Import…",
             p,
-            ready && !pane.items.is_empty(),
-            |s, tx| s.export_annotations_as("md", tx),
+            ready && can_import,
+            move |_, tx| {
+                let mut menu = rune::PopupMenu::new()
+                    .item(rune::PopupItem::new("file", "Import from file…").enabled(has_book));
+                if pdf_book_id.is_some() {
+                    menu = menu.item(rune::PopupItem::new("pdf", "Scan attached PDF"));
+                }
+                if reader_folder.is_some() {
+                    menu = menu.item(rune::PopupItem::new(
+                        "reader",
+                        "Import from connected reader",
+                    ));
+                }
+                let reader_dir = reader_folder.clone();
+                tx.popup_menu(menu, "ann-import-menu", move |s: &mut State, picked, tx| {
+                    if s.busy {
+                        return;
+                    }
+                    match picked {
+                        Some("file") => s.import_annotations_file(tx),
+                        Some("pdf") => {
+                            if let Some(bid) = pdf_book_id {
+                                let Some(root) = s.root() else { return };
+                                let Some(filter) =
+                                    s.annotations.as_ref().map(|a| a.reload_filter(Some(bid)))
+                                else {
+                                    return;
+                                };
+                                s.run("Extracting PDF annotations…", move || {
+                                    let n = bindery_catalogue::annotations::import_book_embedded(
+                                        &root, bid,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    let items = load_annotations(&root, &filter)?;
+                                    Ok(Update::Annotations(
+                                        items,
+                                        Some(format!(
+                                            "Imported {}.",
+                                            theme::plural(n, "PDF annotation", "PDF annotations")
+                                        )),
+                                        false,
+                                    ))
+                                });
+                            }
+                        }
+                        Some("reader") => {
+                            if let Some(dir) = &reader_dir {
+                                s.import_annotations_from_reader(dir.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            },
         ))
         .child(button(
-            "ann-export-json",
-            "Export calibre JSON…",
+            "ann-export-menu",
+            "Export…",
             p,
-            ready && !pane.items.is_empty(),
-            |s, tx| s.export_annotations_as("calibre", tx),
-        ))
-        .child(button(
-            "ann-export-w3c",
-            "Export W3C JSON-LD…",
-            p,
-            ready && !pane.items.is_empty() && !pane.scope_all && pane.book_id.is_some(),
-            |s, tx| s.export_annotations_as("w3c", tx),
+            ready && can_export,
+            move |_, tx| {
+                let menu = rune::PopupMenu::new()
+                    .item(rune::PopupItem::new("md", "Markdown (.md)"))
+                    .item(rune::PopupItem::new("calibre", "Calibre backup"))
+                    .item(
+                        rune::PopupItem::new("w3c", "Web Annotations (.jsonld)")
+                            .enabled(can_export_w3c),
+                    );
+                tx.popup_menu(menu, "ann-export-menu", |s: &mut State, picked, tx| {
+                    if s.busy {
+                        return;
+                    }
+                    match picked {
+                        Some("md") => s.export_annotations_as("md", tx),
+                        Some("calibre") => s.export_annotations_as("calibre", tx),
+                        Some("w3c") => s.export_annotations_as("w3c", tx),
+                        _ => {}
+                    }
+                });
+            },
         ));
 
     card(p).padding(16.).gap(10.).child(controls).child(io_row)
@@ -668,14 +710,24 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
                 ))
                 .build(kit),
         )
-        .child(row().child(filled_button(
-            "ann-add-submit",
-            "Save annotation",
-            p,
-            ready
-                && (!pane.new_text.text.trim().is_empty() || !pane.new_note.text.trim().is_empty()),
-            |s, _| s.add_annotation_entry(),
-        )))
+        .child(
+            row()
+                .gap(8.)
+                .child(button("ann-add-cancel", "Cancel", p, ready, |s, _| {
+                    if let Some(a) = s.annotations.as_mut() {
+                        a.add_open = false;
+                    }
+                }))
+                .child(filled_button(
+                    "ann-add-submit",
+                    "Save annotation",
+                    p,
+                    ready
+                        && (!pane.new_text.text.trim().is_empty()
+                            || !pane.new_note.text.trim().is_empty()),
+                    |s, _| s.add_annotation_entry(),
+                )),
+        )
 }
 
 fn display_annot_type(raw: &str) -> &str {
@@ -747,13 +799,6 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             .child(
                 row()
                     .gap(6.)
-                    .child(filled_button(
-                        &format!("ann-edit-save-{id}"),
-                        "Save note",
-                        p,
-                        ready,
-                        move |s, _| s.save_annotation_edit(id),
-                    ))
                     .child(button(
                         &format!("ann-edit-cancel-{id}"),
                         "Cancel",
@@ -764,6 +809,13 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
                                 a.editing = None;
                             }
                         },
+                    ))
+                    .child(filled_button(
+                        &format!("ann-edit-save-{id}"),
+                        "Save note",
+                        p,
+                        ready,
+                        move |s, _| s.save_annotation_edit(id),
                     )),
             )
     } else {
@@ -786,14 +838,6 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
         ));
         if confirming {
             actions = actions
-                .child(danger_button(
-                    &format!("ann-del-confirm-{id}"),
-                    "Confirm delete",
-                    p,
-                    ready,
-                    true,
-                    move |s, _| s.delete_annotation_entry(id),
-                ))
                 .child(button(
                     &format!("ann-del-cancel-{id}"),
                     "Cancel",
@@ -804,6 +848,14 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
                             a.confirm_delete = None;
                         }
                     },
+                ))
+                .child(danger_button(
+                    &format!("ann-del-confirm-{id}"),
+                    "Delete",
+                    p,
+                    ready,
+                    true,
+                    move |s, _| s.delete_annotation_entry(id),
                 ));
         } else {
             actions = actions.child(danger_button(
@@ -830,19 +882,23 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             .as_ref()
             .and_then(|lib| lib.books.iter().find(|b| b.id == id))
     });
-    let page_title = if !pane.scope_all
+    let mut title_bar = row()
+        .grow(1.)
+        .min_w(0.)
+        .center_y()
+        .gap(10.)
+        .child(headline("Annotations", p));
+    if !pane.scope_all
         && let Some(b) = active_book
     {
-        format!("Annotations — {}", b.title)
-    } else {
-        "Annotations".to_owned()
-    };
+        title_bar = title_bar.child(muted(&b.title, p).truncate().grow(1.).min_w(0.));
+    }
 
     let bar = row()
         .w_full()
         .center_y()
         .gap(8.)
-        .child(headline(page_title, p).grow(1.).min_w(0.).truncate())
+        .child(title_bar)
         .child(button(
             "annotations-close",
             "Back to library",
@@ -864,7 +920,9 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         content = content.child(status_banner(&s.message, s.message_level, s.busy, p));
     }
 
-    if let Some(book) = active_book {
+    if pane.add_open
+        && let Some(book) = active_book
+    {
         content = content.child(add_annotation_card(pane, book, ready, p));
     }
 
@@ -888,9 +946,9 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             .child(
                 muted(
                     if filtered {
-                        "Try broadening your search query or clearing active annotation filters."
+                        "Try a broader search or clear the type filter."
                     } else {
-                        "Add a highlight, bookmark, or note above. You can also import from a connected Kindle or Kobo, a PDF, a KOReader sidecar, or calibre JSON."
+                        "Add a highlight, bookmark, or note, or import them from a file, PDF, or connected e-reader."
                     },
                     p,
                 )
@@ -935,6 +993,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     }
                     if a.confirm_delete.is_some() {
                         a.confirm_delete = None;
+                        return true;
+                    }
+                    if a.add_open {
+                        a.add_open = false;
                         return true;
                     }
                 }

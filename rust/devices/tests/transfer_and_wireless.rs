@@ -2053,3 +2053,656 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
     assert_eq!(run_session(true, false), 0);
     assert_eq!(run_session(false, true), 40);
 }
+
+#[test]
+fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_metadata() {
+    let child = "BINDERY_TRANSFER_WIRELESS_COLLECTIONS_ON_SEND_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_on_send_updates_device_collections_across_sync_refresh_and_update_metadata",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    fs::write(
+        cfg.join("global.py.json"),
+        serde_json::to_vec(&json!({"manage_device_metadata": "on_send"})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.join(wireless::preferences::FILE),
+        serde_json::to_vec(&json!({
+            "extra_customization": [
+                false, "", "", "", false, "9090", false, "",
+                "tags", "", false, "", true, "75", false, "", "", true
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+
+    let id_a = add_txt_book(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "book a",
+        BTreeMap::from([
+            ("title".into(), "Book A".into()),
+            ("authors".into(), "Author A".into()),
+            ("tags".into(), "NewA".into()),
+        ]),
+    );
+    let id_b = add_txt_book(
+        &lib,
+        dir.path(),
+        "b.txt",
+        "book b",
+        BTreeMap::from([
+            ("title".into(), "Book B".into()),
+            ("authors".into(), "Author B".into()),
+            ("tags".into(), "NewB".into()),
+        ]),
+    );
+    let id_c = add_txt_book(
+        &lib,
+        dir.path(),
+        "c.txt",
+        "book c",
+        BTreeMap::from([
+            ("title".into(), "Book C".into()),
+            ("authors".into(), "Author C".into()),
+            ("tags".into(), "OldC".into()),
+        ]),
+    );
+    let id_d = add_txt_book(
+        &lib,
+        dir.path(),
+        "d.txt",
+        "book d",
+        BTreeMap::from([
+            ("title".into(), "Book D".into()),
+            ("authors".into(), "Author D".into()),
+            ("tags".into(), "NewD".into()),
+        ]),
+    );
+
+    let meta_a = bindery_catalogue::metadata(&lib, id_a).unwrap();
+    let meta_b = bindery_catalogue::metadata(&lib, id_b).unwrap();
+    let meta_c = bindery_catalogue::metadata(&lib, id_c).unwrap();
+    let uuid_a = meta_a["uuid"].as_str().unwrap().to_owned();
+    let uuid_b = meta_b["uuid"].as_str().unwrap().to_owned();
+    let uuid_c = meta_c["uuid"].as_str().unwrap().to_owned();
+    let lm_c = meta_c["last_modified"].as_str().unwrap().replace(' ', "T");
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "CollectionsLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+    let booklists: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let booklists_client = booklists.clone();
+
+    let client = thread::spawn(move || {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let (code, body) = read_wireless_frame(&mut reader);
+            match code {
+                9 => write_wireless_frame(
+                    reader.get_mut(),
+                    0,
+                    json!({
+                        "versionOK": true,
+                        "canStreamBooks": true,
+                        "canStreamMetadata": true,
+                        "canReceiveBookBinary": true,
+                        "canDeleteMultipleBooks": true,
+                        "maxBookContentPacketLen": 65536,
+                        "deviceName": "Collections Reader",
+                        "acceptedExtensions": ["txt"],
+                        "canUseCachedMetadata": false,
+                        "canSendOkToSendbook": true,
+                        "canAcceptLibraryInfo": false,
+                        "willAskForUpdateBooks": true
+                    }),
+                ),
+                3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
+                1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                6 => {
+                    write_wireless_frame(reader.get_mut(), 0, json!({"count": 3}));
+                    // Book A: metadata-only sync update (old last_modified, no _format_mtime_)
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "title": "Book A",
+                            "authors": ["Author A"],
+                            "lpath": "a.txt",
+                            "device_collections": ["OldA"],
+                            "uuid": uuid_a,
+                            "size": 6,
+                            "last_modified": "2020-01-01T00:00:00+00:00"
+                        }),
+                    );
+                    // Book B: format refresh update (old _format_mtime_)
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "title": "Book B",
+                            "authors": ["Author B"],
+                            "lpath": "b.txt",
+                            "device_collections": ["OldB"],
+                            "uuid": uuid_b,
+                            "size": 6,
+                            "last_modified": "2020-01-01T00:00:00+00:00",
+                            "_format_mtime_": "2020-01-01T00:00:00+00:00"
+                        }),
+                    );
+                    // Book C: current on connect; updated later via update_metadata
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "title": "Book C",
+                            "authors": ["Author C"],
+                            "lpath": "c.txt",
+                            "device_collections": ["OldC"],
+                            "uuid": uuid_c,
+                            "size": 6,
+                            "last_modified": lm_c
+                        }),
+                    );
+                }
+                7 => booklists_client.lock().unwrap().push(body),
+                16 => {}
+                8 => {
+                    let len = body["length"].as_u64().unwrap() as usize;
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    let mut payload = vec![0u8; len];
+                    reader.read_exact(&mut payload).unwrap();
+                }
+                12 => {
+                    if body["ejecting"] == true {
+                        break;
+                    }
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                other => panic!("unexpected opcode {other}: {body}"),
+            }
+        }
+    });
+
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Connected { books, .. } => {
+            let by_path: BTreeMap<_, _> =
+                books.into_iter().map(|b| (b.path, b.collections)).collect();
+            assert_eq!(by_path["a.txt"], vec!["NewA"]);
+            assert_eq!(by_path["b.txt"], vec!["NewB"]);
+            assert_eq!(by_path["c.txt"], vec!["OldC"]);
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Now edit Book C's tags and call update_metadata
+    bindery_catalogue::edit(
+        &lib,
+        id_c,
+        &BTreeMap::from([("tags".into(), "NewC".into())]),
+        None,
+    )
+    .unwrap();
+    let updated_c = TransferBook::from_library(&lib, id_c, &["txt".into()]).unwrap();
+    server.connection.update_metadata(updated_c).unwrap();
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Books(books) => {
+            let by_path: BTreeMap<_, _> =
+                books.into_iter().map(|b| (b.path, b.collections)).collect();
+            assert_eq!(by_path["a.txt"], vec!["NewA"]);
+            assert_eq!(by_path["b.txt"], vec!["NewB"]);
+            assert_eq!(by_path["c.txt"], vec!["NewC"]);
+        }
+        other => panic!("expected Books after update_metadata, got {other:?}"),
+    }
+
+    // Upload Book D to trigger one more SEND_BOOKLISTS; A, B, and C must not revert!
+    let book_d = TransferBook::from_library(&lib, id_d, &["txt".into()]).unwrap();
+    server.connection.send(book_d).unwrap();
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Books(_) => {}
+        other => panic!("expected Books after send, got {other:?}"),
+    }
+
+    server.connection.eject().unwrap();
+    client.join().unwrap();
+
+    let sent = booklists.lock().unwrap();
+    // 1: synchronize (A), 2: refresh_formats (B), 3: update_metadata (C), 4: upload (D)
+    assert_eq!(sent.len(), 4, "expected 4 SEND_BOOKLISTS frames: {sent:?}");
+    // In refresh_formats's SEND_BOOKLISTS, Book A must already be in NewA (not OldA)
+    assert_eq!(sent[1]["collections"]["NewA"], json!(["a.txt"]));
+    assert!(sent[1]["collections"].get("OldA").is_none());
+    assert_eq!(sent[1]["collections"]["NewB"], json!(["b.txt"]));
+    assert!(sent[1]["collections"].get("OldB").is_none());
+    // In the final SEND_BOOKLISTS (after uploading D), A, B, and C must all keep their new shelves
+    let final_cols = &sent[3]["collections"];
+    assert_eq!(final_cols["NewA"], json!(["a.txt"]));
+    assert_eq!(final_cols["NewB"], json!(["b.txt"]));
+    assert_eq!(final_cols["NewC"], json!(["c.txt"]));
+    assert!(final_cols.get("OldA").is_none());
+    assert!(final_cols.get("OldB").is_none());
+    assert!(final_cols.get("OldC").is_none());
+}
+
+#[test]
+fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
+    let child = "BINDERY_TRANSFER_WIRELESS_STAGE_UPDATE_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_update_metadata_failure_does_not_mutate_cached_inventory",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let id = add_txt_book(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "hello",
+        BTreeMap::from([
+            ("title".into(), "Original Title".into()),
+            ("authors".into(), "Ada".into()),
+        ]),
+    );
+    let meta = bindery_catalogue::metadata(&lib, id).unwrap();
+    let uuid = meta["uuid"].as_str().unwrap().to_owned();
+    let last_modified = meta["last_modified"].as_str().unwrap().replace(' ', "T");
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "StageLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+
+    let run_client = |fail_update_keepalive: bool, expect_cache_hit: bool| {
+        let uuid = uuid.clone();
+        let last_modified = last_modified.clone();
+        thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut saw_update_booklist = false;
+            let mut pending_prikeys = 0usize;
+            loop {
+                let (code, body) = read_wireless_frame(&mut reader);
+                match code {
+                    9 => write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "versionOK": true,
+                            "canStreamBooks": true,
+                            "canStreamMetadata": true,
+                            "canReceiveBookBinary": true,
+                            "canDeleteMultipleBooks": true,
+                            "maxBookContentPacketLen": 65536,
+                            "deviceName": "Cache Reader",
+                            "acceptedExtensions": ["txt"],
+                            "canUseCachedMetadata": true,
+                            "canSendOkToSendbook": true,
+                            "canAcceptLibraryInfo": false
+                        }),
+                    ),
+                    3 => write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({"device_info": {"device_store_uuid": "stage-reader-uuid"}}),
+                    ),
+                    1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                    6 => {
+                        write_wireless_frame(reader.get_mut(), 0, json!({"count": 1}));
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            0,
+                            json!({
+                                "lpath": "book.txt",
+                                "uuid": uuid,
+                                "last_modified": last_modified,
+                                "priKey": 1
+                            }),
+                        );
+                    }
+                    7 => {
+                        if body["count"].as_u64() == Some(1) {
+                            saw_update_booklist = true;
+                        }
+                    }
+                    16 => {}
+                    12 => {
+                        if body["ejecting"] == true {
+                            break;
+                        }
+                        if let Some(count) = body["count"].as_u64() {
+                            if expect_cache_hit {
+                                assert_eq!(count, 0, "expected warm cache hit on reconnect");
+                            }
+                            pending_prikeys = count as usize;
+                        } else if body.get("priKey").is_some() {
+                            pending_prikeys = pending_prikeys.saturating_sub(1);
+                            write_wireless_frame(
+                                reader.get_mut(),
+                                0,
+                                json!({
+                                    "lpath": "book.txt",
+                                    "uuid": uuid,
+                                    "title": "Original Title",
+                                    "authors": ["Ada"],
+                                    "size": 5,
+                                    "last_modified": last_modified
+                                }),
+                            );
+                        } else if fail_update_keepalive && saw_update_booklist {
+                            write_wireless_frame(
+                                reader.get_mut(),
+                                1,
+                                json!({"message": "Simulated write failure"}),
+                            );
+                            break;
+                        } else {
+                            write_wireless_frame(reader.get_mut(), 0, json!({}));
+                        }
+                    }
+                    other => panic!("unexpected opcode {other}: {body}"),
+                }
+            }
+        })
+    };
+
+    // Session 1: populate cache, then fail update_metadata during send_metadata keepalive
+    let client1 = run_client(true, false);
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Connected { books, .. } => {
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].title, "Original Title");
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    let mut unsent = TransferBook::from_library(&lib, id, &["txt".into()]).unwrap();
+    unsent.metadata["title"] = json!("Unsent Title");
+    assert!(server.connection.update_metadata(unsent).is_err());
+    client1.join().unwrap();
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Disconnected(_) => {}
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+
+    // Session 2: reconnect with warm cache; cached entry must still have "Original Title"
+    let client2 = run_client(false, true);
+    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Event::Connected { books, .. } => {
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].title, "Original Title");
+        }
+        other => panic!("expected Connected on reconnect, got {other:?}"),
+    }
+    server.connection.eject().unwrap();
+    client2.join().unwrap();
+}
+
+#[test]
+fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
+    let child = "BINDERY_TRANSFER_WIRELESS_COVER_LOOP_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_cover_changed_skips_unchanged_small_and_unreadable_covers",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+
+    // Book 1: has a small 60x80 cover (< coverHeight 160)
+    let id_small = add_txt_book(
+        &lib,
+        dir.path(),
+        "small.txt",
+        "small cover book",
+        BTreeMap::from([
+            ("title".into(), "Small Cover".into()),
+            ("authors".into(), "Author One".into()),
+        ]),
+    );
+    let meta_small = bindery_catalogue::metadata(&lib, id_small).unwrap();
+    let small_dir = lib.join(meta_small["path"].as_str().unwrap());
+    let small_img =
+        image::ImageBuffer::<image::Rgb<u8>, _>::from_pixel(60, 80, image::Rgb([12, 34, 56]));
+    small_img.save(small_dir.join("cover.jpg")).unwrap();
+
+    // Book 2: no local format (hits Err(_) fallback) and an unreadable cover.jpg
+    let id_corrupt = add_txt_book(
+        &lib,
+        dir.path(),
+        "corrupt.txt",
+        "no format book",
+        BTreeMap::from([
+            ("title".into(), "Corrupt Cover".into()),
+            ("authors".into(), "Author Two".into()),
+        ]),
+    );
+    let meta_corrupt = bindery_catalogue::metadata(&lib, id_corrupt).unwrap();
+    let corrupt_dir = lib.join(meta_corrupt["path"].as_str().unwrap());
+    for entry in fs::read_dir(&corrupt_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("txt") {
+            fs::remove_file(p).unwrap();
+        }
+    }
+    fs::write(corrupt_dir.join("cover.jpg"), b"not a valid jpeg").unwrap();
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "CoverLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+
+    // Shared reader inventory updated from opcode 16 frames between sessions
+    let reader_books = Arc::new(Mutex::new(vec![
+        json!({
+            "lpath": "small.txt",
+            "uuid": meta_small["uuid"],
+            "title": "Small Cover",
+            "authors": ["Author One"],
+            "size": 16,
+            "last_modified": meta_small["last_modified"].as_str().unwrap().replace(' ', "T"),
+            "thumbnail": [10, 10, "stale"]
+        }),
+        json!({
+            "lpath": "corrupt.txt",
+            "uuid": meta_corrupt["uuid"],
+            "title": "Corrupt Cover",
+            "authors": ["Author Two"],
+            "size": 14,
+            "last_modified": meta_corrupt["last_modified"].as_str().unwrap().replace(' ', "T"),
+            "thumbnail": [60, 80, "stale"]
+        }),
+    ]));
+
+    let run_session = || -> (u64, Vec<Value>) {
+        let inventory = reader_books.clone();
+        let sent_meta = Arc::new(Mutex::new(Vec::new()));
+        let sent_meta_c = sent_meta.clone();
+        let booklist_count = Arc::new(Mutex::new(None));
+        let booklist_count_c = booklist_count.clone();
+
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let (code, body) = read_wireless_frame(&mut reader);
+                match code {
+                    9 => write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "versionOK": true,
+                            "canStreamBooks": true,
+                            "canStreamMetadata": true,
+                            "canReceiveBookBinary": true,
+                            "canDeleteMultipleBooks": true,
+                            "maxBookContentPacketLen": 65536,
+                            "deviceName": "Cover Reader",
+                            "acceptedExtensions": ["txt"],
+                            "canUseCachedMetadata": false,
+                            "canSendOkToSendbook": true,
+                            "canAcceptLibraryInfo": false,
+                            "coverHeight": 160
+                        }),
+                    ),
+                    3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
+                    1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                    6 => {
+                        let books = inventory.lock().unwrap().clone();
+                        write_wireless_frame(reader.get_mut(), 0, json!({"count": books.len()}));
+                        for book in books {
+                            write_wireless_frame(reader.get_mut(), 0, book);
+                        }
+                    }
+                    7 => {
+                        *booklist_count_c.lock().unwrap() = body["count"].as_u64();
+                    }
+                    16 => {
+                        let data = body["data"].clone();
+                        if let Some(lpath) = data["lpath"].as_str() {
+                            let mut books = inventory.lock().unwrap();
+                            if let Some(slot) = books.iter_mut().find(|b| b["lpath"] == lpath) {
+                                *slot = data.clone();
+                            }
+                        }
+                        sent_meta_c.lock().unwrap().push(data);
+                    }
+                    12 => {
+                        if body["ejecting"] == true {
+                            break;
+                        }
+                        write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    }
+                    other => panic!("unexpected opcode {other}: {body}"),
+                }
+            }
+        });
+
+        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Connected { .. } => {}
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        server.connection.eject().unwrap();
+        client.join().unwrap();
+        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Disconnected(_) => {}
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+        let count = booklist_count.lock().unwrap().unwrap();
+        let meta = sent_meta.lock().unwrap().clone();
+        (count, meta)
+    };
+
+    // Session 1: both stale thumbnails are updated once (small -> [60, 80, ...], corrupt -> null)
+    let (count1, sent1) = run_session();
+    assert_eq!(count1, 2);
+    assert_eq!(sent1.len(), 2);
+    let small_sent = sent1.iter().find(|m| m["lpath"] == "small.txt").unwrap();
+    assert_eq!(small_sent["thumbnail"][0], 60);
+    assert_eq!(small_sent["thumbnail"][1], 80);
+    let corrupt_sent = sent1.iter().find(|m| m["lpath"] == "corrupt.txt").unwrap();
+    assert_eq!(corrupt_sent.get("thumbnail"), Some(&Value::Null));
+
+    // Session 2: reconnect with those exact records -> neither book should re-send!
+    let (count2, sent2) = run_session();
+    assert_eq!(count2, 0, "expected 0 updates on reconnect, got {sent2:?}");
+    assert!(sent2.is_empty());
+}

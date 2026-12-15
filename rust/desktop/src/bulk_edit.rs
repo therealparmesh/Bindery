@@ -5,12 +5,14 @@ use crate::{
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, field_label, filled_button, heading, muted, section,
-        segmented_control, segmented_tabs, text_field, tonal_button,
+        segmented_control, segmented_tabs, text_field, title_sm, tonal_button,
     },
 };
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
 use rune::{El, TextEdit, col, row};
-use rune_kit::{DateField, DateFieldState, Dialog, Divider, Field, NumberField, NumberFieldState};
+use rune_kit::{
+    Collapsible, DateField, DateFieldState, Dialog, Divider, Field, NumberField, NumberFieldState,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -44,6 +46,7 @@ pub(crate) struct BulkState {
     pub(crate) add_tags: TextEdit,
     pub(crate) remove_tags: TextEdit,
     pub(crate) clear_tags: bool,
+    pub(crate) clear_fields_open: bool,
     pub(crate) swap_title_author: bool,
     pub(crate) title_case: Option<TitleCase>,
     pub(crate) case_select_open: bool,
@@ -65,7 +68,7 @@ pub(crate) struct BulkState {
     pub(crate) sr_regex: bool,
     pub(crate) sr_case_sensitive: bool,
     pub(crate) sr_preview: Vec<(i64, String, String)>,
-    pub(crate) confirm: Option<(Vec<i64>, BulkEdit, String)>,
+    pub(crate) confirm: Option<(Vec<i64>, BulkEdit, Vec<String>)>,
 }
 
 impl Default for BulkState {
@@ -93,6 +96,7 @@ impl Default for BulkState {
             add_tags: TextEdit::new(""),
             remove_tags: TextEdit::new(""),
             clear_tags: false,
+            clear_fields_open: false,
             swap_title_author: false,
             title_case: None,
             case_select_open: false,
@@ -153,29 +157,29 @@ impl BulkState {
             (!t.is_empty()).then(|| t.to_owned())
         };
         if let Some(v) = non_empty(&self.authors) {
-            summary.push(format!("authors → {v}"));
+            summary.push(format!("Set authors to {v}"));
             spec.authors = Some(v);
         }
         if self.auto_author_sort {
-            summary.push("auto-set author sort".into());
+            summary.push("Auto-set author sort".into());
             spec.auto_author_sort = true;
         } else if let Some(v) = non_empty(&self.author_sort) {
-            summary.push(format!("author sort → {v}"));
+            summary.push(format!("Set author sort to {v}"));
             spec.author_sort = Some(v);
         }
         if self.auto_title_sort {
-            summary.push("auto-set title sort".into());
+            summary.push("Auto-set title sort".into());
             spec.auto_title_sort = true;
         }
         if self.clear_publisher {
-            summary.push("clear publisher".into());
+            summary.push("Clear publisher".into());
             spec.clear_publisher = true;
         } else if let Some(v) = non_empty(&self.publisher) {
-            summary.push(format!("publisher → {v}"));
+            summary.push(format!("Set publisher to {v}"));
             spec.publisher = Some(v);
         }
         if self.clear_series {
-            summary.push("clear series".into());
+            summary.push("Clear series".into());
             spec.clear_series = true;
         } else if let Some(v) = non_empty(&self.series) {
             if self.auto_number_series {
@@ -196,44 +200,44 @@ impl BulkState {
                     .filter(|n| n.is_finite())
                     .unwrap_or(1.0);
                 summary.push(format!(
-                    "series → {v} (auto-numbered from {start}, +{step})"
+                    "Set series to {v} (numbered from {start}, step {step})"
                 ));
                 spec.series_start = Some(start);
                 spec.series_step = Some(step);
             } else {
-                summary.push(format!("series → {v}"));
+                summary.push(format!("Set series to {v}"));
             }
             spec.series = Some(v);
             spec.auto_number_series = self.auto_number_series;
         }
         if let Some(r) = self.rating {
             summary.push(if r == 0 {
-                "clear rating".into()
+                "Clear rating".into()
             } else {
-                format!("rating → {r}★")
+                format!("Set rating to {r}★")
             });
             spec.rating = Some(r.to_string());
         }
         if self.clear_languages {
-            summary.push("clear languages".into());
+            summary.push("Clear languages".into());
             spec.clear_languages = true;
         } else if let Some(v) = non_empty(&self.languages) {
-            summary.push(format!("languages → {v}"));
+            summary.push(format!("Set languages to {v}"));
             spec.languages = Some(v);
         }
         if self.clear_pubdate {
-            summary.push("clear publication date".into());
+            summary.push("Clear publication date".into());
             spec.clear_pubdate = true;
         } else if let Some(v) = non_empty(&self.pubdate) {
-            summary.push(format!("publication date → {v}"));
+            summary.push(format!("Set publication date to {v}"));
             spec.pubdate = Some(v);
         }
         if self.clear_comments {
-            summary.push("clear description".into());
+            summary.push("Clear description".into());
             spec.clear_comments = true;
         }
         if self.clear_tags {
-            summary.push("clear existing tags".into());
+            summary.push("Clear existing tags".into());
             spec.clear_tags = true;
         }
         let split_csv = |te: &TextEdit| -> Vec<String> {
@@ -246,14 +250,14 @@ impl BulkState {
         };
         spec.add_tags = split_csv(&self.add_tags);
         if !spec.add_tags.is_empty() {
-            summary.push(format!("add tags: {}", spec.add_tags.join(", ")));
+            summary.push(format!("Add tags: {}", spec.add_tags.join(", ")));
         }
         spec.remove_tags = split_csv(&self.remove_tags);
         if !spec.remove_tags.is_empty() {
-            summary.push(format!("remove tags: {}", spec.remove_tags.join(", ")));
+            summary.push(format!("Remove tags: {}", spec.remove_tags.join(", ")));
         }
         if self.swap_title_author {
-            summary.push("swap title & author".into());
+            summary.push("Swap title and author".into());
             spec.swap_title_author = true;
         }
         if let Some(tc) = self.title_case {
@@ -263,20 +267,20 @@ impl BulkState {
                 TitleCase::Upper => "UPPERCASE",
                 TitleCase::Lower => "lowercase",
             };
-            summary.push(format!("title case → {label}"));
+            summary.push(format!("Change title case to {label}"));
             spec.title_case = Some(tc);
         }
         if let Some(cover) = self.cover {
             summary.push(match cover {
-                CoverAction::Remove => "remove covers".into(),
-                CoverAction::Generate => "generate covers".into(),
-                CoverAction::FromEbook => "extract covers from ebook".into(),
-                CoverAction::Trim => "trim cover borders".into(),
+                CoverAction::Remove => "Remove covers".into(),
+                CoverAction::Generate => "Generate covers".into(),
+                CoverAction::FromEbook => "Extract covers from ebooks".into(),
+                CoverAction::Trim => "Trim cover borders".into(),
             });
             spec.cover = Some(cover);
         }
         for key in &self.custom_clears {
-            summary.push(format!("clear {key}"));
+            summary.push(format!("Clear {key}"));
             spec.custom.insert(key.clone(), String::new());
         }
         for (key, te) in &self.custom_values {
@@ -284,7 +288,7 @@ impl BulkState {
                 continue;
             }
             if let Some(val) = non_empty(te) {
-                summary.push(format!("{key} → “{val}”"));
+                summary.push(format!("Set {key} to “{val}”"));
                 spec.custom.insert(key.clone(), val);
             }
         }
@@ -299,10 +303,17 @@ impl BulkState {
                 case_sensitive: self.sr_case_sensitive,
             };
             let target = sr.destination.as_deref().unwrap_or(&sr.field);
-            summary.push(format!(
-                "replace “{}” → “{}” ({} → {})",
-                sr.search, sr.replace, sr.field, target
-            ));
+            if target == sr.field {
+                summary.push(format!(
+                    "Replace “{}” with “{}” in {}",
+                    sr.search, sr.replace, sr.field
+                ));
+            } else {
+                summary.push(format!(
+                    "Replace “{}” with “{}” from {} into {}",
+                    sr.search, sr.replace, sr.field, target
+                ));
+            }
             spec.search_replace = Some(sr);
         }
         (spec, summary)
@@ -354,7 +365,7 @@ impl State {
         let Some(root) = self.root() else { return };
         let (ids, _) = self.bulk_target_ids();
         if ids.is_empty() {
-            self.set_error("No matching books to preview.");
+            self.set_error("Select or filter at least one book to preview changes.");
             return;
         }
         let sr = SearchReplace {
@@ -376,15 +387,15 @@ impl State {
     pub(crate) fn preview_bulk_edit(&mut self) {
         let (ids, _) = self.bulk_target_ids();
         if ids.is_empty() {
-            self.set_error("No books targeted for bulk edit.");
+            self.set_error("Select or filter at least one book before reviewing changes.");
             return;
         }
         let (spec, summary) = self.tools.bulk.build_spec();
         if summary.is_empty() {
-            self.set_error("Fill in at least one change before applying.");
+            self.set_error("Enter at least one change before reviewing.");
             return;
         }
-        self.tools.bulk.confirm = Some((ids, spec, summary.join(" · ")));
+        self.tools.bulk.confirm = Some((ids, spec, summary));
         self.clear_message();
     }
 
@@ -517,7 +528,7 @@ fn bulk_field_with_picker(
         });
 
     if focused && !values.is_empty() {
-        let ranked = completion_suggestions(completion_key, &edit.text, &values, false, false, 8);
+        let ranked = completion_suggestions(completion_key, &edit.text, &values, false, 8);
         if !ranked.is_empty() {
             let mut chips = row().w_full().gap(5.).flex_wrap();
             for (i, val) in ranked.into_iter().enumerate() {
@@ -541,13 +552,9 @@ fn bulk_field_with_picker(
                 );
             }
             box_col = box_col.child(
-                col()
+                theme::inset_panel(p)
                     .key(format!("bulk-tray-{key}"))
-                    .w_full()
                     .padding(8.)
-                    .radius(10.)
-                    .fill(p.surface_container)
-                    .border(1., p.outline_variant)
                     .child(chips),
             );
         }
@@ -683,7 +690,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .w_full()
         .gap(12.)
         .child(muted(
-            "Fill in the fields you want to change. Separate tags with commas.",
+            "Only fields you fill in or toggle will be updated. Separate tags with commas.",
             p,
         ))
         .child(
@@ -910,80 +917,102 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 )
                 .child(pubdate_col),
         )
-        .child(
-            Field::new()
-                .label("Clear existing fields")
-                .control(
-                    row()
-                        .w_full()
-                        .gap(12.)
-                        .flex_wrap()
-                        .child(
-                            rune_kit::Checkbox::new(bulk.clear_series)
-                                .label("Clear series")
-                                .disabled(!ready)
-                                .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_series = !s.tools.bulk.clear_series
-                                })
-                                .build(kit)
-                                .key("bulk-clear-series"),
-                        )
-                        .child(
-                            rune_kit::Checkbox::new(bulk.clear_publisher)
-                                .label("Clear publisher")
-                                .disabled(!ready)
-                                .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher
-                                })
-                                .build(kit)
-                                .key("bulk-clear-publisher"),
-                        )
-                        .child(
-                            rune_kit::Checkbox::new(bulk.clear_tags)
-                                .label("Clear tags")
-                                .disabled(!ready)
-                                .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags
-                                })
-                                .build(kit)
-                                .key("bulk-clear-tags"),
-                        )
-                        .child(
-                            rune_kit::Checkbox::new(bulk.clear_languages)
-                                .label("Clear languages")
-                                .disabled(!ready)
-                                .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages
-                                })
-                                .build(kit)
-                                .key("bulk-clear-languages"),
-                        )
-                        .child(
-                            rune_kit::Checkbox::new(bulk.clear_pubdate)
-                                .label("Clear publication date")
-                                .disabled(!ready)
-                                .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate;
-                                    if s.tools.bulk.clear_pubdate {
-                                        s.tools.bulk.pubdate_field.close_picker();
-                                    }
-                                })
-                                .build(kit)
-                                .key("bulk-clear-pubdate"),
-                        )
-                        .child(
-                            rune_kit::Checkbox::new(bulk.clear_comments)
-                                .label("Clear description")
-                                .disabled(!ready)
-                                .on_toggle(|s: &mut State| {
-                                    s.tools.bulk.clear_comments = !s.tools.bulk.clear_comments
-                                })
-                                .build(kit)
-                                .key("bulk-clear-comments"),
-                        ),
-                )
-                .build(kit),
-        )
+        .child({
+            let clear_count = [
+                bulk.clear_series,
+                bulk.clear_publisher,
+                bulk.clear_tags,
+                bulk.clear_languages,
+                bulk.clear_pubdate,
+                bulk.clear_comments,
+            ]
+            .into_iter()
+            .filter(|&c| c)
+            .count();
+            let clear_label = if clear_count > 0 {
+                format!("Clear existing fields ({clear_count})")
+            } else {
+                "Clear existing fields".to_owned()
+            };
+            let clear_drawer = theme::inset_panel(p).child(
+                row()
+                    .w_full()
+                    .gap(12.)
+                    .flex_wrap()
+                    .child(
+                        rune_kit::Checkbox::new(bulk.clear_series)
+                            .label("Clear series")
+                            .disabled(!ready)
+                            .on_toggle(|s: &mut State| {
+                                s.tools.bulk.clear_series = !s.tools.bulk.clear_series
+                            })
+                            .build(kit)
+                            .key("bulk-clear-series"),
+                    )
+                    .child(
+                        rune_kit::Checkbox::new(bulk.clear_publisher)
+                            .label("Clear publisher")
+                            .disabled(!ready)
+                            .on_toggle(|s: &mut State| {
+                                s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher
+                            })
+                            .build(kit)
+                            .key("bulk-clear-publisher"),
+                    )
+                    .child(
+                        rune_kit::Checkbox::new(bulk.clear_tags)
+                            .label("Clear tags")
+                            .disabled(!ready)
+                            .on_toggle(|s: &mut State| {
+                                s.tools.bulk.clear_tags = !s.tools.bulk.clear_tags
+                            })
+                            .build(kit)
+                            .key("bulk-clear-tags"),
+                    )
+                    .child(
+                        rune_kit::Checkbox::new(bulk.clear_languages)
+                            .label("Clear languages")
+                            .disabled(!ready)
+                            .on_toggle(|s: &mut State| {
+                                s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages
+                            })
+                            .build(kit)
+                            .key("bulk-clear-languages"),
+                    )
+                    .child(
+                        rune_kit::Checkbox::new(bulk.clear_pubdate)
+                            .label("Clear publication date")
+                            .disabled(!ready)
+                            .on_toggle(|s: &mut State| {
+                                s.tools.bulk.clear_pubdate = !s.tools.bulk.clear_pubdate;
+                                if s.tools.bulk.clear_pubdate {
+                                    s.tools.bulk.pubdate_field.close_picker();
+                                }
+                            })
+                            .build(kit)
+                            .key("bulk-clear-pubdate"),
+                    )
+                    .child(
+                        rune_kit::Checkbox::new(bulk.clear_comments)
+                            .label("Clear description")
+                            .disabled(!ready)
+                            .on_toggle(|s: &mut State| {
+                                s.tools.bulk.clear_comments = !s.tools.bulk.clear_comments
+                            })
+                            .build(kit)
+                            .key("bulk-clear-comments"),
+                    ),
+            );
+            Collapsible::new(clear_label, bulk.clear_fields_open)
+                .arrow_always()
+                .disabled(!ready)
+                .on_toggle(|s: &mut State| {
+                    s.tools.bulk.clear_fields_open = !s.tools.bulk.clear_fields_open
+                })
+                .child(clear_drawer)
+                .build(kit)
+                .key("toggle-bulk-clear-fields")
+        })
         .child(Field::new().label("Rating").control(rating_row).build(kit))
         .child(
             Field::new()
@@ -1022,7 +1051,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             )));
     }
     tab_body = tab_body.child(muted(
-        "Set or clear multiple custom columns at once across targeted books.",
+        "Update or clear custom fields across all targeted books.",
         p,
     ));
     for col_info in cols {
@@ -1034,7 +1063,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .w_full()
             .center_y()
             .gap(6.)
-            .child(field_label(&format!("{} ({})", col_info.name, col_info.key), p).grow(1.))
+            .child(field_label(&col_info.name, p).grow(1.))
             .child(badge(
                 crate::tools::custom_column_type_label(&col_info.kind),
                 BadgeTone::Subtle,
@@ -1388,22 +1417,29 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                 )),
         );
     if !bulk.sr_preview.is_empty() {
-        let mut prev = col()
+        let mut prev = theme::inset_panel(p)
             .key("bulk-sr-preview-list")
-            .w_full()
-            .padding(12.)
-            .gap(6.)
-            .radius(10.)
-            .fill(p.surface_container)
-            .border(1., p.outline_variant)
-            .child(section("Preview (first books)", p));
+            .gap(8.)
+            .child(section("Preview", p));
         for (id, before, after) in &bulk.sr_preview {
-            let line = if before == after {
-                format!("#{id}: {before} (unchanged)")
+            let book_title = s
+                .library
+                .as_ref()
+                .and_then(|lib| lib.books.iter().find(|b| b.id == *id))
+                .map(|b| b.title.as_str())
+                .unwrap_or("Untitled book");
+            let change = if before == after {
+                format!("{before} (unchanged)")
             } else {
-                format!("#{id}: {before}  →  {after}")
+                format!("{before}  →  {after}")
             };
-            prev = prev.child(muted(line, p));
+            prev = prev.child(
+                col()
+                    .w_full()
+                    .gap(2.)
+                    .child(title_sm(book_title, p).truncate())
+                    .child(muted(change, p)),
+            );
         }
         tab_body = tab_body.child(prev);
     }
@@ -1456,16 +1492,22 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     };
 
     if let Some((ids, _, summary)) = &bulk.confirm {
-        Dialog::new("bulk-confirm", "Confirm bulk metadata update")
+        let mut bullets = col().w_full().px(18.).pb(12.).gap(4.);
+        for item in summary {
+            bullets = bullets.child(muted(format!("• {item}"), p));
+        }
+        let apply_label = format!("Update {}", theme::plural(ids.len(), "book", "books"));
+        Dialog::new("bulk-confirm", "Review bulk changes")
             .open(true)
             .fit()
             .width(480.)
             .description(format!(
-                "Apply to {}: {summary}?",
+                "These changes will be applied to {}:",
                 theme::plural(ids.len(), "book", "books")
             ))
             .close_disabled(s.busy)
             .on_close(|s: &mut State| s.tools.bulk.confirm = None)
+            .child(bullets)
             .child(
                 row()
                     .key("bulk-confirm-card")
@@ -1479,7 +1521,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     }))
                     .child(filled_button(
                         "apply-bulk",
-                        "Apply changes",
+                        &apply_label,
                         p,
                         ready,
                         |s, _| s.apply_bulk_edit(),
@@ -1510,12 +1552,12 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .pt(2.)
                 .child(filled_button(
                     "preview-bulk",
-                    "Review bulk update…",
+                    "Review changes…",
                     p,
                     ready && !target_ids.is_empty(),
                     |s, _| s.preview_bulk_edit(),
                 ))
-                .child(button("reset-bulk", "Reset form", p, ready, |s, _| {
+                .child(button("reset-bulk", "Clear fields", p, ready, |s, _| {
                     s.tools.bulk.reset_fields();
                 })),
         )

@@ -72,14 +72,16 @@ fn normalize(s: &str) -> Option<String> {
     normalize_isbn(s)
 }
 fn language(s: &str) -> String {
-    let code = s
+    let trimmed = s.trim();
+    let code = trimmed
         .split(['-', '_'])
         .next()
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     isolang::Language::from_639_1(&code)
         .or_else(|| isolang::Language::from_639_3(&code))
-        .or_else(|| isolang::Language::from_name(s))
+        .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
         .map(|l| l.to_639_3().into())
         .unwrap_or_default()
 }
@@ -214,19 +216,36 @@ impl Batch {
     pub fn download(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, String> {
         // Share the editor's hi-res cache only for canonical, edition-bound
         // Kindle URLs. Keep repair's host, redirect and byte limits on misses.
-        if let Some(id) = crate::kindle_covers::image_asin(url)
-            && let Some(providers) = self.providers.clone()
-        {
-            let cover = providers
-                .kindle_image(id, |u| {
-                    self.fetch(u.as_str(), limit).map_err(|e| e.message.into())
-                })
-                .map_err(|e| e.to_string())?
-                .ok_or("No Kindle cover available")?;
-            if cover.image.len() > limit {
-                return Err("Kindle cover exceeds the download limit".into());
+        if let Some(id) = crate::kindle_covers::image_asin(url) {
+            if let Some(providers) = &self.providers
+                && let Ok(Some(cover)) = providers.cached_kindle_image(id)
+            {
+                if cover.image.len() > limit {
+                    return Err("Kindle cover exceeds the download limit".into());
+                }
+                return Ok(cover.image);
             }
-            return Ok(cover.image);
+            let cdn = crate::kindle_covers::CDN;
+            if let Some(&code) = self.paused.get(cdn) {
+                return Err(format!(
+                    "{cdn} requests paused for this batch (HTTP {code})"
+                ));
+            }
+            if let Some(providers) = &self.providers {
+                let _ = providers.pace_search(cdn);
+            }
+            let bytes = self.fetch(url, limit).map_err(|e| e.message)?;
+            if crate::kindle_covers::image_size(&bytes).is_some() {
+                if let Some(providers) = &self.providers {
+                    let _ = providers.store_kindle_image(id, &bytes);
+                }
+                return Ok(bytes);
+            }
+            if let Err(err) = crate::kindle_covers::check_image_challenge(&bytes) {
+                self.paused.insert(cdn.to_owned(), 403);
+                return Err(err.to_string());
+            }
+            return Ok(bytes);
         }
         self.fetch(url, limit).map_err(|e| e.message)
     }

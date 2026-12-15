@@ -37,7 +37,10 @@ fn author(metadata: &Value, settings: &Value, t1: bool) -> String {
         return bindery_catalogue::default_author_sort(&names);
     }
     if t1 && settings["extra_customization"][4].as_bool() == Some(true) {
-        return authors[0].as_str().unwrap_or("Unknown").into();
+        return crate::device_db::author_names(authors)
+            .next()
+            .unwrap_or("Unknown")
+            .into();
     }
     crate::device_db::formatted_authors(authors)
 }
@@ -850,6 +853,35 @@ mod tests {
             metadata["author_sort"] = serde_json::json!("Override");
             assert_eq!(author(&metadata, &sorted, t1), "Override");
         }
+    }
+
+    #[test]
+    fn sony_t1_single_author_skips_empty_entries() {
+        let first_author = serde_json::json!({"extra_customization":["",true,false,true,true]});
+        assert_eq!(
+            author(
+                &serde_json::json!({"authors": ["", "Ada North"]}),
+                &first_author,
+                true
+            ),
+            "Ada North"
+        );
+        assert_eq!(
+            author(&serde_json::json!({"authors": [""]}), &first_author, true),
+            "Unknown"
+        );
+        assert_eq!(
+            author(&serde_json::json!({"authors": []}), &first_author, true),
+            "Unknown"
+        );
+        assert_eq!(
+            author(
+                &serde_json::json!({"authors": [null, "Strunk & White", "Ada"]}),
+                &first_author,
+                true
+            ),
+            "Strunk & White"
+        );
     }
 
     #[test]

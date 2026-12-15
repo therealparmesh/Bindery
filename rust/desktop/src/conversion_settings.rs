@@ -131,34 +131,7 @@ pub fn view(s: &State, p: Palette) -> El {
         .key("conversion-editor")
         .w_full()
         .gap(8.)
-        .child(heading("Conversion settings", 16., p))
-        .child(
-            row()
-                .gap(6.)
-                .child(filled_button(
-                    "conv-save",
-                    "Save settings",
-                    p,
-                    ready,
-                    |s, _| {
-                        let Some(res) = s.conversion_editor.as_ref().map(Editor::prepared) else {
-                            return;
-                        };
-                        match res {
-                            Ok(prefs) => {
-                                s.run("Saving conversion settings…", move || {
-                                    prefs.save().map_err(|e| e.to_string())?;
-                                    Ok(Update::ConversionSettingsSaved)
-                                });
-                            }
-                            Err(msg) => s.set_error(msg),
-                        }
-                    },
-                ))
-                .child(button("conv-cancel", "Close", p, ready, |s, _| {
-                    s.conversion_editor = None;
-                })),
-        );
+        .child(heading("Conversion settings", 16., p));
 
     type Toggle = fn(&mut Defaults) -> &mut bool;
     for (key, label, enabled, field) in [
@@ -176,7 +149,7 @@ pub fn view(s: &State, p: Palette) -> El {
         ),
         (
             "conv-optimize-epub",
-            "Optimize EPUB file size (compress and deduplicate assets)",
+            "Reduce EPUB file size (compress images and remove duplicate files)",
             lf.optimize_epub,
             |p| &mut p.look_and_feel.optimize_epub,
         ),
@@ -265,12 +238,12 @@ pub fn view(s: &State, p: Palette) -> El {
 
     pane.child(
         Field::new()
-            .label("Extra CSS")
+            .label("Custom stylesheet (CSS)")
             .control(text_field(
                 &edit.extra_css,
                 "conv-extra-css",
-                "Extra CSS",
-                "",
+                "Custom stylesheet (CSS)",
+                "e.g. p { text-indent: 1.2em; }",
                 p,
                 ready,
                 |s: &mut State| {
@@ -350,7 +323,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 .center_y()
                 .gap(8.)
                 .child(
-                    field_label("Search and replace", p)
+                    field_label("Text replacements during conversion", p)
                         .grow(1.)
                         .min_w(0.)
                         .wrap(),
@@ -373,8 +346,8 @@ pub fn view(s: &State, p: Palette) -> El {
                         text_field(
                             pat,
                             format!("conv-sr-pat-{idx}"),
-                            "Search regex",
-                            "Search regex…",
+                            "Text or regex to find",
+                            "Text or regex to find (e.g. --)…",
                             p,
                             ready,
                             move |s: &mut State| {
@@ -394,8 +367,8 @@ pub fn view(s: &State, p: Palette) -> El {
                         text_field(
                             rep,
                             format!("conv-sr-rep-{idx}"),
-                            "Replacement",
-                            "Replacement (\\1 supported)…",
+                            "Replace with",
+                            "Replace with (use \\1 for matched groups)…",
                             p,
                             ready,
                             move |s: &mut State| {
@@ -428,6 +401,34 @@ pub fn view(s: &State, p: Palette) -> El {
         }
         sr_box
     })
+    .child(
+        row()
+            .gap(8.)
+            .pt(4.)
+            .child(button("conv-cancel", "Close", p, ready, |s, _| {
+                s.conversion_editor = None;
+            }))
+            .child(filled_button(
+                "conv-save",
+                "Save settings",
+                p,
+                ready,
+                |s, _| {
+                    let Some(res) = s.conversion_editor.as_ref().map(Editor::prepared) else {
+                        return;
+                    };
+                    match res {
+                        Ok(prefs) => {
+                            s.run("Saving conversion settings…", move || {
+                                prefs.save().map_err(|e| e.to_string())?;
+                                Ok(Update::ConversionSettingsSaved)
+                            });
+                        }
+                        Err(msg) => s.set_error(msg),
+                    }
+                },
+            )),
+    )
 }
 
 #[cfg(test)]

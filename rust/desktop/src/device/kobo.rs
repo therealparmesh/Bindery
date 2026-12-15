@@ -16,11 +16,11 @@ impl State {
             return;
         };
         tx.open_folder(
-            dialog("Select the Kobo main storage containing .kobo/KoboReader.sqlite"),
+            dialog("Select your Kobo’s main drive (not the SD card)"),
             move |s: &mut State, answer, _| {
                 if let Some(main) = s.picked(answer) {
                     if !main.join(".kobo/KoboReader.sqlite").is_file() {
-                        s.set_error("Select the main Kobo reader storage.");
+                        s.set_error("Select your Kobo’s main drive (not the SD card).");
                         return;
                     }
                     let mut model = model;
@@ -154,7 +154,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                     ))
                     .child(toggle(
                         "kobo-cover-letterbox",
-                        "Letterbox full covers",
+                        "Pad full-screen covers",
                         options.letterbox_fs_covers,
                         options.upload_covers && options.keep_cover_aspect,
                         |o| &mut o.letterbox_fs_covers,
@@ -166,7 +166,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                     .flex_wrap()
                     .child(toggle(
                         "kobo-cover-dither",
-                        "16-shade dither",
+                        "Optimize grayscale shading",
                         options.dithered_covers,
                         options.upload_covers && options.upload_grayscale,
                         |o| &mut o.dithered_covers,
@@ -182,12 +182,12 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
         if options.letterbox_fs_covers && options.keep_cover_aspect && options.upload_covers {
             controls = controls.child(
                 rune_kit::Field::new()
-                    .label("Letterbox color (#RRGGBB)")
+                    .label("Padding color (hex, e.g. #000000)")
                     .control(
                         text_field(
                             &editor.color,
                             "kobo-cover-background",
-                            "Letterbox color (#RRGGBB)",
+                            "Padding color (hex, e.g. #000000)",
                             "#000000",
                             p,
                             !s.busy,
@@ -210,6 +210,13 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
         row()
             .key("kobo-cover-actions")
             .gap(6.)
+            .child(button(
+                "kobo-cancel-covers",
+                "Cancel",
+                p,
+                !s.busy,
+                |s, _| s.devices.kobo_cover = None,
+            ))
             .child(filled_button(
                 "kobo-save-covers",
                 "Save cover settings",
@@ -228,13 +235,6 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                         Ok(Update::KoboCoverSaved)
                     });
                 },
-            ))
-            .child(button(
-                "kobo-cancel-covers",
-                "Cancel",
-                p,
-                !s.busy,
-                |s, _| s.devices.kobo_cover = None,
             )),
     )
 }
@@ -266,7 +266,7 @@ fn visibility(s: &State, p: Palette) -> El {
     let Some(options) = s.devices.kobo_visibility else {
         return button(
             "kobo-show-visibility",
-            "Store catalogue settings",
+            "Kobo store visibility",
             p,
             !s.busy,
             |s, _| match Visibility::load() {
@@ -304,27 +304,27 @@ fn visibility(s: &State, p: Palette) -> El {
         ));
     }
     panel
-        .child(filled_button(
-            "kobo-save-visibility",
-            "Apply catalogue settings",
-            p,
-            !s.busy,
-            |s, _| {
-                let Some(vis) = s.devices.kobo_visibility else {
-                    return;
-                };
-                s.run("Saving Kobo catalogue settings…", move || {
-                    vis.save().map_err(|e| e.to_string())?;
-                    Ok(Update::KoboVisibilitySaved)
-                });
-            },
-        ))
         .child(button(
             "kobo-cancel-visibility",
             "Cancel",
             p,
             !s.busy,
             |s, _| s.devices.kobo_visibility = None,
+        ))
+        .child(filled_button(
+            "kobo-save-visibility",
+            "Save settings",
+            p,
+            !s.busy,
+            |s, _| {
+                let Some(vis) = s.devices.kobo_visibility else {
+                    return;
+                };
+                s.run("Saving Kobo store visibility settings…", move || {
+                    vis.save().map_err(|e| e.to_string())?;
+                    Ok(Update::KoboVisibilitySaved)
+                });
+            },
         ))
 }
 
@@ -335,7 +335,7 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
         let model = model.clone();
         return Some(tonal_button(
             "kobo-main-storage",
-            "Connect main storage for SD card covers & shelves",
+            "Connect main Kobo drive…",
             p,
             !s.busy,
             move |s, tx| s.kobo_main_volume(tx, model.clone()),
@@ -400,7 +400,7 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
                     ))
                     .child(button(
                         "kobo-configured-shelves",
-                        "Apply configured shelves",
+                        "Sync shelves from library",
                         p,
                         !s.busy,
                         |s, _| s.edit_kobo_shelf(Action::Configured),

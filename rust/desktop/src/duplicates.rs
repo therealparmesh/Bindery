@@ -4,7 +4,7 @@ use crate::{
     theme::Palette,
     ui::{
         BadgeTone, badge, button, card, elevated_card, filled_button, heading, headline, muted,
-        status_banner, tonal_button, top_bar,
+        status_banner, title_sm, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate_with_status};
@@ -192,6 +192,17 @@ impl State {
             Ok(Update::Duplicates(Library::open(&root)?, batch))
         });
     }
+    fn finish_duplicate_review(&mut self) {
+        if let Some(mut b) = self.duplicate_review.take() {
+            b.skipped += b.pending.len();
+            let level = if b.had_errors {
+                crate::theme::StatusLevel::Error
+            } else {
+                crate::theme::StatusLevel::Info
+            };
+            self.set_status(b.summary(), level);
+        }
+    }
 }
 
 pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
@@ -213,30 +224,26 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .w_full()
         .center_y()
         .gap(10.)
-        .child(headline("Duplicate title detected", p).grow(1.))
+        .child(headline("Book already in your library", p).grow(1.))
         .child(badge(count_badge, BadgeTone::Tertiary, p));
 
+    let author_line = if input.authors.is_empty() {
+        "Unknown author".to_string()
+    } else {
+        input.authors.join(" & ")
+    };
     let mut content = col().gap(16.).child(
         elevated_card(p)
             .w_full()
             .padding(20.)
+            .gap(6.)
             .child(heading(&input.title, 19., p))
-            .child(muted(
-                format!(
-                    "{} · {}",
-                    if input.authors.is_empty() {
-                        "Unknown author".to_string()
-                    } else {
-                        input.authors.join(" & ")
-                    },
-                    input.file.display()
-                ),
-                p,
-            ))
+            .child(muted(author_line, p))
+            .child(muted(input.file.display().to_string(), p))
             .child(
                 row()
                     .gap(8.)
-                    .pt(4.)
+                    .pt(6.)
                     .child(filled_button(
                         "duplicate-new",
                         "Add as new book",
@@ -260,7 +267,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             .gap(10.)
             .child(heading("Update an existing edition", 17., p))
             .child(muted(
-                "Updating keeps existing library metadata and fills in a missing cover. Any replaced formats can be restored from Library tools.",
+                "Updating keeps existing library metadata and fills in a missing cover. Replaced files move to the library trash.",
                 p,
             ))
             .child(row().child(crate::theme::switch_control(
@@ -290,26 +297,40 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             };
             let id = *id;
             let uuid = uuid.clone();
-            let formats = book
-                .formats
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let label = format!(
-                "Update #{} · {} · {} · {}",
-                id,
-                book.title,
-                book.authors.join(" & "),
-                formats
+            let cand_authors = if book.authors.is_empty() {
+                "Unknown author".to_owned()
+            } else {
+                book.authors.join(" & ")
+            };
+            let mut info = col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(4.)
+                .child(title_sm(&book.title, p).truncate())
+                .child(muted(cand_authors, p).truncate());
+            if !book.formats.is_empty() {
+                let mut fmt_badges = row().gap(4.).flex_wrap();
+                for fmt in &book.formats {
+                    fmt_badges = fmt_badges.child(badge(&fmt.name, BadgeTone::Subtle, p));
+                }
+                info = info.child(fmt_badges);
+            }
+            existing = existing.child(
+                crate::theme::inset_panel(p).child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.)
+                        .child(info)
+                        .child(tonal_button(
+                            &format!("duplicate-update-{id}"),
+                            "Update",
+                            p,
+                            ready,
+                            move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
+                        )),
+                ),
             );
-            existing = existing.child(row().child(tonal_button(
-                &format!("duplicate-update-{id}"),
-                &label,
-                p,
-                ready,
-                move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
-            )));
         }
         content = content.child(existing);
     }
@@ -320,12 +341,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             "Skip remaining duplicates",
             p,
             ready,
-            |s, _| {
-                if let Some(mut b) = s.duplicate_review.take() {
-                    b.skipped += b.pending.len();
-                    s.set_info(b.summary());
-                }
-            },
+            |s, _| s.finish_duplicate_review(),
         )));
     }
     if !s.message.is_empty() {
@@ -337,6 +353,16 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .fill(p.surface)
         .w_full()
         .h_full()
+        .key_layer(|s: &mut State, k, _| {
+            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
+                return false;
+            }
+            if matches!(k.key, rune::Key::Escape) {
+                s.finish_duplicate_review();
+                return true;
+            }
+            false
+        })
         .child(top_bar(bar, p))
         .child(crate::theme::scroll_page(
             "duplicates-scroll",
@@ -365,5 +391,37 @@ mod tests {
         assert_eq!((batch.updated, batch.skipped), (0, 1));
         assert!(batch.pending.is_empty());
         assert!(batch.summary().contains("Skipped 1 duplicate"));
+    }
+
+    #[test]
+    fn skipping_remaining_duplicates_preserves_error_level_and_escape_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        bindery_catalogue::create(&root).unwrap();
+        let path = dir.path().join("Shared Title.txt");
+        fs::write(&path, "test prose").unwrap();
+        let mut batch = Batch::default();
+        batch.consider(&root, &path, None).unwrap();
+        batch.consider(&root, &path, None).unwrap();
+        batch.had_errors = true;
+        batch.notes.push("broken.epub: corrupt archive".into());
+
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            crate::ui::view,
+            (1100., 760.),
+            rune::Env::new(false, 1.),
+        );
+        rt.state.set_library(Library::open(&root).unwrap());
+        rt.state.duplicate_review = Some(batch);
+        rt.invalidate();
+        rt.frame(0.5);
+        assert!(rt.find("screen-duplicates").is_some());
+
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.5);
+        assert!(rt.state.duplicate_review.is_none());
+        assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+        assert!(rt.state.message.contains("Skipped 1 duplicate"));
     }
 }

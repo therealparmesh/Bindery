@@ -34,15 +34,15 @@ impl State {
             return;
         };
         let query = pane.query.text.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
         let stemming = pane.stemming;
-        self.run(
-            "Searching book text and indexing changed formats…",
-            move || {
-                let result = bindery_catalogue::full_text::search(&root, &query, stemming)
-                    .map_err(|e| e.to_string())?;
-                Ok(Update::FullText(result))
-            },
-        );
+        self.run("Searching inside your books…", move || {
+            let result = bindery_catalogue::full_text::search(&root, &query, stemming)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::FullText(result))
+        });
     }
     pub fn text_results(&mut self, results: Results) {
         if let Some(p) = &mut self.full_text {
@@ -51,7 +51,7 @@ impl State {
             p.result = Some(results);
             self.set_info(format!(
                 "Found {}.",
-                theme::plural(count, "matching format", "matching formats")
+                theme::plural(count, "match", "matches")
             ));
         }
     }
@@ -111,7 +111,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     )
                     .child(theme::switch_control(
                         "book-text-stem",
-                        "Word forms",
+                        "Match word variations",
                         pane.stemming,
                         p,
                         ready,
@@ -134,24 +134,19 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
 
     if let Some(results) = &pane.result {
         let n = results.hits.len();
-        let status = if results.unreadable == 0 {
-            theme::plural(n, "matching format", "matching formats")
-        } else {
-            format!(
-                "{} · {} skipped",
-                theme::plural(n, "matching format", "matching formats"),
-                theme::plural(
-                    results.unreadable,
-                    "unreadable format",
-                    "unreadable formats"
-                )
-            )
-        };
-        content = content.child(row().center_y().gap(8.).child(badge(
-            status,
+        let mut status_row = row().center_y().gap(8.).child(badge(
+            theme::plural(n, "match", "matches"),
             BadgeTone::Neutral,
             p,
-        )));
+        ));
+        if results.unreadable > 0 {
+            status_row = status_row.child(badge(
+                format!("{} unreadable", results.unreadable),
+                BadgeTone::Subtle,
+                p,
+            ));
+        }
+        content = content.child(status_row);
         let mut list_inner = col().w_full().gap(8.).shrink_by(0.);
         for hit in results.hits.iter().skip(25 * pane.page).take(25) {
             let id = hit.book_id;
@@ -163,27 +158,30 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .unwrap_or("Untitled book");
             let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
             list_inner = list_inner.child(
-                card(p)
+                col()
+                    .key(format!("text-hit-{id}-{}", hit.format))
+                    .role("button")
+                    .label(title.to_owned())
+                    .focusable(ready)
+                    .focus_highlight(p.primary)
+                    .w_full()
                     .padding(14.)
                     .gap(6.)
+                    .radius(12.)
+                    .fill(p.surface_container_low)
+                    .border(1., p.outline_variant)
+                    .hover(p.surface_container_high)
+                    .on_press(move |s: &mut State| {
+                        if !s.busy {
+                            s.reveal_library_book(id);
+                        }
+                    })
                     .child(
                         row()
                             .w_full()
                             .center_y()
                             .gap(8.)
-                            .child(
-                                button(
-                                    &format!("text-hit-{id}-{}", hit.format),
-                                    title,
-                                    p,
-                                    ready,
-                                    move |s, _| {
-                                        s.reveal_library_book(id);
-                                    },
-                                )
-                                .min_w(0.)
-                                .grow(1.),
-                            )
+                            .child(title_sm(title, p).truncate().grow(1.))
                             .child(badge(&hit.format, BadgeTone::Subtle, p)),
                     )
                     .child(muted(snippet, p)),
@@ -191,14 +189,15 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         }
         if results.hits.is_empty() {
             list_inner = list_inner.child(
-                card(p)
+                col()
+                    .w_full()
                     .center()
-                    .py(32.)
+                    .py(36.)
                     .gap(6.)
-                    .child(title_sm("No passages matched your query", p))
+                    .child(title_sm("No passages matched your search", p))
                     .child(
                         muted(
-                            "Try different keywords or toggle Word forms to broaden matches.",
+                            "Try different keywords or turn on Match word variations to broaden results.",
                             p,
                         )
                         .align(rune::Align::Center),
@@ -249,14 +248,15 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         }
     } else if !s.busy {
         content = content.child(
-            card(p)
+            col()
+                .w_full()
                 .center()
                 .py(36.)
                 .gap(6.)
                 .child(title_sm("Search across your entire library’s text", p))
                 .child(
                     muted(
-                        "Enter words or an exact phrase in double quotes. Newly added formats are indexed automatically.",
+                        "Enter words or an exact phrase in double quotes. Newly added books are indexed automatically.",
                         p,
                     )
                     .align(rune::Align::Center),

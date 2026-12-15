@@ -141,6 +141,15 @@ fn existing_plugboards(root: &std::path::Path) -> Vec<(String, String, usize)> {
     rows
 }
 
+fn display_destination(dev: &str) -> &str {
+    match dev {
+        "save_to_disk" => "Save to disk",
+        "SMART_DEVICE_APP" => "Wireless reader",
+        "any device" => "Any reader",
+        other => other,
+    }
+}
+
 pub fn view(s: &State, e: &Editor, p: Palette) -> El {
     let busy = s.busy;
     let kit = crate::theme::kit_ref(p);
@@ -162,7 +171,11 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             .padding(20.)
             .gap(12.)
             .child(heading(
-                format!("Metadata plugboard rules · {} → {}", r.format, r.device),
+                format!(
+                    "Metadata rules for {} ({})",
+                    r.format,
+                    display_destination(&r.device)
+                ),
                 17.,
                 p,
             ))
@@ -175,19 +188,15 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             ));
         if r.rows.is_empty() {
             rules_card = rules_card.child(muted(
-                "No plugboard rules configured yet. Choose Add rule below to create one.",
+                "No rules configured yet. Choose Add rule below to create one.",
                 p,
             ));
         }
         for (i, (template, dest)) in r.rows.iter().enumerate() {
             rules_card = rules_card.child(
-                col()
-                    .w_full()
+                crate::theme::inset_panel(p)
                     .padding(14.)
                     .gap(10.)
-                    .radius(10.)
-                    .fill(p.surface_container)
-                    .border(1., p.outline_variant)
                     .child(
                         row()
                             .w_full()
@@ -199,7 +208,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                                         template,
                                         format!("rule-template-{i}"),
                                         "Source template",
-                                        "",
+                                        "e.g. {series}{series_index:0>2s| - | - }{title}",
                                         p,
                                         !busy,
                                         move |s: &mut State| {
@@ -226,7 +235,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                                         dest,
                                         format!("rule-field-{i}"),
                                         "Destination field",
-                                        "",
+                                        "e.g. title, authors, tags",
                                         p,
                                         !busy,
                                         move |s: &mut State| {
@@ -266,11 +275,18 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
         }
         rules_card = rules_card.child(
             row()
+                .w_full()
                 .gap(8.)
                 .pt(4.)
                 .child(tonal_button("add-rule", "Add rule", p, !busy, |s, _| {
                     if let Some(rules) = s.export_editor.as_mut().and_then(|e| e.rules.as_mut()) {
                         rules.rows.push((TextEdit::new(""), TextEdit::new("title")));
+                    }
+                }))
+                .child(rune::el().grow(1.))
+                .child(button("cancel-rules", "Cancel", p, !busy, |s, _| {
+                    if let Some(ed) = s.export_editor.as_mut() {
+                        ed.rules = None;
                     }
                 }))
                 .child(filled_button(
@@ -298,12 +314,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                             Ok(Update::PlugboardsSaved(existing_plugboards(&root)))
                         });
                     },
-                ))
-                .child(button("cancel-rules", "Cancel", p, !busy, |s, _| {
-                    if let Some(ed) = s.export_editor.as_mut() {
-                        ed.rules = None;
-                    }
-                })),
+                )),
         );
         content = content.child(rules_card);
     } else {
@@ -313,10 +324,14 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                 &mut o.update
             }),
             ("Save cover image", e.prefs.cover, |o| &mut o.cover),
-            ("Save metadata OPF file", e.prefs.opf, |o| &mut o.opf),
-            ("Convert filenames to ASCII", e.prefs.asciiize, |o| {
-                &mut o.asciiize
+            ("Save companion metadata file (.opf)", e.prefs.opf, |o| {
+                &mut o.opf
             }),
+            (
+                "Use plain English letters in filenames (remove accents)",
+                e.prefs.asciiize,
+                |o| &mut o.asciiize,
+            ),
         ];
         let mut toggles = row().w_full().gap(12.).flex_wrap();
         for (i, (label, value, field)) in flags.into_iter().enumerate() {
@@ -338,7 +353,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             .key("export-save-card")
             .padding(20.)
             .gap(12.)
-            .child(heading("Save to disk preferences", 17., p))
+            .child(heading("Export to folder", 17., p))
             .child(muted(
                 "Control file naming, companion files, and embedded metadata updates when exporting books.",
                 p,
@@ -350,7 +365,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                         &e.fields[0],
                         "export-pref-0",
                         "Filename template",
-                        "",
+                        "{author_sort}/{title}/{title} - {authors}",
                         p,
                         !busy,
                         |s: &mut State| {
@@ -365,12 +380,12 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             )
             .child(
                 rune_kit::Field::new()
-                    .label("Formats (all or comma-separated)")
+                    .label("Formats to export")
                     .control(text_field(
                         &e.fields[1],
                         "export-pref-1",
-                        "Formats (all or comma-separated)",
-                        "",
+                        "Formats to export",
+                        "all, or e.g. epub, pdf",
                         p,
                         !busy,
                         |s: &mut State| {
@@ -408,23 +423,22 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             .key("export-plugboard-card")
             .padding(20.)
             .gap(12.)
-            .child(heading("Metadata plugboards", 17., p))
+            .child(heading("Export metadata rules (plugboards)", 17., p))
             .child(muted(
-                "Transform metadata fields when exporting or transferring books. Enter a format (e.g. epub or any format) and destination (e.g. save_to_disk, SMART_DEVICE_APP, or any device).",
+                "Rewrite fields like title or series automatically when exporting or sending to a reader.",
                 p,
             ));
         if e.existing.is_empty() {
-            plugboard_card = plugboard_card.child(muted(
-                "No saved metadata plugboards in this library yet.",
-                p,
-            ));
+            plugboard_card =
+                plugboard_card.child(muted("No saved metadata rules in this library yet.", p));
         } else {
             let mut saved_row = row().w_full().gap(6.).flex_wrap();
             for (i, (fmt, dev, count)) in e.existing.iter().enumerate() {
                 let f = fmt.clone();
                 let d = dev.clone();
                 let label = format!(
-                    "{fmt} → {dev} ({})",
+                    "{fmt} for {} ({})",
+                    display_destination(dev),
                     crate::theme::plural(*count, "rule", "rules")
                 );
                 saved_row = saved_row.child(
@@ -443,8 +457,38 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                 );
             }
             plugboard_card = plugboard_card
-                .child(section("Saved plugboards in this library", p))
+                .child(section("Saved rules in this library", p))
                 .child(saved_row);
+        }
+        let mut dest_presets = row().w_full().gap(6.).center_y().flex_wrap();
+        for (preset_key, preset_label, preset_val) in [
+            ("rule-preset-disk", "Save to disk", "save_to_disk"),
+            (
+                "rule-preset-wireless",
+                "Wireless reader",
+                "SMART_DEVICE_APP",
+            ),
+            ("rule-preset-any", "Any reader", "any device"),
+        ] {
+            let active = e.target[1].text.trim() == preset_val;
+            dest_presets = dest_presets.child(
+                rune_kit::Button::new(preset_label)
+                    .variant(if active {
+                        rune_kit::ButtonVariant::Neutral
+                    } else {
+                        rune_kit::ButtonVariant::Outline
+                    })
+                    .control_size(rune_kit::ControlSize::Small)
+                    .pressed(active)
+                    .disabled(busy)
+                    .on_press(move |s: &mut State| {
+                        if let Some(ed) = s.export_editor.as_mut() {
+                            ed.target[1] = TextEdit::new(preset_val);
+                        }
+                    })
+                    .build(kit)
+                    .key(preset_key),
+            );
         }
         plugboard_card = plugboard_card
             .child(
@@ -458,7 +502,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                                 &e.target[0],
                                 "rule-target-0",
                                 "Format",
-                                "",
+                                "e.g. epub, kepub, or any format",
                                 p,
                                 !busy,
                                 |s: &mut State| {
@@ -480,7 +524,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                                 &e.target[1],
                                 "rule-target-1",
                                 "Destination",
-                                "",
+                                "e.g. save_to_disk, SMART_DEVICE_APP, or any device",
                                 p,
                                 !busy,
                                 |s: &mut State| {
@@ -496,6 +540,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                             .min_w(0.),
                     ),
             )
+            .child(dest_presets)
             .child(row().child(tonal_button(
                 "edit-rules",
                 "Edit rules",

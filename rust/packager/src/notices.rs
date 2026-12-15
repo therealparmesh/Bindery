@@ -155,7 +155,15 @@ pub(crate) fn write_notices(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|p| p["id"].as_str().is_some_and(|id| used.contains(id)) && !p["source"].is_null())
+        .filter(|p| {
+            p["id"].as_str().is_some_and(|id| used.contains(id))
+                && (!p["source"].is_null()
+                    || p["manifest_path"].as_str().is_some_and(|mp| {
+                        Path::new(mp)
+                            .components()
+                            .any(|c| c.as_os_str() == "vendor")
+                    }))
+        })
         .collect();
     packages.sort_by(|a, b| {
         (
@@ -228,4 +236,24 @@ pub(crate) fn write_notices(
         .map_err(|e| format!("failed to read {}: {e}", extra.display()))?;
     writeln!(out, "{data}").map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_notices_includes_vendored_mtp_rs() {
+        let rust_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("packager must live under rust/");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Third-party notices.txt");
+        write_notices(rust_dir, &dest, None, true).unwrap();
+        let notices = fs::read_to_string(&dest).unwrap();
+        assert!(
+            notices.contains("mtp-rs "),
+            "expected vendored mtp-rs crate in generated third-party notices"
+        );
+    }
 }

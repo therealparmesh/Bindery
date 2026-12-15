@@ -90,7 +90,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
     menu_entry(
         "File",
         "menu-add-folder",
-        "Add Folder Recursively…",
+        "Add Books from Folder…",
         None,
         |s, tx| {
             if s.library.is_some() && s.return_to_catalogue() {
@@ -135,7 +135,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         },
     ),
     // Book menu
-    menu_entry("Book", "menu-view-book", "View Book", None, |s, tx| {
+    menu_entry("Book", "menu-view-book", "Open Book", None, |s, tx| {
         if !s.busy && s.selected.is_some() {
             s.view_book(tx);
         }
@@ -298,7 +298,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
     menu_entry(
         "View",
         "menu-cycle-theme",
-        "Cycle Theme (Auto / Light / Dark)",
+        "Switch Appearance",
         None,
         |s, tx| {
             if !s.busy {

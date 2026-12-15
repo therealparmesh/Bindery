@@ -30,7 +30,7 @@ impl Sort {
             Self::Title => ("title", "Title"),
             Self::Author => ("author", "Author"),
             Self::Series => ("series", "Series"),
-            Self::Date => ("date", "Date"),
+            Self::Date => ("date", "Date added"),
             Self::Rating => ("rating", "Rating"),
             Self::Format => ("format", "Format"),
         }
@@ -289,7 +289,15 @@ impl State {
             .position(|&i| Some(lib.books[i].id) == self.selected)
             .unwrap_or_default();
         self.page = pos / PAGE_SIZE;
-        self.select(self.matches.get(pos).map(|&i| lib.books[i].id));
+        let next_id = self.matches.get(pos).map(|&i| lib.books[i].id);
+        if next_id != self.selected {
+            self.select(next_id);
+        } else {
+            match next_id {
+                Some(bid) => self.book_table.select(format!("book-{bid}")),
+                None => self.book_table.clear_selection(),
+            }
+        }
         self.refresh_grid_covers();
     }
 }

@@ -991,10 +991,12 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
     assert!(rt.state.details_description_expanded);
     assert!(rt.find("open-folder").is_some());
 
-    // Multi-select opens Merge confirmation bar
+    // Multi-select opens Merge confirmation bar via More… menu
     click(&mut rt, &format!("select-book-{id1}"));
     click(&mut rt, &format!("select-book-{id2}"));
-    click(&mut rt, "bulk-merge-selected");
+    click(&mut rt, "bulk-more-actions");
+    rt.resolve_popup(Some("merge")).unwrap();
+    rt.frame(0.5);
     assert_eq!(rt.state.bulk_panel, Some(BulkPanel::Merge));
     assert!(rt.find("bulk-merge-delete").is_some());
     assert!(rt.find("bulk-merge-keep").is_some());
@@ -1491,10 +1493,11 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     rt.invalidate();
     rt.frame(0.5);
 
-    // 4. Bulk Edit: Custom metadata tab & S&R destination controls (SegmentedControl + Combobox + DateField)
+    // 4. Bulk Edit: Clear existing fields collapsible, Custom metadata tab & S&R destination controls
     rt.state.open_bulk_editor();
     rt.invalidate();
     rt.frame(0.5);
+    click(&mut rt, "toggle-bulk-clear-fields");
     assert!(rt.find("bulk-clear-series").is_some());
     assert!(rt.find("bulk-auto-author-sort").is_some());
     assert!(rt.find("bulk-input-pubdate-picker").is_some());
@@ -1532,12 +1535,14 @@ fn rune_kit_panes_clipboard_drag_out_and_native_menus() {
         "missing split-tags-handle"
     );
 
-    // Copy metadata triggers Rune clipboard copy and updates status message.
-    let (cx, cy) = rt
-        .find("copy-metadata")
-        .expect("missing copy-metadata button");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
+    // Copy details via Details "More actions…" menu triggers Rune clipboard copy and updates status message.
+    let (mx, my) = rt
+        .find("detail-more-actions")
+        .expect("missing detail-more-actions button");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    rt.resolve_popup(Some("copy-meta")).unwrap();
     rt.frame(0.6);
     assert!(
         rt.state.message.starts_with("Copied metadata for"),
@@ -1570,7 +1575,7 @@ fn rune_kit_panes_clipboard_drag_out_and_native_menus() {
         s.cycle_theme(tx);
         s.sync_window(tx);
     });
-    assert!(rt.state.last_window_title.starts_with("Bindery · "));
+    assert!(rt.state.last_window_title.ends_with(" — Bindery"));
     assert_eq!(
         rt.state.last_represented_file.as_deref(),
         Some(lib.as_path())
@@ -1635,11 +1640,19 @@ fn annotations_pane_renders_for_any_format_and_displays_entries() {
     rt.frame(0.5);
     assert!(rt.find("annotations-pane").is_some());
     assert!(rt.find("ann-search").is_some());
-    assert!(rt.find("ann-add-card").is_some());
-    assert!(rt.find("ann-new-format").is_some());
-    assert!(rt.find("ann-export-w3c").is_some());
+    assert!(rt.find("ann-add-toggle").is_some());
+    assert!(rt.find("ann-add-card").is_none());
+    assert!(rt.find("ann-import-menu").is_some());
+    assert!(rt.find("ann-export-menu").is_some());
     let ann_id = rt.state.annotations.as_ref().unwrap().items[0].id;
     assert!(rt.find(&format!("ann-item-{ann_id}")).is_some());
+
+    let (tx, ty) = rt.find("ann-add-toggle").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.5);
+    assert!(rt.find("ann-add-card").is_some());
+    assert!(rt.find("ann-new-format").is_some());
 }
 
 #[test]
@@ -2051,7 +2064,7 @@ fn bulk_edit_auto_author_sort_overrides_stale_author_sort_text() {
     let (spec, summary) = bulk.build_spec();
     assert!(spec.auto_author_sort);
     assert!(spec.author_sort.is_none());
-    assert!(summary.iter().any(|s| s.contains("auto-set author sort")));
+    assert!(summary.iter().any(|s| s.contains("Auto-set author sort")));
 }
 
 #[test]
@@ -2738,7 +2751,7 @@ fn grid_covers_reload_on_inplace_overwrite_and_dialogs_mount_as_modals() {
     rt.state.tools.bulk.confirm = Some((
         vec![book_id],
         bindery_catalogue::bulk::BulkEdit::default(),
-        "clear tags".into(),
+        vec!["Clear tags".into()],
     ));
     rt.invalidate();
     rt.frame(0.5);
@@ -3022,6 +3035,7 @@ fn offloaded_settings_plugboards_clipboard_and_author_sort_guard() {
 
     // 3. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
     rt.state.edit();
+    click(&mut rt, "toggle-cover-tools");
     click(&mut rt, "copy-cover");
     assert!(rt.state.busy);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -3479,17 +3493,10 @@ fn desktop_controls_fit_small_and_regular_windows() {
         };
         check(
             &mut rt,
-            &[
-                "open",
-                "add",
-                "add-empty-book",
-                "purchased",
-                "refresh",
-                "toggle-shortcuts",
-            ],
+            &["open", "add", "import-more", "refresh", "toggle-shortcuts"],
         );
         let mut end = 0.;
-        for key in ["open", "add", "add-empty-book", "purchased", "refresh"] {
+        for key in ["open", "add", "import-more", "refresh"] {
             let [x, _, w, _] = rt
                 .elements()
                 .into_iter()
@@ -3633,4 +3640,314 @@ fn populated_reader_catalogue_has_space_for_books_at_minimum_size() {
     rt.frame(0.5);
     assert!(rt.find("kobo-book-4").is_some());
     assert!(rt.find("kobo-book-5").is_none());
+}
+
+#[test]
+fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
+    let (_dir, lib_path) = make_library(3);
+
+    // 1. Welcome screen shows recent libraries when populated, and 1180px uses single-row nav.
+    let mut rt = rune::Runtime::new(
+        State {
+            recent_libraries: vec![lib_path.clone()],
+            ..State::default()
+        },
+        ui::view,
+        (1180., 760.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.5);
+    assert!(rt.find("welcome-recent-libraries").is_some());
+    assert!(rt.find("welcome-recent-0").is_some());
+
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("navigation-inline").is_some(),
+        "default 1180px window should keep navigation on a single row"
+    );
+
+    // 2. Real OS rune::Key::Command('f') focuses search; Shift+Command('f') does not.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('f'),
+        mods: rune::Mods {
+            cmd: true,
+            shift: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.5);
+    assert!(!rt.state.focused_inputs.contains("search"));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('f'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.5);
+    assert!(
+        rt.state.focused_inputs.contains("search"),
+        "Key::Command('f') must focus search input"
+    );
+
+    // 3. Escape works even while a library input is focused and clears conversion_editor too.
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.state.saved_searches_open = true;
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.conversion_visible);
+    assert!(
+        rt.state.conversion_editor.is_none(),
+        "Escape must clear conversion_editor alongside conversion_visible"
+    );
+    assert!(!rt.state.saved_searches_open);
+
+    // 4. Key::Command('a') selects all books when no input is focused, but not inside search.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('a'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.5);
+    assert!(
+        rt.state.selected_books.is_empty(),
+        "Command('a') in focused search must not select all books"
+    );
+    // Move Rune focus out of the search TextInput before pressing Cmd+A.
+    let (dx, dy) = rt.find("toggle-details-pane").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.5);
+    assert!(!rt.state.focused_inputs.contains("search"));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('a'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.5);
+    assert_eq!(rt.state.selected_books.len(), 3);
+    rt.state.clear_selection();
+
+    // 5. Key::Command('s') saves changes inside Metadata Editor.
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Saved via Cmd+S".into());
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('s'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.5);
+    assert!(rt.state.busy, "Key::Command('s') must trigger save job");
+    drain_job(&mut rt.state);
+    assert!(rt.state.editor.is_none());
+    assert_eq!(rt.state.book().unwrap().title, "Saved via Cmd+S");
+}
+
+#[test]
+fn pass3a_wireless_autostart_background_loaders_filter_and_step_edit_guards() {
+    let (_dir, lib_path) = make_library(PAGE_SIZE + 2);
+    let mut s = State::default();
+    s.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Update::Catalogue with empty message must not clear busy label while busy is true.
+    s.busy = true;
+    s.set_info("Starting wireless connection…");
+    s.apply_update(
+        Ok(crate::Update::Catalogue(
+            Library::open(&lib_path).unwrap(),
+            String::new(),
+            crate::theme::StatusLevel::Info,
+        )),
+        None,
+    );
+    assert_eq!(s.message, "Starting wireless connection…");
+    s.busy = false;
+
+    // 2. Wireless autostart preserves existing StatusLevel::Error and on_wireless_started only clears its own label.
+    s.devices.waker = Some(std::sync::Arc::new(|| {}));
+    s.devices.set_wireless_autostart(true);
+    s.set_error("Library opened, but Bindery couldn’t save it to your recent list (denied).");
+    s.library_device_connections();
+    assert!(s.busy, "wireless autostart should launch");
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+    assert!(s.message.contains("recent list"));
+    drain_job(&mut s);
+    assert_eq!(
+        s.message_level,
+        crate::theme::StatusLevel::Error,
+        "on_wireless_started must preserve existing error"
+    );
+    assert!(s.message.contains("recent list"));
+    s.devices.disconnect();
+
+    // 3. Update::ReplaceDuplicateFormats syncs tools.prefs.adding and cancels prefs_loader.
+    s.reload_prefs();
+    s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(true)), None);
+    assert!(s.tools.prefs.adding.replace_duplicate_formats);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(s.prefs_loader.take().is_none());
+
+    // 4. Background trash_loader error must not clobber foreground saving_editor / pending_edit_book or busy label.
+    s.saving_editor = true;
+    s.pending_edit_book = Some(1);
+    s.busy = true;
+    s.set_info("Foreground task…");
+    s.trash_loader
+        .request((), |()| Err("trash read failed".to_owned()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !s.poll_background_loads() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(s.saving_editor);
+    assert_eq!(s.pending_edit_book, Some(1));
+    assert_eq!(s.message, "Foreground task…");
+    s.saving_editor = false;
+    s.pending_edit_book = None;
+    s.busy = false;
+
+    // 5. catalogue::filter() preserves Details state when selected book stays unchanged.
+    s.details_description_expanded = true;
+    s.details_tags_expanded = true;
+    s.conversion_visible = true;
+    let selected_before = s.selected;
+    s.filter();
+    assert_eq!(s.selected, selected_before);
+    assert!(s.details_description_expanded);
+    assert!(s.details_tags_expanded);
+    assert!(s.conversion_visible);
+
+    // 6. set_library clears duplicate_groups.
+    s.tools.duplicate_groups = Some(Vec::new());
+    s.set_library(Library::open(&lib_path).unwrap());
+    assert!(s.tools.duplicate_groups.is_none());
+
+    // 7. step_edit across page boundary updates self.page.
+    let last_on_page0 = s.library.as_ref().unwrap().books[s.matches[PAGE_SIZE - 1]].id;
+    s.select(Some(last_on_page0));
+    s.page = 0;
+    s.edit();
+    s.step_edit(1);
+    assert_eq!(s.page, 1, "step_edit across page boundary must update page");
+    s.editor = None;
+
+    // 8. Empty full-text search query returns early without starting a job.
+    let mut rt = rune::Runtime::new(s, ui::view, (1100., 760.), rune::Env::new(false, 1.));
+    rt.state.full_text = Some(Default::default());
+    rt.invalidate();
+    rt.frame(0.5);
+    let (qx, qy) = rt.find("book-text-query").unwrap();
+    rt.pointer_down(qx, qy);
+    rt.pointer_up(qx, qy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Enter.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.busy,
+        "submitting empty full-text query must return early"
+    );
+}
+
+#[test]
+fn pass3b_tools_escape_categories_catalogue_and_devices_polish() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Pass3BLib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
+        .unwrap();
+    let src = dir.path().join("harbor.txt");
+    std::fs::write(&src, b"The harbor at dawn.").unwrap();
+    bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "The Harbor".into(),
+            authors: vec!["Ada North".into()],
+            fields: [("publisher".into(), "Harbor Press".into())].into(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.open_tools();
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Catalogue sort uses a Select dropdown instead of free text.
+    click(&mut rt, "catalogue");
+    assert!(rt.find("tools-catalog-sort-trigger").is_some());
+    click(&mut rt, "tools-catalog-sort-trigger");
+    assert!(rt.find("option1").is_some());
+    click(&mut rt, "option1");
+    assert!(rt.find("option1").is_none());
+
+    // 2. Manage Categories requires two-step inline confirmation before global delete, and Escape clears it first.
+    click(&mut rt, "manage-categories");
+    click(&mut rt, "cat-field/segment3");
+    click(&mut rt, "cat-val-0");
+    click(&mut rt, "cat-delete");
+    assert!(rt.find("cat-delete-confirm").is_some());
+    assert!(rt.find("cat-delete-cancel").is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "first Escape should clear confirmation, not close Tools"
+    );
+    assert!(rt.find("cat-delete-confirm").is_none());
+    assert!(rt.find("cat-delete").is_some());
+
+    // 3. Second Escape with no active confirmation returns to Library.
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.tools_visible,
+        "Escape with no confirmation should exit Tools"
+    );
+
+    // 4. Devices screen collapses Network settings and Advanced device settings by default.
+    rt.state.show_devices();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("wireless-network-settings").is_some());
+    assert!(rt.find("wireless-bind").is_none());
+    assert!(rt.find("advanced-device-settings").is_some());
+    assert!(rt.find("reading-app-usb-kindle").is_none());
+    click(&mut rt, "wireless-network-settings");
+    assert!(rt.find("wireless-bind").is_some());
+    assert!(rt.find("wireless-port").is_some());
 }

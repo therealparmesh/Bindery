@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-isolang = "2"
+isolang = { version = "2", features = ["lowercase_names"] }
 chrono = "0.4"
 ureq = "3.5"
 url = "2.5"

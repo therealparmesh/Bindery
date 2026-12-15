@@ -10,7 +10,7 @@ use url::Url;
 
 pub const KINDLE_COVERS: &str = "Kindle hi-res covers";
 const GOODREADS: &str = "https://www.goodreads.com/";
-const CDN: &str = "ec2.images-amazon.com";
+pub(crate) const CDN: &str = "ec2.images-amazon.com";
 const FRESH: f64 = 86400.0;
 
 #[derive(Clone, Debug)]
@@ -60,13 +60,19 @@ fn edition_ids(bytes: &[u8]) -> Result<BTreeSet<String>, FetchError> {
         .map(str::to_owned)
         .collect())
 }
-fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let size = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_dimensions()
         .ok()?;
     (size.0 > 1 && size.1 > 1).then_some(size)
+}
+pub(crate) fn check_image_challenge(bytes: &[u8]) -> Result<(), FetchError> {
+    if bytes.iter().copied().find(|v| !v.is_ascii_whitespace()) == Some(b'<') {
+        parse_page(bytes, "Amazon Kindle images")?;
+    }
+    Ok(())
 }
 
 impl Providers {
@@ -187,10 +193,9 @@ impl Providers {
         }
         Ok(ids)
     }
-    pub(crate) fn kindle_image(
+    pub(crate) fn cached_kindle_image(
         &self,
         asin: &str,
-        fetch: impl FnOnce(Url) -> Result<Vec<u8>, FetchError>,
     ) -> Result<Option<KindleCover>, FetchError> {
         let db = self.kindle_cache()?;
         let now = self.seconds();
@@ -202,30 +207,41 @@ impl Providers {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if let Some(bytes) = cached
-            && let Some(dimensions) = image_size(&bytes)
-        {
-            return Ok(Some(KindleCover {
+        Ok(cached.and_then(|bytes| {
+            image_size(&bytes).map(|dimensions| KindleCover {
                 asin: asin.into(),
                 image: bytes,
                 dimensions,
-            }));
-        }
-        self.pace_search(CDN)?;
-        let url = Url::parse(&image_url(asin)).map_err(|e| e.to_string())?;
-        let bytes = fetch(url)?;
-        let Some(dimensions) = image_size(&bytes) else {
-            if bytes.iter().copied().find(|v| !v.is_ascii_whitespace()) == Some(b'<') {
-                parse_page(&bytes, "Amazon Kindle images")?;
-            }
-            return Ok(None);
-        };
+            })
+        }))
+    }
+    pub(crate) fn store_kindle_image(&self, asin: &str, bytes: &[u8]) -> Result<(), FetchError> {
+        let db = self.kindle_cache()?;
+        let now = self.seconds();
         db.execute(
             "INSERT OR REPLACE INTO kindle_images VALUES (?,?,?)",
             params![asin, bytes, now],
         )
         .map_err(|e| e.to_string())?;
         db.execute("DELETE FROM kindle_images WHERE fetched<? OR asin IN (SELECT asin FROM (SELECT asin, SUM(length(image)) OVER (ORDER BY fetched DESC, asin) AS bytes FROM kindle_images) WHERE bytes>67108864)",[now-FRESH]).map_err(|e|e.to_string())?;
+        Ok(())
+    }
+    pub(crate) fn kindle_image(
+        &self,
+        asin: &str,
+        fetch: impl FnOnce(Url) -> Result<Vec<u8>, FetchError>,
+    ) -> Result<Option<KindleCover>, FetchError> {
+        if let Some(cover) = self.cached_kindle_image(asin)? {
+            return Ok(Some(cover));
+        }
+        self.pace_search(CDN)?;
+        let url = Url::parse(&image_url(asin)).map_err(|e| e.to_string())?;
+        let bytes = fetch(url)?;
+        let Some(dimensions) = image_size(&bytes) else {
+            check_image_challenge(&bytes)?;
+            return Ok(None);
+        };
+        self.store_kindle_image(asin, &bytes)?;
         Ok(Some(KindleCover {
             asin: asin.into(),
             image: bytes,

@@ -35,6 +35,46 @@ fn directory() -> Option<PathBuf> {
     Some(base.join("wireless"))
 }
 
+fn collection_memberships<'a>(
+    updated: &'a [Value],
+    collections: &'a super::peer::Collections,
+) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut memberships: HashMap<_, Vec<&str>> = updated
+        .iter()
+        .filter_map(|book| book["lpath"].as_str().map(|path| (path, Vec::new())))
+        .collect();
+    if memberships.is_empty() {
+        return memberships;
+    }
+    for (name, paths) in collections {
+        for path in paths {
+            if let Some(names) = memberships.get_mut(path.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    memberships
+}
+
+pub(super) fn remember_collections_in_slice(
+    inventory: &mut [Value],
+    updated: &[Value],
+    collections: &super::peer::Collections,
+) {
+    let memberships = collection_memberships(updated, collections);
+    if memberships.is_empty() {
+        return;
+    }
+    for book in inventory {
+        if let Some(names) = book["lpath"]
+            .as_str()
+            .and_then(|path| memberships.get(path))
+        {
+            book["device_collections"] = serde_json::json!(names);
+        }
+    }
+}
+
 impl BookCache {
     pub(super) fn select(&mut self, device: &str, library: &str) {
         let key = format!(
@@ -76,18 +116,7 @@ impl BookCache {
         uploaded: &[Value],
         collections: &super::peer::Collections,
     ) {
-        let mut memberships: HashMap<_, Vec<&str>> = uploaded
-            .iter()
-            .filter_map(|book| book["lpath"].as_str().map(|path| (path, Vec::new())))
-            .collect();
-        for (name, paths) in collections {
-            for path in paths {
-                if let Some(names) = memberships.get_mut(path.as_str()) {
-                    names.push(name);
-                }
-            }
-        }
-        for (path, names) in memberships {
+        for (path, names) in collection_memberships(uploaded, collections) {
             if let Some(book) = self.books.get_mut(path) {
                 book["device_collections"] = serde_json::json!(names);
             }

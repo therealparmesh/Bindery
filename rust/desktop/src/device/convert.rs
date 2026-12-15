@@ -175,7 +175,7 @@ impl State {
                 .is_some_and(|id| self.selected != Some(id))
             || !self.current_reader(&prompt.after)
         {
-            self.set_error("The selected book or reader changed. Select Send again.");
+            self.set_error("The selected book or reader changed. Try sending again.");
             return;
         }
         self.devices.conversion = Some(prompt);
@@ -195,7 +195,7 @@ impl State {
                 .is_some_and(|id| self.selected != Some(id))
             || !self.current_reader(&prompt.after)
         {
-            self.set_error("The selected book or reader changed. Select Send again.");
+            self.set_error("The selected book or reader changed. Try sending again.");
             return;
         }
         let label = if prompt.offers.len() == 1 {
@@ -242,12 +242,44 @@ impl State {
         self.set_library(library);
         if self.current_reader(&job) {
             let label = warning.as_deref().unwrap_or("Sending converted book…");
-            self.run(label, job.send)
+            let send: SendJob = if let Some(w) = warning.clone() {
+                let inner = job.send;
+                Box::new(move || match inner() {
+                    Ok(Update::Folder(dir, books, model, msg, _)) => Ok(Update::Folder(
+                        dir,
+                        books,
+                        model,
+                        prepend_warning(&w, &msg),
+                        crate::theme::StatusLevel::Error,
+                    )),
+                    Ok(Update::Notice(msg, _)) => Ok(Update::Notice(
+                        prepend_warning(&w, &msg),
+                        crate::theme::StatusLevel::Error,
+                    )),
+                    Ok(Update::Xteink(mut resp)) => {
+                        resp.prepend_warning(&w);
+                        Ok(Update::Xteink(resp))
+                    }
+                    Ok(other) => Ok(other),
+                    Err(e) => Err(prepend_warning(&w, &e)),
+                })
+            } else {
+                job.send
+            };
+            self.run(label, send)
         } else {
             self.set_error(warning.unwrap_or_else(|| {
                 "Converted book saved to the library. The reader disconnected before it could be sent.".into()
             }));
         }
+    }
+}
+
+fn prepend_warning(warning: &str, message: &str) -> String {
+    if message.is_empty() {
+        warning.to_owned()
+    } else {
+        format!("{warning} {message}")
     }
 }
 
@@ -430,5 +462,46 @@ mod tests {
         assert!(!disconnected.current_reader(&job));
         disconnected.device_converted(Library::open(&lib).unwrap(), job, None);
         assert_eq!(disconnected.message_level, crate::theme::StatusLevel::Error);
+    }
+
+    #[test]
+    fn partial_conversion_warning_is_prepended_to_send_result_as_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        let volume = tmp.path().join("Reader");
+        fs::create_dir(&volume).unwrap();
+        bindery_catalogue::create(&lib).unwrap();
+        let mut s = State::default();
+        s.set_library(Library::open(&lib).unwrap());
+        s.devices.folder = Some(volume.clone());
+
+        let vol = volume.clone();
+        let job = AfterConversion {
+            generation: None,
+            mounted_folder: Some(volume),
+            mtp: false,
+            xteink: None,
+            persisted_auto_convert: false,
+            send: Box::new(move || {
+                Ok(Update::Folder(
+                    vol,
+                    vec![],
+                    None,
+                    "Sent 1 book to Reader.".into(),
+                    crate::theme::StatusLevel::Success,
+                ))
+            }),
+        };
+        let warning = "Converted 1 of 2 books; 1 failed (Broken: bad format).".to_owned();
+        s.device_converted(Library::open(&lib).unwrap(), job, Some(warning.clone()));
+        let Update::Folder(_, _, _, msg, level) = result(&mut s) else {
+            panic!("Expected Update::Folder")
+        };
+        assert_eq!(level, crate::theme::StatusLevel::Error);
+        assert!(msg.starts_with(&warning), "missing warning prefix: {msg}");
+        assert!(
+            msg.contains("Sent 1 book to Reader."),
+            "missing send result: {msg}"
+        );
     }
 }

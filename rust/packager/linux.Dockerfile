@@ -8,7 +8,7 @@ WORKDIR /src
 COPY LICENSE COPYRIGHT ./
 COPY rust/ rust/
 ARG ARTIFACT
-RUN cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
+RUN test -n "$ARTIFACT" && cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
     linux --output "/dist/$ARTIFACT"
 
 FROM scratch

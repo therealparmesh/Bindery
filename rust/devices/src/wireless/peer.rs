@@ -758,7 +758,9 @@ impl Peer {
             && let Some(cover) = crate::covers::library_thumbnail(
                 dir,
                 metadata["title"].as_str().unwrap_or_default(),
-                &crate::device_db::formatted_authors(&metadata["authors"]),
+                &crate::device_db::author_names(&metadata["authors"])
+                    .collect::<Vec<_>>()
+                    .join(" & "),
                 self.cover_width,
                 self.cover_height,
                 self.cover_quality,
@@ -794,11 +796,12 @@ impl Peer {
             return Ok(None);
         };
         let fresh = self.metadata(book);
+        let mut paths = Vec::new();
         let mut updates = Vec::new();
-        for old in cache
+        for (path, old) in cache
             .books
-            .values_mut()
-            .filter(|v| v["uuid"].as_str() == Some(uuid))
+            .iter()
+            .filter(|(_, v)| v["uuid"].as_str() == Some(uuid))
         {
             let mut merged = old.clone();
             for (key, value) in fresh.as_object().into_iter().flatten() {
@@ -809,13 +812,24 @@ impl Peer {
                     merged[key] = value.clone();
                 }
             }
-            *old = merged.clone();
+            paths.push(path.clone());
             updates.push(merged);
         }
         if updates.is_empty() {
             return Ok(None);
         }
-        self.send_metadata(&updates, cache.books.values(), true)?;
+        let all_books = cache
+            .books
+            .values()
+            .filter(|v| v["uuid"].as_str() != Some(uuid))
+            .chain(updates.iter());
+        let collections = self.send_metadata(&updates, all_books, true)?;
+        for (path, merged) in paths.into_iter().zip(&updates) {
+            cache.books.insert(path, merged.clone());
+        }
+        if let Some(collections) = collections {
+            cache.remember_collections(&updates, &collections);
+        }
         let _ = cache.persist();
         Ok(Some(cache.device_books()))
     }
@@ -1030,8 +1044,10 @@ impl Peer {
                 Err(e) => return Err(e),
             }
         }
-        if !refreshed.is_empty() {
-            self.send_metadata(&refreshed, inventory.iter(), true)?;
+        if !refreshed.is_empty()
+            && let Some(collections) = self.send_metadata(&refreshed, inventory.iter(), true)?
+        {
+            super::cache::remember_collections_in_slice(inventory, &refreshed, &collections);
         }
         if let Some(err) = refused {
             return Err(err);
@@ -1180,5 +1196,71 @@ impl Peer {
         cache.books.remove(path);
         let _ = cache.persist();
         Ok(cache.device_books())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn wireless_fallback_cover_does_not_double_escape_ampersands() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let _keep = server;
+        let peer = Peer {
+            input: BufReader::new(client),
+            sync: Default::default(),
+            name: String::new(),
+            formats: vec![],
+            ack: false,
+            can_delete: false,
+            uuid_filenames: false,
+            path_lengths: Default::default(),
+            cover_width: None,
+            cover_height: 160,
+            packet_size: 4096,
+            cover_quality: 75,
+            auto_disconnect_secs: None,
+            use_cache: false,
+            device_id: String::new(),
+            library: String::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = json!({
+            "title": "The Elements of Style",
+            "authors": ["", "Strunk & White"],
+            "thumbnail": Value::Null,
+        });
+        peer.decorate_metadata(Some(dir.path()), &mut meta);
+
+        let expected = crate::covers::library_thumbnail(
+            dir.path(),
+            "The Elements of Style",
+            "Strunk & White",
+            None,
+            160,
+            75,
+        )
+        .unwrap();
+        let escaped = crate::covers::library_thumbnail(
+            dir.path(),
+            "The Elements of Style",
+            "Strunk && White",
+            None,
+            160,
+            75,
+        )
+        .unwrap();
+
+        let encoded = meta["thumbnail"][2].as_str().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(decoded, expected.jpeg);
+        assert_ne!(decoded, escaped.jpeg);
     }
 }

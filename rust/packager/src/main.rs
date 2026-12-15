@@ -272,13 +272,27 @@ fn check_pe32_plus(binary: &Path) -> Result<(), String> {
 }
 
 fn output_parent(path: &Path) -> Result<&Path, String> {
-    if path.file_name().is_none() {
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(char::from(b)))
+        || path.file_name().is_none()
+    {
         return Err("invalid output path".into());
     }
     Ok(match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     })
+}
+
+fn default_windows_target() -> &'static str {
+    if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-pc-windows-gnu"
+    }
 }
 
 fn validate_macos_target(target: Option<&str>) -> Result<(), String> {
@@ -690,7 +704,7 @@ where
             if sign_identity.is_some() {
                 return Err("--sign-identity is only supported for macos".into());
             }
-            let target = target.unwrap_or_else(|| "x86_64-pc-windows-gnu".into());
+            let target = target.unwrap_or_else(|| default_windows_target().into());
             validate_windows_target(&target)?;
             Ok(CliCommand::Windows {
                 target,
@@ -793,6 +807,29 @@ mod tests {
         assert!(output_parent(Path::new("/")).is_err());
         assert!(output_parent(Path::new(".")).is_err());
         assert!(output_parent(Path::new("..")).is_err());
+        assert!(output_parent(Path::new("dist/")).is_err());
+        assert!(output_parent(Path::new("dist/Bindery.app/")).is_err());
+        #[cfg(windows)]
+        assert!(output_parent(Path::new(r"dist\")).is_err());
+    }
+
+    #[test]
+    fn windows_default_target_matches_host_environment() {
+        let cmd = parse_args(["windows"].into_iter().map(str::to_owned)).unwrap();
+        let expected = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-gnu"
+        };
+        assert_eq!(
+            cmd,
+            CliCommand::Windows {
+                target: expected.into(),
+                bin_dir: None,
+                output: None,
+                offline: false,
+            }
+        );
     }
 
     #[test]

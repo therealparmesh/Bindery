@@ -20,7 +20,7 @@ pub(crate) fn thumbnail(
     thumbnail_from_dir(dir, width, height, quality)
 }
 
-pub(crate) fn thumbnail_from_dir(
+fn thumbnail_from_dir(
     dir: &Path,
     width: Option<u32>,
     height: u32,

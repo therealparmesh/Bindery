@@ -7,11 +7,11 @@ use crate::{
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, danger_button, muted, section, segmented_control,
-        text_field, tonal_button,
+        text_field, title_sm, tonal_button,
     },
 };
 use rune::{El, Tx, col, el, row};
-use rune_kit::{Divider, Field};
+use rune_kit::{Collapsible, Divider, Field};
 use std::path::Path;
 
 pub(super) enum CoverEdit {
@@ -163,30 +163,24 @@ pub(super) fn card_view(editor: &Editor, p: Palette, ready: bool) -> El {
             p,
         ));
     }
-    art = art
-        .child(preview(editor, p))
-        .child(pair(
-            tonal_button("replace-cover", "Choose image…", p, ready, choose_cover),
-            button("generate-cover", "Generate", p, ready, |s, _| {
-                s.change_cover(CoverEdit::Generate)
-            }),
-        ))
-        .child(pair(
-            button("paste-cover", "Paste cover", p, ready, |_, tx| {
-                State::paste_cover_from_clipboard(tx)
-            }),
-            button(
-                "copy-cover",
-                "Copy cover",
-                p,
-                ready && editor.preview.is_some(),
-                |s, _| s.copy_cover_to_clipboard(),
-            ),
-        ));
-    art = editions(art, editor, p, ready);
+    art = art.child(preview(editor, p)).child(pair(
+        tonal_button("replace-cover", "Choose image…", p, ready, choose_cover),
+        button("generate-cover", "Generate", p, ready, |s, _| {
+            s.change_cover(CoverEdit::Generate)
+        }),
+    ));
     if editor.cover_path.is_some() {
-        art = art.child(cover_tools(editor, p, ready));
+        art = art.child(
+            row().w_full().child(
+                danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
+                    let _ = s.set_cover_draft(None);
+                })
+                .grow(1.),
+            ),
+        );
     }
+    art = art.child(cover_tools(editor, p, ready));
+    art = editions(art, editor, p, ready);
     if !editor.book_formats.is_empty() {
         art = art.child(format_source(editor, p, ready));
     }
@@ -201,8 +195,7 @@ fn preview(editor: &Editor, p: Palette) -> El {
             .py(14.)
             .gap(8.)
             .radius(12.)
-            .fill(p.surface_container_high)
-            .border(1., p.outline_variant)
+            .fill(p.surface_container)
             .center()
             .child(
                 col()
@@ -227,8 +220,7 @@ fn preview(editor: &Editor, p: Palette) -> El {
             .w_full()
             .h(140.)
             .radius(12.)
-            .fill(p.surface_container_high)
-            .border(1., p.outline_variant)
+            .fill(p.surface_container)
             .center()
             .child(muted("No cover image", p))
     }
@@ -240,24 +232,44 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
         let mut list = col()
             .key("metadata-editions")
             .w_full()
-            .gap(8.)
+            .gap(6.)
             .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Matching editions", p));
         for (index, edition) in editions.iter().enumerate() {
-            let description = ["title", "authors", "publisher", "pubdate"]
-                .into_iter()
-                .filter_map(|k| edition.values.get(k))
-                .chain(edition.identifiers.get("isbn"))
+            let title = edition
+                .values
+                .get("title")
                 .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" · ");
-            list = list.child(button(
-                &format!("metadata-edition-{index}"),
-                &description,
-                p,
-                ready,
-                move |s, _| s.select_edition(index),
-            ));
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled edition");
+            let details: Vec<&str> = ["authors", "publisher", "pubdate"]
+                .into_iter()
+                .filter_map(|k| edition.values.get(k).map(String::as_str))
+                .chain(edition.identifiers.get("isbn").map(String::as_str))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut row_el = col()
+                .key(format!("metadata-edition-{index}"))
+                .role("button")
+                .label(title.to_owned())
+                .focusable(ready)
+                .focus_highlight(p.primary)
+                .w_full()
+                .padding(10.)
+                .gap(2.)
+                .radius(10.)
+                .fill(p.surface_container)
+                .hover(p.surface_container_high)
+                .on_press(move |s: &mut State| {
+                    if !s.busy {
+                        s.select_edition(index);
+                    }
+                })
+                .child(title_sm(title, p).truncate());
+            if !details.is_empty() {
+                row_el = row_el.child(muted(details.join(", "), p).truncate());
+            }
+            list = list.child(row_el);
         }
         art = art.child(list);
     }
@@ -265,7 +277,7 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
         let mut list = col()
             .key("metadata-kindle-editions")
             .w_full()
-            .gap(8.)
+            .gap(6.)
             .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Kindle editions", p));
         for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
@@ -286,65 +298,84 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
 }
 
 fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
-    col()
+    let kit = theme::kit_ref(p);
+    let has_cover = editor.cover_path.is_some();
+    let mut drawer = theme::inset_panel(p)
         .key("metadata-cover-tools")
-        .w_full()
         .gap(8.)
         .child(pair(
-            button("rotate-left", "Rotate left", p, ready, |s, _| {
-                s.change_cover(CoverEdit::RotateLeft)
+            button("paste-cover", "Paste", p, ready, |_, tx| {
+                State::paste_cover_from_clipboard(tx)
             }),
-            button("rotate", "Rotate right", p, ready, |s, _| {
-                s.change_cover(CoverEdit::RotateRight)
-            }),
-        ))
-        .child(pair(
-            button("trim-cover", "Trim borders", p, ready, |s, _| {
-                s.change_cover(CoverEdit::Trim)
-            }),
-            button("save-cover-file", "Save cover…", p, ready, save_cover),
-        ))
-        .child(
-            Field::new()
-                .label("Crop (x, y, width, height in px)")
-                .control(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .center_y()
-                        .child(
-                            text_field(
-                                &editor.crop_box,
-                                "crop-box",
-                                "Crop rectangle",
-                                "0, 0, width, height",
-                                p,
-                                ready,
-                                |s: &mut State| {
-                                    if let Some(ed) = s.editor.as_mut() {
-                                        &mut ed.crop_box
-                                    } else {
-                                        &mut s.scratch_edit
-                                    }
-                                },
-                            )
-                            .grow(1.)
-                            .min_w(0.),
-                        )
-                        .child(button("crop", "Crop", p, ready, |s, _| {
-                            s.change_cover(CoverEdit::Crop)
-                        })),
-                )
-                .build(theme::kit_ref(p)),
-        )
-        .child(
-            row().w_full().pt(2.).child(
-                danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
-                    let _ = s.set_cover_draft(None);
-                })
-                .grow(1.),
+            button(
+                "copy-cover",
+                "Copy",
+                p,
+                ready && editor.preview.is_some(),
+                |s, _| s.copy_cover_to_clipboard(),
             ),
-        )
+        ));
+    if has_cover {
+        drawer = drawer
+            .child(pair(
+                button("rotate-left", "Rotate left", p, ready, |s, _| {
+                    s.change_cover(CoverEdit::RotateLeft)
+                }),
+                button("rotate", "Rotate right", p, ready, |s, _| {
+                    s.change_cover(CoverEdit::RotateRight)
+                }),
+            ))
+            .child(pair(
+                button("trim-cover", "Trim borders", p, ready, |s, _| {
+                    s.change_cover(CoverEdit::Trim)
+                }),
+                button("save-cover-file", "Save cover…", p, ready, save_cover),
+            ))
+            .child(
+                Field::new()
+                    .label("Crop (x, y, width, height in px)")
+                    .control(
+                        row()
+                            .w_full()
+                            .gap(6.)
+                            .center_y()
+                            .child(
+                                text_field(
+                                    &editor.crop_box,
+                                    "crop-box",
+                                    "Crop rectangle",
+                                    "0, 0, width, height",
+                                    p,
+                                    ready,
+                                    |s: &mut State| {
+                                        if let Some(ed) = s.editor.as_mut() {
+                                            &mut ed.crop_box
+                                        } else {
+                                            &mut s.scratch_edit
+                                        }
+                                    },
+                                )
+                                .grow(1.)
+                                .min_w(0.),
+                            )
+                            .child(button("crop", "Crop", p, ready, |s, _| {
+                                s.change_cover(CoverEdit::Crop)
+                            })),
+                    )
+                    .build(kit),
+            );
+    }
+    Collapsible::new("Edit cover", editor.cover_tools_open)
+        .arrow_always()
+        .disabled(!ready)
+        .on_toggle(|s: &mut State| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.cover_tools_open = !ed.cover_tools_open;
+            }
+        })
+        .child(drawer)
+        .build(kit)
+        .key("toggle-cover-tools")
 }
 
 fn format_source(editor: &Editor, p: Palette, ready: bool) -> El {
@@ -399,9 +430,13 @@ fn downloads(p: Palette, ready: bool) -> El {
         ))
         .child(
             row().w_full().child(
-                tonal_button("lookup-all", "Configured sources", p, ready, |s, _| {
-                    s.download_metadata(None)
-                })
+                tonal_button(
+                    "lookup-all",
+                    "Download metadata & cover",
+                    p,
+                    ready,
+                    |s, _| s.download_metadata(None),
+                )
                 .grow(1.),
             ),
         )

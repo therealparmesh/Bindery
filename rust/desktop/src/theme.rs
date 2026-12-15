@@ -470,6 +470,16 @@ pub fn elevated_card(p: Palette) -> El {
         .shadow(2., 8., p.shadow)
 }
 
+/// Borderless tonal inset panel for nested sub-blocks inside a card or sidebar.
+pub fn inset_panel(p: Palette) -> El {
+    col()
+        .w_full()
+        .padding(12.)
+        .gap(8.)
+        .radius(10.)
+        .fill(p.surface_container)
+}
+
 /// Primary Filled Button backed by [`rune_kit::Button`] (`ButtonVariant::Contrast`).
 pub fn filled_button(
     key: &str,
@@ -795,8 +805,8 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
                 .label("Dismiss message")
                 .focusable(true)
                 .focus_highlight(fg.alpha(0.2))
-                .w(22.)
-                .h(22.)
+                .w(28.)
+                .h(28.)
                 .radius(6.)
                 .center()
                 .hover(fg.alpha(0.14))

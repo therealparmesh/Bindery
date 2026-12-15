@@ -204,9 +204,9 @@ pub fn view(s: &State, p: Palette) -> El {
                                                             match protected::import_file(
                                                                 &root, file, &key,
                                                             ) {
-                                                                Ok(Some(id)) => format!(
-                                                                    "{name}: added as book {id}"
-                                                                ),
+                                                                Ok(Some(_)) => {
+                                                                    format!("{name}: added")
+                                                                }
                                                                 Ok(None) => {
                                                                     format!("{name}: duplicate")
                                                                 }
@@ -277,7 +277,7 @@ pub fn view(s: &State, p: Palette) -> El {
         ));
     }
 
-    let policies = ["Skip duplicates", "Add missing EPUB", "Create new book"];
+    let policies = ["Skip duplicates", "Add missing format", "Add as new book"];
     body = body.child(
         row()
             .key("kobo-controls")
@@ -330,32 +330,42 @@ pub fn view(s: &State, p: Palette) -> El {
     for (idx, book) in pane.books.iter().skip(pane.page * 50).take(50).enumerate() {
         let id = book.id.clone();
         let selected = pane.selected.contains(&id);
-        let status = if !book.downloaded {
-            " · Download required"
-        } else if book.protected {
-            " · Key required"
-        } else {
-            ""
-        };
-        let author = if book.author.is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", book.author)
-        };
-        let label = format!("{}{}{}", book.title, author, status);
         let row_key = format!("kobo-book-{idx}");
-        list_inner = list_inner.child(
-            rune_kit::Checkbox::new(selected)
-                .label(&label)
-                .disabled(!(ready && book.downloaded))
-                .on_toggle(move |s: &mut State| {
-                    if !s.protected.selected.remove(&id) {
-                        s.protected.selected.insert(id.clone());
-                    }
-                })
-                .build(kit)
-                .key(row_key),
-        );
+        let mut book_row = row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .px(10.)
+            .py(6.)
+            .radius(8.)
+            .fill(if selected {
+                p.primary_container.alpha(0.35)
+            } else {
+                p.surface_container_low
+            })
+            .child(
+                rune_kit::Checkbox::new(selected)
+                    .label(&book.title)
+                    .disabled(!(ready && book.downloaded))
+                    .on_toggle(move |s: &mut State| {
+                        if !s.protected.selected.remove(&id) {
+                            s.protected.selected.insert(id.clone());
+                        }
+                    })
+                    .build(kit)
+                    .key(row_key),
+            );
+        if !book.author.is_empty() {
+            book_row = book_row.child(muted(&book.author, p).truncate().grow(1.).min_w(0.));
+        } else {
+            book_row = book_row.child(rune::el().grow(1.));
+        }
+        if !book.downloaded {
+            book_row = book_row.child(badge("Not downloaded", BadgeTone::Subtle, p));
+        } else if book.protected {
+            book_row = book_row.child(badge("Key needed", BadgeTone::Tertiary, p));
+        }
+        list_inner = list_inner.child(book_row);
     }
     let list = col()
         .key("kobo-list")

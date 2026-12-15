@@ -152,6 +152,16 @@ pub(crate) struct Response {
     message: String,
     level: crate::theme::StatusLevel,
 }
+impl Response {
+    pub(super) fn prepend_warning(&mut self, warning: &str) {
+        self.message = if self.message.is_empty() {
+            warning.to_owned()
+        } else {
+            format!("{warning} {}", self.message)
+        };
+        self.level = crate::theme::StatusLevel::Error;
+    }
+}
 impl State {
     pub(super) fn init_xteink(&mut self) {
         let x = &mut self.devices.xteink;
@@ -472,21 +482,17 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .as_u64()
                 .or_else(|| info[k].as_str().and_then(|v| v.parse().ok()))
         };
-        let mut title = format!(
-            "{} · {}",
-            reader.identity,
-            crate::theme::plural(st.books.len(), "book", "books")
-        );
+        let mut details = vec![crate::theme::plural(st.books.len(), "book", "books")];
         if let Some(v) = info["version"].as_str() {
-            title += &format!(" · {v}")
+            details.push(v.to_owned());
         }
         if let Some(total) = number("totalBytes") {
             let free = total.saturating_sub(number("usedBytes").unwrap_or(0));
-            title += &format!(
-                " · {} of {} free",
+            details.push(format!(
+                "{} of {} free",
                 crate::ui::format_file_size(free),
                 crate::ui::format_file_size(total)
-            )
+            ));
         }
         let mut send_row = row().gap(6.).center_y().flex_wrap().child(filled_button(
             "xteink-send",
@@ -498,7 +504,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         if s.selected_books.len() >= 2 {
             send_row = send_row.child(tonal_button(
                 "xteink-send-checked",
-                &format!("Send {} checked books", s.selected_books.len()),
+                &format!("Send {} selected books", s.selected_books.len()),
                 p,
                 !s.busy,
                 |s, _| s.send_x4(&s.selected_book_ids()),
@@ -508,7 +514,16 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .key("xteink-connected")
             .w_full()
             .gap(10.)
-            .child(badge(title, BadgeTone::Success, p))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .flex_wrap()
+                    .child(badge("Connected", BadgeTone::Success, p))
+                    .child(heading(&reader.identity, 15., p)),
+            )
+            .child(muted(details.join(" · "), p))
             .child(
                 send_row
                     .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
@@ -561,6 +576,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(
                         row()
                             .gap(6.)
+                            .child(button("xteink-keep", "Cancel", p, !s.busy, |s, _| {
+                                s.devices.xteink.confirm = None
+                            }))
                             .child(danger_button(
                                 "xteink-confirm",
                                 "Delete permanently",
@@ -579,10 +597,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                         });
                                     }
                                 },
-                            ))
-                            .child(button("xteink-keep", "Cancel", p, !s.busy, |s, _| {
-                                s.devices.xteink.confirm = None
-                            })),
+                            )),
                     ),
             );
         }
@@ -719,22 +734,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         section_body = section_body.child(connected.child(browser));
     }
     section_body = section_body.child(row().key("xteink-pro-hint").child(muted(
-        "X4 Pro shares the Wireless reader settings. On the Pro, open Calibre Transfer → Search and select this computer.",
+        "X4 Pro connects through Wireless reader above. On the Pro, open Calibre Transfer, then Search and select this computer.",
         p,
     )));
-    let panel = rune_kit::Collapsible::new("XTEINK X4 · PC Transfer", x.expanded)
+    let panel = rune_kit::Collapsible::new("XTEINK X4 (PC Transfer)", x.expanded)
         .arrow_always()
         .arrow_end()
         .on_toggle(|s: &mut State| s.devices.xteink.expanded = !s.devices.xteink.expanded)
         .child(section_body)
         .build(kit)
         .key("xteink-panel");
-    let mut card_box = card(p).child(panel);
-    if !x.expanded {
-        card_box = card_box.child(muted(
-            "X4 Pro connects through Wireless reader on this page (Calibre Transfer → Search).",
-            p,
-        ));
-    }
-    card_box
+    card(p).child(panel)
 }

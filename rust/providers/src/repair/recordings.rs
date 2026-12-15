@@ -7,17 +7,10 @@ use std::{
 
 #[test]
 fn original_store_contracts() {
-    let root = std::env::var_os("PROVIDER_CASE_ROOT")
-        .filter(|_| std::env::var_os("PROVIDER_REPLAY_CASE").is_some())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/repair"));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/repair");
     let cases: HashMap<String, Value> =
         serde_json::from_slice(&std::fs::read(root.join("cases.json")).unwrap()).unwrap();
-    let selected = std::env::var("PROVIDER_REPLAY_CASE").ok();
     for (name, c) in cases {
-        if selected.as_ref().is_some_and(|s| s != &name) {
-            continue;
-        }
         let calls = Arc::new(Mutex::new(vec![]));
         let mut results = vec![];
         if let Some(file) = c["amazon"].as_str() {
@@ -78,17 +71,13 @@ fn original_store_contracts() {
             }
         }
         let out = json!({"requests":*calls.lock().unwrap(),"results":results});
-        if selected.is_some() {
-            println!("PROVIDER_RESULT {out}");
-        } else {
-            let expected =
-                std::fs::read(root.join("recordings").join(format!("{name}.stdout"))).unwrap();
-            assert_eq!(
-                out,
-                serde_json::from_slice::<Value>(&expected).unwrap(),
-                "{name}"
-            );
-        }
+        let expected =
+            std::fs::read(root.join("recordings").join(format!("{name}.stdout"))).unwrap();
+        assert_eq!(
+            out,
+            serde_json::from_slice::<Value>(&expected).unwrap(),
+            "{name}"
+        );
     }
 }
 
@@ -180,4 +169,159 @@ fn nook_and_repair_share_ebook_variant_and_image_selection() {
     );
     let editions = retailers::barnes(html.as_bytes(), "9780743273565").unwrap();
     assert_eq!(editions[0].covers, ["https://cdn.shopify.com/book.jpg"]);
+}
+
+struct UnusedWire;
+impl crate::http::Wire for UnusedWire {
+    fn get(&self, url: &Url) -> Result<crate::http::Reply, String> {
+        panic!("unexpected wire get {url}");
+    }
+    fn form(&self, url: &Url, _: &str) -> Result<crate::http::Reply, String> {
+        panic!("unexpected wire form {url}");
+    }
+}
+
+fn test_providers() -> (
+    tempfile::TempDir,
+    crate::Providers,
+    Arc<Mutex<Vec<Duration>>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let w = waits.clone();
+    let providers = crate::Providers {
+        wire: Arc::new(UnusedWire),
+        cache: dir.path().join("cache"),
+        config: dir.path().join("config"),
+        now: Arc::new(|| std::time::UNIX_EPOCH + Duration::from_secs(1000)),
+        sleep: Arc::new(move |d| w.lock().unwrap().push(d)),
+        db_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    (dir, providers, waits)
+}
+
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn gif_1x1_bytes() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 0]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Gif)
+        .unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn kindle_download_returns_ok_for_1x1_gif_placeholder_without_caching() {
+    let (_dir, providers, _waits) = test_providers();
+    let gif = gif_1x1_bytes();
+    let reply_bytes = gif.clone();
+    let mut batch = Batch::with_providers(Some(providers.clone()));
+    batch.captured_http = Some(Box::new(move |_, _| {
+        ureq::http::Response::new(ureq::Body::builder().data(reply_bytes.clone()))
+    }));
+    let url = crate::kindle_covers::image_url("B000000011");
+    let downloaded = batch.download(&url, 12_000_000).unwrap();
+    assert_eq!(downloaded, gif);
+    assert!(
+        providers
+            .cached_kindle_image("B000000011")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn kindle_download_skips_pace_search_when_cdn_is_paused() {
+    // 1. Paused after HTTP 429.
+    let (_dir, providers, waits) = test_providers();
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(Some(providers));
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::builder()
+            .status(429)
+            .body(ureq::Body::builder().data(Vec::<u8>::new()))
+            .unwrap()
+    }));
+    let first = crate::kindle_covers::image_url("B000000021");
+    let second = crate::kindle_covers::image_url("B000000022");
+    assert!(batch.download(&first, 12_000_000).is_err());
+    let err = batch.download(&second, 12_000_000).unwrap_err();
+    assert!(err.contains("paused"));
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert!(waits.lock().unwrap().is_empty());
+
+    // 2. Paused after HTML verification challenge.
+    let (_dir, providers, waits) = test_providers();
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(Some(providers));
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::new(ureq::Body::builder().data("<form id='captcha-form'></form>"))
+    }));
+    let err1 = batch.download(&first, 12_000_000).unwrap_err();
+    assert!(err1.contains("verification"));
+    let err2 = batch.download(&second, 12_000_000).unwrap_err();
+    assert!(err2.contains("paused"));
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert!(waits.lock().unwrap().is_empty());
+}
+
+#[test]
+fn kindle_download_caches_valid_covers_and_ignores_cache_open_errors() {
+    let (_dir, providers, waits) = test_providers();
+    let cover = png_bytes(120, 180);
+    let reply_bytes = cover.clone();
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(Some(providers.clone()));
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::new(ureq::Body::builder().data(reply_bytes.clone()))
+    }));
+    let url = crate::kindle_covers::image_url("B000000031");
+    assert_eq!(batch.download(&url, 12_000_000).unwrap(), cover);
+    assert_eq!(batch.download(&url, 12_000_000).unwrap(), cover);
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert!(waits.lock().unwrap().is_empty());
+    assert_eq!(
+        providers
+            .cached_kindle_image("B000000031")
+            .unwrap()
+            .unwrap()
+            .image,
+        cover
+    );
+
+    // Unopenable SQLite cache directory falls back to self.fetch without failing.
+    let (dir, mut broken_providers, _) = test_providers();
+    let blocker = dir.path().join("not-a-dir");
+    std::fs::write(&blocker, b"file").unwrap();
+    broken_providers.cache = blocker;
+    let reply_bytes = cover.clone();
+    let mut batch = Batch::with_providers(Some(broken_providers));
+    batch.captured_http = Some(Box::new(move |_, _| {
+        ureq::http::Response::new(ureq::Body::builder().data(reply_bytes.clone()))
+    }));
+    assert_eq!(batch.download(&url, 12_000_000).unwrap(), cover);
+}
+
+#[test]
+fn language_normalizes_trimmed_case_insensitive_names_and_codes() {
+    assert_eq!(language("english"), "eng");
+    assert_eq!(language(" English "), "eng");
+    assert_eq!(language(" en "), "eng");
+    assert_eq!(language(" en-US "), "eng");
+    assert_eq!(language("FRENCH"), "fra");
+    assert_eq!(language("   "), "");
 }

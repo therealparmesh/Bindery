@@ -42,10 +42,10 @@ const FIELDS: [(&str, &str); 13] = [
 
 fn field_placeholder(key: &str) -> &'static str {
     match key {
-        "authors" => "Separate with &",
-        "tags" => "Comma-separated",
-        "identifiers" => "isbn:…, amazon:…, google:…",
-        "languages" => "Comma-separated, e.g. eng, fra",
+        "authors" => "Separate multiple authors with &",
+        "tags" => "Separate tags with commas",
+        "identifiers" => "e.g. isbn:9780143127741",
+        "languages" => "e.g. eng, fra",
         _ => "",
     }
 }
@@ -259,6 +259,7 @@ pub(crate) struct Editor {
     lookup_diff: Vec<(String, String, String, String)>,
     lookup_prev_cover: Option<Option<PathBuf>>,
     lookup_downloaded_cover: Option<PathBuf>,
+    pub(super) cover_tools_open: bool,
     pub(crate) confirm_discard: bool,
     drop_hover_cover: bool,
 }
@@ -434,20 +435,10 @@ pub(crate) fn completion_suggestions(
     current: &str,
     candidates: &[String],
     multi_comma: bool,
-    picker_open: bool,
     limit: usize,
 ) -> Vec<String> {
     if candidates.is_empty() {
         return Vec::new();
-    }
-    let multi = matches!(key, "authors" | "tags" | "languages") || multi_comma;
-    if !multi
-        && picker_open
-        && candidates
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(current.trim()))
-    {
-        return rank_completions(candidates, &[current.trim().to_owned()], "", limit);
     }
     let (existing, tail) = active_token(key, current, multi_comma);
     rank_completions(candidates, &existing, &tail, limit)
@@ -568,7 +559,7 @@ impl Editor {
             let (existing, tail) = active_token_with_sep(key, self.field_text(key), true, true);
             return rank_completions(&candidates, &existing, &tail, limit);
         }
-        completion_suggestions(key, self.field_text(key), &candidates, multi, false, limit)
+        completion_suggestions(key, self.field_text(key), &candidates, multi, limit)
     }
 
     pub(crate) fn apply_suggestion(&mut self, key: &str, chosen: &str, next_series: Option<f64>) {
@@ -758,6 +749,7 @@ impl Editor {
             lookup_diff: Vec::new(),
             lookup_prev_cover: None,
             lookup_downloaded_cover: None,
+            cover_tools_open: false,
             confirm_discard: false,
             drop_hover_cover: false,
             scratch: None,
@@ -878,7 +870,9 @@ impl Editor {
                     return Err("Enter a rating between 0 and 5.".into());
                 }
                 "identifiers" if bindery_formats::split_identifier_pairs(&field.text).is_err() => {
-                    return Err("Enter identifiers as key:value pairs.".into());
+                    return Err(
+                        "Enter identifiers like isbn:9780143127741, separated by commas.".into(),
+                    );
                 }
                 _ => {}
             }
@@ -1053,6 +1047,18 @@ impl State {
                 .editor
                 .take()
                 .map(|mut e| std::mem::take(&mut e.catalog));
+            if let Some(lib) = &self.library
+                && let Some(pos) = self
+                    .matches
+                    .iter()
+                    .position(|&i| lib.books[i].id == target_id)
+            {
+                let prev_page = self.page;
+                self.page = pos / crate::PAGE_SIZE;
+                if self.page != prev_page {
+                    self.refresh_grid_covers();
+                }
+            }
             self.select(Some(target_id));
             self.edit_with_catalog(catalog);
             return;
@@ -1522,7 +1528,7 @@ fn field_supports_picker(key: &str) -> bool {
     matches!(
         key,
         "authors" | "series" | "tags" | "publisher" | "languages"
-    ) || key.starts_with('#')
+    )
 }
 
 fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Option<El> {
@@ -1548,19 +1554,15 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
         );
     }
     Some(
-        col()
+        theme::inset_panel(p)
             .key(format!("suggest-{key}"))
-            .w_full()
             .padding(8.)
             .gap(6.)
-            .radius(10.)
-            .fill(p.surface_container)
-            .border(1., p.outline_variant)
             .child(muted(
                 if key == "series" {
-                    "Existing library values (choosing sets next number):"
+                    "From your library (choosing sets next number)"
                 } else {
-                    "Existing library values:"
+                    "From your library"
                 },
                 p,
             ))
@@ -1750,7 +1752,8 @@ fn metadata_header(
         .gap(6.)
         .child(field_label(label, p).grow(1.));
 
-    if field_supports_picker(key)
+    if key != "tags"
+        && field_supports_picker(key)
         && let Some(picker) = value_picker_combobox(editor, key, label, p, ready, overlays)
     {
         header = header.child(picker);
@@ -1779,7 +1782,7 @@ fn metadata_header(
         {
             header.child(button(
                 "comments-strip-html",
-                "Clean HTML",
+                "Remove formatting",
                 p,
                 ready,
                 move |s, _| {
@@ -1824,15 +1827,11 @@ fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
                 .key(format!("tag-mgr-{idx}")),
         );
     }
-    let drawer = col()
+    let drawer = theme::inset_panel(p)
         .key("tag-manager-drawer")
-        .w_full()
         .padding(10.)
         .gap(6.)
-        .radius(10.)
-        .fill(p.surface_container)
-        .border(1., p.outline_variant)
-        .child(muted("Click tags to add or remove from this book:", p))
+        .child(muted("Select tags for this book:", p))
         .child(tag_chips);
     Collapsible::new("Manage tags", editor.tag_manager_open)
         .arrow_always()
@@ -1869,39 +1868,35 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
             }
         },
     );
+    let has_fractional = current > 0.0 && current.fract().abs() > 1e-6;
+    let mut controls = row().w_full().gap(8.).center_y().flex_wrap().child(stars);
+    if has_fractional {
+        controls = controls.child(el().grow(1.)).child(
+            text_field(
+                &editor.fields[8],
+                "field-8",
+                "Rating",
+                "0–5",
+                p,
+                ready,
+                |s: &mut State| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        &mut ed.fields[8]
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
+            )
+            .w(74.),
+        );
+    }
     col()
         .key("field-wrap-rating")
         .w_full()
         .min_w(0.)
         .gap(4.)
         .child(field_label("Rating", p))
-        .child(
-            row()
-                .w_full()
-                .gap(8.)
-                .center_y()
-                .flex_wrap()
-                .child(stars)
-                .child(el().grow(1.))
-                .child(
-                    text_field(
-                        &editor.fields[8],
-                        "field-8",
-                        "Rating",
-                        "0–5",
-                        p,
-                        ready,
-                        |s: &mut State| {
-                            if let Some(ed) = s.editor.as_mut() {
-                                &mut ed.fields[8]
-                            } else {
-                                &mut s.scratch_edit
-                            }
-                        },
-                    )
-                    .w(74.),
-                ),
-        )
+        .child(controls)
 }
 
 fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
@@ -1935,7 +1930,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
                 .gap(8.)
                 .child(theme::switch_control(
                     format!("lookup-diff-toggle-{i}"),
-                    format!("Use downloaded {label}"),
+                    label,
                     using_new,
                     p,
                     ready,
@@ -2430,14 +2425,14 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
                 .center_y()
                 .child(button(
                     "edit-prev-book",
-                    "← Previous",
+                    "Previous",
                     p,
                     ready && has_prev,
                     |s, _| s.step_edit(-1),
                 ))
                 .child(button(
                     "edit-next-book",
-                    "Next →",
+                    "Next",
                     p,
                     ready && has_next,
                     |s, _| s.step_edit(1),
@@ -2476,11 +2471,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
-            if (k.mods.cmd || k.mods.ctrl)
-                && !k.mods.shift
-                && !k.mods.alt
-                && matches!(&k.key, rune::Key::Text(ch) if ch.eq_ignore_ascii_case("s"))
-            {
+            if crate::ui::is_plain_cmd(k, 's') {
                 s.save_metadata();
                 return true;
             }
@@ -2513,14 +2504,6 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                         .accent(p.error)
                         .title("Discard unsaved changes?", Some(&theme::WARNING_ICON))
                         .description("Your changes to this book’s metadata and cover will be lost.")
-                        .action(danger_button(
-                            "metadata-discard-yes",
-                            "Discard changes",
-                            p,
-                            ready,
-                            true,
-                            |s, _| s.discard_metadata(),
-                        ))
                         .action(button(
                             "metadata-discard-no",
                             "Keep editing",
@@ -2531,6 +2514,14 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                                     ed.confirm_discard = false;
                                 }
                             },
+                        ))
+                        .action(danger_button(
+                            "metadata-discard-yes",
+                            "Discard changes",
+                            p,
+                            ready,
+                            true,
+                            |s, _| s.discard_metadata(),
                         ))
                         .build(kit)
                         .fill(p.surface_container)

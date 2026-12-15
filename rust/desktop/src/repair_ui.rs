@@ -262,7 +262,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         let status = if settings.configured {
             "A Google Books API key is saved. Enter a new key below to replace it."
         } else {
-            "An API key is optional. Google Books can also be queried without one."
+            "Optional. Google Books works without a key, though an API key helps avoid rate limits."
         };
         return card(p)
             .child(heading("Repair settings", 17., p))
@@ -284,13 +284,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(
                 row()
                     .gap(8.)
-                    .child(filled_button(
-                        "repair-key-save",
-                        "Save key",
-                        p,
-                        ready && !settings.key.text.trim().is_empty(),
-                        |s, _| s.save_repair_key(false),
-                    ))
+                    .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
+                        s.tools.repair.settings = None
+                    }))
                     .child(danger_button(
                         "repair-key-clear",
                         "Clear saved key",
@@ -299,9 +295,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         false,
                         |s, _| s.save_repair_key(true),
                     ))
-                    .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
-                        s.tools.repair.settings = None
-                    })),
+                    .child(filled_button(
+                        "repair-key-save",
+                        "Save key",
+                        p,
+                        ready && !settings.key.text.trim().is_empty(),
+                        |s, _| s.save_repair_key(false),
+                    )),
             );
     }
     let outer = card(p)
@@ -311,12 +311,23 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    let mut panel =
-        col()
+    let mut panel = col().w_full().gap(10.).shrink_by(0.).child(
+        row()
             .w_full()
-            .gap(10.)
-            .shrink_by(0.)
-            .child(heading("Repair ebook metadata", 18., p));
+            .center_y()
+            .gap(8.)
+            .child(heading("Repair ebook metadata", 18., p).grow(1.))
+            .child(button(
+                "repair-close",
+                "Back to maintenance",
+                p,
+                ready,
+                |s, _| {
+                    s.reset_repair();
+                    s.tools.tab = Tab::Library;
+                },
+            )),
+    );
     if pane.previews.is_empty() {
         let checked_count = s.selected_books.len();
         let effective_scope = if pane.scope == RepairScope::Checked && checked_count == 0 {
@@ -331,7 +342,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             ),
             RepairScope::Checked => format!(
                 "Checking {}.",
-                crate::theme::plural(checked_count, "checked book", "checked books")
+                crate::theme::plural(checked_count, "selected book", "selected books")
             ),
             RepairScope::Selected => s
                 .book()
@@ -339,11 +350,11 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .unwrap_or_else(|| "Select a book in the library first.".into()),
         };
         let help = if pane.mode == Mode::Merge {
-            "Merge verifies bibliographic fields while preserving personal notes, ratings, tags, and unrelated identifiers."
+            "Merge updates book details while keeping your notes, ratings, and tags."
         } else {
-            "Wipe clears personal notes, ratings, tags, and unrelated identifiers on verified books, and can clear unconfirmed bibliographic fields."
+            "Wipe and rebuild replaces verified book details and clears personal notes, ratings, and tags."
         };
-        let checked_label = format!("Checked books ({checked_count})");
+        let checked_label = format!("Selected books ({checked_count})");
         let (scope_options, scope_selected): (Vec<&str>, usize) = if checked_count > 0 {
             let idx = match effective_scope {
                 RepairScope::Selected => 0,
@@ -351,7 +362,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 RepairScope::Matching => 2,
             };
             (
-                vec!["Selected book", checked_label.as_str(), "Matching books"],
+                vec!["Current book", checked_label.as_str(), "Matching books"],
                 idx,
             )
         } else {
@@ -393,7 +404,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .key("repair-setup")
             .w_full()
             .gap(10.)
-            .child(badge(scope, BadgeTone::Neutral, p))
+            .child(muted(scope, p))
             .child(section("Scope", p))
             .child(selection)
             .child(section("Mode", p))
@@ -448,19 +459,21 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .center_y()
                     .gap(8.)
                     .child(
-                        heading(
-                            format!(
-                                "{} of {} · {}",
-                                page + 1,
-                                pane.previews.len(),
-                                preview.title
-                            ),
-                            16.,
-                            p,
-                        )
-                        .grow(1.),
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(2.)
+                            .child(heading(&preview.title, 16., p))
+                            .child(muted(
+                                format!("Book {} of {}", page + 1, pane.previews.len()),
+                                p,
+                            )),
                     )
-                    .child(badge(format!("{count} actionable"), BadgeTone::Primary, p)),
+                    .child(badge(
+                        format!("{count} ready to update"),
+                        BadgeTone::Primary,
+                        p,
+                    )),
             )
             .child(
                 row()
@@ -482,10 +495,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ))
                     .child(filled_button(
                         "repair-apply",
-                        &format!(
-                            "Apply {}",
-                            crate::theme::plural(count, "reviewed repair", "reviewed repairs")
-                        ),
+                        &format!("Save {}", crate::theme::plural(count, "repair", "repairs")),
                         p,
                         ready && count > 0,
                         |s, _| s.commit_repair(),
@@ -499,7 +509,14 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     )),
             );
         if let Some(reason) = &preview.skipped {
-            results = results.child(badge(format!("Skipped: {reason}"), BadgeTone::Error, p));
+            results = results.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(badge("Skipped", BadgeTone::Error, p))
+                    .child(muted(reason, p).grow(1.)),
+            );
         } else if !preview.actionable() {
             results = results.child(badge("Up to date", BadgeTone::Success, p));
         }
@@ -542,18 +559,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         panel = panel.child(results);
     }
-    outer
-        .child(panel.child(button(
-            "repair-close",
-            "Back to maintenance",
-            p,
-            ready,
-            |s, _| {
-                s.reset_repair();
-                s.tools.tab = Tab::Library;
-            },
-        )))
-        .scroll_bar(crate::theme::kit_ref(p))
+    outer.child(panel).scroll_bar(crate::theme::kit_ref(p))
 }
 
 #[cfg(test)]

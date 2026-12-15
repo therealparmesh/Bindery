@@ -649,11 +649,7 @@ fn kindle_cover_recordings() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/kindle");
     let cases: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("cases.json")).unwrap()).unwrap();
-    let selected = std::env::var("PROVIDER_REPLAY_CASE").ok();
     for (key, case) in cases.as_object().unwrap() {
-        if selected.as_ref().is_some_and(|s| s != key) {
-            continue;
-        }
         let mut r = run(vec![]);
         r.api.wire = Arc::new(HttpSnapshot {
             root: root.clone(),
@@ -677,16 +673,12 @@ fn kindle_cover_recordings() {
         let mut requests: Vec<_> = r.calls.lock().unwrap().iter().map(Url::to_string).collect();
         requests.sort();
         let output = serde_json::json!({"images":images,"requests":requests});
-        if selected.is_some() {
-            println!("PROVIDER_RESULT {output}");
-        } else {
-            let golden = fs::read(root.join("recordings").join(format!("{key}.stdout"))).unwrap();
-            assert_eq!(
-                output,
-                serde_json::from_slice::<serde_json::Value>(&golden).unwrap(),
-                "{key}"
-            );
-        }
+        let golden = fs::read(root.join("recordings").join(format!("{key}.stdout"))).unwrap();
+        assert_eq!(
+            output,
+            serde_json::from_slice::<serde_json::Value>(&golden).unwrap(),
+            "{key}"
+        );
     }
 }
 

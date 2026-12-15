@@ -162,7 +162,10 @@ impl Peer {
                         if library["uuid"] != item["uuid"] {
                             continue;
                         }
-                        let mut m = json!({"user_metadata": custom::device_fields(&root, Some(id)).map_err(io::Error::other)?});
+                        let mut m = json!({
+                            "thumbnail": Value::Null,
+                            "user_metadata": custom::device_fields(&root, Some(id)).map_err(io::Error::other)?
+                        });
                         for key in [
                             "title",
                             "authors",
@@ -206,6 +209,9 @@ impl Peer {
                         m
                     }
                 };
+                if !decision.metadata_due && fresh.get("thumbnail") == item.get("thumbnail") {
+                    continue;
+                }
                 for (key, value) in fresh.as_object().into_iter().flatten() {
                     if !matches!(
                         key.as_str(),
@@ -221,8 +227,10 @@ impl Peer {
         }
         // A zero-count SEND_BOOKLISTS still closes the inventory exchange
         // and carries collections when every cached record is current.
-        if !updates.is_empty() || !sent_sideloads {
-            self.send_metadata(&updates, inventory.iter(), true)?;
+        if (!updates.is_empty() || !sent_sideloads)
+            && let Some(collections) = self.send_metadata(&updates, inventory.iter(), true)?
+        {
+            super::cache::remember_collections_in_slice(inventory, &updates, &collections);
         }
         let transfer_error = match self.refresh_formats(files, inventory) {
             Ok(()) => None,
