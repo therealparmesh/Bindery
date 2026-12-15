@@ -170,9 +170,8 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Convert & Add Formats…",
         None,
         |s, _| {
-            if s.book().is_some_and(|b| !b.formats.is_empty()) && s.return_to_catalogue() {
-                s.details_visible = true;
-                s.conversion_visible = true;
+            if s.first_convertible_format_index().is_some() && s.return_to_catalogue() {
+                s.open_conversion_panel(false);
             }
         },
     ),
@@ -282,8 +281,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Find in Book Text…",
         Some("mod+shift+f"),
         |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
+            if s.library.is_some() && s.return_to_catalogue() {
                 s.full_text = Some(Default::default());
                 s.clear_message();
             }

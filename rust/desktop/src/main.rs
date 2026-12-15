@@ -573,6 +573,44 @@ impl State {
         self.library.as_ref()?.books.iter().find(|b| b.id == id)
     }
 
+    pub(crate) fn first_convertible_format_index(&self) -> Option<usize> {
+        let book = self.book()?;
+        book.formats
+            .iter()
+            .position(|f| format_is_convertible(&f.name))
+    }
+
+    pub(crate) fn selected_format_convertible(&self) -> bool {
+        self.book().is_some_and(|book| {
+            let fmt_idx = self.format.min(book.formats.len().saturating_sub(1));
+            book.formats
+                .get(fmt_idx)
+                .is_some_and(|f| format_is_convertible(&f.name))
+        })
+    }
+
+    pub(crate) fn open_conversion_panel(&mut self, toggle: bool) -> bool {
+        let Some(convertible_idx) = self.first_convertible_format_index() else {
+            return false;
+        };
+        let had_attachments = self.attachments.take().is_some();
+        let format_convertible = self.selected_format_convertible();
+        if !format_convertible {
+            self.format = convertible_idx;
+        }
+        if !toggle || !self.details_visible || had_attachments || !format_convertible {
+            self.details_visible = true;
+            self.conversion_visible = true;
+        } else {
+            self.conversion_visible = !self.conversion_visible;
+            if !self.conversion_visible {
+                self.convert_target_combo.close();
+                self.conversion_editor = None;
+            }
+        }
+        true
+    }
+
     fn select(&mut self, id: Option<i64>) {
         self.selected = id;
         match id {
@@ -892,7 +930,11 @@ impl State {
             }
             Update::WirelessStorageCheck(ignore) => {
                 self.devices.ignore_reader_space = ignore;
-                self.clear_message();
+                self.set_success(if ignore {
+                    "Reader free-space check disabled for wireless sends."
+                } else {
+                    "Reader free-space check enabled for wireless sends."
+                });
             }
             Update::WirelessAutostart(desired) => self.apply_wireless_autostart(desired),
             Update::AutoConvertChanged(enabled) => {
@@ -911,7 +953,11 @@ impl State {
                 if let Some(batch) = self.duplicate_review.as_mut() {
                     batch.set_replace(value);
                 }
-                self.clear_message();
+                self.set_success(if value {
+                    "Existing duplicate formats will be replaced."
+                } else {
+                    "Existing duplicate formats will be kept."
+                });
             }
             Update::BulkSrPreview(rows) => {
                 self.tools.bulk.sr_preview = rows;
@@ -2071,17 +2117,19 @@ fn main() {
     app.run();
 }
 
+pub(crate) fn format_is_convertible(name: &str) -> bool {
+    bindery_formats::INPUT_FORMATS
+        .iter()
+        .any(|ext| ext.eq_ignore_ascii_case(name))
+}
+
 pub(crate) fn preferred_convertible_format<'a>(
     formats: &'a [bindery_catalogue::library::Format],
     order: &[String],
 ) -> Option<&'a bindery_catalogue::library::Format> {
     formats
         .iter()
-        .filter(|f| {
-            bindery_formats::INPUT_FORMATS
-                .iter()
-                .any(|i| i.eq_ignore_ascii_case(&f.name))
-        })
+        .filter(|f| format_is_convertible(&f.name))
         .min_by_key(|f| {
             (
                 order

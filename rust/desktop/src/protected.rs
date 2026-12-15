@@ -73,14 +73,22 @@ impl State {
                 crate::theme::plural(added, "book", "books"),
                 crate::theme::plural(duplicates, "duplicate", "duplicates")
             );
-            let level = if errors.is_empty() {
-                crate::theme::StatusLevel::Success
-            } else {
+            if !errors.is_empty() {
                 msg.push_str(&format!("\n{}", errors.join("\n")));
-                crate::theme::StatusLevel::Error
-            };
+            }
+            let level = import_status_level(added, !errors.is_empty());
             Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
         });
+    }
+}
+
+pub(crate) fn import_status_level(added: usize, had_error: bool) -> crate::theme::StatusLevel {
+    if had_error {
+        crate::theme::StatusLevel::Error
+    } else if added == 0 {
+        crate::theme::StatusLevel::Info
+    } else {
+        crate::theme::StatusLevel::Success
     }
 }
 pub fn view(s: &State, p: Palette) -> El {
@@ -194,6 +202,7 @@ pub fn view(s: &State, p: Palette) -> El {
                                                 }
                                                 s.run("Importing purchased books…", move || {
                                                     let mut rows = Vec::new();
+                                                    let mut added = 0usize;
                                                     let mut had_error = false;
                                                     for file in &files {
                                                         let name = file
@@ -205,6 +214,7 @@ pub fn view(s: &State, p: Palette) -> El {
                                                                 &root, file, &key,
                                                             ) {
                                                                 Ok(Some(_)) => {
+                                                                    added += 1;
                                                                     format!("{name}: added")
                                                                 }
                                                                 Ok(None) => {
@@ -217,11 +227,8 @@ pub fn view(s: &State, p: Palette) -> El {
                                                             },
                                                         )
                                                     }
-                                                    let level = if had_error {
-                                                        crate::theme::StatusLevel::Error
-                                                    } else {
-                                                        crate::theme::StatusLevel::Success
-                                                    };
+                                                    let level =
+                                                        import_status_level(added, had_error);
                                                     Ok(Update::Catalogue(
                                                         crate::Library::open(&root)?,
                                                         rows.join("\n"),

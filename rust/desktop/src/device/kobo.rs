@@ -2,7 +2,7 @@ pub(crate) mod epub;
 use super::{Mounted, State, Update, dialog};
 use crate::{
     theme::Palette,
-    ui::{button, filled_button, muted, text_field, tonal_button},
+    ui::{button, filled_button, text_field, tonal_button},
 };
 use bindery_devices::{
     folder::{self, Storage},
@@ -373,26 +373,30 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
     {
         return None;
     }
-    let input = text_field(
-        &d.kobo_shelf,
-        "kobo-shelf-name",
-        "Shelf name",
-        "Shelf name…",
-        p,
-        !s.busy,
-        |s: &mut State| &mut s.devices.kobo_shelf,
-    )
-    .w(210.);
+    let kit = crate::theme::kit_ref(p);
+    let input = rune_kit::Field::new()
+        .label("Kobo shelf")
+        .control(text_field(
+            &d.kobo_shelf,
+            "kobo-shelf-name",
+            "Kobo shelf",
+            "Shelf name…",
+            p,
+            !s.busy,
+            |s: &mut State| &mut s.devices.kobo_shelf,
+        ))
+        .build(kit)
+        .w(210.);
     let ready = !s.busy && !d.kobo_shelf.text.trim().is_empty();
     Some(
         col()
             .gap(6.)
             .child(
                 row()
+                    .w_full()
                     .gap(6.)
-                    .center_y()
+                    .items_end()
                     .flex_wrap()
-                    .child(muted("Kobo shelf", p))
                     .child(input)
                     .child(tonal_button(
                         "kobo-add-shelf",

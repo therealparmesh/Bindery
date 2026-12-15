@@ -97,7 +97,7 @@ impl Batch {
     pub fn status_level(&self) -> crate::theme::StatusLevel {
         if self.had_errors {
             crate::theme::StatusLevel::Error
-        } else if !self.notes.is_empty() && self.added == 0 && self.updated == 0 {
+        } else if self.added == 0 && self.updated == 0 {
             crate::theme::StatusLevel::Info
         } else {
             crate::theme::StatusLevel::Success

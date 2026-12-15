@@ -524,7 +524,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .chain(browser.path.iter().map(|(_, s)| s.as_str()))
         .collect::<Vec<_>>()
         .join(" / ");
-    section_ui = section_ui.child(badge(path, BadgeTone::Neutral, p));
+    section_ui = section_ui.child(
+        row().w_full().min_w(0.).child(
+            muted(path.clone(), p)
+                .grow(1.)
+                .min_w(0.)
+                .truncate()
+                .help(path),
+        ),
+    );
     if let Some(name) = browser.device.storage_name(volume.id) {
         section_ui = section_ui.child(muted(format!("Storage name: {name}"), p));
         if let Some(edit) = &panel.rename {

@@ -551,7 +551,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .gap(8.)
                     .flex_wrap()
                     .child(badge("Connected", BadgeTone::Success, p))
-                    .child(heading(&reader.identity, 15., p)),
+                    .child(heading(&reader.identity, 15., p).min_w(0.).truncate()),
             )
             .child(details_row)
             .child(
@@ -648,6 +648,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .to_owned();
             browser = browser.child(
                 row()
+                    .w_full()
+                    .min_w(0.)
                     .gap(8.)
                     .center_y()
                     .child(button(
@@ -661,7 +663,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             })
                         },
                     ))
-                    .child(badge(&st.dir, BadgeTone::Subtle, p)),
+                    .child(
+                        muted(&st.dir, p)
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate()
+                            .help(st.dir.clone()),
+                    ),
             );
             for (i, e) in st.entries.iter().enumerate() {
                 let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);

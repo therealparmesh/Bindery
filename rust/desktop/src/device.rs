@@ -535,6 +535,13 @@ impl State {
         self.devices.startup_library = None;
         self.clear_message();
         self.library_device_connections();
+        if !self.busy {
+            self.set_success(if desired {
+                "Wireless connection will start automatically."
+            } else {
+                "Wireless connection will start only when requested."
+            });
+        }
     }
     pub fn poll_devices(&mut self) -> bool {
         let xteink_changed = self.poll_xteink();

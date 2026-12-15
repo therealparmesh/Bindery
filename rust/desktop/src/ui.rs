@@ -592,7 +592,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             && s.attachments.is_none()
             && s.conversion_visible
             && s.conversion_editor.is_some()
-            && selected_format_convertible(s)
+            && s.selected_format_convertible()
         {
             s.conversion_editor = None;
             s.focused_inputs.clear();
@@ -660,23 +660,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             }
             false
         }
-        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => {
-            if s.book().is_some_and(|b| !b.formats.is_empty()) {
-                let had_attachments = s.attachments.take().is_some();
-                if !s.details_visible || had_attachments {
-                    s.details_visible = true;
-                    s.conversion_visible = true;
-                } else {
-                    s.conversion_visible = !s.conversion_visible;
-                    if !s.conversion_visible {
-                        s.convert_target_combo.close();
-                        s.conversion_editor = None;
-                    }
-                }
-                return true;
-            }
-            false
-        }
+        rune::Key::Text(ch) if ch.eq_ignore_ascii_case("c") => s.open_conversion_panel(true),
         rune::Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
             if s.selected.is_some() {
                 s.open_book_folder(tx);
@@ -1385,12 +1369,13 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
     }
     s.select(Some(id));
     let has_formats = s.book().is_some_and(|b| !b.formats.is_empty());
+    let has_convertible_formats = s.first_convertible_format_index().is_some();
     let connected = s.devices.is_connected();
     let mut menu = rune::PopupMenu::new()
         .item(rune::PopupItem::new("view", "Open in default app").enabled(has_formats))
         .item(rune::PopupItem::new("edit", "Edit metadata"))
         .separator()
-        .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_formats))
+        .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_convertible_formats))
         .item(rune::PopupItem::new("embed", "Update metadata inside files").enabled(has_formats))
         .item(rune::PopupItem::new("save", "Export book…"))
         .item(rune::PopupItem::new("copy", "Copy to another library…"))
@@ -1412,8 +1397,7 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
             "view" => s.view_book(tx),
             "edit" => s.edit(),
             "convert" => {
-                s.details_visible = true;
-                s.conversion_visible = true;
+                s.open_conversion_panel(false);
             }
             "embed" => s.embed_metadata_for(vec![id]),
             "save" => s.save_to_disk(tx),
@@ -2812,17 +2796,6 @@ fn details_metadata_section(
     Some(meta_box)
 }
 
-fn selected_format_convertible(s: &State) -> bool {
-    s.book().is_some_and(|book| {
-        let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
-        book.formats.get(fmt_idx).is_some_and(|f| {
-            bindery_formats::INPUT_FORMATS
-                .iter()
-                .any(|ext| ext.eq_ignore_ascii_case(&f.name))
-        })
-    })
-}
-
 fn details_formats_section(
     s: &State,
     book: &crate::Book,
@@ -2846,7 +2819,7 @@ fn details_formats_section(
             !s.busy,
             |s, idx, _| {
                 s.format = idx;
-                if !selected_format_convertible(s) {
+                if !s.selected_format_convertible() {
                     s.conversion_editor = None;
                     s.convert_target_combo.close();
                 }
@@ -2857,9 +2830,7 @@ fn details_formats_section(
             .get(fmt_idx)
             .map(|f| f.name.as_str())
             .unwrap_or_default();
-        let convertible = bindery_formats::INPUT_FORMATS
-            .iter()
-            .any(|ext| ext.eq_ignore_ascii_case(selected_fmt));
+        let convertible = crate::format_is_convertible(selected_fmt);
 
         items.push(formats);
         items.push(

@@ -5481,3 +5481,342 @@ fn round6_responsive_780x520_headers_and_format_remove_confirm() {
     }
     rt.state.close_devices();
 }
+
+#[test]
+fn round7_convert_add_respects_format_convertibility() {
+    let (dir, lib_path) = make_library(2);
+    let lib = Library::open(&lib_path).unwrap();
+    let book1_id = lib.books[0].id;
+    let book2_id = lib.books[1].id;
+
+    // Book 1: [DJVU, EPUB] (remove TXT, attach DJVU + EPUB).
+    let djvu_path = dir.path().join("scan.djvu");
+    fs::write(&djvu_path, b"AT&TFORM").unwrap();
+    let epub_path = dir.path().join("book1.epub");
+    fs::write(&epub_path, b"PK\x03\x04").unwrap();
+    bindery_catalogue::remove_format(&lib_path, book1_id, "TXT").unwrap();
+    bindery_catalogue::attach_format(&lib_path, book1_id, &djvu_path, true).unwrap();
+    bindery_catalogue::attach_format(&lib_path, book1_id, &epub_path, true).unwrap();
+
+    // Book 2: [DJVU] only.
+    bindery_catalogue::remove_format(&lib_path, book2_id, "TXT").unwrap();
+    bindery_catalogue::attach_format(&lib_path, book2_id, &djvu_path, true).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // Select Book 1 ([DJVU, EPUB]) and point s.format at DJVU.
+    rt.state.select(Some(book1_id));
+    let djvu_idx = rt
+        .state
+        .book()
+        .unwrap()
+        .formats
+        .iter()
+        .position(|f| f.name.eq_ignore_ascii_case("DJVU"))
+        .expect("DJVU format");
+    let epub_idx = rt
+        .state
+        .book()
+        .unwrap()
+        .formats
+        .iter()
+        .position(|f| f.name.eq_ignore_ascii_case("EPUB"))
+        .expect("EPUB format");
+    rt.state.format = djvu_idx;
+    rt.state.details_visible = false;
+    rt.state.conversion_visible = false;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Pressing 'c' on [DJVU, EPUB] with DJVU selected switches to EPUB and opens conversion.
+    rt.key(rune::Key::Text("c".into()).into());
+    rt.frame(0.5);
+    assert!(rt.state.details_visible);
+    assert!(rt.state.conversion_visible);
+    assert_eq!(rt.state.format, epub_idx);
+
+    // Pressing 'c' again toggles conversion_visible off.
+    rt.key(rune::Key::Text("c".into()).into());
+    rt.frame(0.5);
+    assert!(!rt.state.conversion_visible);
+
+    // 2. menu-convert-add on [DJVU, EPUB] with DJVU selected switches to EPUB and opens conversion.
+    rt.state.format = djvu_idx;
+    rt.state.details_visible = false;
+    rt.update(|s, tx| {
+        assert!(crate::trigger_native_menu(s, "menu-convert-add", tx));
+    });
+    assert!(rt.state.details_visible);
+    assert!(rt.state.conversion_visible);
+    assert_eq!(rt.state.format, epub_idx);
+
+    // 3. Context-menu path (open_conversion_panel(false)) also switches from DJVU to EPUB.
+    rt.state.format = djvu_idx;
+    rt.state.conversion_visible = false;
+    assert!(rt.state.open_conversion_panel(false));
+    assert!(rt.state.details_visible);
+    assert!(rt.state.conversion_visible);
+    assert_eq!(rt.state.format, epub_idx);
+
+    // 4. Book 2 ([DJVU]-only): neither 'c', menu-convert-add, nor open_conversion_panel opens conversion.
+    rt.state.select(Some(book2_id));
+    rt.state.details_visible = false;
+    rt.state.conversion_visible = false;
+    assert!(rt.state.first_convertible_format_index().is_none());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    rt.key(rune::Key::Text("c".into()).into());
+    rt.frame(0.5);
+    assert!(!rt.state.details_visible);
+    assert!(!rt.state.conversion_visible);
+
+    rt.state.open_tools();
+    rt.update(|s, tx| {
+        assert!(crate::trigger_native_menu(s, "menu-convert-add", tx));
+    });
+    assert!(
+        rt.state.tools_visible,
+        "menu-convert-add on non-convertible book must not leave Tools"
+    );
+    assert!(!rt.state.conversion_visible);
+    assert!(!rt.state.open_conversion_panel(false));
+}
+
+#[test]
+fn round7_find_in_book_text_closes_devices_and_tools() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // From Devices: Cmd+Shift+F (menu-find-book-text) closes Devices underneath.
+    rt.state.devices.visible = true;
+    rt.update(|s, tx| {
+        assert!(crate::trigger_native_menu(s, "menu-find-book-text", tx));
+    });
+    assert!(rt.state.full_text.is_some());
+    assert!(!rt.state.devices.visible);
+
+    // From Tools: Cmd+Shift+F (menu-find-book-text) closes Tools underneath.
+    rt.state.full_text = None;
+    rt.state.open_tools();
+    assert!(rt.state.tools_visible);
+    rt.update(|s, tx| {
+        assert!(crate::trigger_native_menu(s, "menu-find-book-text", tx));
+    });
+    assert!(rt.state.full_text.is_some());
+    assert!(!rt.state.tools_visible);
+}
+
+#[test]
+fn round7_async_preference_save_toasts() {
+    let (_dir, lib_path) = make_library(1);
+    let mut s = State::default();
+    s.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. WirelessStorageCheck emits Success toast for both states.
+    s.apply_update(Ok(crate::Update::WirelessStorageCheck(true)), None);
+    assert!(s.devices.ignore_reader_space);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(
+        s.message,
+        "Reader free-space check disabled for wireless sends."
+    );
+
+    s.apply_update(Ok(crate::Update::WirelessStorageCheck(false)), None);
+    assert!(!s.devices.ignore_reader_space);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(
+        s.message,
+        "Reader free-space check enabled for wireless sends."
+    );
+
+    // 2. WirelessAutostart emits Success toast when not launching a wireless listener job.
+    s.apply_update(Ok(crate::Update::WirelessAutostart(true)), None);
+    assert!(!s.busy);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(s.message, "Wireless connection will start automatically.");
+
+    s.apply_update(Ok(crate::Update::WirelessAutostart(false)), None);
+    assert!(!s.busy);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(
+        s.message,
+        "Wireless connection will start only when requested."
+    );
+
+    // When library_device_connections launches a fresh wireless listener job, preserve busy status.
+    s.devices.waker = Some(std::sync::Arc::new(|| {}));
+    s.apply_update(Ok(crate::Update::WirelessAutostart(true)), None);
+    assert!(s.busy);
+    assert_eq!(s.message, "Starting wireless connection…");
+    drain_job(&mut s);
+    s.devices.disconnect();
+
+    // 3. ReplaceDuplicateFormats emits Success toast for both states.
+    s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(true)), None);
+    assert!(s.tools.prefs.adding.replace_duplicate_formats);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(s.message, "Existing duplicate formats will be replaced.");
+
+    s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(false)), None);
+    assert!(!s.tools.prefs.adding.replace_duplicate_formats);
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(s.message, "Existing duplicate formats will be kept.");
+}
+
+#[test]
+fn round7_zero_import_all_skipped_status_level_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("alpha.txt");
+    fs::write(&src, b"alpha body").unwrap();
+    bindery_catalogue::import_file(&root, &src).unwrap();
+
+    // Re-importing the same file puts it into duplicate review; skipping it leaves added==0, updated==0.
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&root).unwrap());
+    let batch = crate::duplicates::Batch::read(&root, vec![src]);
+    rt.state.apply_update(
+        Ok(crate::Update::Duplicates(
+            Library::open(&root).unwrap(),
+            batch,
+        )),
+        None,
+    );
+    assert!(rt.state.duplicate_review.is_some());
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt.find("duplicate-skip").expect("duplicate-skip button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    drain_job(&mut rt.state);
+    assert!(rt.state.duplicate_review.is_none());
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Info,
+        "all-skipped duplicate review must report StatusLevel::Info, got: {}",
+        rt.state.message
+    );
+
+    // Protected import status level helper: error > zero-added Info > Success.
+    assert_eq!(
+        crate::protected::import_status_level(0, false),
+        crate::theme::StatusLevel::Info
+    );
+    assert_eq!(
+        crate::protected::import_status_level(1, false),
+        crate::theme::StatusLevel::Success
+    );
+    assert_eq!(
+        crate::protected::import_status_level(0, true),
+        crate::theme::StatusLevel::Error
+    );
+    assert_eq!(
+        crate::protected::import_status_level(2, true),
+        crate::theme::StatusLevel::Error
+    );
+}
+
+#[test]
+fn round7_inline_form_labels_and_narrow_headings_render_cleanly() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book_id = rt.state.selected.unwrap();
+
+    // 1. Annotations inline edit note renders with Field label & ann-edit-note-{id} key.
+    let ann_id = bindery_catalogue::annotations::add(
+        &lib_path,
+        &bindery_catalogue::annotations::NewAnnotation {
+            book_id,
+            format: "TXT".into(),
+            annot_type: "highlight".into(),
+            highlighted_text: "Sample quote".into(),
+            notes: "Initial note".into(),
+            location: "Chapter 1".into(),
+            color: "yellow".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .id;
+    rt.state.open_annotations(Some(book_id));
+    drain_job(&mut rt.state);
+    if let Some(a) = rt.state.annotations.as_mut() {
+        a.editing = Some((ann_id, TextEdit::new("Initial note")));
+    }
+    rt.invalidate();
+    rt.frame(0.5);
+    let edit_key = format!("ann-edit-note-{ann_id}");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(edit_key.as_str())),
+        "missing {edit_key}"
+    );
+    rt.state.annotations = None;
+
+    // 2. Kobo shelf inline form renders cleanly within 780px width.
+    let device_dir = tempfile::tempdir().unwrap();
+    rt.state.devices.visible = true;
+    let profile = bindery_devices::drivers()
+        .into_iter()
+        .filter_map(|d| d.profile)
+        .find(|p| p.config == "KOBOTOUCH")
+        .expect("KOBOTOUCH profile");
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![bindery_devices::DeviceBook {
+            path: "Author/Dune.epub".into(),
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }],
+        Some(crate::device::Mounted {
+            name: "Kobo Clara".into(),
+            profile: Box::new(profile),
+            storage: bindery_devices::folder::Storage::Main,
+        }),
+    );
+    rt.state.devices.mounted_selected = Some(0);
+    rt.invalidate();
+    rt.frame(0.5);
+    let shelf_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("kobo-shelf-name"))
+        .expect("kobo-shelf-name")
+        .rect;
+    assert!(
+        shelf_rect[0] + shelf_rect[2] <= 781.0,
+        "kobo-shelf-name ({shelf_rect:?}) must stay within 780px width"
+    );
+    rt.state.close_devices();
+}

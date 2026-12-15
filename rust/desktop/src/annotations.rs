@@ -789,23 +789,32 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
     if let Some((edit_id, ref edit_te)) = pane.editing
         && edit_id == id
     {
+        let kit = theme::kit_ref(p);
+        let key = format!("ann-edit-note-{id}");
+        let focus_key = key.clone();
+        let note_area = rune_kit::TextArea::new(edit_te)
+            .width(None)
+            .rows(3)
+            .caret_color(p.primary)
+            .label("Edit note")
+            .placeholder("Write a note…")
+            .disabled(!ready)
+            .on_edit(|s: &mut State| {
+                if let Some(a) = s.annotations.as_mut()
+                    && let Some((_, te)) = a.editing.as_mut()
+                {
+                    te
+                } else {
+                    &mut s.scratch_edit
+                }
+            })
+            .on_focus_change(move |s: &mut State, focused, _| {
+                s.set_input_focus(&focus_key, focused)
+            })
+            .build(kit)
+            .key(key);
         item_card
-            .child(multiline_field(
-                edit_te,
-                format!("ann-edit-note-{id}"),
-                "Edit note",
-                p,
-                ready,
-                |s: &mut State| {
-                    if let Some(a) = s.annotations.as_mut()
-                        && let Some((_, te)) = a.editing.as_mut()
-                    {
-                        te
-                    } else {
-                        &mut s.scratch_edit
-                    }
-                },
-            ))
+            .child(Field::new().label("Note").control(note_area).build(kit))
             .child(
                 row()
                     .gap(6.)

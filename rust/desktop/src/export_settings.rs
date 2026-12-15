@@ -183,15 +183,18 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             .key("export-rules-card")
             .padding(20.)
             .gap(12.)
-            .child(heading(
-                format!(
-                    "Metadata rules for {} ({})",
-                    r.format,
-                    display_destination(&r.device)
-                ),
-                17.,
-                p,
-            ))
+            .child(
+                heading(
+                    format!(
+                        "Metadata rules for {} ({})",
+                        r.format,
+                        display_destination(&r.device)
+                    ),
+                    17.,
+                    p,
+                )
+                .wrap(),
+            )
             .child(muted(
                 format!(
                     "Supported destination fields: {}",
