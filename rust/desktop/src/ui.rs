@@ -1450,6 +1450,8 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
                         .font(TextStyle::new(11.5, 620.))
                         .color(p.on_surface_variant)
                         .wrap()
+                        .min_w(0.)
+                        .wrap_anywhere()
                         .align(rune::Align::Center),
                 )
         };
@@ -2788,7 +2790,9 @@ fn details_metadata_section(
             text(shown)
                 .font(TextStyle::new(12.5, 430.))
                 .color(p.on_surface_variant)
-                .wrap(),
+                .wrap()
+                .min_w(0.)
+                .wrap_anywhere(),
         );
         if long {
             meta_box = meta_box.child(

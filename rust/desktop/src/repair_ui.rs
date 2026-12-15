@@ -433,7 +433,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .key("repair-setup")
             .w_full()
             .gap(10.)
-            .child(muted(scope, p))
+            .child(muted(scope, p).min_w(0.).wrap_anywhere())
             .child(section("Scope", p))
             .child(selection)
             .child(section("Mode", p))
@@ -492,7 +492,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             .grow(1.)
                             .min_w(0.)
                             .gap(2.)
-                            .child(heading(&preview.title, 16., p).wrap())
+                            .child(
+                                heading(&preview.title, 16., p)
+                                    .wrap()
+                                    .min_w(0.)
+                                    .wrap_anywhere(),
+                            )
                             .child(muted(
                                 format!("Book {} of {}", page + 1, pane.previews.len()),
                                 p,
@@ -550,7 +555,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             results = results.child(badge("Up to date", BadgeTone::Success, p));
         }
         for description in preview.descriptions() {
-            results = results.child(muted(description, p));
+            results = results.child(muted(description, p).min_w(0.).wrap_anywhere());
         }
         if let Some((old, new)) = &pane.artwork {
             let picture = |i: &Image| el().w(110.).h(128.).pixels_fit(i.pixels(), SurfaceFit::Fit);
@@ -580,7 +585,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
         }
         for note in &preview.notes {
-            results = results.child(muted(note, p));
+            results = results.child(muted(note, p).min_w(0.).wrap_anywhere());
         }
         panel = panel.child(results);
     }

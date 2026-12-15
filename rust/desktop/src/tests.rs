@@ -8663,3 +8663,355 @@ fn round13_bulk_edit_clear_fields_preserves_tab_and_resyncs_custom_columns() {
     );
     assert!(rt.state.tools.bulk.sr_search.text.is_empty());
 }
+
+#[test]
+fn round14_narrow_780x520_dynamic_text_wraps_within_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+
+    let long_title = "unbreakable_title_https://example.invalid/catalog/0123456789abcdef0123456789abcdef0123456789abcdef";
+    let long_author =
+        "unbreakable_author_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let long_desc = "https://example.invalid/description/0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let long_url =
+        "https://example.invalid/repair/0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let long_note =
+        "repair_note_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let long_quote =
+        "quote_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let long_ann_note =
+        "ann_note_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let long_snippet =
+        "snippet_https://example.invalid/fulltext/0123456789abcdef0123456789abcdef0123456789abcdef";
+    let long_filename =
+        "very_long_unbroken_reader_filename_0123456789abcdef0123456789abcdef0123456789abcdef.epub";
+
+    let book_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: long_title.into(),
+            authors: vec![long_author.into()],
+            fields: [("comments".to_owned(), long_desc.to_owned())]
+                .into_iter()
+                .collect(),
+            cover: None,
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+
+    let assert_within_780 = |rt: &rune::Runtime<State>, needle: &str, label: &str| {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+            .unwrap_or_else(|| panic!("missing text element for {label} (needle: {needle})"))
+            .rect;
+        assert!(
+            rect[0] >= -1.0 && rect[0] + rect[2] <= 781.0,
+            "{label} ({rect:?}) must stay within 780px viewport"
+        );
+        rect
+    };
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.select(Some(book_id));
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Book Details description wraps within 780px.
+    assert_within_780(&rt, long_desc, "details description");
+
+    // 2. Cover Grid no-cover placeholder title wraps within its 140px card and 780px viewport.
+    rt.state.cover_grid = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    let card_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&format!("book-{book_id}")))
+        .expect("cover grid book card")
+        .rect;
+    let placeholder_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text.as_deref() == Some(long_title)
+                && e.rect[0] >= card_rect[0] - 1.0
+                && e.rect[0] + e.rect[2] <= card_rect[0] + card_rect[2] + 1.0
+        })
+        .expect("cover grid placeholder title within card bounds")
+        .rect;
+    assert!(
+        placeholder_rect[2] <= 121.0 && placeholder_rect[0] + placeholder_rect[2] <= 781.0,
+        "cover grid placeholder ({placeholder_rect:?}) must stay inside card ({card_rect:?}) and 780px"
+    );
+    rt.state.cover_grid = false;
+
+    // 3. scroll_page + duplicates: unbroken title, author, and path stay within 780px.
+    let dup_title =
+        "unbreakable_dup_title_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dup_author =
+        "unbreakable_dup_author_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dup_file = dir.path().join(format!("{dup_title} - {dup_author}.txt"));
+    fs::write(&dup_file, "duplicate content").unwrap();
+    let mut batch = crate::duplicates::Batch::default();
+    batch.consider(&lib_path, &dup_file, None).unwrap();
+    batch.consider(&lib_path, &dup_file, None).unwrap();
+    rt.state.duplicate_review = Some(batch);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_within_780(&rt, dup_title, "duplicates title");
+    assert_within_780(&rt, dup_author, "duplicates author");
+    assert_within_780(&rt, ".txt", "duplicates path");
+    rt.state.duplicate_review = None;
+
+    // 4. repair_ui: setup scope, preview title, description, and note stay within 780px.
+    rt.state.tools_visible = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    let (rx, ry) = rt.find("edition-repair").expect("edition-repair button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert_within_780(&rt, "Selected book: ", "repair setup scope");
+
+    let repair_preview_title =
+        "unbreakable_repair_preview_title_0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut rows = bindery_repair::preview(
+        &lib_path,
+        &[book_id],
+        bindery_repair::Mode::Merge,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    rows[0].skipped = None;
+    rows[0].title = repair_preview_title.into();
+    rows[0].changes.insert("publisher".into(), long_url.into());
+    rows[0].notes.push(long_note.into());
+    rt.state.test_set_repair_previews(rows);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_within_780(&rt, repair_preview_title, "repair preview title");
+    assert_within_780(&rt, long_url, "repair preview description");
+    assert_within_780(&rt, long_note, "repair preview note");
+
+    // 5. bulk_edit: Search & replace preview and confirm dialog stay within 780px.
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.state.tools.bulk.sr_preview = vec![(book_id, long_title.into(), long_url.into())];
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_within_780(&rt, long_title, "bulk sr preview title");
+    assert_within_780(&rt, "→", "bulk sr preview change");
+
+    let confirm_bullet = format!("Set publisher to {long_url}");
+    rt.state.tools.bulk.confirm = Some((
+        vec![book_id],
+        bindery_catalogue::bulk::BulkEdit::default(),
+        vec![confirm_bullet],
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    let confirm_card = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bulk-confirm-card"))
+        .expect("bulk-confirm-card")
+        .rect;
+    let bullet_rect = assert_within_780(&rt, "• Set publisher to ", "bulk confirm bullet");
+    assert!(
+        bullet_rect[0] >= confirm_card[0] - 1.0
+            && bullet_rect[0] + bullet_rect[2] <= confirm_card[0] + confirm_card[2] + 1.0,
+        "bulk confirm bullet ({bullet_rect:?}) must stay inside bulk-confirm-card ({confirm_card:?})"
+    );
+    rt.state.tools.bulk.confirm = None;
+    rt.state.close_tools();
+
+    // 6. annotations (inside scroll_page): add heading, quote, and note stay within 780px.
+    let mut ann_pane = crate::annotations::Pane::new(Some(book_id));
+    ann_pane.add_open = true;
+    ann_pane
+        .items
+        .push(bindery_catalogue::annotations::Annotation {
+            id: 7,
+            book_id,
+            book_title: long_title.into(),
+            format: "EPUB".into(),
+            user_type: "local".into(),
+            user: "viewer".into(),
+            timestamp: 0.0,
+            annot_id: "ann-7".into(),
+            annot_type: "highlight".into(),
+            title: String::new(),
+            highlighted_text: long_quote.into(),
+            notes: long_ann_note.into(),
+            color: String::new(),
+            location: "Chapter 1".into(),
+            raw_data: serde_json::json!({}),
+        });
+    rt.state.annotations = Some(ann_pane);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_within_780(&rt, "Add annotation to", "annotations add heading");
+    assert_within_780(&rt, long_quote, "annotations quote");
+    assert_within_780(&rt, long_ann_note, "annotations note");
+    rt.state.annotations = None;
+
+    // 7. full_text: content container and hit snippet stay within 780px.
+    rt.state.full_text = Some(crate::full_text::Pane::default());
+    rt.state
+        .text_results(bindery_catalogue::full_text::Results {
+            hits: vec![bindery_catalogue::full_text::Hit {
+                book_id,
+                format: "EPUB".into(),
+                snippet: long_snippet.into(),
+            }],
+            unreadable: 0,
+        });
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_within_780(&rt, long_snippet, "full-text snippet");
+    rt.state.full_text = None;
+
+    // 8. Device remove-confirmation prompts: Wireless & Mounted via live Devices view.
+    rt.state.devices.visible = true;
+    rt.state.devices.set_test_wireless_reader("TestReader");
+    rt.state
+        .devices
+        .set_test_wireless_books(vec![bindery_devices::DeviceBook {
+            title: long_title.into(),
+            authors: vec!["Author".into()],
+            path: long_filename.into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }]);
+    rt.state.devices.arm_test_wireless_delete(0);
+    rt.invalidate();
+    rt.frame(0.5);
+    let wireless_box = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("wireless-confirm-delete-box"))
+        .expect("wireless-confirm-delete-box")
+        .rect;
+    assert!(
+        wireless_box[0] + wireless_box[2] <= 781.0,
+        "wireless-confirm-delete-box ({wireless_box:?}) must stay within 780px"
+    );
+    assert_within_780(&rt, "Remove “", "wireless confirm prompt");
+    rt.state.devices.disconnect();
+
+    let mounted_dir = dir.path().join("mounted_reader");
+    fs::create_dir_all(&mounted_dir).unwrap();
+    rt.state.devices.set_mounted_folder(
+        mounted_dir.clone(),
+        vec![bindery_devices::DeviceBook {
+            title: long_title.into(),
+            authors: vec!["Author".into()],
+            path: long_filename.into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }],
+        None,
+    );
+    rt.state
+        .devices
+        .arm_test_mounted_remove(0, mounted_dir.join(long_filename));
+    rt.invalidate();
+    rt.frame(0.5);
+    let mounted_box = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("mounted-confirm-remove-box"))
+        .expect("mounted-confirm-remove-box")
+        .rect;
+    assert!(
+        mounted_box[0] + mounted_box[2] <= 781.0,
+        "mounted-confirm-remove-box ({mounted_box:?}) must stay within 780px"
+    );
+    assert_within_780(&rt, "Remove “", "mounted confirm prompt");
+
+    // 9. MTP & XTEINK remove-confirmation prompts inside scroll_page + card at 780x520.
+    const CONFIRM_FILENAME: &str =
+        "very_long_unbroken_reader_filename_0123456789abcdef0123456789abcdef0123456789abcdef.epub";
+    fn device_confirm_view(_: &State, cx: &mut rune::Cx<State>) -> rune::El {
+        let p = crate::theme::palette(cx.env().system_dark);
+        let xteink_entry = bindery_devices::xteink::Entry {
+            name: CONFIRM_FILENAME.into(),
+            folder: false,
+            size: Some(128),
+        };
+        let content = rune::col()
+            .w_full()
+            .min_w(0.)
+            .gap(12.)
+            .child(
+                crate::theme::card(p).child(crate::device::mtp::confirm_remove_box(
+                    42,
+                    CONFIRM_FILENAME,
+                    false,
+                    p,
+                )),
+            )
+            .child(
+                crate::theme::card(p).child(crate::device::xteink::confirm_remove_box(
+                    "/",
+                    &xteink_entry,
+                    false,
+                    p,
+                )),
+            );
+        rune::col()
+            .w_full()
+            .h_full()
+            .child(crate::theme::scroll_page(
+                "test-device-confirm-scroll",
+                content,
+                880.,
+                p,
+            ))
+    }
+    let mut confirm_rt = rune::Runtime::new(
+        State::default(),
+        device_confirm_view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    confirm_rt.frame(0.5);
+    for key in ["mtp-confirm-remove-box", "xteink-confirm-box"] {
+        let box_rect = confirm_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect;
+        assert!(
+            box_rect[0] + box_rect[2] <= 781.0,
+            "{key} ({box_rect:?}) must stay within 780px"
+        );
+    }
+    assert_within_780(
+        &confirm_rt,
+        &format!("Remove “{CONFIRM_FILENAME}”"),
+        "mtp confirm prompt",
+    );
+    assert_within_780(
+        &confirm_rt,
+        &format!("Remove {CONFIRM_FILENAME} from this reader?"),
+        "xteink confirm prompt",
+    );
+}

@@ -408,7 +408,7 @@ pub(crate) fn scroll_page(key: &'static str, content: El, max_width: f32, p: Pal
                 .w_full()
                 .shrink_by(0.)
                 .child(rune::el().grow(1.))
-                .child(content.w_full().max_w(max_width))
+                .child(content.w_full().min_w(0.).max_w(max_width))
                 .child(rune::el().grow(1.)),
         )
         .scroll_bar(kit_ref(p))

@@ -660,7 +660,12 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
         .key("ann-add-card")
         .padding(16.)
         .gap(8.)
-        .child(heading(format!("Add annotation to “{}”", book.title), 15., p).wrap())
+        .child(
+            heading(format!("Add annotation to “{}”", book.title), 15., p)
+                .wrap()
+                .min_w(0.)
+                .wrap_anywhere(),
+        )
         .child(meta_row)
         .child({
             let text_label = if pane.new_type == 1 {
@@ -814,7 +819,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
                 .py(6.)
                 .radius(6.)
                 .fill(p.surface_container_high)
-                .child(muted(format!("“{quote}”"), p)),
+                .child(muted(format!("“{quote}”"), p).min_w(0.).wrap_anywhere()),
         );
     }
 
@@ -871,7 +876,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             )
     } else {
         if !ann.notes.is_empty() {
-            item_card = item_card.child(muted(&ann.notes, p));
+            item_card = item_card.child(muted(&ann.notes, p).min_w(0.).wrap_anywhere());
         }
         let existing_note = ann.notes.clone();
         let confirming = pane.confirm_delete == Some(id);

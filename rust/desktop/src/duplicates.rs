@@ -233,8 +233,13 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             .w_full()
             .padding(20.)
             .gap(6.)
-            .child(heading(&input.title, 19., p).wrap())
-            .child(muted(author_line, p))
+            .child(
+                heading(&input.title, 19., p)
+                    .wrap()
+                    .min_w(0.)
+                    .wrap_anywhere(),
+            )
+            .child(muted(author_line, p).min_w(0.).wrap_anywhere())
             .child(
                 muted(&full_path, p)
                     .w_full()

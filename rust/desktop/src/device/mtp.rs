@@ -780,69 +780,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         section_ui = section_ui.child(actions);
         if volume.writable && browser.pending_remove == Some(id) {
-            section_ui = section_ui.child(
-                col()
-                    .key("mtp-confirm-remove-box")
-                    .gap(6.)
-                    .child(muted(format!("Remove “{display_name}” from reader?"), p))
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child(button(
-                                &format!("mtp-keep-{id}"),
-                                "Cancel",
-                                p,
-                                !s.busy,
-                                |s, _| {
-                                    if let Some(b) = s.devices.mtp.live.as_mut() {
-                                        b.pending_remove = None;
-                                    }
-                                },
-                            ))
-                            .child(danger_button(
-                                &format!("mtp-confirm-{id}"),
-                                "Remove",
-                                p,
-                                !s.busy,
-                                true,
-                                move |s, _| {
-                                    let Some(browser) = s.devices.mtp.live.clone() else {
-                                        return;
-                                    };
-                                    let Some(entry) =
-                                        browser.entries.iter().find(|e| e.id == id).cloned()
-                                    else {
-                                        return;
-                                    };
-                                    let Some(volume) = browser.volume.as_ref() else {
-                                        return;
-                                    };
-                                    let volume = volume.id;
-                                    let removed_label = browser
-                                        .books
-                                        .iter()
-                                        .find(|b| b.entry.id == entry.id)
-                                        .map(|b| b.title.clone())
-                                        .unwrap_or_else(|| entry.name.clone());
-                                    s.run("Removing book from reader…", move || {
-                                        let folders = browser
-                                            .books
-                                            .iter()
-                                            .find(|b| b.entry.id == entry.id)
-                                            .map(|b| b.folders.as_slice())
-                                            .unwrap_or(&browser.path);
-                                        browser
-                                            .device
-                                            .remove(volume, folders, &entry)
-                                            .map_err(|e| e.to_string())?;
-                                        browser.reload_with_notice(Some(format!(
-                                            "Removed “{removed_label}” from reader."
-                                        )))
-                                    });
-                                },
-                            )),
-                    ),
-            );
+            section_ui = section_ui.child(confirm_remove_box(id, display_name, s.busy, p));
         }
     }
 
@@ -893,4 +831,73 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         section_ui = section_ui.child(muted("No books or files found in this location.", p));
     }
     section_ui
+}
+
+pub(crate) fn confirm_remove_box(id: u64, display_name: &str, busy: bool, p: Palette) -> El {
+    col()
+        .key("mtp-confirm-remove-box")
+        .w_full()
+        .min_w(0.)
+        .gap(6.)
+        .child(
+            muted(format!("Remove “{display_name}” from reader?"), p)
+                .min_w(0.)
+                .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .gap(6.)
+                .child(button(
+                    &format!("mtp-keep-{id}"),
+                    "Cancel",
+                    p,
+                    !busy,
+                    |s, _| {
+                        if let Some(b) = s.devices.mtp.live.as_mut() {
+                            b.pending_remove = None;
+                        }
+                    },
+                ))
+                .child(danger_button(
+                    &format!("mtp-confirm-{id}"),
+                    "Remove",
+                    p,
+                    !busy,
+                    true,
+                    move |s, _| {
+                        let Some(browser) = s.devices.mtp.live.clone() else {
+                            return;
+                        };
+                        let Some(entry) = browser.entries.iter().find(|e| e.id == id).cloned()
+                        else {
+                            return;
+                        };
+                        let Some(volume) = browser.volume.as_ref() else {
+                            return;
+                        };
+                        let volume = volume.id;
+                        let removed_label = browser
+                            .books
+                            .iter()
+                            .find(|b| b.entry.id == entry.id)
+                            .map(|b| b.title.clone())
+                            .unwrap_or_else(|| entry.name.clone());
+                        s.run("Removing book from reader…", move || {
+                            let folders = browser
+                                .books
+                                .iter()
+                                .find(|b| b.entry.id == entry.id)
+                                .map(|b| b.folders.as_slice())
+                                .unwrap_or(&browser.path);
+                            browser
+                                .device
+                                .remove(volume, folders, &entry)
+                                .map_err(|e| e.to_string())?;
+                            browser.reload_with_notice(Some(format!(
+                                "Removed “{removed_label}” from reader."
+                            )))
+                        });
+                    },
+                )),
+        )
 }

@@ -219,6 +219,16 @@ impl Devices {
     pub(crate) fn set_test_wireless_books(&mut self, books: Vec<DeviceBook>) {
         self.remote = books;
     }
+    #[cfg(test)]
+    pub(crate) fn arm_test_wireless_delete(&mut self, index: usize) {
+        self.selected = Some(index);
+        self.confirm_delete = true;
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_test_mounted_remove(&mut self, index: usize, path: PathBuf) {
+        self.mounted_selected = Some(index);
+        self.confirm_mounted = Some(path);
+    }
     pub(crate) fn set_mounted_folder(
         &mut self,
         dir: PathBuf,
@@ -1483,8 +1493,14 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 active = active.child(
                     col()
                         .key("wireless-confirm-delete-box")
+                        .w_full()
+                        .min_w(0.)
                         .gap(6.)
-                        .child(muted(format!("Remove “{}” from reader?", book.title), p))
+                        .child(
+                            muted(format!("Remove “{}” from reader?", book.title), p)
+                                .min_w(0.)
+                                .wrap_anywhere(),
+                        )
                         .child(
                             row()
                                 .gap(6.)
@@ -2037,8 +2053,14 @@ fn folder_card(s: &State, p: Palette) -> El {
             card_el = card_el.child(
                 col()
                     .key("mounted-confirm-remove-box")
+                    .w_full()
+                    .min_w(0.)
                     .gap(6.)
-                    .child(muted(format!("Remove “{}” from reader?", book.title), p))
+                    .child(
+                        muted(format!("Remove “{}” from reader?", book.title), p)
+                            .min_w(0.)
+                            .wrap_anywhere(),
+                    )
                     .child(
                         row()
                             .gap(6.)

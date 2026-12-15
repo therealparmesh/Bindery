@@ -587,49 +587,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     })),
             );
         if let Some((dir, e)) = &x.confirm {
-            connected = connected.child(
-                col()
-                    .key("xteink-confirm-box")
-                    .gap(8.)
-                    .child(muted(
-                        format!(
-                            "Remove {}{} from this reader?",
-                            e.name,
-                            if e.folder {
-                                " and everything inside it"
-                            } else {
-                                ""
-                            }
-                        ),
-                        p,
-                    ))
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child(button("xteink-keep", "Cancel", p, !s.busy, |s, _| {
-                                s.devices.xteink.confirm = None
-                            }))
-                            .child(danger_button(
-                                "xteink-confirm",
-                                "Remove from reader",
-                                p,
-                                !s.busy,
-                                true,
-                                {
-                                    let dir = dir.clone();
-                                    let entry = e.clone();
-                                    move |s, _| {
-                                        let dir = dir.clone();
-                                        let entry = entry.clone();
-                                        s.xteink_work("Removing from X4…", None, move |r| {
-                                            r.remove(&dir, &entry).map_err(|e| e.to_string())?;
-                                            Ok(format!("Removed {}.", entry.name))
-                                        });
-                                    }
-                                },
-                            )),
-                    ),
-            );
+            connected = connected.child(confirm_remove_box(dir, e, s.busy, p));
         }
         let mut browser = col()
             .key(if x.browse {
@@ -788,4 +746,52 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .build(kit)
         .key("xteink-panel");
     card(p).child(panel)
+}
+
+pub(crate) fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
+    let dir = dir.to_owned();
+    let entry = e.clone();
+    col()
+        .key("xteink-confirm-box")
+        .w_full()
+        .min_w(0.)
+        .gap(8.)
+        .child(
+            muted(
+                format!(
+                    "Remove {}{} from this reader?",
+                    e.name,
+                    if e.folder {
+                        " and everything inside it"
+                    } else {
+                        ""
+                    }
+                ),
+                p,
+            )
+            .min_w(0.)
+            .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .gap(6.)
+                .child(button("xteink-keep", "Cancel", p, !busy, |s, _| {
+                    s.devices.xteink.confirm = None
+                }))
+                .child(danger_button(
+                    "xteink-confirm",
+                    "Remove from reader",
+                    p,
+                    !busy,
+                    true,
+                    move |s, _| {
+                        let dir = dir.clone();
+                        let entry = entry.clone();
+                        s.xteink_work("Removing from X4…", None, move |r| {
+                            r.remove(&dir, &entry).map_err(|e| e.to_string())?;
+                            Ok(format!("Removed {}.", entry.name))
+                        });
+                    },
+                )),
+        )
 }

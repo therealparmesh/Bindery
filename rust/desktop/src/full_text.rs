@@ -77,6 +77,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
 
     let mut content = col()
         .w_full()
+        .min_w(0.)
         .max_w(920.)
         .h_full()
         .min_h(0.)
@@ -184,7 +185,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             .child(title_sm(title, p).min_w(0.).truncate().grow(1.))
                             .child(badge(&hit.format, BadgeTone::Subtle, p)),
                     )
-                    .child(muted(snippet, p)),
+                    .child(muted(snippet, p).min_w(0.).wrap_anywhere()),
             );
         }
         if results.hits.is_empty() {

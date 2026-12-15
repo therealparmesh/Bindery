@@ -1596,9 +1596,10 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
             prev = prev.child(
                 col()
                     .w_full()
+                    .min_w(0.)
                     .gap(2.)
-                    .child(title_sm(book_title, p).truncate())
-                    .child(muted(change, p)),
+                    .child(title_sm(book_title, p).min_w(0.).truncate())
+                    .child(muted(change, p).min_w(0.).wrap_anywhere()),
             );
         }
         tab_body = tab_body.child(prev);
@@ -1657,7 +1658,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     if let Some((ids, _, summary)) = &bulk.confirm {
         let mut bullets = col().w_full().px(18.).pb(12.).gap(4.);
         for item in summary {
-            bullets = bullets.child(muted(format!("• {item}"), p));
+            bullets = bullets.child(muted(format!("• {item}"), p).min_w(0.).wrap_anywhere());
         }
         let apply_label = format!("Update {}", theme::plural(ids.len(), "book", "books"));
         Dialog::new("bulk-confirm", "Review bulk changes")
