@@ -562,6 +562,10 @@ impl State {
             self.conversion_editor = None;
             self.convert_target_combo.close();
         }
+        if self.bulk_panel == Some(BulkPanel::Convert) && !self.any_selected_book_convertible() {
+            self.bulk_panel = None;
+            self.bulk_convert_combo.close();
+        }
         if let Some(ed) = preserved_editor {
             self.editor = Some(ed);
         } else if let Some(target_id) = self.pending_edit_book.take()
@@ -1166,6 +1170,11 @@ impl State {
     }
 
     fn toggle_bulk_panel(&mut self, panel: BulkPanel) {
+        if panel == BulkPanel::Convert && !self.any_selected_book_convertible() {
+            self.bulk_panel = None;
+            self.bulk_convert_combo.close();
+            return;
+        }
         self.bulk_panel = (self.bulk_panel != Some(panel)).then_some(panel);
         if self.bulk_panel != Some(BulkPanel::Convert) {
             self.bulk_convert_combo.close();
@@ -1210,7 +1219,9 @@ impl State {
         self.selected_books = self.matches.iter().map(|&i| lib.books[i].id).collect();
         if self.selected_books.is_empty() {
             self.clear_selection();
-        } else if self.bulk_panel != Some(BulkPanel::Convert) {
+        } else if self.bulk_panel != Some(BulkPanel::Convert)
+            || !self.any_selected_book_convertible()
+        {
             self.bulk_panel = None;
             self.bulk_convert_combo.close();
         }
@@ -1561,7 +1572,9 @@ impl State {
             "data-name" => self.attachments.is_some() && self.details_visible,
             "convert-target" => self.conversion_visible && self.details_visible,
             "bulk-convert-target" => {
-                self.bulk_panel == Some(BulkPanel::Convert) && !self.selected_books.is_empty()
+                self.bulk_panel == Some(BulkPanel::Convert)
+                    && !self.selected_books.is_empty()
+                    && self.any_selected_book_convertible()
             }
             key if key.starts_with("conv-") => {
                 self.conversion_visible && self.conversion_editor.is_some() && self.details_visible

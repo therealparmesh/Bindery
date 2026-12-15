@@ -866,7 +866,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             let selected = browser.selected == Some(index);
             let mut row_el = rune_kit::SidebarRow::new(title).selected(selected);
             if !detail.is_empty() {
-                row_el = row_el.detail(detail);
+                row_el = row_el.subtitle(detail);
             }
             section_ui = section_ui.child(
                 row_el

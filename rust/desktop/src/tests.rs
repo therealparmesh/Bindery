@@ -7272,3 +7272,464 @@ fn round10_kobo_toolbar_buttons_gated_on_downloaded_and_selection() {
             .any(|e| e.text.as_deref() == Some("Import selected (0)"))
     );
 }
+
+#[test]
+fn round11_sidebar_rows_subtitle_truncates_long_paths_and_authors_at_780px() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let long_seg =
+        "unbreakable_very_long_segment_for_round11_sidebar_subtitle_truncation_0123456789abcdef";
+    let long_recent = dir.path().join(long_seg).join(long_seg).join("Library");
+    let long_mounted_path = format!("{long_seg}/{long_seg}/book_without_spaces.epub");
+    let long_author = format!("{long_seg}_{long_seg}");
+
+    // 1. Welcome recent libraries row uses subtitle and stays within 780px.
+    let mut rt = rune::Runtime::new(
+        State {
+            recent_libraries: vec![long_recent],
+            ..State::default()
+        },
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.5);
+    let recent_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("welcome-recent-0"))
+        .expect("welcome-recent-0")
+        .rect;
+    assert!(
+        recent_rect[0] + recent_rect[2] <= 781.0,
+        "welcome-recent-0 ({recent_rect:?}) must stay within 780px"
+    );
+
+    // 2. Mounted folder book (with collection badge) and wireless reader book stay within 780px.
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let device_dir = tempfile::tempdir().unwrap();
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![bindery_devices::DeviceBook {
+            title: "Mounted Book".into(),
+            authors: vec!["Author".into()],
+            path: long_mounted_path,
+            uuid: None,
+            application_id: None,
+            collections: vec!["Favorites".into()],
+            kobo: None,
+        }],
+        None,
+    );
+    rt.state.devices.set_test_wireless_reader("Test Reader");
+    rt.state
+        .devices
+        .set_test_wireless_books(vec![bindery_devices::DeviceBook {
+            title: "Wireless Book".into(),
+            authors: vec![long_author],
+            path: "wireless.epub".into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }]);
+    rt.state.show_devices();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    for key in ["mounted-book-0", "reader-book-0"] {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect;
+        assert!(
+            rect[0] + rect[2] <= 781.0,
+            "{key} ({rect:?}) must stay within 780px width"
+        );
+    }
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("Favorites")),
+        "mounted book collection badge must remain intact"
+    );
+
+    rt.state.devices.disconnect();
+}
+
+#[test]
+fn round11_muted_paths_wrap_anywhere_in_prefs_recovery_and_check_report_at_780px() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let long_seg = "unbreakable_very_long_directory_segment_for_round11_wrap_anywhere_testing_0123456789abcdef";
+    let long_path = dir.path().join(long_seg).join(long_seg);
+    let long_path_str = long_path.display().to_string();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Preferences Calibre settings directory description wraps within 780px.
+    rt.state.tools.prefs.loaded = true;
+    rt.state.tools.prefs.calibre_dir = Some(long_path.clone());
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (ax, ay) = rt.find("prefs-adding").expect("prefs-adding");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.5);
+    let prefs_desc_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains(&long_path_str))
+        })
+        .expect("calibre_dir description text")
+        .rect;
+    assert!(
+        prefs_desc_rect[0] + prefs_desc_rect[2] <= 781.0,
+        "prefs calibre_dir description ({prefs_desc_rect:?}) must stay within 780px"
+    );
+
+    // 2. Maintenance tab: recover_confirmation and check_report wrap within 780px.
+    let (mx, my) = rt.find("library-settings").expect("library-settings");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    rt.state.tools.set_recover_folder(Some(long_path));
+    let mut report = bindery_catalogue::check::Report::new();
+    let check_item_path = format!("{long_path_str}/missing_book.epub");
+    report.insert(
+        bindery_catalogue::check::REPORTS[0].0,
+        vec![("Broken Book".into(), check_item_path.clone())],
+    );
+    rt.state.tools.check_report = Some(report);
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let recover_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text.as_deref().is_some_and(|t| {
+                t.starts_with("Rebuild the library at ") && t.contains(&long_path_str)
+            })
+        })
+        .expect("recover_confirmation text")
+        .rect;
+    assert!(
+        recover_rect[0] + recover_rect[2] <= 781.0,
+        "recover_confirmation text ({recover_rect:?}) must stay within 780px"
+    );
+
+    let check_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains(&check_item_path))
+        })
+        .expect("check_report item text")
+        .rect;
+    assert!(
+        check_rect[0] + check_rect[2] <= 781.0,
+        "check_report item ({check_rect:?}) must stay within 780px"
+    );
+}
+
+#[test]
+fn round11_bulk_more_send_to_reader_gated_on_has_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let empty1 = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty One".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let txt_file = dir.path().join("readable.txt");
+    fs::write(&txt_file, b"Hello book").unwrap();
+    let (with_fmt, _) = bindery_catalogue::import_file(&lib_path, &txt_file).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(!rt.state.devices.is_connected());
+
+    // 1. Only format-less book selected -> More… -> Send to reader… is disabled.
+    rt.state.selected_books.insert(empty1);
+    rt.invalidate();
+    rt.frame(0.5);
+    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    let menu = rt.popup_menu().expect("bulk more menu");
+    assert!(
+        !menu
+            .find("send-device")
+            .expect("send-device item")
+            .is_enabled(),
+        "Send to reader… must be disabled when no selected book has formats"
+    );
+    rt.resolve_popup(None).unwrap();
+    rt.frame(0.5);
+
+    // 2. Adding a book with a format enables Send to reader….
+    rt.state.selected_books.insert(with_fmt);
+    rt.invalidate();
+    rt.frame(0.5);
+    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    let menu = rt.popup_menu().expect("bulk more menu");
+    assert!(
+        menu.find("send-device")
+            .expect("send-device item")
+            .is_enabled(),
+        "Send to reader… must be enabled when a selected book has formats"
+    );
+    rt.resolve_popup(None).unwrap();
+}
+
+#[test]
+fn round11_stale_bulk_convert_panel_closes_when_selection_loses_convertibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let empty_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "OnlyEmptyTitle".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let txt_file = dir.path().join("convertible.txt");
+    fs::write(&txt_file, b"Convertible text").unwrap();
+    let (txt_id, _) = bindery_catalogue::import_file(&lib_path, &txt_file).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 620.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. select_all_matching closes BulkPanel::Convert when new matches have no convertible books.
+    rt.state.selected_books.insert(empty_id);
+    rt.state.selected_books.insert(txt_id);
+    rt.state.bulk_panel = Some(BulkPanel::Convert);
+    rt.state
+        .bulk_convert_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(rt.state.bulk_convert_combo.is_open());
+    rt.state.query = TextEdit::new("OnlyEmptyTitle");
+    rt.state.filter();
+    rt.state.select_all_matching();
+    assert_eq!(rt.state.bulk_panel, None);
+    assert!(!rt.state.bulk_convert_combo.is_open());
+
+    // Reset filter and verify toggle_book_checked closes BulkPanel::Convert when unchecking last convertible book.
+    rt.state.query = TextEdit::new("");
+    rt.state.filter();
+    rt.state.selected_books.clear();
+    rt.state.selected_books.insert(empty_id);
+    rt.state.selected_books.insert(txt_id);
+    rt.state.bulk_panel = Some(BulkPanel::Convert);
+    rt.state
+        .bulk_convert_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    rt.state.toggle_book_checked(txt_id);
+    assert_eq!(rt.state.bulk_panel, None);
+    assert!(!rt.state.bulk_convert_combo.is_open());
+
+    // 2. View guard: even if state has stale BulkPanel::Convert on non-convertible selection,
+    //    bulk conversion panel does not render and bulk_actions stays visible at height < 680.
+    rt.state.bulk_panel = Some(BulkPanel::Convert);
+    rt.state
+        .bulk_convert_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-convert-target").is_none());
+    assert!(rt.find("bulk-edit-selected").is_some());
+    assert!(!rt.state.has_focused_library_input());
+
+    // 3. set_library closes BulkPanel::Convert when the selected book loses its convertible format.
+    rt.state.selected_books.clear();
+    rt.state.selected_books.insert(txt_id);
+    rt.state.bulk_panel = Some(BulkPanel::Convert);
+    rt.state
+        .bulk_convert_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    bindery_catalogue::remove_format(&lib_path, txt_id, "TXT").unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(rt.state.bulk_panel, None);
+    assert!(!rt.state.bulk_convert_combo.is_open());
+}
+
+#[test]
+fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let book_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Sample".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("publisher".into(), "Acme Press".into());
+    fields.insert("series".into(), "Chronicles".into());
+    fields.insert("languages".into(), "eng".into());
+    fields.insert("tags".into(), "Fiction".into());
+    bindery_catalogue::edit(&lib_path, book_id, &fields, None).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 950.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.clear_fields_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .focusable
+    };
+    let can_focus_input = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.state.focused_inputs.clear();
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        rt.state.focused_inputs.contains(key)
+    };
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // Initially all three inputs and their Pick… triggers are enabled.
+    for key in [
+        "bulk-pick-toggle-publisher",
+        "bulk-pick-toggle-series",
+        "bulk-pick-toggle-languages",
+    ] {
+        assert!(is_focusable(&rt, key), "{key} should start enabled");
+    }
+    for key in [
+        "bulk-input-publisher",
+        "bulk-input-series",
+        "bulk-input-languages",
+        "bulk-input-add_tags",
+    ] {
+        assert!(can_focus_input(&mut rt, key), "{key} should start enabled");
+    }
+
+    // Focus publisher so its inline suggestion tray renders, then check Clear checkboxes.
+    rt.state.tools.bulk.focused_field = Some("publisher".into());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-tray-publisher").is_some());
+
+    // Simulate a stale open pick combobox on series, then toggle via Space on focused checkbox
+    // or verify clear checkboxes close pickers and disable all three fields.
+    click(&mut rt, "bulk-clear-publisher");
+    click(&mut rt, "bulk-clear-series");
+    click(&mut rt, "bulk-clear-languages");
+    click(&mut rt, "bulk-clear-tags");
+    assert!(rt.state.tools.bulk.clear_publisher);
+    assert!(rt.state.tools.bulk.clear_series);
+    assert!(rt.state.tools.bulk.clear_languages);
+    assert!(rt.state.tools.bulk.clear_tags);
+
+    for field in ["publisher", "series", "languages"] {
+        assert!(
+            !can_focus_input(&mut rt, &format!("bulk-input-{field}")),
+            "bulk-input-{field} must be disabled when Clear {field} is checked"
+        );
+        assert!(
+            !is_focusable(&rt, &format!("bulk-pick-toggle-{field}")),
+            "bulk-pick-toggle-{field} must be disabled when Clear {field} is checked"
+        );
+    }
+    assert!(
+        rt.find("bulk-tray-publisher").is_none(),
+        "suggestion tray must not render when publisher is cleared"
+    );
+    // Even if a pick combo was open while its Clear flag is set, has_open_popover() stays false
+    // and close_field_picker() closes it cleanly.
+    rt.state
+        .tools
+        .bulk
+        .pick_combos
+        .entry("publisher".into())
+        .or_default()
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(
+        !rt.state.tools.bulk.has_open_popover(),
+        "cleared field's picker must not report an open popover"
+    );
+    rt.state.tools.bulk.close_field_picker("publisher");
+    assert!(
+        !rt.state
+            .tools
+            .bulk
+            .pick_combos
+            .get("publisher")
+            .is_some_and(rune_kit::ComboboxState::is_open)
+    );
+    // Clear tags + Add tags is a supported replace-tags workflow, so Add tags stays enabled.
+    assert!(can_focus_input(&mut rt, "bulk-input-add_tags"));
+
+    // Unchecking Clear publisher re-enables publisher input and Pick… trigger.
+    click(&mut rt, "bulk-clear-publisher");
+    assert!(!rt.state.tools.bulk.clear_publisher);
+    assert!(can_focus_input(&mut rt, "bulk-input-publisher"));
+    assert!(is_focusable(&rt, "bulk-pick-toggle-publisher"));
+}

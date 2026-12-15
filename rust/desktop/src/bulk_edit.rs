@@ -131,17 +131,31 @@ impl BulkState {
             BulkTab::Basic => {
                 self.case_select_open
                     || self.cover_select_open
-                    || self.pubdate_field.is_picker_open()
-                    || self
-                        .pick_combos
-                        .values()
-                        .any(rune_kit::ComboboxState::is_open)
+                    || (!self.clear_pubdate && self.pubdate_field.is_picker_open())
+                    || self.pick_combos.iter().any(|(k, c)| {
+                        let cleared = match k.as_str() {
+                            "publisher" => self.clear_publisher,
+                            "series" => self.clear_series,
+                            "languages" => self.clear_languages,
+                            _ => false,
+                        };
+                        !cleared && c.is_open()
+                    })
             }
             BulkTab::Custom => self
                 .custom_dates
                 .values()
                 .any(rune_kit::DateFieldState::is_picker_open),
             BulkTab::SearchReplace => self.sr_field_combo.is_open() || self.sr_dest_combo.is_open(),
+        }
+    }
+
+    pub(crate) fn close_field_picker(&mut self, key: &str) {
+        if let Some(combo) = self.pick_combos.get_mut(key) {
+            combo.close();
+        }
+        if self.focused_field.as_deref() == Some(key) {
+            self.focused_field = None;
         }
     }
 
@@ -526,6 +540,7 @@ struct PickerField<'a> {
     label: &'static str,
     placeholder: &'static str,
     edit: &'a TextEdit,
+    enabled: bool,
     accessor: fn(&mut State) -> &mut TextEdit,
 }
 
@@ -540,9 +555,10 @@ fn bulk_field_with_picker(
         label,
         placeholder,
         edit,
+        enabled,
         accessor,
     } = field;
-    let ready = !s.busy;
+    let ready = !s.busy && enabled;
     let kit = theme::kit_ref(p);
     let completion_key = if key == "add_tags" || key == "remove_tags" {
         "tags"
@@ -551,7 +567,7 @@ fn bulk_field_with_picker(
     };
     let multi = matches!(completion_key, "authors" | "tags" | "languages");
     let values = s.completion_values(completion_key);
-    let focused = s.tools.bulk.focused_field.as_deref() == Some(key);
+    let focused = ready && s.tools.bulk.focused_field.as_deref() == Some(key);
 
     let mut hdr = row()
         .w_full()
@@ -565,7 +581,11 @@ fn bulk_field_with_picker(
             .map(|v| rune_kit::ComboboxOption::new(v.clone(), v.clone()))
             .collect();
         let default_combo = rune_kit::ComboboxState::default();
-        let combo_state = s.tools.bulk.pick_combos.get(key).unwrap_or(&default_combo);
+        let combo_state = if ready {
+            s.tools.bulk.pick_combos.get(key).unwrap_or(&default_combo)
+        } else {
+            &default_combo
+        };
         let trigger = rune_kit::Button::new("Pick…")
             .variant(rune_kit::ButtonVariant::Outline)
             .control_size(rune_kit::ControlSize::Regular)
@@ -806,6 +826,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Authors (separate with &)",
                             placeholder: "Leave blank to keep existing",
                             edit: &bulk.authors,
+                            enabled: true,
                             accessor: |s| &mut s.tools.bulk.authors,
                         },
                         p,
@@ -838,6 +859,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Publisher",
                             placeholder: "Pick or enter publisher",
                             edit: &bulk.publisher,
+                            enabled: !bulk.clear_publisher,
                             accessor: |s| &mut s.tools.bulk.publisher,
                         },
                         p,
@@ -853,6 +875,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Series",
                             placeholder: "Pick or enter series",
                             edit: &bulk.series,
+                            enabled: !bulk.clear_series,
                             accessor: |s| &mut s.tools.bulk.series,
                         },
                         p,
@@ -970,6 +993,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Add tags",
                             placeholder: "Favorites, Read",
                             edit: &bulk.add_tags,
+                            enabled: true,
                             accessor: |s| &mut s.tools.bulk.add_tags,
                         },
                         p,
@@ -985,6 +1009,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Remove tags",
                             placeholder: "Draft, Unread",
                             edit: &bulk.remove_tags,
+                            enabled: true,
                             accessor: |s| &mut s.tools.bulk.remove_tags,
                         },
                         p,
@@ -1005,6 +1030,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             label: "Languages",
                             placeholder: "e.g. eng, fra",
                             edit: &bulk.languages,
+                            enabled: !bulk.clear_languages,
                             accessor: |s| &mut s.tools.bulk.languages,
                         },
                         p,
@@ -1041,7 +1067,10 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .label("Clear series")
                             .disabled(!ready)
                             .on_toggle(|s: &mut State| {
-                                s.tools.bulk.clear_series = !s.tools.bulk.clear_series
+                                s.tools.bulk.clear_series = !s.tools.bulk.clear_series;
+                                if s.tools.bulk.clear_series {
+                                    s.tools.bulk.close_field_picker("series");
+                                }
                             })
                             .build(kit)
                             .key("bulk-clear-series"),
@@ -1051,7 +1080,10 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .label("Clear publisher")
                             .disabled(!ready)
                             .on_toggle(|s: &mut State| {
-                                s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher
+                                s.tools.bulk.clear_publisher = !s.tools.bulk.clear_publisher;
+                                if s.tools.bulk.clear_publisher {
+                                    s.tools.bulk.close_field_picker("publisher");
+                                }
                             })
                             .build(kit)
                             .key("bulk-clear-publisher"),
@@ -1071,7 +1103,10 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .label("Clear languages")
                             .disabled(!ready)
                             .on_toggle(|s: &mut State| {
-                                s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages
+                                s.tools.bulk.clear_languages = !s.tools.bulk.clear_languages;
+                                if s.tools.bulk.clear_languages {
+                                    s.tools.bulk.close_field_picker("languages");
+                                }
                             })
                             .build(kit)
                             .key("bulk-clear-languages"),

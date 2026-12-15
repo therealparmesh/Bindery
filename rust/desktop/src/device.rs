@@ -214,6 +214,10 @@ impl Devices {
         self.wireless = Some(service);
         self.reader = Some(name.to_owned());
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_wireless_books(&mut self, books: Vec<DeviceBook>) {
+        self.remote = books;
+    }
     pub(crate) fn set_mounted_folder(
         &mut self,
         dir: PathBuf,
@@ -1519,17 +1523,17 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 }
                 w_shown += 1;
                 let selected = d.selected == Some(i);
-                card_el = card_el.child(
-                    rune_kit::SidebarRow::new(&b.title)
-                        .detail(b.authors.join(" & "))
-                        .selected(selected)
-                        .on_select(move |s: &mut State, _| {
-                            s.devices.selected = Some(i);
-                            s.devices.confirm_delete = false;
-                        })
-                        .build(kit)
-                        .key(format!("reader-book-{i}")),
-                );
+                let authors = b.authors.join(" & ");
+                let mut row_el = rune_kit::SidebarRow::new(&b.title)
+                    .selected(selected)
+                    .on_select(move |s: &mut State, _| {
+                        s.devices.selected = Some(i);
+                        s.devices.confirm_delete = false;
+                    });
+                if !authors.is_empty() {
+                    row_el = row_el.subtitle(authors);
+                }
+                card_el = card_el.child(row_el.build(kit).key(format!("reader-book-{i}")));
             }
             if d.remote.is_empty() {
                 card_el = card_el.child(muted("No books on this reader yet.", p));
@@ -2069,7 +2073,7 @@ fn folder_card(s: &State, p: Palette) -> El {
         m_shown += 1;
         let chosen = d.mounted_selected == Some(i);
         let mut row_el = rune_kit::SidebarRow::new(&b.title)
-            .detail(&b.path)
+            .subtitle(&b.path)
             .selected(chosen)
             .on_select(move |s: &mut State, _| {
                 s.devices.mounted_selected = Some(i);
@@ -2078,7 +2082,12 @@ fn folder_card(s: &State, p: Palette) -> El {
         if !b.collections.is_empty() {
             row_el = row_el.badge(b.collections.join(", "));
         }
-        card_el = card_el.child(row_el.build(kit).key(format!("mounted-book-{i}")));
+        card_el = card_el.child(
+            row_el
+                .build(kit)
+                .help(&b.path)
+                .key(format!("mounted-book-{i}")),
+        );
     }
     if d.books.is_empty() {
         card_el = card_el.child(muted("No books found in this folder or reader.", p));

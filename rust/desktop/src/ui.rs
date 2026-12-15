@@ -482,16 +482,18 @@ fn welcome(s: &State, p: Palette) -> El {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| path.display().to_string());
+            let path_text = path.display().to_string();
             let target = path.clone();
             recent = recent.child(
                 rune_kit::SidebarRow::new(name)
-                    .detail(path.display().to_string())
+                    .subtitle(path_text.as_str())
                     .on_select(move |s: &mut State, _| {
                         if !s.busy {
                             s.open_library_path(target.clone(), false);
                         }
                     })
                     .build(kit)
+                    .help(path_text)
                     .key(format!("welcome-recent-{idx}")),
             );
         }
@@ -558,6 +560,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         || (s.details_visible && s.conversion_visible && s.convert_target_combo.is_open())
         || (s.bulk_panel == Some(BulkPanel::Convert)
             && !s.selected_books.is_empty()
+            && s.any_selected_book_convertible()
             && s.bulk_convert_combo.is_open())
         || s.sort_select_open
     {
@@ -2035,16 +2038,24 @@ fn catalogue_bulk_bar(
         .py(8.)
         .gap(8.)
         .fill(p.secondary_container.alpha(0.55));
-    if height >= 680. || s.bulk_panel.is_none() {
+    let active_panel = match s.bulk_panel {
+        Some(BulkPanel::Merge) => s.selected_books.len() >= 2,
+        Some(BulkPanel::Convert) => s.any_selected_book_convertible(),
+        Some(BulkPanel::Remove) => true,
+        None => false,
+    };
+    if height >= 680. || !active_panel {
         bulk_bar = bulk_bar.child(bulk_actions(s, p));
     }
     match s.bulk_panel {
         Some(BulkPanel::Merge) if s.selected_books.len() >= 2 => {
             bulk_bar.child(merge_confirmation(s, lib, p))
         }
-        Some(BulkPanel::Convert) => bulk_bar.child(bulk_conversion(s, p, overlays)),
+        Some(BulkPanel::Convert) if s.any_selected_book_convertible() => {
+            bulk_bar.child(bulk_conversion(s, p, overlays))
+        }
         Some(BulkPanel::Remove) => bulk_bar.child(removal_confirmation(s, p)),
-        Some(BulkPanel::Merge) | None => bulk_bar,
+        Some(BulkPanel::Merge | BulkPanel::Convert) | None => bulk_bar,
     }
 }
 
@@ -2067,7 +2078,7 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
     if !connected {
         menu = menu
             .separator()
-            .item(rune::PopupItem::new("send-device", "Send to reader…"));
+            .item(rune::PopupItem::new("send-device", "Send to reader…").enabled(has_formats));
     }
     tx.popup_menu(menu, "bulk-more-actions", |s: &mut State, picked, tx| {
         if s.busy {

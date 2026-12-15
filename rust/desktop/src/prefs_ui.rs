@@ -296,7 +296,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .padding(20.)
         .gap(12.)
         .child(heading("Migrate from Calibre", 18., p))
-        .child(muted(&migrate_desc, p))
+        .child(muted(&migrate_desc, p).w_full().min_w(0.).wrap_anywhere())
         .child(migrate_actions);
 
     if !st.migrated_libraries.is_empty() {

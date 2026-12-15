@@ -479,14 +479,20 @@ fn open_recover_dialog(_: &mut State, tx: &mut rune::Tx) {
 fn recover_confirmation(path: &std::path::Path, ready: bool, p: Palette) -> El {
     col()
         .w_full()
+        .min_w(0.)
         .gap(10.)
-        .child(muted(
-            format!(
-                "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
-                path.display()
-            ),
-            p,
-        ))
+        .child(
+            muted(
+                format!(
+                    "Rebuild the library at {} from its book metadata backups? The current database will be saved alongside the rebuilt copy.",
+                    path.display()
+                ),
+                p,
+            )
+            .w_full()
+            .min_w(0.)
+            .wrap_anywhere(),
+        )
         .child(
             row()
                 .gap(8.)
@@ -1041,7 +1047,12 @@ fn check_report(report: &bindery_catalogue::check::Report, ready: bool, p: Palet
             {
                 report_box = report_box.child(muted(format!("{label} ({})", items.len()), p));
                 for (name, path) in items.iter().take(12) {
-                    report_box = report_box.child(muted(format!("  {name}: {path}"), p));
+                    report_box = report_box.child(
+                        muted(format!("  {name}: {path}"), p)
+                            .w_full()
+                            .min_w(0.)
+                            .wrap_anywhere(),
+                    );
                 }
                 if items.len() > 12 {
                     report_box =
