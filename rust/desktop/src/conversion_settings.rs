@@ -134,22 +134,25 @@ pub fn view(s: &State, p: Palette) -> El {
         .child(heading("Conversion settings", 16., p));
 
     type Toggle = fn(&mut Defaults) -> &mut bool;
-    for (key, label, enabled, field) in [
+    for (key, label, hint, enabled, field) in [
         (
             "conv-remove-spacing",
-            "Remove spacing between paragraphs",
+            "Remove paragraph spacing",
+            None,
             lf.remove_paragraph_spacing,
             (|p: &mut Defaults| &mut p.look_and_feel.remove_paragraph_spacing) as Toggle,
         ),
         (
             "conv-smarten",
             "Smarten punctuation",
+            None,
             lf.smarten_punctuation,
             |p| &mut p.look_and_feel.smarten_punctuation,
         ),
         (
             "conv-optimize-epub",
-            "Reduce EPUB file size (compress images and remove duplicate files)",
+            "Reduce EPUB file size",
+            Some("Compress images and remove duplicate files."),
             lf.optimize_epub,
             |p| &mut p.look_and_feel.optimize_epub,
         ),
@@ -167,6 +170,9 @@ pub fn view(s: &State, p: Palette) -> El {
                 }
             },
         ));
+        if let Some(hint) = hint {
+            pane = pane.child(crate::theme::muted(hint, p).w_full().min_w(0.));
+        }
     }
 
     let kit = theme::kit_ref(p);

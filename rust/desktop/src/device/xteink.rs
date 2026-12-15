@@ -735,10 +735,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         section_body = section_body.child(connected.child(browser));
     }
-    section_body = section_body.child(row().key("xteink-pro-hint").child(muted(
-        "X4 Pro connects through Wireless reader above. On the Pro, open Calibre Transfer, then Search and select this computer.",
-        p,
-    )));
+    section_body = section_body.child(
+        muted(
+            "X4 Pro connects through Wireless reader above. On the Pro, open Calibre Transfer, then Search and select this computer.",
+            p,
+        )
+        .key("xteink-pro-hint")
+        .w_full()
+        .min_w(0.),
+    );
     let panel = rune_kit::Collapsible::new("XTEINK X4 (PC Transfer)", x.expanded)
         .arrow_always()
         .arrow_end()
