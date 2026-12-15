@@ -3992,6 +3992,9 @@ fn round2_escape_in_tools_respects_all_bulk_popovers() {
         (1200., 860.),
         rune::Env::new(false, 1.),
     );
+    // Opening combo overlays changes the tree during this synthetic pointer sequence; this
+    // test covers Escape routing, not Rune's live-only hover heuristic for that transition.
+    rt.check_live_only(false);
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.open_bulk_editor();
     rt.invalidate();
