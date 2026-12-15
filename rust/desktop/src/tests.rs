@@ -6304,3 +6304,456 @@ fn round8_annotations_location_and_kobo_row_truncation_at_780x520() {
     let add_btn = rt.find("kobo-add").expect("kobo-add");
     assert!(add_btn.0 > 0.0);
 }
+
+#[test]
+fn round9_export_book_gated_on_has_formats() {
+    let (_dir, lib_path) = make_library(1);
+    let empty_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty Entry".into(),
+            authors: vec!["No File Author".into()],
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let formatted_id = rt
+        .state
+        .library
+        .as_ref()
+        .unwrap()
+        .books
+        .iter()
+        .find(|b| !b.formats.is_empty())
+        .unwrap()
+        .id;
+
+    // 1. Empty book: Details "save-to-disk" button, context menu "save", and native "menu-save-disk" are gated.
+    rt.state.select(Some(empty_id));
+    rt.state.details_visible = true;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (sx, sy) = rt.find("save-to-disk").expect("save-to-disk button");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(
+        rt.file_dialog().is_none(),
+        "disabled save-to-disk on empty book must not open folder dialog"
+    );
+
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-save-disk", tx)));
+    rt.frame(0.5);
+    assert!(
+        rt.file_dialog().is_none(),
+        "menu-save-disk on empty book must not open folder dialog"
+    );
+
+    let (rx, ry) = rt
+        .find(&format!("book-{empty_id}"))
+        .expect("empty book row element");
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    rt.frame(0.5);
+    let empty_menu = rt.popup_menu().expect("context menu for empty book");
+    assert!(
+        !empty_menu.find("save").expect("save item").is_enabled(),
+        "context menu Export book… must be disabled on empty book"
+    );
+    rt.resolve_popup(None).unwrap();
+    rt.frame(0.5);
+
+    // 2. Book with formats: Details button, context menu item, and native menu all work.
+    rt.state.select(Some(formatted_id));
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (sx, sy) = rt.find("save-to-disk").expect("save-to-disk button");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(
+        rt.file_dialog().is_some(),
+        "save-to-disk on formatted book must open folder dialog"
+    );
+    rt.resolve_file_dialog(None).unwrap();
+    rt.frame(0.5);
+
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-save-disk", tx)));
+    rt.frame(0.5);
+    assert!(
+        rt.file_dialog().is_some(),
+        "menu-save-disk on formatted book must open folder dialog"
+    );
+    rt.resolve_file_dialog(None).unwrap();
+    rt.frame(0.5);
+
+    let (fx, fy) = rt
+        .find(&format!("book-{formatted_id}"))
+        .expect("formatted book row element");
+    rt.secondary_down(fx, fy);
+    rt.secondary_up(fx, fy);
+    rt.frame(0.5);
+    let fmt_menu = rt.popup_menu().expect("context menu for formatted book");
+    assert!(
+        fmt_menu.find("save").expect("save item").is_enabled(),
+        "context menu Export book… must be enabled on formatted book"
+    );
+    rt.resolve_popup(None).unwrap();
+}
+
+#[test]
+fn round9_devices_single_book_send_buttons_gated_on_has_formats() {
+    let (_dir, lib_path) = make_library(1);
+    let empty_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty Entry".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let device_dir = tempfile::tempdir().unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let formatted_id = rt
+        .state
+        .library
+        .as_ref()
+        .unwrap()
+        .books
+        .iter()
+        .find(|b| !b.formats.is_empty())
+        .unwrap()
+        .id;
+    rt.state
+        .devices
+        .set_mounted_folder(device_dir.path().to_path_buf(), vec![], None);
+    rt.state.devices.set_test_wireless_reader("Test Reader");
+    rt.state.select(Some(empty_id));
+    rt.state.show_devices();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Wireless send & sync buttons and mounted folder send button must be disabled for an empty book.
+    for key in ["send-wireless", "wireless-update-metadata", "send"] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        assert!(
+            !rt.state.busy && rt.state.message.is_empty(),
+            "{key} on empty book must be disabled, got busy={} msg={:?}",
+            rt.state.busy,
+            rt.state.message
+        );
+    }
+
+    // Selecting a formatted book enables mounted folder "send".
+    rt.state.select(Some(formatted_id));
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt.find("send").expect("send button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(
+        rt.state.busy,
+        "send on formatted book should start transfer"
+    );
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    rt.state.devices.disconnect();
+}
+
+#[test]
+fn round9_bulk_sr_preview_clears_on_library_reload_and_toggle_changes() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_search = TextEdit::new("Title");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("Volume");
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+
+    rt.invalidate();
+    rt.frame(0.5);
+    let was_regex = rt.state.tools.bulk.sr_regex;
+    let (rx, ry) = rt.find("bulk-sr-regex").expect("bulk-sr-regex switch");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert_eq!(rt.state.tools.bulk.sr_regex, !was_regex);
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "toggling sr_regex must clear stale sr_preview"
+    );
+
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+    rt.invalidate();
+    rt.frame(0.5);
+    let was_case = rt.state.tools.bulk.sr_case_sensitive;
+    let (cx, cy) = rt.find("bulk-sr-case").expect("bulk-sr-case switch");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+    assert_eq!(rt.state.tools.bulk.sr_case_sensitive, !was_case);
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "toggling sr_case_sensitive must clear stale sr_preview"
+    );
+
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "set_library must clear stale sr_preview"
+    );
+}
+
+#[test]
+fn round9_zero_result_info_status_for_mounted_sync_backup_and_repair() {
+    // 1. update_mounted_metadata with 0 updated books emits StatusLevel::Info.
+    let (_dir, lib_path) = make_library(1);
+    let empty_device = tempfile::tempdir().unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state
+        .devices
+        .set_mounted_folder(empty_device.path().to_path_buf(), vec![], None);
+    rt.state.show_devices();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (mx, my) = rt
+        .find("mounted-update-metadata")
+        .expect("mounted-update-metadata button");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    drain_job(&mut rt.state);
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Info,
+        "0-book mounted metadata sync must emit Info, got: {}",
+        rt.state.message
+    );
+    assert!(
+        rt.state.message.contains("0 books"),
+        "unexpected message: {}",
+        rt.state.message
+    );
+
+    // 2. commit_repair with 0 actionable rows emits StatusLevel::Info.
+    rt.state.test_commit_repair();
+    drain_job(&mut rt.state);
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Info,
+        "0-book commit_repair must emit Info, got: {}",
+        rt.state.message
+    );
+    assert_eq!(rt.state.message, "Repaired 0 books.");
+
+    // 3. backup-library-metadata is disabled on an empty library and emits Success on non-empty library.
+    let (_empty_dir, empty_lib) = make_library(0);
+    rt.state.set_library(Library::open(&empty_lib).unwrap());
+    rt.state.open_tools();
+    rt.state.clear_message();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (bx, by) = rt
+        .find("backup-library-metadata")
+        .expect("backup-library-metadata button");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.5);
+    assert!(
+        !rt.state.busy && rt.state.message.is_empty(),
+        "backup-library-metadata must be disabled on an empty library"
+    );
+
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (bx, by) = rt
+        .find("backup-library-metadata")
+        .expect("backup-library-metadata button");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.5);
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+}
+
+#[test]
+fn round9_catalogue_scope_badge_matches_active_view_scope() {
+    let (_dir, lib_path) = make_library(2);
+    let device_dir = tempfile::tempdir().unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let first_book = rt.state.library.as_ref().unwrap().books[0].clone();
+
+    // Open Generate catalogue tab via Maintenance button.
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (cx, cy) = rt.find("catalogue").expect("catalogue button");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+
+    let has_text = |rt: &rune::Runtime<State>, expected: &str| {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some(expected))
+    };
+
+    // 1. Entire library
+    assert_eq!(rt.state.matches_scope_label(), "Entire library (2)");
+    assert!(has_text(&rt, "Entire library (2)"));
+
+    // 2. On device
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![bindery_devices::DeviceBook {
+            path: "book.txt".into(),
+            title: first_book.title.clone(),
+            authors: first_book.authors.clone(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }],
+        None,
+    );
+    rt.state.refresh_on_device_ids();
+    rt.state.on_device_only = true;
+    rt.state.filter();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_eq!(rt.state.matches_scope_label(), "On device (1)");
+    assert!(has_text(&rt, "On device (1)"));
+
+    // 3. Current search
+    rt.state.query = TextEdit::new(&first_book.title);
+    rt.state.filter();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_eq!(rt.state.matches_scope_label(), "Current search (1)");
+    assert!(has_text(&rt, "Current search (1)"));
+
+    // 4. Virtual library
+    rt.state.query = TextEdit::new("");
+    rt.state.on_device_only = false;
+    rt.state.active_virtual_library = Some("Shortlist".into());
+    rt.state.filter();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.matches_scope_label(),
+        "Virtual library “Shortlist” (2)"
+    );
+    assert!(has_text(&rt, "Virtual library “Shortlist” (2)"));
+}
+
+#[test]
+fn round9_select_all_matching_empty_and_conversion_prompt_reloads_device_settings() {
+    let (_dir, lib_path) = make_library(2);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    let first_id = state.library.as_ref().unwrap().books[0].id;
+
+    // 1. select_all_matching with 0 matches clears selection, last_checked, bulk_panel, and bulk_convert_combo.
+    state.selected_books.insert(first_id);
+    state.last_checked = Some(first_id);
+    state.bulk_panel = Some(BulkPanel::Convert);
+    state
+        .bulk_convert_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(state.bulk_convert_combo.is_open());
+    state.query = TextEdit::new("NO_BOOK_MATCHES_THIS_QUERY_ROUND9");
+    state.filter();
+    assert!(state.matches.is_empty());
+
+    state.select_all_matching();
+    assert!(state.selected_books.is_empty());
+    assert!(state.last_checked.is_none());
+    assert!(state.bulk_panel.is_none());
+    assert!(!state.bulk_convert_combo.is_open());
+
+    // 2. present_conversion_prompt reloads invalidated device settings before showing Devices.
+    state.query = TextEdit::new("");
+    state.filter();
+    state.select(Some(first_id));
+    let volume = tempfile::tempdir().unwrap();
+    let mut profile = bindery_devices::folder::Profile::folder();
+    profile.config = "ROUND9_CONVERSION_TEST".into();
+    profile.formats = vec!["epub".into()];
+    state.devices.set_mounted_folder(
+        volume.path().to_path_buf(),
+        vec![],
+        Some(crate::device::Mounted {
+            name: "Test volume".into(),
+            profile: Box::new(profile),
+            storage: bindery_devices::folder::Storage::Main,
+        }),
+    );
+    state.devices.visible = false;
+    state.devices.invalidate_settings_if_idle();
+    assert!(!state.devices.settings_loaded());
+
+    state.send_current_to_connected();
+    drain_job(&mut state);
+    assert!(state.devices.visible);
+    assert!(state.devices.has_conversion());
+    assert!(
+        state.devices.settings_loaded(),
+        "present_conversion_prompt must reload invalidated device settings"
+    );
+}

@@ -1377,7 +1377,7 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
         .separator()
         .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_convertible_formats))
         .item(rune::PopupItem::new("embed", "Update metadata inside files").enabled(has_formats))
-        .item(rune::PopupItem::new("save", "Export book…"))
+        .item(rune::PopupItem::new("save", "Export book…").enabled(has_formats))
         .item(rune::PopupItem::new("copy", "Copy to another library…"))
         .item(rune::PopupItem::new("move", "Move to another library…"))
         .item(rune::PopupItem::new("folder", "Show in folder"))
@@ -3058,9 +3058,13 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
             .gap(6.)
             .flex_wrap()
             .child(
-                button("save-to-disk", "Export book…", p, !s.busy, |s, tx| {
-                    s.save_to_disk(tx)
-                })
+                button(
+                    "save-to-disk",
+                    "Export book…",
+                    p,
+                    !s.busy && has_formats,
+                    |s, tx| s.save_to_disk(tx),
+                )
                 .grow(1.),
             )
             .child(

@@ -391,6 +391,23 @@ fn bulk_field_display_name(
 }
 
 impl State {
+    pub(crate) fn matches_scope_label(&self) -> String {
+        let count = self.matches.len();
+        let on_device = self.on_device_only && self.devices.is_connected();
+        let has_search_or_tags = !self.query.text.trim().is_empty() || !self.tag_filters.is_empty();
+        if let Some(vl) = &self.active_virtual_library {
+            format!("Virtual library “{vl}” ({count})")
+        } else if !has_search_or_tags {
+            if on_device {
+                format!("On device ({count})")
+            } else {
+                format!("Entire library ({count})")
+            }
+        } else {
+            format!("Current search ({count})")
+        }
+    }
+
     pub(crate) fn bulk_target_ids(&self) -> (Vec<i64>, String) {
         let Some(lib) = &self.library else {
             return (Vec::new(), "No library open".into());
@@ -406,20 +423,7 @@ impl State {
             return (ids, label);
         }
         let ids: Vec<i64> = self.matches.iter().map(|&i| lib.books[i].id).collect();
-        let on_device = self.on_device_only && self.devices.is_connected();
-        let has_search_or_tags = !self.query.text.trim().is_empty() || !self.tag_filters.is_empty();
-        let label = if let Some(vl) = &self.active_virtual_library {
-            format!("Virtual library “{vl}” ({})", ids.len())
-        } else if !has_search_or_tags {
-            if on_device {
-                format!("On device ({})", ids.len())
-            } else {
-                format!("Entire library ({})", ids.len())
-            }
-        } else {
-            format!("Current search ({})", ids.len())
-        };
-        (ids, label)
+        (ids, self.matches_scope_label())
     }
 
     pub(crate) fn open_bulk_editor(&mut self) {
@@ -1491,7 +1495,10 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                     bulk.sr_regex,
                     p,
                     ready,
-                    |s| s.tools.bulk.sr_regex = !s.tools.bulk.sr_regex,
+                    |s| {
+                        s.tools.bulk.sr_regex = !s.tools.bulk.sr_regex;
+                        s.tools.bulk.sr_preview.clear();
+                    },
                 ))
                 .child(theme::switch_control(
                     "bulk-sr-case",
@@ -1499,7 +1506,10 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                     bulk.sr_case_sensitive,
                     p,
                     ready,
-                    |s| s.tools.bulk.sr_case_sensitive = !s.tools.bulk.sr_case_sensitive,
+                    |s| {
+                        s.tools.bulk.sr_case_sensitive = !s.tools.bulk.sr_case_sensitive;
+                        s.tools.bulk.sr_preview.clear();
+                    },
                 ))
                 .child(tonal_button(
                     "bulk-sr-preview",

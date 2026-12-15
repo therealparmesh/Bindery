@@ -179,6 +179,7 @@ impl State {
             return;
         }
         self.devices.conversion = Some(prompt);
+        self.load_device_settings();
         if !self.devices.visible {
             self.close_tools();
             self.protected = Default::default();

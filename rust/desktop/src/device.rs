@@ -190,6 +190,30 @@ impl Devices {
     pub(crate) fn has_xteink_confirm(&self) -> bool {
         self.xteink.has_confirm()
     }
+    #[cfg(test)]
+    pub(crate) fn settings_loaded(&self) -> bool {
+        self.loaded
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_wireless_reader(&mut self, name: &str) {
+        let service = Wireless::start(
+            Options {
+                bind: Ipv4Addr::LOCALHOST,
+                port: 0,
+                password: String::new(),
+                library: LibraryIdentity {
+                    name: "Test".into(),
+                    uuid: "test-uuid".into(),
+                    root: None,
+                    custom_fields: Default::default(),
+                },
+            },
+            Arc::new(|| {}),
+        )
+        .expect("loopback wireless listener");
+        self.wireless = Some(service);
+        self.reader = Some(name.to_owned());
+    }
     pub(crate) fn set_mounted_folder(
         &mut self,
         dir: PathBuf,
@@ -908,13 +932,13 @@ impl State {
                     crate::theme::plural(updated_cache, "book", "books")
                 ),
             };
-            Ok(Update::Folder(
-                dir,
-                books,
-                model,
-                msg,
-                crate::theme::StatusLevel::Success,
-            ))
+            let level = if updated_cache == 0 && kobo_updated.is_none_or(|(k, s)| k == 0 && s == 0)
+            {
+                crate::theme::StatusLevel::Info
+            } else {
+                crate::theme::StatusLevel::Success
+            };
+            Ok(Update::Folder(dir, books, model, msg, level))
         });
     }
     fn send_selected_folder(&mut self) {
@@ -1336,6 +1360,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                         p,
                     )),
             );
+            let can_send_book = !s.busy && s.book().is_some_and(|b| !b.formats.is_empty());
             let mut actions = row()
                 .gap(6.)
                 .flex_wrap()
@@ -1343,14 +1368,14 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     "send-wireless",
                     "Send selected book",
                     p,
-                    !s.busy && s.selected.is_some(),
+                    can_send_book,
                     |s, _| s.send_wireless(false),
                 ))
                 .child(tonal_button(
                     "wireless-update-metadata",
                     "Sync book details",
                     p,
-                    !s.busy && s.selected.is_some(),
+                    can_send_book,
                     |s, _| s.send_wireless(true),
                 ))
                 .child(button(
@@ -1906,7 +1931,7 @@ fn folder_card(s: &State, p: Palette) -> El {
             "send",
             &format!("Send to {dest_label}"),
             p,
-            !s.busy,
+            !s.busy && !b.formats.is_empty(),
             |s, _| s.send_folder(),
         ));
     }

@@ -528,7 +528,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "xteink-send",
             "Send selected book",
             p,
-            !s.busy && s.selected.is_some(),
+            !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()),
             |s, _| s.xteink_send(),
         ));
         if s.selected_books.len() >= 2 {

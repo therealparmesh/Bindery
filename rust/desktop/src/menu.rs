@@ -190,7 +190,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         },
     ),
     menu_entry("Book", "menu-save-disk", "Export Book…", None, |s, tx| {
-        if !s.busy && s.selected.is_some() {
+        if !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()) {
             s.save_to_disk(tx);
         }
     }),

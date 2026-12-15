@@ -676,9 +676,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(field_label("Selected book:", p))
                     .child(muted(&book.title, p).truncate().grow(1.)),
             )
-            .child(filled_button("mtp-send", dest_label, p, !s.busy, |s, _| {
-                s.send_mtp_default()
-            }));
+            .child(filled_button(
+                "mtp-send",
+                dest_label,
+                p,
+                !s.busy && !book.formats.is_empty(),
+                |s, _| s.send_mtp_default(),
+            ));
     }
     if volume.writable
         && !browser.device.is_kindle()
@@ -689,7 +693,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "mtp-send-folder",
             "Send to this folder",
             p,
-            !s.busy,
+            !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()),
             |s, _| {
                 let (Some(browser), Some(root), Some(id)) =
                     (s.devices.mtp.live.clone(), s.root(), s.selected)

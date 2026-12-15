@@ -748,14 +748,7 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
                 .flex_wrap()
                 .gap(8.)
                 .child(heading("Generate catalogue", 18., p).grow(1.))
-                .child(badge(
-                    format!(
-                        "{} in current search",
-                        theme::plural(s.matches.len(), "book", "books")
-                    ),
-                    BadgeTone::Neutral,
-                    p,
-                ))
+                .child(badge(s.matches_scope_label(), BadgeTone::Neutral, p))
                 .child(button(
                     "leave-catalogue",
                     "Back to maintenance",
@@ -882,12 +875,17 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     "backup-library-metadata",
                     "Back up all book metadata",
                     p,
-                    ready,
+                    ready && s.library.as_ref().is_some_and(|l| !l.books.is_empty()),
                     |s, _| {
                         if let Some(root) = s.root() {
                             s.run("Writing book metadata backups…", move || {
                                 let saved = bindery_catalogue::backup_metadata(&root, true)
                                     .map_err(|e| e.to_string())?;
+                                let level = if saved.is_empty() {
+                                    theme::StatusLevel::Info
+                                } else {
+                                    theme::StatusLevel::Success
+                                };
                                 Ok(Update::Catalogue(
                                     crate::Library::open(&root)?,
                                     format!(
@@ -898,7 +896,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                                             "metadata backups"
                                         )
                                     ),
-                                    theme::StatusLevel::Success,
+                                    level,
                                 ))
                             });
                         }

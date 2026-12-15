@@ -547,6 +547,7 @@ impl State {
         self.refresh_on_device_ids();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
+        self.tools.bulk.sr_preview.clear();
         if self.tools_visible {
             self.refresh_trash();
         }
@@ -1188,7 +1189,9 @@ impl State {
     pub(crate) fn select_all_matching(&mut self) {
         let Some(lib) = &self.library else { return };
         self.selected_books = self.matches.iter().map(|&i| lib.books[i].id).collect();
-        if self.bulk_panel != Some(BulkPanel::Convert) {
+        if self.selected_books.is_empty() {
+            self.clear_selection();
+        } else if self.bulk_panel != Some(BulkPanel::Convert) {
             self.bulk_panel = None;
             self.bulk_convert_combo.close();
         }

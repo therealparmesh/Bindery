@@ -222,6 +222,10 @@ impl State {
                 });
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_commit_repair(&mut self) {
+        self.commit_repair();
+    }
     fn commit_repair(&mut self) {
         let Some(root) = self.root() else { return };
         let rows = std::mem::take(&mut self.tools.repair.previews);
@@ -241,11 +245,13 @@ impl State {
                 }
             }
             let mut status = format!("Repaired {}.", crate::theme::plural(count, "book", "books"));
-            let level = if errors.is_empty() {
-                crate::theme::StatusLevel::Success
-            } else {
+            let level = if !errors.is_empty() {
                 status += &format!(" {}", errors.join("; "));
                 crate::theme::StatusLevel::Error
+            } else if count == 0 {
+                crate::theme::StatusLevel::Info
+            } else {
+                crate::theme::StatusLevel::Success
             };
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
