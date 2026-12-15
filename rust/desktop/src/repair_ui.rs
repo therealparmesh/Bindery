@@ -143,7 +143,7 @@ impl State {
             RepairScope::Selected => self.selected.into_iter().collect(),
         };
         if ids.is_empty() {
-            self.set_error("Select a book or choose matching books.");
+            self.set_error("No books match the selected repair scope.");
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
@@ -221,6 +221,10 @@ impl State {
                     crate::RepairCoverLoaded { book_id, bytes }
                 });
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_preview_repair(&mut self) {
+        self.preview_repair();
     }
     #[cfg(test)]
     pub(crate) fn test_commit_repair(&mut self) {
@@ -341,6 +345,14 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             pane.scope
         };
+        let scope_has_books = match effective_scope {
+            RepairScope::Matching => s.library.is_some() && !s.matches.is_empty(),
+            RepairScope::Checked => s
+                .library
+                .as_ref()
+                .is_some_and(|lib| lib.books.iter().any(|b| s.selected_books.contains(&b.id))),
+            RepairScope::Selected => s.book().is_some(),
+        };
         let scope = match effective_scope {
             RepairScope::Matching => format!(
                 "Checking all {} in this library.",
@@ -430,7 +442,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         "repair-preview",
                         "Preview repairs",
                         p,
-                        ready,
+                        ready && scope_has_books,
                         |s, _| s.preview_repair(),
                     ))
                     .child(tonal_button(

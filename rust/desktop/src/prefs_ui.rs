@@ -310,7 +310,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                     .w_full()
                     .center_y()
                     .gap(8.)
-                    .child(muted(&label, p).grow(1.))
+                    .child(muted(&label, p).grow(1.).min_w(0.).truncate().help(&label))
                     .child(tonal_button(
                         &format!("pref-open-calibre-lib-{i}"),
                         "Open library",

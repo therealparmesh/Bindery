@@ -306,7 +306,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 "kobo-select-all",
                 "Select downloaded",
                 p,
-                ready,
+                ready && pane.books.iter().any(|b| b.downloaded),
                 |s, _| {
                     s.protected.selected = s
                         .protected
@@ -317,9 +317,13 @@ pub fn view(s: &State, p: Palette) -> El {
                         .collect()
                 },
             ))
-            .child(button("kobo-clear", "Clear selection", p, ready, |s, _| {
-                s.protected.selected.clear()
-            }))
+            .child(button(
+                "kobo-clear",
+                "Clear selection",
+                p,
+                ready && !pane.selected.is_empty(),
+                |s, _| s.protected.selected.clear(),
+            ))
             .child(filled_button(
                 "kobo-add",
                 &format!("Import selected ({})", pane.selected.len()),

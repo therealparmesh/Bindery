@@ -1415,7 +1415,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     "wireless-send-selected",
                     &format!("Send {} selected books", s.selected_books.len()),
                     p,
-                    !s.busy,
+                    !s.busy && s.any_selected_book_has_formats(),
                     |s, _| s.send_selected_wireless(),
                 ));
             }
@@ -1940,7 +1940,7 @@ fn folder_card(s: &State, p: Palette) -> El {
             "send-selected-folder",
             &format!("Send {} selected books", s.selected_books.len()),
             p,
-            !s.busy,
+            !s.busy && s.any_selected_book_has_formats(),
             |s, _| s.send_selected_folder(),
         ));
     }

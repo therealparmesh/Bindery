@@ -536,7 +536,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 "xteink-send-checked",
                 &format!("Send {} selected books", s.selected_books.len()),
                 p,
-                !s.busy,
+                !s.busy && s.any_selected_book_has_formats(),
                 |s, _| s.send_x4(&s.selected_book_ids()),
             ));
         }

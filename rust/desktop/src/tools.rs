@@ -185,6 +185,7 @@ impl State {
         self.tools.clear_confirmations();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
+        self.tools.bulk.sr_preview.clear();
         self.tools.close_popovers();
         self.focused_inputs.clear();
         self.clear_message();

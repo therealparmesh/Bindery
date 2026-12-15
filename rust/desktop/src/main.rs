@@ -1146,6 +1146,25 @@ impl State {
         self.selected_books.iter().copied().collect()
     }
 
+    pub(crate) fn any_selected_book_has_formats(&self) -> bool {
+        let Some(lib) = &self.library else {
+            return false;
+        };
+        lib.books
+            .iter()
+            .any(|b| self.selected_books.contains(&b.id) && !b.formats.is_empty())
+    }
+
+    pub(crate) fn any_selected_book_convertible(&self) -> bool {
+        let Some(lib) = &self.library else {
+            return false;
+        };
+        lib.books.iter().any(|b| {
+            self.selected_books.contains(&b.id)
+                && b.formats.iter().any(|f| format_is_convertible(&f.name))
+        })
+    }
+
     fn toggle_bulk_panel(&mut self, panel: BulkPanel) {
         self.bulk_panel = (self.bulk_panel != Some(panel)).then_some(panel);
         if self.bulk_panel != Some(BulkPanel::Convert) {

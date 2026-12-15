@@ -188,6 +188,11 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             );
         }
         if results.hits.is_empty() {
+            let empty_hint = if pane.stemming {
+                "Try fewer or different keywords."
+            } else {
+                "Try different keywords or turn on Match word variations to broaden results."
+            };
             list_inner = list_inner.child(
                 col()
                     .w_full()
@@ -195,13 +200,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     .py(36.)
                     .gap(6.)
                     .child(title_sm("No passages matched your search", p))
-                    .child(
-                        muted(
-                            "Try different keywords or turn on Match word variations to broaden results.",
-                            p,
-                        )
-                        .align(rune::Align::Center),
-                    ),
+                    .child(muted(empty_hint, p).align(rune::Align::Center)),
             );
         }
         let list = col()

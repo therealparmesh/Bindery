@@ -1453,15 +1453,22 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                 .child(
                     Field::new()
                         .label("Search for")
-                        .control(text_field(
-                            &bulk.sr_search,
-                            "bulk-sr-search",
-                            "Search for",
-                            "Pattern or text",
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.sr_search,
-                        ))
+                        .control(
+                            theme::text_input_control(
+                                &bulk.sr_search,
+                                "Search for",
+                                "Pattern or text",
+                                p,
+                                ready,
+                                |s| &mut s.tools.bulk.sr_search,
+                            )
+                            .on_change(|s: &mut State, _| s.tools.bulk.sr_preview.clear())
+                            .on_focus_change(|s: &mut State, focused, _| {
+                                s.set_input_focus("bulk-sr-search", focused)
+                            })
+                            .build(kit)
+                            .key("bulk-sr-search"),
+                        )
                         .build(kit)
                         .grow(1.)
                         .min_w(0.),
@@ -1469,15 +1476,22 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                 .child(
                     Field::new()
                         .label("Replace with")
-                        .control(text_field(
-                            &bulk.sr_replace,
-                            "bulk-sr-replace",
-                            "Replace with",
-                            "Replacement text",
-                            p,
-                            ready,
-                            |s| &mut s.tools.bulk.sr_replace,
-                        ))
+                        .control(
+                            theme::text_input_control(
+                                &bulk.sr_replace,
+                                "Replace with",
+                                "Replacement text",
+                                p,
+                                ready,
+                                |s| &mut s.tools.bulk.sr_replace,
+                            )
+                            .on_change(|s: &mut State, _| s.tools.bulk.sr_preview.clear())
+                            .on_focus_change(|s: &mut State, focused, _| {
+                                s.set_input_focus("bulk-sr-replace", focused)
+                            })
+                            .build(kit)
+                            .key("bulk-sr-replace"),
+                        )
                         .build(kit)
                         .grow(1.)
                         .min_w(0.),

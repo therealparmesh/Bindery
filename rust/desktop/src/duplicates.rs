@@ -227,6 +227,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
     } else {
         input.authors.join(" & ")
     };
+    let full_path = input.file.display().to_string();
     let mut content = col().gap(16.).child(
         elevated_card(p)
             .w_full()
@@ -234,7 +235,13 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             .gap(6.)
             .child(heading(&input.title, 19., p).wrap())
             .child(muted(author_line, p))
-            .child(muted(input.file.display().to_string(), p))
+            .child(
+                muted(&full_path, p)
+                    .w_full()
+                    .min_w(0.)
+                    .truncate()
+                    .help(&full_path),
+            )
             .child(
                 row()
                     .gap(8.)

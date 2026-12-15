@@ -6757,3 +6757,518 @@ fn round9_select_all_matching_empty_and_conversion_prompt_reloads_device_setting
         "present_conversion_prompt must reload invalidated device settings"
     );
 }
+
+#[test]
+fn round10_repair_preview_gated_on_empty_scope_and_copy() {
+    let (_empty_dir, empty_lib) = make_library(0);
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+
+    let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .focusable
+    };
+
+    // 1. Empty library: repair-preview must be disabled under Selected scope.
+    rt.state.set_library(Library::open(&empty_lib).unwrap());
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (rx, ry) = rt.find("edition-repair").expect("edition-repair button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert!(
+        !is_focusable(&rt, "repair-preview"),
+        "repair-preview must be disabled when selected scope has 0 books"
+    );
+    rt.state.test_preview_repair();
+    assert_eq!(
+        rt.state.message,
+        "No books match the selected repair scope."
+    );
+
+    // 2. Non-empty library with 0 search matches: disabled for Selected (when none selected) and Matching (0 matches).
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.query = TextEdit::new("NO_SUCH_BOOK_ROUND10");
+    rt.state.filter();
+    assert!(rt.state.matches.is_empty());
+    rt.state.select(None);
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (rx, ry) = rt.find("edition-repair").expect("edition-repair button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert!(
+        !is_focusable(&rt, "repair-preview"),
+        "repair-preview must be disabled when Selected book is None"
+    );
+
+    // Switch scope to Matching books (second segment of repair-scope) -> still 0 matches -> still disabled.
+    let seg_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("repair-scope"))
+        .expect("repair-scope")
+        .rect;
+    let mx = seg_rect[0] + seg_rect[2] * 0.75;
+    let my = seg_rect[1] + seg_rect[3] * 0.5;
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    assert!(
+        !is_focusable(&rt, "repair-preview"),
+        "repair-preview must be disabled when Matching scope has 0 books"
+    );
+    rt.state.test_preview_repair();
+    assert_eq!(
+        rt.state.message,
+        "No books match the selected repair scope."
+    );
+
+    // Clearing the filter restores matching books -> repair-preview becomes enabled.
+    rt.state.query = TextEdit::new("");
+    rt.state.filter();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        is_focusable(&rt, "repair-preview"),
+        "repair-preview must be enabled when active scope targets >= 1 book"
+    );
+}
+
+#[test]
+fn round10_bulk_selection_gating_and_clear_selection_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let empty1 = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty One".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let empty2 = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty Two".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let lrf_path = dir.path().join("legacy.lrf");
+    fs::write(&lrf_path, b"legacy binary").unwrap();
+    let (lrf_id, _) = bindery_catalogue::import_file(&lib_path, &lrf_path).unwrap();
+    let txt_path = dir.path().join("readable.txt");
+    fs::write(&txt_path, b"hello world").unwrap();
+    let (txt_id, _) = bindery_catalogue::import_file(&lib_path, &txt_path).unwrap();
+
+    let device_dir = tempfile::tempdir().unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state
+        .devices
+        .set_mounted_folder(device_dir.path().to_path_buf(), vec![], None);
+    rt.state.devices.set_test_wireless_reader("Test Reader");
+
+    let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .focusable
+    };
+
+    // Case 1: Only format-less books selected.
+    rt.state.selected_books.insert(empty1);
+    rt.state.selected_books.insert(empty2);
+    assert!(!rt.state.any_selected_book_has_formats());
+    assert!(!rt.state.any_selected_book_convertible());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Unified "Clear selection" label (never "Deselect all").
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("Clear selection")),
+        "bulk-clear-selection must use unified 'Clear selection' label"
+    );
+    assert!(
+        !rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("Deselect all")),
+        "old 'Deselect all' label must not appear"
+    );
+
+    assert!(!is_focusable(&rt, "bulk-convert-toggle"));
+    assert!(!is_focusable(&rt, "bulk-send-device"));
+
+    // Bulk More… menu disables embed and save when no selected book has formats.
+    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    let menu = rt.popup_menu().expect("bulk more popup menu");
+    assert!(!menu.find("embed").expect("embed item").is_enabled());
+    assert!(!menu.find("save").expect("save item").is_enabled());
+    assert!(menu.find("merge").expect("merge item").is_enabled());
+    rt.resolve_popup(None).unwrap();
+    rt.frame(0.5);
+
+    // Devices view: multi-book send buttons are disabled when no selected book has formats.
+    rt.state.show_devices();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(!is_focusable(&rt, "wireless-send-selected"));
+    assert!(!is_focusable(&rt, "send-selected-folder"));
+    rt.state.close_devices();
+
+    // Case 2: Format-less + non-convertible (.lrf) selected.
+    rt.state.selected_books.clear();
+    rt.state.selected_books.insert(empty1);
+    rt.state.selected_books.insert(lrf_id);
+    assert!(rt.state.any_selected_book_has_formats());
+    assert!(!rt.state.any_selected_book_convertible());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        !is_focusable(&rt, "bulk-convert-toggle"),
+        "bulk-convert-toggle must stay disabled when selected books only have non-convertible formats"
+    );
+    assert!(
+        is_focusable(&rt, "bulk-send-device"),
+        "bulk-send-device must be enabled when a selected book has formats"
+    );
+
+    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.5);
+    let menu = rt.popup_menu().expect("bulk more popup menu");
+    assert!(menu.find("embed").expect("embed item").is_enabled());
+    assert!(menu.find("save").expect("save item").is_enabled());
+    rt.resolve_popup(None).unwrap();
+    rt.frame(0.5);
+
+    rt.state.show_devices();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(is_focusable(&rt, "wireless-send-selected"));
+    assert!(is_focusable(&rt, "send-selected-folder"));
+    rt.state.close_devices();
+
+    // Case 3: Format-less + convertible (.txt) selected -> bulk-convert-toggle enabled.
+    rt.state.selected_books.clear();
+    rt.state.selected_books.insert(empty1);
+    rt.state.selected_books.insert(txt_id);
+    assert!(rt.state.any_selected_book_has_formats());
+    assert!(rt.state.any_selected_book_convertible());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(is_focusable(&rt, "bulk-convert-toggle"));
+
+    rt.state.devices.disconnect();
+}
+
+#[test]
+fn round10_bulk_sr_preview_clears_on_text_edit_and_open_tools() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_search = TextEdit::new("Title");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("Volume");
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+
+    // Editing bulk-sr-search clears sr_preview.
+    rt.invalidate();
+    rt.frame(0.5);
+    let (sx, sy) = rt.find("bulk-sr-search").expect("bulk-sr-search input");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text("!".into()).into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "editing bulk-sr-search must clear stale sr_preview"
+    );
+
+    // Recompute preview, then editing bulk-sr-replace clears sr_preview.
+    rt.state.tools.bulk.sr_search = TextEdit::new("Title");
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+    rt.invalidate();
+    rt.frame(0.5);
+    let (rx, ry) = rt.find("bulk-sr-replace").expect("bulk-sr-replace input");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text("!".into()).into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "editing bulk-sr-replace must clear stale sr_preview"
+    );
+
+    // Recompute preview, close tools, reopen via open_tools() -> clears sr_preview.
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+    rt.state.close_tools();
+    rt.state.open_tools();
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "open_tools must clear stale sr_preview"
+    );
+}
+
+#[test]
+fn round10_full_text_empty_copy_respects_stemming() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.full_text = Some(crate::full_text::Pane::default());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let has_text = |rt: &rune::Runtime<State>, expected: &str| {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some(expected))
+    };
+
+    // Default stemming = true -> zero results must not suggest turning on Match word variations.
+    let (qx, qy) = rt.find("book-text-query").expect("book-text-query");
+    rt.pointer_down(qx, qy);
+    rt.pointer_up(qx, qy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text("zzznomatchround10".into()).into());
+    rt.frame(0.5);
+    let (gx, gy) = rt.find("book-text-go").expect("book-text-go");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.5);
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(has_text(&rt, "Try fewer or different keywords."));
+    assert!(!has_text(
+        &rt,
+        "Try different keywords or turn on Match word variations to broaden results."
+    ));
+
+    // Toggle Match word variations OFF and search again -> copy recommends turning it on.
+    let (sx, sy) = rt.find("book-text-stem").expect("book-text-stem");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    let (gx, gy) = rt.find("book-text-go").expect("book-text-go");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.5);
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(has_text(
+        &rt,
+        "Try different keywords or turn on Match word variations to broaden results."
+    ));
+    assert!(!has_text(&rt, "Try fewer or different keywords."));
+}
+
+#[test]
+fn round10_long_paths_truncate_in_prefs_and_duplicates_at_780x520() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let long_seg =
+        "unbreakable_very_long_directory_segment_for_round10_truncation_testing_0123456789abcdef";
+    let nested = dir.path().join(long_seg).join(long_seg);
+    fs::create_dir_all(&nested).unwrap();
+    let dup_file = nested.join("long_duplicate_book_filename_without_spaces.txt");
+    fs::write(&dup_file, b"duplicate book content").unwrap();
+    bindery_catalogue::import_file(&lib_path, &dup_file).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Preferences migrated Calibre library path truncates without pushing Open library off-screen.
+    let long_calibre_path = nested.join("CalibreLibraryWithoutSpaces");
+    rt.state.tools.prefs.loaded = true;
+    rt.state.tools.prefs.migrated_libraries = vec![long_calibre_path];
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (ax, ay) = rt.find("prefs-adding").expect("prefs-adding");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.5);
+    let open_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("pref-open-calibre-lib-0"))
+        .expect("pref-open-calibre-lib-0")
+        .rect;
+    assert!(
+        open_rect[0] + open_rect[2] <= 781.0,
+        "pref-open-calibre-lib-0 ({open_rect:?}) must stay within 780px width"
+    );
+    rt.state.close_tools();
+
+    // 2. Duplicate review incoming file path truncates within 780px width.
+    let full_path = dup_file.display().to_string();
+    let batch = crate::duplicates::Batch::read(&lib_path, vec![dup_file]);
+    rt.state.apply_update(
+        Ok(crate::Update::Duplicates(
+            Library::open(&lib_path).unwrap(),
+            batch,
+        )),
+        None,
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    let path_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(full_path.as_str()))
+        .expect("incoming duplicate file path element")
+        .rect;
+    assert!(
+        path_rect[0] + path_rect[2] <= 781.0,
+        "incoming duplicate file path ({path_rect:?}) must stay within 780px width"
+    );
+}
+
+#[test]
+fn round10_kobo_toolbar_buttons_gated_on_downloaded_and_selection() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_protected();
+
+    let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .focusable
+    };
+
+    // 1. Only cloud/undownloaded books -> both kobo-select-all and kobo-clear disabled.
+    rt.state.set_kobo_source(
+        PathBuf::from("Kobo"),
+        vec![bindery_catalogue::protected::kobo::Book {
+            id: "cloud-1".into(),
+            title: "Cloud Only".into(),
+            author: "Author".into(),
+            series: String::new(),
+            protected: false,
+            downloaded: false,
+        }],
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(!is_focusable(&rt, "kobo-select-all"));
+    assert!(!is_focusable(&rt, "kobo-clear"));
+
+    // 2. With a downloaded book and empty selection -> kobo-select-all enabled, kobo-clear disabled.
+    rt.state.set_kobo_source(
+        PathBuf::from("Kobo"),
+        vec![
+            bindery_catalogue::protected::kobo::Book {
+                id: "dl-1".into(),
+                title: "Downloaded Book".into(),
+                author: "Author".into(),
+                series: String::new(),
+                protected: true,
+                downloaded: true,
+            },
+            bindery_catalogue::protected::kobo::Book {
+                id: "cloud-2".into(),
+                title: "Cloud Book".into(),
+                author: "Author".into(),
+                series: String::new(),
+                protected: false,
+                downloaded: false,
+            },
+        ],
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(is_focusable(&rt, "kobo-select-all"));
+    assert!(!is_focusable(&rt, "kobo-clear"));
+
+    // Clicking kobo-select-all selects downloaded books and enables kobo-clear.
+    let (sx, sy) = rt.find("kobo-select-all").expect("kobo-select-all");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.5);
+    assert!(is_focusable(&rt, "kobo-clear"));
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("Import selected (1)"))
+    );
+
+    // Clicking kobo-clear clears selection and disables kobo-clear again.
+    let (cx, cy) = rt.find("kobo-clear").expect("kobo-clear");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+    assert!(!is_focusable(&rt, "kobo-clear"));
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("Import selected (0)"))
+    );
+}

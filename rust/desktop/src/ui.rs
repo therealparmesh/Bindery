@@ -2053,19 +2053,17 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
         return;
     }
     let can_merge = s.selected_books.len() >= 2;
+    let has_formats = s.any_selected_book_has_formats();
     let connected = s.devices.is_connected();
     let mut menu = rune::PopupMenu::new();
     if can_merge {
         menu = menu.item(rune::PopupItem::new("merge", "Merge…"));
     }
     menu = menu
-        .item(rune::PopupItem::new(
-            "embed",
-            "Update metadata inside files",
-        ))
+        .item(rune::PopupItem::new("embed", "Update metadata inside files").enabled(has_formats))
         .item(rune::PopupItem::new("copy", "Copy to another library…"))
         .item(rune::PopupItem::new("move", "Move to another library…"))
-        .item(rune::PopupItem::new("save", "Export books…"));
+        .item(rune::PopupItem::new("save", "Export books…").enabled(has_formats));
     if !connected {
         menu = menu
             .separator()
@@ -2110,7 +2108,7 @@ fn bulk_actions(s: &State, p: Palette) -> El {
             "bulk-convert-toggle",
             "Convert…",
             p,
-            !s.busy,
+            !s.busy && s.any_selected_book_convertible(),
             |s, _| s.toggle_bulk_panel(BulkPanel::Convert),
         ));
     if s.devices.is_connected() {
@@ -2118,7 +2116,7 @@ fn bulk_actions(s: &State, p: Palette) -> El {
             "bulk-send-device",
             "Send to reader…",
             p,
-            !s.busy,
+            !s.busy && s.any_selected_book_has_formats(),
             |s, _| {
                 s.close_tools();
                 s.protected = Default::default();
@@ -2145,7 +2143,7 @@ fn bulk_actions(s: &State, p: Palette) -> El {
         .child(el().key("bulk-bar-spacer").grow(1.))
         .child(button(
             "bulk-clear-selection",
-            "Deselect all",
+            "Clear selection",
             p,
             !s.busy,
             |s, _| s.clear_selection(),
