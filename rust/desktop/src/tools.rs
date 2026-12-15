@@ -1719,8 +1719,13 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                 col()
                     .key("cat-confirm-delete")
                     .w_full()
+                    .min_w(0.)
                     .gap(8.)
-                    .child(muted(format!("Delete “{current_old}” from all books?"), p))
+                    .child(
+                        muted(format!("Delete “{current_old}” from all books?"), p)
+                            .min_w(0.)
+                            .wrap_anywhere(),
+                    )
                     .child(
                         row()
                             .gap(8.)

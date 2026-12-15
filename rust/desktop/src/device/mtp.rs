@@ -474,10 +474,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         return section_ui;
     };
     if let Some(warning) = &browser.catalogue_warning {
-        section_ui = section_ui.child(muted(warning.clone(), p));
+        section_ui = section_ui.child(muted(warning.clone(), p).w_full().min_w(0.).wrap_anywhere());
     }
     if let Some(warning) = &browser.device.cover_warning {
-        section_ui = section_ui.child(muted(warning.clone(), p));
+        section_ui = section_ui.child(muted(warning.clone(), p).w_full().min_w(0.).wrap_anywhere());
     }
     let mut conn_actions = row().gap(6.).flex_wrap().child(danger_button(
         "mtp-disconnect",

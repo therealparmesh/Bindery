@@ -495,7 +495,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 }),
         );
     if !x.status.is_empty() {
-        section_body = section_body.child(row().key("xteink-status").child(muted(&x.status, p)));
+        section_body = section_body.child(
+            muted(&x.status, p)
+                .key("xteink-status")
+                .w_full()
+                .min_w(0.)
+                .wrap_anywhere(),
+        );
     }
     if let Some(st) = &x.state {
         let reader = &st.session.reader;

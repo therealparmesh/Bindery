@@ -35,6 +35,7 @@ impl State {
     fn run_cover_edit(
         &mut self,
         label: &str,
+        done: &str,
         edit: impl FnOnce(&Path) -> Result<()> + Send + 'static,
     ) {
         let Some(editor) = &mut self.editor else {
@@ -42,10 +43,11 @@ impl State {
         };
         let book_id = editor.book_id;
         let output = editor.output();
+        let done = done.to_owned();
         self.run(label, move || {
             ensure_parent_dir(&output)?;
             edit(&output)?;
-            Ok(Update::CoverDraftReady(book_id, output, String::new()))
+            Ok(Update::CoverDraftReady(book_id, output, done))
         });
     }
 
@@ -55,9 +57,11 @@ impl State {
             CoverEdit::Generate => {
                 let title = editor.value("title").to_owned();
                 let authors = editor.value("authors").to_owned();
-                self.run_cover_edit("Generating cover…", move |out| {
-                    cover::generate(&title, &authors, out)
-                });
+                self.run_cover_edit(
+                    "Generating cover…",
+                    "Generated cover draft. Save changes to keep it.",
+                    move |out| cover::generate(&title, &authors, out),
+                );
             }
             CoverEdit::Crop => {
                 let Some(source) = editor.cover_path.clone() else {
@@ -67,26 +71,32 @@ impl State {
                     self.set_error("Enter x, y, width, and height in pixels.");
                     return;
                 };
-                self.run_cover_edit("Cropping cover…", move |out| {
-                    cover::crop(&source, out, x, y, w, h)
-                });
+                self.run_cover_edit(
+                    "Cropping cover…",
+                    "Cropped cover draft. Save changes to keep it.",
+                    move |out| cover::crop(&source, out, x, y, w, h),
+                );
             }
             CoverEdit::RotateLeft | CoverEdit::RotateRight => {
                 let Some(source) = editor.cover_path.clone() else {
                     return;
                 };
                 let clockwise = matches!(edit, CoverEdit::RotateRight);
-                self.run_cover_edit("Rotating cover…", move |out| {
-                    cover::rotate(&source, out, clockwise)
-                });
+                self.run_cover_edit(
+                    "Rotating cover…",
+                    "Rotated cover draft. Save changes to keep it.",
+                    move |out| cover::rotate(&source, out, clockwise),
+                );
             }
             CoverEdit::Trim => {
                 let Some(source) = editor.cover_path.clone() else {
                     return;
                 };
-                self.run_cover_edit("Trimming cover borders…", move |out| {
-                    cover::trim(&source, out)
-                });
+                self.run_cover_edit(
+                    "Trimming cover borders…",
+                    "Trimmed cover borders. Save changes to keep it.",
+                    move |out| cover::trim(&source, out),
+                );
             }
         }
     }

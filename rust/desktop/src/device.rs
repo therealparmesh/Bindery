@@ -1358,7 +1358,12 @@ fn wireless_card(s: &State, p: Palette) -> El {
             .map(|ip| format!("{ip}:{}", w.port))
             .collect::<Vec<_>>()
             .join(", ");
-        active = active.child(muted(format!("Connect from your reader to {addresses}"), p));
+        active = active.child(
+            muted(format!("Connect from your reader to {addresses}"), p)
+                .w_full()
+                .min_w(0.)
+                .wrap_anywhere(),
+        );
         if d.password.text.is_empty() {
             active = active.child(muted(
                 "No password is set. Stop the wireless connection to set one before using a shared network.",
@@ -1366,7 +1371,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
             ));
         }
         if let Some(warning) = &w.advertisement_warning {
-            active = active.child(muted(warning, p));
+            active = active.child(muted(warning, p).w_full().min_w(0.).wrap_anywhere());
         }
         if let Some(name) = &d.reader {
             active = active.child(
@@ -1688,7 +1693,13 @@ fn wireless_card(s: &State, p: Palette) -> El {
         card_el = card_el.child(idle);
     }
     if !d.status.is_empty() {
-        card_el = card_el.child(muted(&d.status, p).key("wireless-status"));
+        card_el = card_el.child(
+            muted(&d.status, p)
+                .key("wireless-status")
+                .w_full()
+                .min_w(0.)
+                .wrap_anywhere(),
+        );
     }
     card_el
 }
