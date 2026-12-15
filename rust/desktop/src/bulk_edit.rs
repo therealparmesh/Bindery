@@ -124,20 +124,39 @@ impl Default for BulkState {
 
 impl BulkState {
     pub(crate) fn has_open_popover(&self) -> bool {
-        self.confirm.is_some()
-            || self.case_select_open
-            || self.cover_select_open
-            || self.pubdate_field.is_picker_open()
-            || self.sr_field_combo.is_open()
-            || self.sr_dest_combo.is_open()
-            || self
-                .pick_combos
-                .values()
-                .any(rune_kit::ComboboxState::is_open)
-            || self
+        if self.confirm.is_some() {
+            return true;
+        }
+        match self.tab {
+            BulkTab::Basic => {
+                self.case_select_open
+                    || self.cover_select_open
+                    || self.pubdate_field.is_picker_open()
+                    || self
+                        .pick_combos
+                        .values()
+                        .any(rune_kit::ComboboxState::is_open)
+            }
+            BulkTab::Custom => self
                 .custom_dates
                 .values()
-                .any(rune_kit::DateFieldState::is_picker_open)
+                .any(rune_kit::DateFieldState::is_picker_open),
+            BulkTab::SearchReplace => self.sr_field_combo.is_open() || self.sr_dest_combo.is_open(),
+        }
+    }
+
+    pub(crate) fn close_popovers(&mut self) {
+        self.case_select_open = false;
+        self.cover_select_open = false;
+        self.pubdate_field.close_picker();
+        self.sr_field_combo.close();
+        self.sr_dest_combo.close();
+        for combo in self.pick_combos.values_mut() {
+            combo.close();
+        }
+        for date in self.custom_dates.values_mut() {
+            date.close_picker();
+        }
     }
 
     pub(crate) fn reset_fields(&mut self) {
@@ -403,6 +422,7 @@ impl State {
         self.protected = Default::default();
         self.tools.bulk.confirm = None;
         self.tools.bulk.sr_preview.clear();
+        self.tools.bulk.close_popovers();
         if let Some(lib) = &self.library {
             self.tools.bulk.sync_custom_columns(&lib.custom_columns);
         }
@@ -1533,16 +1553,19 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         tab_idx,
         p,
         ready,
-        |s, idx, _| match idx {
-            0 => s.tools.bulk.tab = BulkTab::Basic,
-            1 => {
-                if let Some(lib) = &s.library {
-                    let cols = lib.custom_columns.clone();
-                    s.tools.bulk.sync_custom_columns(&cols);
+        |s, idx, _| {
+            s.tools.bulk.close_popovers();
+            match idx {
+                0 => s.tools.bulk.tab = BulkTab::Basic,
+                1 => {
+                    if let Some(lib) = &s.library {
+                        let cols = lib.custom_columns.clone();
+                        s.tools.bulk.sync_custom_columns(&cols);
+                    }
+                    s.tools.bulk.tab = BulkTab::Custom;
                 }
-                s.tools.bulk.tab = BulkTab::Custom;
+                _ => s.tools.bulk.tab = BulkTab::SearchReplace,
             }
-            _ => s.tools.bulk.tab = BulkTab::SearchReplace,
         },
     ));
 

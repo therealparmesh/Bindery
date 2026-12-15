@@ -628,7 +628,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     next.device
                         .refresh_catalogue(volume)
                         .map_err(|e| e.to_string())?;
-                    next.reload()
+                    next.reload_with_notice(Some("Reader book catalogue refreshed.".into()))
                 })
             },
         ));

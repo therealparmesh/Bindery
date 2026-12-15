@@ -450,6 +450,9 @@ impl State {
             self.details_tags_expanded = false;
             self.cover_lightbox = false;
             self.popup_menu = None;
+            self.convert_target_combo.close();
+            self.bulk_convert_combo.close();
+            self.sort_select_open = false;
             self.tag_filters.clear();
             self.tag_browser_filter = TextEdit::new("");
             self.tag_browser_show_all.clear();
@@ -467,6 +470,9 @@ impl State {
         } else {
             let valid: BTreeSet<i64> = lib.books.iter().map(|b| b.id).collect();
             self.selected_books.retain(|id| valid.contains(id));
+            if self.selected_books.is_empty() {
+                self.bulk_convert_combo.close();
+            }
             if let Some(vl) = &self.active_virtual_library
                 && !lib.virtual_libraries.contains_key(vl)
             {
@@ -583,6 +589,7 @@ impl State {
         self.format = 0;
         self.conversion_editor = None;
         self.conversion_visible = false;
+        self.convert_target_combo.close();
         self.editor = None;
     }
 
@@ -1042,7 +1049,17 @@ impl State {
         self.editor = None;
         self.cover_lightbox = false;
         self.popup_menu = None;
+        self.convert_target_combo.close();
+        self.bulk_convert_combo.close();
+        self.sort_select_open = false;
         self.focused_inputs.clear();
+    }
+
+    pub(crate) fn toggle_details_pane(&mut self) {
+        self.details_visible = !self.details_visible;
+        if !self.details_visible {
+            self.convert_target_combo.close();
+        }
     }
 
     fn selected_book_ids(&self) -> Vec<i64> {
@@ -1051,6 +1068,9 @@ impl State {
 
     fn toggle_bulk_panel(&mut self, panel: BulkPanel) {
         self.bulk_panel = (self.bulk_panel != Some(panel)).then_some(panel);
+        if self.bulk_panel != Some(BulkPanel::Convert) {
+            self.bulk_convert_combo.close();
+        }
     }
 
     pub(crate) fn toggle_book_checked(&mut self, id: i64) {
@@ -1059,6 +1079,7 @@ impl State {
         }
         self.last_checked = Some(id);
         self.bulk_panel = None;
+        self.bulk_convert_combo.close();
     }
 
     pub(crate) fn select_range_checked(&mut self, target_id: i64) {
@@ -1082,6 +1103,7 @@ impl State {
         }
         self.last_checked = Some(target_id);
         self.bulk_panel = None;
+        self.bulk_convert_combo.close();
     }
 
     pub(crate) fn select_all_matching(&mut self) {
@@ -1089,6 +1111,7 @@ impl State {
         self.selected_books = self.matches.iter().map(|&i| lib.books[i].id).collect();
         if self.bulk_panel != Some(BulkPanel::Convert) {
             self.bulk_panel = None;
+            self.bulk_convert_combo.close();
         }
     }
 
@@ -1096,6 +1119,7 @@ impl State {
         self.selected_books.clear();
         self.last_checked = None;
         self.bulk_panel = None;
+        self.bulk_convert_combo.close();
     }
 
     pub(crate) fn add_empty_book(&mut self) {
@@ -1147,8 +1171,9 @@ impl State {
             return;
         }
         self.bulk_panel = None;
+        self.bulk_convert_combo.close();
         self.selected_books.clear();
-        self.run("Merging book records…", move || {
+        self.run("Merging books…", move || {
             let rep =
                 bindery_catalogue::bulk::merge_books(&root, target_id, &sources, delete_others)
                     .map_err(|e| e.to_string())?;
@@ -1161,7 +1186,7 @@ impl State {
                 )
             } else {
                 format!(
-                    "Merged {} ({} added; source records kept).",
+                    "Merged {} ({} added; original books kept).",
                     theme::plural(rep.merged_books, "book", "books"),
                     theme::plural(rep.added_formats, "format", "formats")
                 )
@@ -1326,39 +1351,36 @@ impl State {
         if ids.is_empty() {
             return;
         }
-        self.run(
-            "Embedding metadata and cover into book files…",
-            move || {
-                let rep = bindery_catalogue::bulk::embed_metadata(&root, &ids)
-                    .map_err(|e| e.to_string())?;
-                let (msg, level) = if rep.errors.is_empty() {
-                    let msg = if rep.skipped_formats == 0 {
-                        format!(
-                            "Embedded metadata into {}.",
-                            theme::plural(rep.updated_formats, "format", "formats")
-                        )
-                    } else {
-                        format!(
-                            "Embedded metadata into {} ({} unsupported).",
-                            theme::plural(rep.updated_formats, "format", "formats"),
-                            rep.skipped_formats
-                        )
-                    };
-                    (msg, theme::StatusLevel::Success)
+        self.run("Updating metadata inside book files…", move || {
+            let rep =
+                bindery_catalogue::bulk::embed_metadata(&root, &ids).map_err(|e| e.to_string())?;
+            let (msg, level) = if rep.errors.is_empty() {
+                let msg = if rep.skipped_formats == 0 {
+                    format!(
+                        "Updated metadata inside {}.",
+                        theme::plural(rep.updated_formats, "format", "formats")
+                    )
                 } else {
-                    (
-                        format!(
-                            "Embedded {} with {}: {}",
-                            theme::plural(rep.updated_formats, "format", "formats"),
-                            theme::plural(rep.errors.len(), "error", "errors"),
-                            rep.errors.join("; ")
-                        ),
-                        theme::StatusLevel::Error,
+                    format!(
+                        "Updated metadata inside {} ({} unsupported).",
+                        theme::plural(rep.updated_formats, "format", "formats"),
+                        rep.skipped_formats
                     )
                 };
-                Ok(Update::Catalogue(Library::open(&root)?, msg, level))
-            },
-        );
+                (msg, theme::StatusLevel::Success)
+            } else {
+                (
+                    format!(
+                        "Updated metadata inside {} with {}: {}",
+                        theme::plural(rep.updated_formats, "format", "formats"),
+                        theme::plural(rep.errors.len(), "error", "errors"),
+                        rep.errors.join("; ")
+                    ),
+                    theme::StatusLevel::Error,
+                )
+            };
+            Ok(Update::Catalogue(Library::open(&root)?, msg, level))
+        });
     }
 
     pub(crate) fn copy_books_to_library(&mut self, tx: &mut Tx, ids: Vec<i64>, delete_after: bool) {
@@ -1593,13 +1615,22 @@ impl State {
     }
 
     fn refresh(&mut self) {
+        self.refresh_with_notice(false);
+    }
+
+    fn refresh_explicit(&mut self) {
+        self.refresh_with_notice(true);
+    }
+
+    fn refresh_with_notice(&mut self, notify: bool) {
         if let Some(path) = self.root() {
             self.run("Refreshing library…", move || {
-                Ok(Update::Catalogue(
-                    Library::open(&path)?,
-                    String::new(),
-                    theme::StatusLevel::Info,
-                ))
+                let (msg, level) = if notify {
+                    ("Library refreshed.".into(), theme::StatusLevel::Success)
+                } else {
+                    (String::new(), theme::StatusLevel::Info)
+                };
+                Ok(Update::Catalogue(Library::open(&path)?, msg, level))
             });
         }
     }
@@ -1682,13 +1713,13 @@ impl State {
             dialog("Choose a folder for this book and its companion files"),
             move |s: &mut State, answer, _| {
                 if let Some(out) = s.picked(answer) {
-                    s.run("Saving book…", move || {
+                    s.run("Exporting book…", move || {
                         let options = bindery_catalogue::export::Options::desktop();
                         options
                             .save_book(&root, &book, &out)
                             .map_err(|e| e.to_string())?;
                         Ok(Update::Notice(
-                            format!("Saved “{}” to {}.", book.title, out.display()),
+                            format!("Exported “{}” to {}.", book.title, out.display()),
                             theme::StatusLevel::Success,
                         ))
                     });
@@ -1810,11 +1841,11 @@ impl State {
             dialog("Choose a folder for the selected books"),
             move |s: &mut State, answer, _| {
                 if let Some(out) = s.picked(answer) {
-                    s.run("Saving selected books…", move || {
+                    s.run("Exporting selected books…", move || {
                         let options = bindery_catalogue::export::Options::desktop();
                         let report = options.save_books(&root, &books, &out);
                         let mut message = format!(
-                            "Saved {} to {}.",
+                            "Exported {} to {}.",
                             theme::plural(report.saved, "book", "books"),
                             out.display()
                         );
@@ -1843,6 +1874,7 @@ impl State {
             .cloned()
             .collect();
         self.bulk_panel = None;
+        self.bulk_convert_combo.close();
         if candidates.is_empty() {
             self.set_error(format!(
                 "All selected books already have {} (or no convertible format).",

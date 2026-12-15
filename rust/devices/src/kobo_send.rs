@@ -741,4 +741,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn template_for_kepubify_rating_is_false_for_unrated_book() {
+        let make_book = |rating: f64| TransferBook {
+            file: PathBuf::from("book.epub"),
+            format: "epub".into(),
+            metadata: serde_json::json!({
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "rating": rating
+            }),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        assert!(!condition_matches("{rating}", &make_book(0.0)));
+        assert!(condition_matches("{rating}", &make_book(6.0)));
+    }
 }

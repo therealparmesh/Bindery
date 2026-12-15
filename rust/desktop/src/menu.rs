@@ -130,7 +130,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         Some("mod+r"),
         |s, _| {
             if s.library.is_some() && s.dismiss_editor() {
-                s.refresh();
+                s.refresh_explicit();
             }
         },
     ),
@@ -271,7 +271,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         Some("mod+shift+d"),
         |s, _| {
             if s.library.is_some() && s.return_to_catalogue() {
-                s.details_visible = !s.details_visible;
+                s.toggle_details_pane();
             }
         },
     ),

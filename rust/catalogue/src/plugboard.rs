@@ -102,6 +102,7 @@ pub fn apply_with_stored<'a>(
                     .filter(|n| *n > 0.)
                     .map(|n| n.to_string())
                     .unwrap_or_default(),
+                "pubdate" | "timestamp" | "last_modified" => format_datetime(v),
                 "authors" | "author" => book["authors"]
                     .as_array()
                     .into_iter()
@@ -142,17 +143,7 @@ pub fn apply_with_stored<'a>(
                     .as_str()
                     .unwrap_or_default()
                     .into(),
-                _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => {
-                    match v
-                        .as_str()
-                        .or_else(|| v.get("__value__").and_then(Value::as_str))
-                    {
-                        Some(s) if !s.is_empty() && s != "None" && !s.starts_with("0101-01-01") => {
-                            s.to_owned()
-                        }
-                        _ => String::new(),
-                    }
-                }
+                _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => format_datetime(v),
                 _ if custom_def.is_some_and(|d| d["datatype"] == "rating") => v
                     .as_f64()
                     .filter(|n| *n > 0.)
@@ -254,6 +245,26 @@ pub fn apply_with_stored<'a>(
         };
     }
     Ok(Cow::Owned(output))
+}
+
+fn format_datetime(v: &Value) -> String {
+    match v
+        .as_str()
+        .or_else(|| v.get("__value__").and_then(Value::as_str))
+    {
+        Some(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("none")
+                && !trimmed.starts_with("0101-01-01")
+            {
+                s.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
+    }
 }
 
 fn is_multiple_value(v: &Value) -> bool {
@@ -467,5 +478,62 @@ mod tests {
             out["user_metadata"]["#editors"]["#value#"],
             json!(["Alice", "Bob & Co"])
         );
+    }
+
+    #[test]
+    fn datetime_fields_filter_sentinels_and_preserve_real_dates() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["{title}{pubdate:| (|)}", "title"],
+                    ["{timestamp}", "publisher"],
+                    ["{date}", "author_sort"],
+                    ["{last_modified}", "title_sort"],
+                    ["{#read_at}", "comments"]
+                ]
+            }
+        });
+        for sentinel in [
+            json!("0101-01-01 00:00:00+00:00"),
+            json!("None"),
+            json!("none"),
+            json!(""),
+            json!({"__class__": "datetime.datetime", "__value__": "0101-01-01T00:00:00+00:00"}),
+        ] {
+            let book = json!({
+                "title": "Dune",
+                "pubdate": sentinel,
+                "timestamp": sentinel,
+                "last_modified": sentinel,
+                "user_metadata": {
+                    "#read_at": {"datatype": "datetime", "#value#": sentinel}
+                }
+            });
+            let out = apply(&book, &boards, "epub", "any device").unwrap();
+            assert_eq!(out["title"], "Dune");
+            assert_eq!(out["publisher"], "");
+            assert_eq!(out["author_sort"], "");
+            assert_eq!(out["title_sort"], "");
+            assert_eq!(out["comments"], "");
+        }
+
+        let real = json!({
+            "title": "Dune",
+            "pubdate": "1965-08-01 00:00:00+00:00",
+            "timestamp": {"__class__": "datetime.datetime", "__value__": "2024-05-01T12:00:00+00:00"},
+            "last_modified": "2024-06-02 08:30:00+00:00",
+            "user_metadata": {
+                "#read_at": {
+                    "datatype": "datetime",
+                    "#value#": {"__class__": "datetime.datetime", "__value__": "2025-01-15T00:00:00+00:00"}
+                }
+            }
+        });
+        let out = apply(&real, &boards, "epub", "any device").unwrap();
+        assert_eq!(out["title"], "Dune (1965-08-01 00:00:00+00:00)");
+        assert_eq!(out["publisher"], "2024-05-01T12:00:00+00:00");
+        assert_eq!(out["author_sort"], "2024-05-01T12:00:00+00:00");
+        assert_eq!(out["title_sort"], "2024-06-02 08:30:00+00:00");
+        assert_eq!(out["comments"], "2025-01-15T00:00:00+00:00");
     }
 }

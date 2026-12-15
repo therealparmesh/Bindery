@@ -108,10 +108,42 @@ fn formatted(value: &Value, sep: &str) -> String {
     }
 }
 
+fn format_datetime(value: &Value) -> String {
+    match value
+        .as_str()
+        .or_else(|| value.get("__value__").and_then(Value::as_str))
+    {
+        Some(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("none")
+                && !trimmed.starts_with("0101-01-01")
+            {
+                s.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
+    }
+}
+
 fn template_field(metadata: &Value, key: &str) -> String {
     let key = key.to_lowercase();
     match key.as_str() {
         "authors" | "author" => formatted(&metadata["authors"], " & "),
+        "rating" => match metadata["rating"].as_f64() {
+            Some(n) if n.is_finite() && n > 0.0 => format_series_index(n),
+            _ => String::new(),
+        },
+        "pubdate" | "timestamp" | "last_modified" | "date" => {
+            let field = if key == "date" {
+                "timestamp"
+            } else {
+                key.as_str()
+            };
+            format_datetime(&metadata[field])
+        }
         "id" => metadata["id"]
             .as_i64()
             .or_else(|| metadata["application_id"].as_i64())
@@ -161,12 +193,7 @@ fn template_field(metadata: &Value, key: &str) -> String {
                     Some(n) if n.is_finite() && n > 0.0 => format_series_index(n / 2.0),
                     _ => String::new(),
                 },
-                Some("datetime") => match meta["#value#"].as_str() {
-                    Some(s) if !s.is_empty() && s != "None" && !s.starts_with("0101-01-01") => {
-                        s.to_owned()
-                    }
-                    _ => String::new(),
-                },
+                Some("datetime") => format_datetime(&meta["#value#"]),
                 _ => {
                     let sep = if meta["display"]["is_names"] == true {
                         " & "
@@ -929,6 +956,78 @@ mod tests {
         assert_eq!(
             find_content_id(&conn, &unindexed, Some(folder::Storage::CardA)).unwrap(),
             Some("file:///mnt/sd/Dune.epub".into())
+        );
+    }
+
+    #[test]
+    fn templates_suppress_unrated_zero_and_sentinel_dates_and_unwrap_jsoncodec_datetime() {
+        let unrated = serde_json::json!({
+            "title": "Dune",
+            "rating": 0.0,
+            "pubdate": "0101-01-01 00:00:00+00:00",
+            "timestamp": "None",
+            "last_modified": {"__class__": "datetime.datetime", "__value__": "0101-01-01T00:00:00+00:00"},
+            "user_metadata": {
+                "#read_at": {
+                    "datatype": "datetime",
+                    "#value#": {"__class__": "datetime.datetime", "__value__": "0101-01-01T00:00:00+00:00"}
+                },
+                "#empty_date": {
+                    "datatype": "datetime",
+                    "#value#": "none"
+                }
+            }
+        });
+        assert_eq!(render_template("{rating}", &unrated, None).unwrap(), "");
+        assert_eq!(
+            render_template("{title}{rating:| - |}", &unrated, None).unwrap(),
+            "Dune"
+        );
+        assert_eq!(render_template("{pubdate}", &unrated, None).unwrap(), "");
+        assert_eq!(render_template("{timestamp}", &unrated, None).unwrap(), "");
+        assert_eq!(render_template("{date}", &unrated, None).unwrap(), "");
+        assert_eq!(
+            render_template("{last_modified}", &unrated, None).unwrap(),
+            ""
+        );
+        assert_eq!(render_template("{#read_at}", &unrated, None).unwrap(), "");
+        assert_eq!(
+            render_template("{#empty_date}", &unrated, None).unwrap(),
+            ""
+        );
+
+        let populated = serde_json::json!({
+            "title": "Dune",
+            "rating": 3.5,
+            "pubdate": "1965-08-01 00:00:00+00:00",
+            "timestamp": {"__class__": "datetime.datetime", "__value__": "2024-05-01T12:00:00+00:00"},
+            "last_modified": "2024-06-02 08:30:00+00:00",
+            "user_metadata": {
+                "#read_at": {
+                    "datatype": "datetime",
+                    "#value#": {"__class__": "datetime.datetime", "__value__": "2025-01-15T00:00:00+00:00"}
+                }
+            }
+        });
+        assert_eq!(
+            render_template("{rating}", &populated, None).unwrap(),
+            "3.5"
+        );
+        assert_eq!(
+            render_template("{pubdate}", &populated, None).unwrap(),
+            "1965-08-01 00:00:00+00:00"
+        );
+        assert_eq!(
+            render_template("{date}", &populated, None).unwrap(),
+            "2024-05-01T12:00:00+00:00"
+        );
+        assert_eq!(
+            render_template("{last_modified}", &populated, None).unwrap(),
+            "2024-06-02 08:30:00+00:00"
+        );
+        assert_eq!(
+            render_template("{#read_at}", &populated, None).unwrap(),
+            "2025-01-15T00:00:00+00:00"
         );
     }
 }

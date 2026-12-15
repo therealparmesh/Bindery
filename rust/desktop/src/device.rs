@@ -1758,40 +1758,7 @@ fn folder_card(s: &State, p: Palette) -> El {
         |s, _| s.update_mounted_metadata(),
     ));
     if d.model.is_some() {
-        if let Some(edit) = &d.storage_edit {
-            device_actions = device_actions
-                .child(
-                    text_field(
-                        edit,
-                        "mounted-storage-name",
-                        "Storage name",
-                        "Storage name…",
-                        p,
-                        !s.busy,
-                        |s: &mut State| {
-                            s.devices
-                                .storage_edit
-                                .as_mut()
-                                .unwrap_or(&mut s.scratch_edit)
-                        },
-                    )
-                    .w(200.),
-                )
-                .child(button(
-                    "mounted-cancel-name",
-                    "Cancel",
-                    p,
-                    !s.busy,
-                    |s, _| s.devices.storage_edit = None,
-                ))
-                .child(filled_button(
-                    "mounted-save-name",
-                    "Save name",
-                    p,
-                    !s.busy && !edit.text.trim().is_empty(),
-                    |s, _| s.rename_mounted(),
-                ));
-        } else {
+        if d.storage_edit.is_none() {
             device_actions = device_actions.child(button(
                 "mounted-rename",
                 "Rename storage",
@@ -1823,6 +1790,47 @@ fn folder_card(s: &State, p: Palette) -> El {
         },
     ));
     card_el = card_el.child(device_actions);
+    if d.model.is_some()
+        && let Some(edit) = &d.storage_edit
+    {
+        card_el = card_el.child(
+            row()
+                .gap(6.)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text_field(
+                        edit,
+                        "mounted-storage-name",
+                        "Storage name",
+                        "Storage name…",
+                        p,
+                        !s.busy,
+                        |s: &mut State| {
+                            s.devices
+                                .storage_edit
+                                .as_mut()
+                                .unwrap_or(&mut s.scratch_edit)
+                        },
+                    )
+                    .w(200.),
+                )
+                .child(button(
+                    "mounted-cancel-name",
+                    "Cancel",
+                    p,
+                    !s.busy,
+                    |s, _| s.devices.storage_edit = None,
+                ))
+                .child(filled_button(
+                    "mounted-save-name",
+                    "Save name",
+                    p,
+                    !s.busy && !edit.text.trim().is_empty(),
+                    |s, _| s.rename_mounted(),
+                )),
+        );
+    }
     let mut send_row = row().w_full().gap(6.).flex_wrap();
     if let Some(b) = s.book() {
         let dest_label = if d.model.is_some() {
@@ -2051,12 +2059,66 @@ fn reading_app_presets(s: &State, p: Palette) -> El {
     panel
 }
 
+pub(crate) fn format_driver_transport(transport: &str) -> &str {
+    match transport {
+        "MTP" => "Direct USB (MTP)",
+        "USB mass storage" => "USB drive",
+        "folder" => "Local folder",
+        "wireless" => "Wireless",
+        other => other,
+    }
+}
+
+pub(crate) fn format_driver_name(driver: &Driver) -> String {
+    if let Some(gui) = driver
+        .profile
+        .as_ref()
+        .map(|p| p.gui_name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return gui.to_owned();
+    }
+    let name = driver.name.trim();
+    if name.eq_ignore_ascii_case("SmartDevice App Interface") {
+        return "Wireless reading apps".to_owned();
+    }
+    if name.eq_ignore_ascii_case("Folder Device Interface") {
+        return "Connected folder".to_owned();
+    }
+    if name.eq_ignore_ascii_case("MTP Device Interface") {
+        return "MTP e-readers & tablets".to_owned();
+    }
+    let lower = name.to_ascii_lowercase();
+    for suffix in [
+        " device interface",
+        " app interface",
+        " interface",
+        " reader driver",
+        " driver",
+    ] {
+        if lower.ends_with(suffix) {
+            let trimmed = name[..name.len() - suffix.len()].trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    name.to_owned()
+}
+
 fn advanced_device_settings_card(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
     let mut list = col().w_full().pt(6.).gap(4.);
     for driver in &d.drivers {
-        list = list.child(muted(format!("{} ({})", driver.name, driver.transport), p));
+        list = list.child(muted(
+            format!(
+                "{} — {}",
+                format_driver_name(driver),
+                format_driver_transport(&driver.transport)
+            ),
+            p,
+        ));
     }
     let drivers_section = crate::theme::inset_panel(p).child(
         Collapsible::new(

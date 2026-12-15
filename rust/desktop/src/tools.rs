@@ -100,34 +100,45 @@ impl Tools {
     ) -> bool {
         self.repair.set_current_cover(book_id, image)
     }
+    pub(crate) fn close_popovers(&mut self) {
+        self.catalog_sort_open = false;
+        self.kind_select_open = false;
+        self.prefs.amazon_domain_open = false;
+        self.prefs.output_format_combo.close();
+        self.bulk.close_popovers();
+    }
+    fn set_tab(&mut self, tab: Tab) {
+        self.close_popovers();
+        self.tab = tab;
+    }
     pub(crate) fn open_bulk_tab(&mut self) {
-        self.tab = Tab::Bulk;
+        self.set_tab(Tab::Bulk);
     }
     pub(crate) fn open_columns_tab(&mut self) {
         self.confirm_delete_column = None;
-        self.tab = Tab::Columns;
+        self.set_tab(Tab::Columns);
     }
     pub(crate) fn open_virtual_libraries_tab(&mut self, current_query: &str) {
-        self.tab = Tab::VirtualLibraries;
+        self.set_tab(Tab::VirtualLibraries);
         if self.vl_query.text.is_empty() && !current_query.trim().is_empty() {
             self.vl_query = TextEdit::new(current_query);
         }
     }
     pub(crate) fn open_saved_searches_tab(&mut self, current_query: &str) {
-        self.tab = Tab::Searches;
+        self.set_tab(Tab::Searches);
         if !current_query.trim().is_empty() {
             self.search_query = TextEdit::new(current_query);
         }
     }
     pub(crate) fn open_manage_category(&mut self, field: &str, value: &str) {
-        self.tab = Tab::Categories;
+        self.set_tab(Tab::Categories);
         self.cat_field = field.to_owned();
         self.cat_old = TextEdit::new(value);
         self.cat_new = TextEdit::new("");
         self.confirm_delete_category = None;
     }
     pub(crate) fn select_preferences_tab(&mut self) {
-        self.tab = Tab::AddingPrefs;
+        self.set_tab(Tab::AddingPrefs);
     }
     pub(crate) fn set_trash(&mut self, formats: Vec<(i64, String)>, ids: Vec<i64>) {
         self.removed_formats = formats;
@@ -146,8 +157,7 @@ impl State {
         self.tools.confirm_empty_trash = false;
         self.tools.confirm_delete_column = None;
         self.tools.confirm_delete_category = None;
-        self.tools.catalog_sort_open = false;
-        self.tools.kind_select_open = false;
+        self.tools.close_popovers();
         self.focused_inputs.clear();
         self.clear_message();
         if !self.tools.prefs.loaded {
@@ -557,7 +567,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 ready && has_lib,
                                 |s| {
                                     s.tools.bulk.confirm = None;
-                                    s.tools.tab = Tab::Bulk;
+                                    s.tools.set_tab(Tab::Bulk);
                                 },
                             ))
                             .row(nav_row(
@@ -567,7 +577,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 ready && has_lib,
                                 |s| {
                                     s.tools.confirm_delete_category = None;
-                                    s.tools.tab = Tab::Categories;
+                                    s.tools.set_tab(Tab::Categories);
                                 },
                             ))
                             .row(nav_row(
@@ -586,7 +596,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 s.tools.tab == Tab::Searches,
                                 ready && has_lib,
                                 |s| {
-                                    s.tools.tab = Tab::Searches;
+                                    s.tools.set_tab(Tab::Searches);
                                     if s.tools.search_query.text.trim().is_empty()
                                         && !s.query.text.trim().is_empty()
                                     {
@@ -601,7 +611,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 ready && has_lib,
                                 |s| {
                                     s.tools.confirm_delete_column = None;
-                                    s.tools.tab = Tab::Columns;
+                                    s.tools.set_tab(Tab::Columns);
                                 },
                             )),
                     )
@@ -614,7 +624,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
                                 ready,
                                 |s| {
-                                    s.tools.tab = Tab::Library;
+                                    s.tools.set_tab(Tab::Library);
                                     s.refresh_trash();
                                 },
                             )),
@@ -631,7 +641,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                     if !s.tools.prefs.loaded {
                                         s.reload_prefs();
                                     }
-                                    s.tools.tab = Tab::AddingPrefs;
+                                    s.tools.set_tab(Tab::AddingPrefs);
                                 },
                             ))
                             .row(nav_row(
@@ -643,7 +653,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                     if !s.tools.prefs.loaded {
                                         s.reload_prefs();
                                     }
-                                    s.tools.tab = Tab::ConversionPrefs;
+                                    s.tools.set_tab(Tab::ConversionPrefs);
                                 },
                             ))
                             .row(nav_row(
@@ -655,7 +665,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                     if !s.tools.prefs.loaded {
                                         s.reload_prefs();
                                     }
-                                    s.tools.tab = Tab::MetadataPrefs;
+                                    s.tools.set_tab(Tab::MetadataPrefs);
                                 },
                             ))
                             .row(nav_row(
@@ -727,7 +737,7 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
                     "Back to maintenance",
                     p,
                     ready,
-                    |s, _| s.tools.tab = Tab::Library,
+                    |s, _| s.tools.set_tab(Tab::Library),
                 )),
         )
         .child(
@@ -832,7 +842,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     "Generate catalogue…",
                     p,
                     ready,
-                    |s, _| s.tools.tab = Tab::Catalogue,
+                    |s, _| s.tools.set_tab(Tab::Catalogue),
                 ))
                 .child(tonal_button(
                     "edition-repair",
@@ -841,7 +851,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     ready,
                     |s, _| {
                         s.reset_repair();
-                        s.tools.tab = Tab::Repair;
+                        s.tools.set_tab(Tab::Repair);
                     },
                 ))
                 .child(button(
@@ -1900,11 +1910,11 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
     if s.busy
         || s.shortcuts_open
         || s.popup_menu.is_some()
-        || s.tools.kind_select_open
-        || s.tools.catalog_sort_open
-        || s.tools.prefs.amazon_domain_open
-        || s.tools.prefs.output_format_combo.is_open()
-        || s.tools.bulk.has_open_popover()
+        || (s.library.is_some() && s.tools.tab == Tab::Columns && s.tools.kind_select_open)
+        || (s.library.is_some() && s.tools.tab == Tab::Catalogue && s.tools.catalog_sort_open)
+        || (s.tools.tab == Tab::MetadataPrefs && s.tools.prefs.amazon_domain_open)
+        || (s.tools.tab == Tab::ConversionPrefs && s.tools.prefs.output_format_combo.is_open())
+        || (s.library.is_some() && s.tools.tab == Tab::Bulk && s.tools.bulk.has_open_popover())
     {
         return false;
     }
@@ -1920,6 +1930,7 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
             s.tools.recover_folder = None;
             return true;
         }
+        s.tools.close_popovers();
         s.tools_visible = false;
         s.focused_inputs.clear();
         return true;

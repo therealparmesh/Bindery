@@ -246,7 +246,7 @@ impl State {
         self.tag_filters.clear();
         self.active_virtual_library = None;
         self.on_device_only = false;
-        self.selected = Some(id);
+        self.select(Some(id));
         self.filter();
         self.clear_message();
     }

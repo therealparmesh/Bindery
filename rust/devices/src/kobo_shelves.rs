@@ -1068,6 +1068,17 @@ mod tests {
                 .shelves
                 .is_empty()
         );
+
+        let template_prefs = json!({
+            "use_collections_template": true,
+            "collections_template": "{rating}"
+        });
+        assert!(
+            shelves_for_book(&template_prefs, false, &meta, None, &BTreeSet::new(), false)
+                .unwrap()
+                .shelves
+                .is_empty()
+        );
     }
 
     #[test]

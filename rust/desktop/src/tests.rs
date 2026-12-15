@@ -4147,3 +4147,256 @@ fn round2_bulk_summary_uses_human_field_names() {
         "raw keys leaked into summary: {summary:?}"
     );
 }
+
+#[test]
+fn round3_reveal_library_book_resets_previous_book_state_and_loads_cover() {
+    let (_dir, lib_path) = make_library(2);
+    let lib = Library::open(&lib_path).unwrap();
+    let book_a = &lib.books[0];
+    let book_b = &lib.books[1];
+    let (id_a, id_b) = (book_a.id, book_b.id);
+
+    let cover_a = lib_path.join(&book_a.directory).join("cover.jpg");
+    let cover_b = lib_path.join(&book_b.directory).join("cover.jpg");
+    image::RgbImage::from_pixel(40, 60, image::Rgb([30, 60, 180]))
+        .save(&cover_a)
+        .unwrap();
+    image::RgbImage::from_pixel(72, 96, image::Rgb([190, 50, 40]))
+        .save(&cover_b)
+        .unwrap();
+
+    let mut state = State {
+        images: Some(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
+        ..State::default()
+    };
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.select(Some(id_a));
+
+    let wait_cover = |s: &mut State| {
+        for _ in 0..400 {
+            s.poll_cover_loaders();
+            if s.cover.is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("detail cover loader timed out");
+    };
+    wait_cover(&mut state);
+    let cover_a_id = state.cover.as_ref().unwrap().id();
+    assert_eq!(state.cover_natural_size, [40.0, 60.0]);
+
+    // Populate per-book details state on Book A.
+    state.attachments = Some(crate::attachments::Pane::default());
+    state.confirming_removal = true;
+    state.format_change = Some(crate::attachments::FormatChange::Remove {
+        root: lib_path,
+        id: id_a,
+        fmt: "TXT".into(),
+    });
+    state.conversion_visible = true;
+    state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    state.cover_lightbox = true;
+    state
+        .convert_target_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(state.convert_target_combo.is_open());
+
+    // Jump to Book B via reveal_library_book (used by Full-Text Search & XTEINK X4).
+    state.reveal_library_book(id_b);
+
+    assert_eq!(state.selected, Some(id_b));
+    assert!(state.attachments.is_none());
+    assert!(!state.confirming_removal);
+    assert!(state.format_change.is_none());
+    assert!(!state.conversion_visible);
+    assert!(state.conversion_editor.is_none());
+    assert!(!state.cover_lightbox);
+    assert!(!state.convert_target_combo.is_open());
+
+    wait_cover(&mut state);
+    let cover_b_id = state.cover.as_ref().unwrap().id();
+    assert_ne!(
+        cover_a_id, cover_b_id,
+        "reveal_library_book must load Book B's cover instead of retaining Book A's"
+    );
+    assert_eq!(state.cover_natural_size, [72.0, 96.0]);
+}
+
+#[test]
+fn round3_cmd_shift_d_with_open_convert_combo_does_not_lock_library_keys() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 820.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let first_id = rt.state.selected.unwrap();
+    rt.state.conversion_visible = true;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (x, y) = rt
+        .find("convert-target-trigger")
+        .expect("convert-target-trigger");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.state.convert_target_combo.is_open());
+
+    // Cmd+Shift+D hides Details pane and closes the conversion target combobox.
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-toggle-details", tx)));
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(!rt.state.details_visible);
+    assert!(!rt.state.convert_target_combo.is_open());
+
+    // Library keyboard navigation remains responsive.
+    rt.key(rune::Key::Down.into());
+    rt.frame(0.5);
+    let second_id = rt.state.selected.unwrap();
+    assert_ne!(
+        first_id, second_id,
+        "Down arrow should navigate catalogue after Cmd+Shift+D"
+    );
+
+    // Even if convert_target_combo were left open while Details is hidden, mount gating prevents key lock.
+    rt.state
+        .convert_target_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(rt.state.convert_target_combo.is_open());
+    rt.key(rune::Key::Up.into());
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.selected,
+        Some(first_id),
+        "unmounted convert_target_combo must not block handle_library_key"
+    );
+}
+
+#[test]
+fn round3_cmd_comma_with_open_bulk_popover_does_not_lock_tools_keys() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let (x, y) = rt
+        .find("bulk-input-pubdate-picker")
+        .expect("bulk-input-pubdate-picker");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.state.tools.bulk.pubdate_field.is_picker_open());
+    assert!(rt.state.tools.bulk.has_open_popover());
+
+    // Cmd+, switches to Preferences and clears Bulk popovers.
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-preferences", tx)));
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.state.tools_visible);
+    assert!(!rt.state.tools.bulk.has_open_popover());
+    assert!(rt.find("prefs-adding-panel").is_some());
+
+    // Even if a Bulk popover flag were set while on Preferences, mount gating prevents handle_tools_key lock.
+    rt.state.tools.bulk.case_select_open = true;
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.tools_visible,
+        "Escape should close Library Tools even if an inactive Bulk tab popover flag is set"
+    );
+}
+
+#[test]
+fn round3_manual_refresh_shows_toast_and_background_refresh_is_silent() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.message, "Library refreshed.");
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+
+    rt.state.refresh();
+    drain_job(&mut rt.state);
+    assert!(
+        rt.state.message.is_empty(),
+        "background refresh should remain silent, got {:?}",
+        rt.state.message
+    );
+}
+
+#[test]
+fn round3_narrow_details_conversion_panel_and_driver_inventory_render_cleanly() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 1400.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.details_split = 0.72;
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    let (tx, ty) = rt
+        .find("convert-target-trigger")
+        .expect("convert-target-trigger");
+    assert!(
+        tx < 780.0 && ty < 1400.0,
+        "convert-target-trigger should fit inside narrow 780px window ({tx}, {ty})"
+    );
+
+    let (x, y) = rt.find("conv-sr-add").expect("conv-sr-add");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.find("conv-sr-pat-0").is_some());
+    assert!(rt.find("conv-sr-rep-0").is_some());
+    assert!(rt.find("conv-sr-del-0").is_some());
+
+    // Verify every driver label and transport avoids raw driver/interface jargon.
+    let drivers = bindery_devices::drivers();
+    assert!(!drivers.is_empty());
+    for driver in &drivers {
+        let name = crate::device::format_driver_name(driver);
+        let transport = crate::device::format_driver_transport(&driver.transport);
+        assert!(
+            !name.to_ascii_lowercase().contains("driver")
+                && !name.to_ascii_lowercase().contains("interface")
+                && !name.contains("SmartDevice"),
+            "driver name leaked jargon: {name:?} (from {:?})",
+            driver.name
+        );
+        assert!(
+            matches!(
+                transport,
+                "Direct USB (MTP)" | "USB drive" | "Local folder" | "Wireless"
+            ),
+            "unexpected transport label: {transport:?} (from {:?})",
+            driver.transport
+        );
+    }
+}

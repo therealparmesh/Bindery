@@ -268,7 +268,9 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
                     ready,
                     open_import_menu,
                 ))
-                .child(button("refresh", "Refresh", p, ready, |s, _| s.refresh()));
+                .child(button("refresh", "Refresh", p, ready, |s, _| {
+                    s.refresh_explicit()
+                }));
         }
     } else {
         bar = bar.child(el().grow(1.));
@@ -532,9 +534,11 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
     if s.popup_menu.is_some()
         || s.shortcuts_open
-        || s.cover_lightbox
-        || s.convert_target_combo.is_open()
-        || s.bulk_convert_combo.is_open()
+        || (s.cover_lightbox && s.cover.is_some() && s.book().is_some())
+        || (s.details_visible && s.conversion_visible && s.convert_target_combo.is_open())
+        || (s.bulk_panel == Some(BulkPanel::Convert)
+            && !s.selected_books.is_empty()
+            && s.bulk_convert_combo.is_open())
         || s.sort_select_open
     {
         return false;
@@ -573,7 +577,9 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         {
             s.confirming_removal = false;
             s.bulk_panel = None;
+            s.bulk_convert_combo.close();
             s.conversion_visible = false;
+            s.convert_target_combo.close();
             s.conversion_editor = None;
             s.saved_searches_open = false;
             s.format_change = None;
@@ -1984,7 +1990,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         "toggle-details-pane",
         "Details",
         s.details_visible,
-        |s: &mut State| s.details_visible = !s.details_visible,
+        |s: &mut State| s.toggle_details_pane(),
     ));
     filter_bar
         .child(Divider::vertical().build(kit).h(20.))
@@ -2205,7 +2211,10 @@ fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             "Cancel",
             p,
             !s.busy,
-            |s, _| s.bulk_panel = None,
+            |s, _| {
+                s.bulk_panel = None;
+                s.bulk_convert_combo.close();
+            },
         ))
 }
 
@@ -2226,7 +2235,10 @@ fn removal_confirmation(s: &State, p: Palette) -> El {
             "Cancel",
             p,
             !s.busy,
-            |s, _| s.bulk_panel = None,
+            |s, _| {
+                s.bulk_panel = None;
+                s.bulk_convert_combo.close();
+            },
         ))
         .action(danger_button(
             "bulk-confirm-remove-yes",
@@ -2803,7 +2815,12 @@ fn details_formats_section(
                         "Convert & add…",
                         p,
                         !s.busy && convertible,
-                        |s, _| s.conversion_visible = !s.conversion_visible,
+                        |s, _| {
+                            s.conversion_visible = !s.conversion_visible;
+                            if !s.conversion_visible {
+                                s.convert_target_combo.close();
+                            }
+                        },
                     )
                     .grow(1.),
                 )
@@ -2843,6 +2860,14 @@ fn details_formats_section(
                     .collect();
             let existing_formats: Vec<String> =
                 book.formats.iter().map(|f| f.name.clone()).collect();
+            let trigger = rune_kit::Select::new::<&str>("convert-target-value", &[])
+                .placeholder("Choose target format…")
+                .label("Target format")
+                .appearance(rune_kit::SelectAppearance::Field)
+                .fill()
+                .open(s.convert_target_combo.is_open())
+                .disabled(s.busy)
+                .trigger(kit);
             let combo = rune_kit::Combobox::new(
                 "convert-target",
                 &s.convert_target_combo,
@@ -2852,7 +2877,8 @@ fn details_formats_section(
             .label("Target format")
             .placeholder("Choose target format…")
             .search_placeholder(format!("Search {} output formats…", options.len()))
-            .width(260.)
+            .width(220.)
+            .trigger(trigger)
             .disabled(s.busy)
             .on_choose(move |s: &mut State, picked: &str, _| {
                 if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
@@ -2864,6 +2890,8 @@ fn details_formats_section(
                 }
             })
             .build(kit, overlays)
+            .w_full()
+            .min_w(0.)
             .on_focus_within_change(|s: &mut State, focused, _| {
                 s.set_input_focus("convert-target", focused)
             });

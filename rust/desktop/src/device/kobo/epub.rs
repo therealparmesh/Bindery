@@ -175,24 +175,21 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     controls = controls.child(
         rune_kit::Field::new()
             .label("Send formats, in priority order")
-            .control(
-                text_field(
-                    &e.formats,
-                    "kobo-format-order",
-                    "Send formats, in order",
-                    "kepub, epub, pdf",
-                    p,
-                    !s.busy,
-                    |s: &mut State| {
-                        if let Some(ed) = s.devices.kobo_epub.as_mut() {
-                            &mut ed.formats
-                        } else {
-                            &mut s.scratch_edit
-                        }
-                    },
-                )
-                .w(340.),
-            )
+            .control(text_field(
+                &e.formats,
+                "kobo-format-order",
+                "Send formats, in order",
+                "kepub, epub, pdf",
+                p,
+                !s.busy,
+                |s: &mut State| {
+                    if let Some(ed) = s.devices.kobo_epub.as_mut() {
+                        &mut ed.formats
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
+            ))
             .build(kit),
     );
     if opts.kepubify {

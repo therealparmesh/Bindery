@@ -340,49 +340,55 @@ pub fn view(s: &State, p: Palette) -> El {
                     .key(format!("conv-sr-row-{idx}"))
                     .flex_wrap()
                     .w_full()
-                    .center_y()
+                    .items_end()
                     .gap(6.)
                     .child(
-                        text_field(
-                            pat,
-                            format!("conv-sr-pat-{idx}"),
-                            "Text or pattern (regex) to find",
-                            "Text or pattern (regex) to find",
-                            p,
-                            ready,
-                            move |s: &mut State| {
-                                if let Some(ed) = s.conversion_editor.as_mut()
-                                    && let Some((p_edit, _)) = ed.sr_rules.get_mut(idx)
-                                {
-                                    p_edit
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )
-                        .grow(1.)
-                        .min_w(150.),
+                        Field::new()
+                            .label("Find")
+                            .control(text_field(
+                                pat,
+                                format!("conv-sr-pat-{idx}"),
+                                "Find",
+                                "Text or regular expression to find",
+                                p,
+                                ready,
+                                move |s: &mut State| {
+                                    if let Some(ed) = s.conversion_editor.as_mut()
+                                        && let Some((p_edit, _)) = ed.sr_rules.get_mut(idx)
+                                    {
+                                        p_edit
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
+                            ))
+                            .build(kit)
+                            .grow(1.)
+                            .min_w(150.),
                     )
                     .child(
-                        text_field(
-                            rep,
-                            format!("conv-sr-rep-{idx}"),
-                            "Replacement text",
-                            "Replacement text",
-                            p,
-                            ready,
-                            move |s: &mut State| {
-                                if let Some(ed) = s.conversion_editor.as_mut()
-                                    && let Some((_, r_edit)) = ed.sr_rules.get_mut(idx)
-                                {
-                                    r_edit
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )
-                        .grow(1.)
-                        .min_w(150.),
+                        Field::new()
+                            .label("Replace with")
+                            .control(text_field(
+                                rep,
+                                format!("conv-sr-rep-{idx}"),
+                                "Replace with",
+                                "Replacement text",
+                                p,
+                                ready,
+                                move |s: &mut State| {
+                                    if let Some(ed) = s.conversion_editor.as_mut()
+                                        && let Some((_, r_edit)) = ed.sr_rules.get_mut(idx)
+                                    {
+                                        r_edit
+                                    } else {
+                                        &mut s.scratch_edit
+                                    }
+                                },
+                            ))
+                            .build(kit)
+                            .grow(1.)
+                            .min_w(150.),
                     )
                     .child(button(
                         &format!("conv-sr-del-{idx}"),
