@@ -230,7 +230,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 |o| &mut o.disable_hyphenation,
             ));
             if !opts.disable_hyphenation {
-                let mut limits = row().gap(12.).flex_wrap();
+                let mut limits = row().w_full().gap(12.).flex_wrap();
                 for (i, (key, label, min)) in LIMITS.into_iter().enumerate() {
                     limits = limits.child(
                         rune_kit::Field::new()
@@ -260,7 +260,8 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                                     .key(key),
                             )
                             .build(kit)
-                            .w(310.),
+                            .grow(1.)
+                            .min_w(220.),
                     );
                 }
                 controls = controls.child(limits);

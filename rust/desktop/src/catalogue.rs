@@ -239,7 +239,7 @@ impl State {
     /// Reveal a single result even when the previous library filters excluded it.
     pub(crate) fn reveal_library_book(&mut self, id: i64) {
         self.close_devices();
-        self.tools_visible = false;
+        self.close_tools();
         self.full_text = None;
         self.focused_inputs.clear();
         self.query = TextEdit::new("");

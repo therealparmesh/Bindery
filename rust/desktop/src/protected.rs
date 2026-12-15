@@ -26,7 +26,7 @@ pub struct Pane {
 }
 impl State {
     pub fn open_protected(&mut self) {
-        self.tools_visible = false;
+        self.close_tools();
         self.close_devices();
         self.protected.visible = true;
         self.focused_inputs.clear();
@@ -122,7 +122,7 @@ pub fn view(s: &State, p: Palette) -> El {
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
-            if matches!(k.key, rune::Key::Escape) {
+            if crate::ui::is_plain_escape(k) {
                 s.protected = Pane::default();
                 return true;
             }

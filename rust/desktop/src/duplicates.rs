@@ -353,7 +353,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
-            if matches!(k.key, rune::Key::Escape) {
+            if crate::ui::is_plain_escape(k) {
                 s.finish_duplicate_review();
                 return true;
             }

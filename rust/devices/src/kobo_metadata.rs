@@ -108,44 +108,12 @@ fn formatted(value: &Value, sep: &str) -> String {
     }
 }
 
-fn is_undefined_datetime(trimmed: &str) -> bool {
-    use chrono::Datelike;
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.starts_with("0101-01-01")
-    {
-        return true;
-    }
-    let iso = if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
-        format!("{}T{}", &trimmed[..10], &trimmed[11..])
-    } else {
-        trimmed.to_owned()
-    };
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
-        return dt.with_timezone(&chrono::Utc).year() <= 101;
-    }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
-        if let Ok(dt) = chrono::DateTime::parse_from_str(&iso, fmt) {
-            return dt.with_timezone(&chrono::Utc).year() <= 101;
-        }
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M"))
-    {
-        return naive.year() <= 101;
-    }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d") {
-        return date.year() <= 101;
-    }
-    false
-}
-
 fn format_datetime(value: &Value) -> String {
     match value
         .as_str()
         .or_else(|| value.get("__value__").and_then(Value::as_str))
     {
-        Some(s) if !is_undefined_datetime(s.trim()) => s.to_owned(),
+        Some(s) if !bindery_catalogue::is_undefined_datetime(s) => s.to_owned(),
         _ => String::new(),
     }
 }
@@ -442,7 +410,7 @@ fn book_stat(rendered: &str) -> Option<Sql> {
 fn clean_pubdate(raw: Option<&str>) -> Option<String> {
     use chrono::Datelike;
     let s = raw?.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-01-01") {
+    if bindery_catalogue::is_undefined_datetime(s) {
         return None;
     }
     let iso = s.replace(' ', "T");
@@ -456,9 +424,15 @@ fn clean_pubdate(raw: Option<&str>) -> Option<String> {
             return (utc.year() > 101).then(|| utc.format("%Y-%m-%dT%H:%M:%SZ").to_string());
         }
     }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
-        return (naive.year() > 101)
-            .then(|| naive.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, fmt) {
+            return (naive.year() > 101)
+                .then(|| naive.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        }
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d") {
         return (date.year() > 101).then(|| format!("{date}T00:00:00Z"));
@@ -1084,11 +1058,21 @@ mod tests {
         assert_eq!(render_template("{#read_at}", &shifted, None).unwrap(), "");
 
         assert_eq!(clean_pubdate(Some("0100-12-31T18:00:00-06:00")), None);
+        assert_eq!(clean_pubdate(Some("0100-12-31 18:00")), None);
+        assert_eq!(clean_pubdate(Some("0100-12-31T18:00")), None);
         assert_eq!(clean_pubdate(Some("0101-01-01T00:00:00Z")), None);
         assert_eq!(clean_pubdate(Some("0100-12-31")), None);
         assert_eq!(
             clean_pubdate(Some("1965-08-01T00:00:00-06:00")),
             Some("1965-08-01T06:00:00Z".into())
+        );
+        assert_eq!(
+            clean_pubdate(Some("2024-05-01 18:30")),
+            Some("2024-05-01T18:30:00Z".into())
+        );
+        assert_eq!(
+            clean_pubdate(Some("2024-05-01T18:30")),
+            Some("2024-05-01T18:30:00Z".into())
         );
     }
 }

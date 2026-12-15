@@ -25,10 +25,7 @@ pub(crate) fn nullable_bool_false<'de, D: serde::Deserializer<'de>>(
 }
 
 pub(crate) fn format_sqlite_timestamp(v: Option<String>) -> String {
-    let Some(s) = v.filter(|s| {
-        let t = s.trim();
-        !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.starts_with("0101-01-01")
-    }) else {
+    let Some(s) = v.filter(|s| !bindery_catalogue::is_undefined_datetime(s)) else {
         return "None".into();
     };
     let iso = s.trim().replace(' ', "T");
@@ -325,7 +322,7 @@ impl TransferBook {
                         .map(str::to_owned)
                         .unwrap_or_else(|| v.to_string())
                 };
-                let val = if key == "pubdate" && (raw == "None" || raw.starts_with("0101-01-01")) {
+                let val = if key == "pubdate" && bindery_catalogue::is_undefined_datetime(&raw) {
                     String::new()
                 } else {
                     raw
@@ -514,6 +511,7 @@ impl TransferBook {
         }
         let day = self.metadata["pubdate"]
             .as_str()
+            .filter(|date| !bindery_catalogue::is_undefined_datetime(date))
             .and_then(|date| date.get(..10))
             .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
             .unwrap_or_else(|| chrono::Local::now().date_naive());
@@ -2949,5 +2947,45 @@ mod driver_prefs_tests {
                 .unwrap();
         assert_eq!(unrated_out["title"], "Dune");
         assert!(unrated_out["rating"].is_null());
+    }
+
+    #[test]
+    fn format_sqlite_timestamp_and_news_template_suppress_undefined_datetimes() {
+        for sentinel in [
+            "0100-12-31T18:00:00-06:00",
+            "0100-12-31 18:00",
+            "0101-01-01 00:00:00+00:00",
+            "None",
+            "",
+        ] {
+            assert_eq!(
+                format_sqlite_timestamp(Some(sentinel.into())),
+                "None",
+                "input={sentinel:?}"
+            );
+        }
+        assert_eq!(
+            format_sqlite_timestamp(Some("2024-05-01 12:30:00".into())),
+            "2024-05-01T12:30:00+00:00"
+        );
+        let today = chrono::Local::now().date_naive().format("%Y-%-m-%-d");
+        for sentinel in ["0100-12-31T18:00:00-06:00", "0100-12-31 18:00"] {
+            let news_book = TransferBook {
+                file: PathBuf::new(),
+                format: "epub".into(),
+                metadata: json!({
+                    "title": "Daily Paper",
+                    "tags": ["News"],
+                    "pubdate": sentinel
+                }),
+                plugboards: json!({}),
+                stored: Default::default(),
+                template_fields: Default::default(),
+            };
+            assert_eq!(
+                news_book.news_template().as_deref(),
+                Some(format!("{{title}}_{today}").as_str())
+            );
+        }
     }
 }

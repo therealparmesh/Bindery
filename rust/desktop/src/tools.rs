@@ -107,14 +107,17 @@ impl Tools {
         self.prefs.output_format_combo.close();
         self.bulk.close_popovers();
     }
-    pub(super) fn set_tab(&mut self, tab: Tab) {
-        self.close_popovers();
+    pub(super) fn clear_confirmations(&mut self) {
         self.confirm_empty_trash = false;
         self.confirm_delete_column = None;
         self.confirm_delete_category = None;
         self.recover_folder = None;
         self.bulk.confirm = None;
         self.repair.settings = None;
+    }
+    pub(super) fn set_tab(&mut self, tab: Tab) {
+        self.close_popovers();
+        self.clear_confirmations();
         self.tab = tab;
     }
     pub(crate) fn open_bulk_tab(&mut self) {
@@ -145,8 +148,19 @@ impl Tools {
         self.set_tab(Tab::AddingPrefs);
     }
     pub(crate) fn set_trash(&mut self, formats: Vec<(i64, String)>, ids: Vec<i64>) {
+        if formats.is_empty() && ids.is_empty() {
+            self.confirm_empty_trash = false;
+        }
         self.removed_formats = formats;
         self.removed = ids;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_recover_folder(&mut self, path: Option<std::path::PathBuf>) {
+        self.recover_folder = path;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_cat_old(&mut self, value: &str) {
+        self.cat_old = TextEdit::new(value);
     }
 }
 impl State {
@@ -157,18 +171,20 @@ impl State {
         self.tools.set_tab(tab);
     }
 
+    pub(crate) fn close_tools(&mut self) {
+        self.tools_visible = false;
+        self.conversion_editor = None;
+        self.tools.close_popovers();
+        self.tools.clear_confirmations();
+    }
+
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
         self.close_devices();
         self.conversion_editor = None;
-        self.tools.bulk.confirm = None;
-        self.tools.recover_folder = None;
+        self.tools.clear_confirmations();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
-        self.tools.confirm_empty_trash = false;
-        self.tools.confirm_delete_column = None;
-        self.tools.confirm_delete_category = None;
-        self.tools.repair.settings = None;
         self.tools.close_popovers();
         self.focused_inputs.clear();
         self.clear_message();
@@ -993,7 +1009,7 @@ fn duplicate_groups(
                         move |s, _| {
                             s.selected_books = ids.iter().copied().collect();
                             s.select(ids.first().copied());
-                            s.tools_visible = false;
+                            s.close_tools();
                             s.bulk_panel = Some(BulkPanel::Merge);
                         },
                     )),
@@ -1068,7 +1084,7 @@ fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
                             crate::dialog("Choose a folder of books to import"),
                             |s: &mut State, answer, _| {
                                 if let Some(dir) = s.picked(answer) {
-                                    s.tools_visible = false;
+                                    s.close_tools();
                                     s.import_folder_recursive(&dir);
                                 }
                             },
@@ -1388,7 +1404,7 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                             ready,
                             move |s, _| {
                                 s.query = TextEdit::new(&apply);
-                                s.tools_visible = false;
+                                s.close_tools();
                                 s.page = 0;
                                 s.filter();
                             },
@@ -1574,11 +1590,13 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                 let mut line = row()
                     .key(format!("col-row-{}", col_info.key))
                     .w_full()
+                    .min_w(0.)
                     .center_y()
                     .gap(8.)
+                    .flex_wrap()
                     .child(title_sm(&col_info.name, p))
                     .child(badge(type_badge, BadgeTone::Neutral, p))
-                    .child(muted(&col_info.key, p).grow(1.));
+                    .child(muted(&col_info.key, p).grow(1.).min_w(0.));
                 if confirming {
                     let k = key_del;
                     let col_name = col_info.name.clone();
@@ -1886,7 +1904,7 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 .disabled(!ready)
                                 .on_press(move |s: &mut State| {
                                     s.active_virtual_library = Some(apply_name.clone());
-                                    s.tools_visible = false;
+                                    s.close_tools();
                                     s.page = 0;
                                     s.filter();
                                 })
@@ -1924,17 +1942,21 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
     {
         return false;
     }
-    if !k.mods.ctrl
-        && !k.mods.alt
-        && !k.mods.cmd
-        && !k.mods.logo
-        && !k.mods.shift
-        && matches!(k.key, rune::Key::Escape)
-    {
+    if crate::ui::is_plain_escape(k) {
+        let is_global_pref = matches!(
+            s.tools.tab,
+            Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
+        );
+        if s.library.is_none() && !is_global_pref && s.tools.recover_folder.is_some() {
+            s.tools.recover_folder = None;
+            return true;
+        }
+        let has_trash_confirm = s.tools.confirm_empty_trash
+            && (!s.tools.removed.is_empty() || !s.tools.removed_formats.is_empty());
         match s.tools.tab {
             Tab::Library
                 if s.library.is_some()
-                    && (s.tools.confirm_empty_trash || s.tools.recover_folder.is_some()) =>
+                    && (has_trash_confirm || s.tools.recover_folder.is_some()) =>
             {
                 s.tools.confirm_empty_trash = false;
                 s.tools.recover_folder = None;
@@ -1944,9 +1966,14 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
                 s.tools.confirm_delete_column = None;
                 return true;
             }
-            Tab::Categories if s.library.is_some() && s.tools.confirm_delete_category.is_some() => {
+            Tab::Categories if s.library.is_some() => {
+                let current_old = s.tools.cat_old.text.trim();
+                let active_confirm = !current_old.is_empty()
+                    && s.tools.confirm_delete_category.as_deref() == Some(current_old);
                 s.tools.confirm_delete_category = None;
-                return true;
+                if active_confirm {
+                    return true;
+                }
             }
             Tab::ConversionPrefs if s.conversion_editor.is_some() => {
                 s.conversion_editor = None;
@@ -1960,9 +1987,7 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
             }
             _ => {}
         }
-        s.tools.close_popovers();
-        s.conversion_editor = None;
-        s.tools_visible = false;
+        s.close_tools();
         s.focused_inputs.clear();
         return true;
     }

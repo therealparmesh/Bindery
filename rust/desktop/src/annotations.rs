@@ -756,7 +756,12 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
         .w_full()
         .center_y()
         .gap(6.)
-        .child(title_sm(ann.book_title.clone(), p).grow(1.))
+        .child(
+            title_sm(ann.book_title.clone(), p)
+                .grow(1.)
+                .min_w(0.)
+                .truncate(),
+        )
         .child(badge(&ann.format, BadgeTone::Primary, p))
         .child(badge(
             display_annot_type(&ann.annot_type),
@@ -990,7 +995,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
-            if matches!(k.key, rune::Key::Escape) {
+            if crate::ui::is_plain_escape(k) {
                 if let Some(a) = s.annotations.as_mut() {
                     if a.editing.is_some() {
                         a.editing = None;

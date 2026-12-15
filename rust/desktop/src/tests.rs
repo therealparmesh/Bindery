@@ -3693,7 +3693,7 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
         "Key::Command('f') must focus search input"
     );
 
-    // 3. Escape works even while a library input is focused and clears conversion_editor too.
+    // 3. Escape works even while a library input is focused and steps back one layer at a time.
     rt.state.conversion_visible = true;
     rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
         Default::default(),
@@ -3701,11 +3701,17 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
     rt.state.saved_searches_open = true;
     rt.key(rune::Key::Escape.into());
     rt.frame(0.5);
-    assert!(!rt.state.conversion_visible);
     assert!(
         rt.state.conversion_editor.is_none(),
-        "Escape must clear conversion_editor alongside conversion_visible"
+        "first Escape must clear nested conversion_editor"
     );
+    assert!(
+        rt.state.conversion_visible,
+        "first Escape must keep conversion_visible open until next Escape"
+    );
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.conversion_visible);
     assert!(!rt.state.saved_searches_open);
 
     // 4. Key::Command('a') selects all books when no input is focused, but not inside search.
@@ -4648,4 +4654,449 @@ fn round4_status_banners_pinned_outside_scroll_viewports() {
     rt.state.duplicate_review = Some(batch);
     rt.state.set_error("Duplicates status pinned.");
     assert_pinned_outside(&mut rt, "duplicates-scroll", "duplicates-status");
+}
+
+#[test]
+fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+
+    // 1. With no library open, Escape in Tools dismisses recover_folder before closing Tools.
+    rt.state.open_tools();
+    rt.state.tools.set_recover_folder(Some(lib_path.clone()));
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("confirm-rebuild").is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "first Escape must dismiss recover_folder confirmation when library.is_none()"
+    );
+    assert!(rt.find("confirm-rebuild").is_none());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.tools_visible);
+
+    // 2. close_tools() clears conversion_editor when leaving Tools via primary navigation,
+    //    and toggling convert-library off in Library also clears conversion_editor.
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_tools();
+    rt.state.tools.set_tab(crate::tools::Tab::ConversionPrefs);
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.state.close_tools();
+    assert!(!rt.state.tools_visible);
+    assert!(
+        rt.state.conversion_editor.is_none(),
+        "close_tools must clear conversion_editor"
+    );
+
+    rt.state.details_visible = true;
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    let (cx, cy) = rt.find("convert-library").expect("convert-library");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+    assert!(!rt.state.conversion_visible);
+    assert!(
+        rt.state.conversion_editor.is_none(),
+        "toggling convert-library off must clear conversion_editor"
+    );
+
+    // 3. Clearing trash via set_trash clears confirm_empty_trash so Escape closes Tools directly.
+    rt.state.open_tools();
+    rt.state.tools.set_tab(crate::tools::Tab::Library);
+    rt.state.tools.set_trash(vec![], vec![1]);
+    rt.invalidate();
+    rt.frame(0.5);
+    let (tx, ty) = rt.find("trash-empty-start").expect("trash-empty-start");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.5);
+    assert!(rt.find("trash-confirm-empty").is_some());
+    rt.state.tools.set_trash(vec![], vec![]);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.tools_visible,
+        "stale confirm_empty_trash after set_trash(empty) must not swallow Escape"
+    );
+
+    // 4. Stale confirm_delete_category mismatch does not swallow Escape.
+    rt.state.open_tools();
+    rt.state.tools.open_manage_category("tags", "fiction");
+    rt.invalidate();
+    rt.frame(0.5);
+    let (dx, dy) = rt.find("cat-delete").expect("cat-delete");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.5);
+    assert!(rt.find("cat-confirm-delete").is_some());
+    rt.state.tools.set_cat_old("other");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("cat-confirm-delete").is_none());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.tools_visible,
+        "mismatched confirm_delete_category must not swallow Escape"
+    );
+}
+
+#[test]
+fn round5_nested_library_escape_and_modified_escape_fullscreen() {
+    let (dir, lib_path) = make_library(2);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book_id = rt.state.selected.unwrap();
+
+    // 1. Nested Library Escape: attachments.confirm clears before attachments pane.
+    let mut att = crate::attachments::Pane::default();
+    att.confirm = true;
+    rt.state.attachments = Some(att);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.attachments.as_ref().is_some_and(|a| !a.confirm),
+        "first Escape must clear attachments.confirm while keeping attachments pane open"
+    );
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.attachments.is_none(),
+        "second Escape must close attachments pane"
+    );
+
+    // 2. Nested Library Escape: conversion_editor clears before conversion_visible.
+    rt.state.conversion_visible = true;
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.conversion_visible);
+    assert!(rt.state.conversion_editor.is_none());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.conversion_visible);
+
+    // 3. Modified Shift+Escape is ignored on all full-screen views; plain Escape closes them.
+    let mut shifted_esc = rune::KeyEvent::from(rune::Key::Escape);
+    shifted_esc.mods.shift = true;
+
+    // Export settings
+    crate::export_settings::Editor::open(&mut rt.state);
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(shifted_esc.clone());
+    rt.frame(0.5);
+    assert!(rt.state.export_editor.is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.export_editor.is_none());
+
+    // Annotations
+    rt.state.annotations = Some(crate::annotations::Pane::new(Some(book_id)));
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(shifted_esc.clone());
+    rt.frame(0.5);
+    assert!(rt.state.annotations.is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.annotations.is_none());
+    drain_job(&mut rt.state);
+
+    // Duplicates
+    let dup_file = dir.path().join("ShiftEscDup.txt");
+    fs::write(&dup_file, "duplicate test").unwrap();
+    let mut batch = crate::duplicates::Batch::default();
+    batch.consider(&lib_path, &dup_file, None).unwrap();
+    batch.consider(&lib_path, &dup_file, None).unwrap();
+    rt.state.duplicate_review = Some(batch);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(shifted_esc.clone());
+    rt.frame(0.5);
+    assert!(rt.state.duplicate_review.is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.duplicate_review.is_none());
+
+    // Full-text search
+    rt.state.full_text = Some(crate::full_text::Pane::default());
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(shifted_esc.clone());
+    rt.frame(0.5);
+    assert!(rt.state.full_text.is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.full_text.is_none());
+
+    // Metadata editor
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(shifted_esc.clone());
+    rt.frame(0.5);
+    assert!(rt.state.editor.is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.editor.is_none());
+
+    // Protected import
+    rt.state.open_protected();
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(shifted_esc);
+    rt.frame(0.5);
+    assert!(rt.state.protected.visible);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.protected.visible);
+}
+
+#[test]
+fn round5_devices_stale_confirmations_and_xteink_collapse() {
+    let (_dir, lib_path) = make_library(1);
+    let device_dir = tempfile::tempdir().unwrap();
+    fs::write(device_dir.path().join("one.epub"), b"epub1").unwrap();
+    fs::write(device_dir.path().join("two.epub"), b"epub2").unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.devices.visible = true;
+    rt.state.devices.kobo_visibility = Some(Default::default());
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![
+            bindery_devices::DeviceBook {
+                title: "Book One".into(),
+                authors: vec!["Author".into()],
+                path: "one.epub".into(),
+                uuid: None,
+                application_id: None,
+                collections: vec![],
+                kobo: None,
+            },
+            bindery_devices::DeviceBook {
+                title: "Book Two".into(),
+                authors: vec!["Author".into()],
+                path: "two.epub".into(),
+                uuid: None,
+                application_id: None,
+                collections: vec![],
+                kobo: None,
+            },
+        ],
+        None,
+    );
+    assert!(
+        rt.state.devices.kobo_visibility.is_none(),
+        "set_mounted_folder -> clear_mounted_editors must clear kobo_visibility"
+    );
+    rt.state.devices.mounted_selected = Some(0);
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Arm mounted removal on Book One, then select Book Two -> confirmation clears and Escape closes Devices.
+    let (rx, ry) = rt.find("mounted-remove").expect("mounted-remove");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert!(rt.find("mounted-confirm-remove-box").is_some());
+
+    let (bx, by) = rt.find("mounted-book-1").expect("mounted-book-1");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.5);
+    assert!(
+        rt.find("mounted-confirm-remove-box").is_none(),
+        "selecting another mounted book must clear confirm_mounted"
+    );
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.devices.visible,
+        "Escape must close Devices when mounted confirmation was cleared on selection change"
+    );
+
+    // 2. Collapsing XTEINK panel clears armed confirm, and a collapsed confirm never swallows Escape.
+    rt.state.devices.disconnect_folder();
+    rt.state.devices.visible = true;
+    rt.state.devices.arm_xteink_test_confirm(true);
+    rt.invalidate();
+    rt.frame(0.5);
+    let xrect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("xteink-panel"))
+        .expect("xteink-panel")
+        .rect;
+    rt.pointer_down(xrect[0] + 24., xrect[1] + 12.);
+    rt.pointer_up(xrect[0] + 24., xrect[1] + 12.);
+    rt.frame(0.5);
+    assert!(
+        !rt.state.devices.has_xteink_confirm(),
+        "collapsing XTEINK Collapsible must clear confirm"
+    );
+
+    // Even if confirm were somehow armed while collapsed, Escape must close Devices directly.
+    rt.state.devices.arm_xteink_test_confirm(false);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        !rt.state.devices.visible,
+        "hidden XTEINK confirm while collapsed must not swallow Escape"
+    );
+    assert!(!rt.state.devices.has_xteink_confirm());
+}
+
+#[test]
+fn round5_responsive_780x520_welcome_and_narrow_layouts() {
+    let (_dir, lib_path) = make_library(3);
+
+    // 1. Welcome screen at 780x520 with 5 recent libraries renders cleanly and scrolls.
+    let recent: Vec<PathBuf> = (0..5)
+        .map(|i| lib_path.with_file_name(format!("Recent Library {i}")))
+        .collect();
+    let mut rt = rune::Runtime::new(
+        State {
+            recent_libraries: recent,
+            ..State::default()
+        },
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.5);
+    let elements = rt.elements();
+    let pane = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("pane-welcome"))
+        .expect("pane-welcome")
+        .rect;
+    let first_recent = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("welcome-recent-0"))
+        .expect("welcome-recent-0")
+        .rect;
+    let last_recent_before = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("welcome-recent-4"))
+        .expect("welcome-recent-4")
+        .rect;
+    assert!(
+        first_recent[1] >= pane[1],
+        "welcome top content must not clip above pane-welcome: {first_recent:?} vs {pane:?}"
+    );
+    assert!(
+        last_recent_before[0] + last_recent_before[2] <= 781.0,
+        "welcome card must fit within 780px width"
+    );
+    rt.wheel(pane[0] + pane[2] * 0.5, pane[1] + pane[3] * 0.5, -400.);
+    rt.frame(0.5);
+    rt.frame(0.5);
+    let last_recent_after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("welcome-recent-4"))
+        .expect("welcome-recent-4")
+        .rect;
+    assert!(
+        last_recent_after[1] < last_recent_before[1],
+        "pane-welcome should scroll to reveal lower recent libraries at 520px height"
+    );
+
+    // 2. Catalogue footer wraps cleanly at narrow 780x520 with details pane open.
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.details_visible = true;
+    rt.state.details_split = 0.45;
+    rt.invalidate();
+    rt.frame(0.5);
+    let elements = rt.elements();
+    let footer = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("catalogue-footer"))
+        .expect("catalogue-footer")
+        .rect;
+    let sel_all = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("select-all-books"))
+        .expect("select-all-books")
+        .rect;
+    assert!(
+        sel_all[0] + sel_all[2] <= footer[0] + footer[2] + 1.0,
+        "select-all-books ({sel_all:?}) must stay inside catalogue-footer ({footer:?})"
+    );
+
+    // 3. Annotations item card with a very long title stays within 780px width.
+    let book_id = rt.state.selected.unwrap();
+    let mut ann_pane = crate::annotations::Pane::new(Some(book_id));
+    ann_pane.items.push(bindery_catalogue::annotations::Annotation {
+        id: 1,
+        book_id,
+        book_title: "An Extraordinarily Long Book Title That Should Truncate Cleanly Without Pushing Format Badges Off Screen".into(),
+        format: "EPUB".into(),
+        user_type: "local".into(),
+        user: "viewer".into(),
+        timestamp: 0.0,
+        annot_id: "ann-1".into(),
+        annot_type: "highlight".into(),
+        title: String::new(),
+        highlighted_text: "Sample quote".into(),
+        notes: String::new(),
+        color: String::new(),
+        location: "Chapter 12".into(),
+        raw_data: serde_json::json!({}),
+    });
+    rt.state.annotations = Some(ann_pane);
+    rt.invalidate();
+    rt.frame(0.5);
+    let ann_card = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("ann-item-1"))
+        .expect("ann-item-1")
+        .rect;
+    assert!(
+        ann_card[0] + ann_card[2] <= 781.0,
+        "annotation_item_card ({ann_card:?}) must stay within 780px width"
+    );
+    rt.state.annotations = None;
 }

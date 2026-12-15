@@ -17,7 +17,7 @@ pub struct Pane {
     name: TextEdit,
     selected: Option<String>,
     replace: bool,
-    confirm: bool,
+    pub(crate) confirm: bool,
 }
 impl Default for Pane {
     fn default() -> Self {

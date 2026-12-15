@@ -62,8 +62,21 @@ pub fn apply_with_stored<'a>(
         let Some(field) = op[1].as_str() else {
             continue;
         };
-        let escape_names =
-            field == "authors" || output["user_metadata"][field]["display"]["is_names"] == true;
+        let escape_names = field == "authors"
+            || (field.starts_with('#')
+                && output["user_metadata"]
+                    .get(field)
+                    .and_then(Value::as_object)
+                    .is_some_and(|meta| {
+                        let is_mult = meta.get("is_multiple").is_some_and(is_multiple_value)
+                            || meta.get("is_multiple2").is_some_and(is_multiple_value);
+                        is_mult
+                            && meta
+                                .get("display")
+                                .and_then(|d| d.get("is_names"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                    }));
         let lookup = |key: &str| -> Result<String> {
             let key = match key.to_lowercase().as_str() {
                 "date" => "timestamp".to_owned(),
@@ -252,44 +265,12 @@ pub fn apply_with_stored<'a>(
     Ok(Cow::Owned(output))
 }
 
-fn is_undefined_datetime(trimmed: &str) -> bool {
-    use chrono::Datelike;
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.starts_with("0101-01-01")
-    {
-        return true;
-    }
-    let iso = if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
-        format!("{}T{}", &trimmed[..10], &trimmed[11..])
-    } else {
-        trimmed.to_owned()
-    };
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
-        return dt.with_timezone(&chrono::Utc).year() <= 101;
-    }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
-        if let Ok(dt) = chrono::DateTime::parse_from_str(&iso, fmt) {
-            return dt.with_timezone(&chrono::Utc).year() <= 101;
-        }
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M"))
-    {
-        return naive.year() <= 101;
-    }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d") {
-        return date.year() <= 101;
-    }
-    false
-}
-
 fn format_datetime(v: &Value) -> String {
     match v
         .as_str()
         .or_else(|| v.get("__value__").and_then(Value::as_str))
     {
-        Some(s) if !is_undefined_datetime(s.trim()) => s.to_owned(),
+        Some(s) if !crate::is_undefined_datetime(s) => s.to_owned(),
         _ => String::new(),
     }
 }
@@ -599,5 +580,49 @@ mod tests {
         assert_eq!(out["authors"], json!(["Alice", "Carol & Sons"]));
         assert_eq!(out["title"], "Bob & Co");
         assert_eq!(out["publisher"], "Alice & Carol & Sons");
+    }
+
+    #[test]
+    fn non_multiple_is_names_custom_column_does_not_double_ampersand() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["{authors}", "#single_name"],
+                    ["{#editors}", "#single_editor"]
+                ]
+            }
+        });
+        let book = json!({
+            "title": "Dune",
+            "authors": ["Bob & Co"],
+            "user_metadata": {
+                "#editors": {
+                    "datatype": "text",
+                    "is_multiple": {"ui_to_list": "&", "list_to_ui": " & ", "cache_to_list": "|"},
+                    "display": {"is_names": true},
+                    "#value#": ["Alice", "Carol & Sons"]
+                },
+                "#single_name": {
+                    "datatype": "text",
+                    "is_multiple": {},
+                    "display": {"is_names": true},
+                    "#value#": ""
+                },
+                "#single_editor": {
+                    "datatype": "text",
+                    "display": {"is_names": true},
+                    "#value#": ""
+                }
+            }
+        });
+        let out = apply(&book, &boards, "epub", "any device").unwrap();
+        assert_eq!(
+            out["user_metadata"]["#single_name"]["#value#"],
+            json!("Bob & Co")
+        );
+        assert_eq!(
+            out["user_metadata"]["#single_editor"]["#value#"],
+            json!("Alice & Carol & Sons")
+        );
     }
 }

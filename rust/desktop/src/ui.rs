@@ -207,11 +207,11 @@ fn navigation_tabs(s: &State, p: Palette) -> El {
             s.protected = Default::default();
             match idx {
                 0 => {
-                    s.tools_visible = false;
+                    s.close_tools();
                     s.close_devices();
                 }
                 1 => {
-                    s.tools_visible = false;
+                    s.close_tools();
                     s.show_devices();
                 }
                 _ => {
@@ -423,6 +423,7 @@ fn library_pane(
 }
 
 fn welcome(s: &State, p: Palette) -> El {
+    let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let mut card_body = elevated_card(p)
         .w(500.)
@@ -471,7 +472,6 @@ fn welcome(s: &State, p: Palette) -> El {
                 )),
         );
     if !s.recent_libraries.is_empty() {
-        let kit = theme::kit_ref(p);
         let mut recent = theme::inset_panel(p)
             .key("welcome-recent-libraries")
             .gap(4.)
@@ -507,10 +507,30 @@ fn welcome(s: &State, p: Palette) -> El {
         .key("pane-welcome")
         .grow(1.)
         .w_full()
+        .min_h(0.)
         .padding(24.)
         .fill(p.surface)
-        .center()
-        .child(card_body)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .grow(1.)
+                .shrink_by(0.)
+                .center()
+                .child(card_body),
+        )
+        .scroll_bar(kit)
+}
+
+pub(crate) fn is_plain_escape(k: &rune::KeyEvent) -> bool {
+    matches!(k.key, rune::Key::Escape)
+        && !k.mods.ctrl
+        && !k.mods.alt
+        && !k.mods.cmd
+        && !k.mods.logo
+        && !k.mods.shift
 }
 
 pub(crate) fn is_plain_cmd(k: &rune::KeyEvent, ch: char) -> bool {
@@ -560,13 +580,18 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         tx.focus("search", true);
         return true;
     }
-    if !k.mods.ctrl
-        && !k.mods.alt
-        && !k.mods.cmd
-        && !k.mods.logo
-        && !k.mods.shift
-        && matches!(k.key, rune::Key::Escape)
-    {
+    if is_plain_escape(k) {
+        if let Some(a) = s.attachments.as_mut()
+            && a.confirm
+        {
+            a.confirm = false;
+            return true;
+        }
+        if s.conversion_visible && s.conversion_editor.is_some() {
+            s.conversion_editor = None;
+            s.focused_inputs.clear();
+            return true;
+        }
         if s.confirming_removal
             || s.bulk_panel.is_some()
             || s.conversion_visible
@@ -637,6 +662,10 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
                     s.conversion_visible = true;
                 } else {
                     s.conversion_visible = !s.conversion_visible;
+                    if !s.conversion_visible {
+                        s.convert_target_combo.close();
+                        s.conversion_editor = None;
+                    }
                 }
                 return true;
             }
@@ -2060,7 +2089,7 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
             Some("move") => s.copy_books_to_library(tx, s.selected_book_ids(), true),
             Some("save") => s.bulk_save_to_disk(tx),
             Some("send-device") => {
-                s.tools_visible = false;
+                s.close_tools();
                 s.protected = Default::default();
                 s.show_devices();
             }
@@ -2098,7 +2127,7 @@ fn bulk_actions(s: &State, p: Palette) -> El {
             p,
             !s.busy,
             |s, _| {
-                s.tools_visible = false;
+                s.close_tools();
                 s.protected = Default::default();
                 s.show_devices();
             },
@@ -2327,6 +2356,7 @@ fn catalogue_footer(s: &State, lib: &crate::Library, p: Palette) -> El {
         .px(14.)
         .py(8.)
         .gap(6.)
+        .flex_wrap()
         .fill(p.surface_container_low)
         .child(muted(count_summary, p).grow(1.))
         .child({
@@ -2820,6 +2850,7 @@ fn details_formats_section(
                             s.conversion_visible = !s.conversion_visible;
                             if !s.conversion_visible {
                                 s.convert_target_combo.close();
+                                s.conversion_editor = None;
                             }
                         },
                     )

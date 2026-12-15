@@ -574,7 +574,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
-            if matches!(k.key, rune::Key::Escape) {
+            if crate::ui::is_plain_escape(k) {
                 if let Some(ed) = s.export_editor.as_mut()
                     && ed.rules.is_some()
                 {

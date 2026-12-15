@@ -180,7 +180,7 @@ impl State {
         }
         self.devices.conversion = Some(prompt);
         if !self.devices.visible {
-            self.tools_visible = false;
+            self.close_tools();
             self.protected = Default::default();
             self.devices.visible = true;
             self.set_info("Format conversion is required before sending to this reader.");

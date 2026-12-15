@@ -1410,12 +1410,68 @@ fn normalize_datetime_inner(raw: &str, shift_utc_midnight: bool) -> Result<Strin
     Err("Enter a valid date (YYYY-MM-DD, YYYY-MM, YYYY, or ISO timestamp)".into())
 }
 
+/// Return whether a date/datetime string represents an empty or Calibre undefined sentinel
+/// (`0101-01-01 UTC` or any timezone-shifted / naive representation with year `<= 101`).
+pub fn is_undefined_datetime(raw: &str) -> bool {
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.starts_with("0101-01-01")
+        || trimmed.starts_with("0101-")
+        || trimmed == "0101"
+    {
+        return true;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.with_timezone(&Utc).year() <= 101;
+    }
+    if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
+        let iso = format!("{}T{}", &trimmed[..10], &trimmed[11..]);
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+            return dt.with_timezone(&Utc).year() <= 101;
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M%:z",
+        "%Y-%m-%d %H:%M%:z",
+        "%Y-%m-%dT%H:%M%z",
+        "%Y-%m-%d %H:%M%z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return dt.with_timezone(&Utc).year() <= 101;
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return naive.year() <= 101;
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return date.year() <= 101;
+    }
+    false
+}
+
 /// Format a stored `pubdate` / `datetime` string for display as a calendar date (`YYYY-MM-DD`)
 /// without ever shifting a UTC-midnight date back by one day in Western timezones.
 pub fn display_date(raw: &str) -> String {
     use chrono::{DateTime, Local, Timelike, Utc};
     let s = raw.trim();
-    if s.is_empty() || s.starts_with("0101-") {
+    if is_undefined_datetime(s) {
         return String::new();
     }
     let iso = normalize_iso_string(s);
@@ -1449,5 +1505,42 @@ impl Import {
             );
         }
         (self.fields, self.cover)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UNDEFINED_DATE, display_date, is_undefined_datetime};
+
+    #[test]
+    fn is_undefined_datetime_and_display_date_handle_shifted_and_short_sentinels() {
+        for sentinel in [
+            "",
+            "None",
+            "none",
+            UNDEFINED_DATE,
+            "0101-01-01",
+            "0101-01-01T00:00:00Z",
+            "0100-12-31T18:00:00-06:00",
+            "0100-12-31 18:00:00-06:00",
+            "0100-12-31 18:00:00-0600",
+            "0100-12-31 18:00",
+            "0100-12-31T18:00",
+            "0100-12-31",
+        ] {
+            assert!(is_undefined_datetime(sentinel), "input={sentinel:?}");
+            assert_eq!(display_date(sentinel), "", "input={sentinel:?}");
+        }
+        for real in [
+            "1965-08-01T00:00:00Z",
+            "2024-05-01 12:00:00+00:00",
+            "2024-05-01 18:00",
+            "2024-05-01",
+        ] {
+            assert!(!is_undefined_datetime(real), "input={real:?}");
+            assert!(!display_date(real).is_empty(), "input={real:?}");
+        }
+        assert_eq!(display_date("1965-08-01T00:00:00Z"), "1965-08-01");
+        assert_eq!(display_date("2024-05-01"), "2024-05-01");
     }
 }

@@ -129,15 +129,26 @@ fn extract_timestamp_str(v: &Value) -> Option<&str> {
 
 fn parse_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let s = raw.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-01-01") {
+    if bindery_catalogue::is_undefined_datetime(s) {
         return None;
     }
     let iso = s.replace(' ', "T");
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
         return Some(dt.with_timezone(&chrono::Utc));
     }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(naive.and_utc());
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&iso, fmt) {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, fmt) {
+            return Some(naive.and_utc());
+        }
     }
     None
 }
@@ -146,19 +157,13 @@ fn last_modified_matches(cached: &Value, index: &Value) -> bool {
     let Some(idx_raw) = extract_timestamp_str(index).map(str::trim) else {
         return false;
     };
-    if idx_raw.is_empty()
-        || idx_raw.eq_ignore_ascii_case("none")
-        || idx_raw.starts_with("0101-01-01")
-    {
+    if bindery_catalogue::is_undefined_datetime(idx_raw) {
         return false;
     }
     let Some(cached_raw) = extract_timestamp_str(cached).map(str::trim) else {
         return false;
     };
-    if cached_raw.is_empty()
-        || cached_raw.eq_ignore_ascii_case("none")
-        || cached_raw.starts_with("0101-01-01")
-    {
+    if bindery_catalogue::is_undefined_datetime(cached_raw) {
         return false;
     }
     if cached_raw == idx_raw {
@@ -1264,5 +1269,28 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, expected.jpeg);
         assert_ne!(decoded, escaped.jpeg);
+    }
+
+    #[test]
+    fn parse_timestamp_and_last_modified_reject_shifted_undefined_sentinels() {
+        for sentinel in [
+            "0100-12-31T18:00:00-06:00",
+            "0100-12-31 18:00",
+            "0101-01-01T00:00:00Z",
+            "None",
+            "",
+        ] {
+            assert_eq!(parse_timestamp(sentinel), None, "input={sentinel:?}");
+            assert!(
+                !last_modified_matches(&json!(sentinel), &json!(sentinel)),
+                "sentinel={sentinel:?}"
+            );
+        }
+        assert!(parse_timestamp("2024-05-01T12:00:00Z").is_some());
+        assert!(parse_timestamp("2024-05-01 12:30").is_some());
+        assert!(last_modified_matches(
+            &json!("2024-05-01T12:00:00+00:00"),
+            &json!("2024-05-01 12:00:00+00:00")
+        ));
     }
 }

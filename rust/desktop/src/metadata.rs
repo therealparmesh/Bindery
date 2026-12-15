@@ -2485,7 +2485,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 s.save_metadata();
                 return true;
             }
-            if matches!(k.key, rune::Key::Escape) {
+            if crate::ui::is_plain_escape(k) {
                 if s.editor.as_ref().is_some_and(Editor::has_open_popover) {
                     return false;
                 }

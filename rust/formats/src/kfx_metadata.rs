@@ -1235,30 +1235,57 @@ fn normalize_issue_date(raw: &str) -> Option<String> {
     if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-") || s == "0101" {
         return None;
     }
-    if s.len() >= 10
-        && let Some(prefix) = s.get(..10)
-        && NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
-    {
-        return Some(prefix.to_owned());
-    }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return (dt.year() != 101).then(|| dt.format("%Y-%m-%d").to_string());
+        return (dt.with_timezone(&Utc).year() > 101).then(|| dt.format("%Y-%m-%d").to_string());
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+    if s.len() > 10 && s.as_bytes()[10] == b' ' {
+        let iso = format!("{}T{}", &s[..10], &s[11..]);
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+            return (dt.with_timezone(&Utc).year() > 101)
+                .then(|| dt.format("%Y-%m-%d").to_string());
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return (dt.with_timezone(&Utc).year() > 101)
+                .then(|| dt.format("%Y-%m-%d").to_string());
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return (dt.year() != 101).then(|| dt.format("%Y-%m-%d").to_string());
+            return (dt.year() > 101).then(|| dt.format("%Y-%m-%d").to_string());
         }
     }
     for fmt in ["%Y-%m-%d", "%B %d, %Y", "%b %d, %Y"] {
         if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
-            return (d.year() != 101).then(|| d.format("%Y-%m-%d").to_string());
+            return (d.year() > 101).then(|| d.format("%Y-%m-%d").to_string());
         }
     }
-    if s.len() == 7 && NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d").is_ok() {
-        return Some(s.to_owned());
+    if s.len() == 7
+        && let Ok(d) = NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d")
+    {
+        return (d.year() > 101).then(|| s.to_owned());
     }
     if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(s.to_owned());
+        return s
+            .parse::<i32>()
+            .ok()
+            .is_some_and(|y| y > 101)
+            .then(|| s.to_owned());
     }
     Some(clean(s))
 }
@@ -1970,7 +1997,7 @@ pub(crate) fn edit(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cursor, ION_BVM, read_directory, sha1_hex};
+    use super::{Cursor, ION_BVM, normalize_issue_date, read_directory, sha1_hex};
 
     #[test]
     fn directory_requires_complete_records_and_respects_legacy_terminators() {
@@ -1996,5 +2023,46 @@ mod tests {
             sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
+    }
+
+    #[test]
+    fn normalize_issue_date_filters_undefined_sentinels_and_preserves_real_dates() {
+        for sentinel in [
+            "",
+            "None",
+            "none",
+            "0100-12-31T18:00:00-06:00",
+            "0100-12-31 18:00:00-06:00",
+            "0100-12-31 18:00:00-0600",
+            "0100-12-31 18:00",
+            "0100-12-31T18:00",
+            "0100-12-31",
+            "0101-01-01",
+            "0101-01-01T00:00:00Z",
+            "0101-01-01 00:00:00+00:00",
+            "0100-12",
+            "0100",
+            "0101",
+        ] {
+            assert_eq!(normalize_issue_date(sentinel), None, "input={sentinel:?}");
+        }
+        assert_eq!(
+            normalize_issue_date("1965-08-01T00:00:00Z"),
+            Some("1965-08-01".into())
+        );
+        assert_eq!(
+            normalize_issue_date("2024-05-01"),
+            Some("2024-05-01".into())
+        );
+        assert_eq!(
+            normalize_issue_date("2024-05-01 14:30:00+00:00"),
+            Some("2024-05-01".into())
+        );
+        assert_eq!(
+            normalize_issue_date("2024-05-01 14:30"),
+            Some("2024-05-01".into())
+        );
+        assert_eq!(normalize_issue_date("2024-05"), Some("2024-05".into()));
+        assert_eq!(normalize_issue_date("2024"), Some("2024".into()));
     }
 }

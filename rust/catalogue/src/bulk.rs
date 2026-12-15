@@ -685,7 +685,8 @@ impl MergedMetadata {
                 continue;
             }
             let value = read_field_text(meta, key);
-            if value.trim().is_empty() || (key == "pubdate" && value.starts_with("0101-")) {
+            if value.trim().is_empty() || (key == "pubdate" && crate::is_undefined_datetime(&value))
+            {
                 continue;
             }
             self.fields.insert(key.into(), value);
@@ -1025,7 +1026,7 @@ fn copy_book(
         }
         if let Some(ts) = meta["timestamp"]
             .as_str()
-            .filter(|ts| !ts.trim().is_empty() && !ts.starts_with("0101-"))
+            .filter(|ts| !crate::is_undefined_datetime(ts))
         {
             db.execute(
                 "UPDATE books SET timestamp=? WHERE id=?",
@@ -1085,7 +1086,7 @@ fn copy_metadata(dir: &Path, title: &str, meta: &serde_json::Value) -> Result<cr
         "pubdate",
     ] {
         let v = read_field_text(meta, key);
-        if !v.trim().is_empty() && !(key == "pubdate" && v.starts_with("0101-")) {
+        if !v.trim().is_empty() && !(key == "pubdate" && crate::is_undefined_datetime(&v)) {
             fields.insert(key.into(), v);
         }
     }

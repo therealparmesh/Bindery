@@ -130,7 +130,27 @@ impl Panel {
         self.state.as_ref().map_or(&[], |st| st.books.as_slice())
     }
     pub(super) fn dismiss_inline_state(&mut self) -> bool {
+        if !self.expanded {
+            self.confirm = None;
+            return false;
+        }
         self.confirm.take().is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn arm_test_confirm(&mut self, expanded: bool) {
+        self.expanded = expanded;
+        self.confirm = Some((
+            "/".into(),
+            Entry {
+                name: "book.epub".into(),
+                folder: false,
+                size: Some(128),
+            },
+        ));
+    }
+    #[cfg(test)]
+    pub(super) fn has_confirm(&self) -> bool {
+        self.confirm.is_some()
     }
 }
 impl Default for Panel {
@@ -750,7 +770,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     let panel = rune_kit::Collapsible::new("XTEINK X4 (PC Transfer)", x.expanded)
         .arrow_always()
         .arrow_end()
-        .on_toggle(|s: &mut State| s.devices.xteink.expanded = !s.devices.xteink.expanded)
+        .on_toggle(|s: &mut State| {
+            s.devices.xteink.expanded = !s.devices.xteink.expanded;
+            if !s.devices.xteink.expanded {
+                s.devices.xteink.confirm = None;
+            }
+        })
         .child(section_body)
         .build(kit)
         .key("xteink-panel");

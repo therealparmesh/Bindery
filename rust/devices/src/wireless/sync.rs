@@ -191,7 +191,7 @@ impl Peer {
                         };
                         for key in ["last_modified", "pubdate", "timestamp"] {
                             m[key] = match library[key].as_str() {
-                                Some(s) if !s.is_empty() && !s.starts_with("0101-01-01") => {
+                                Some(s) if !bindery_catalogue::is_undefined_datetime(s) => {
                                     json!(s.replace(' ', "T"))
                                 }
                                 _ => json!("None"),

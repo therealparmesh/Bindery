@@ -18,7 +18,7 @@ impl State {
             return false;
         }
         self.leave_transient_screens();
-        self.tools_visible = false;
+        self.close_tools();
         self.close_devices();
         true
     }
@@ -316,7 +316,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
     menu_entry("Tools", "menu-devices", "Devices", None, |s, _| {
         if !s.busy && s.can_leave_editor() {
             s.leave_transient_screens();
-            s.tools_visible = false;
+            s.close_tools();
             s.show_devices();
         }
     }),

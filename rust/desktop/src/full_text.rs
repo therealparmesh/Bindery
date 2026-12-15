@@ -282,7 +282,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
                 return false;
             }
-            if matches!(k.key, rune::Key::Escape) {
+            if crate::ui::is_plain_escape(k) {
                 s.full_text = None;
                 s.focused_inputs.clear();
                 return true;

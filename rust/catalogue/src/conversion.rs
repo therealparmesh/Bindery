@@ -45,7 +45,7 @@ fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Re
     ] {
         let val = m[key].as_str().unwrap_or_default();
         let val = if key == "pubdate" {
-            if val.starts_with("0101-") {
+            if crate::is_undefined_datetime(val) {
                 String::new()
             } else {
                 val.replace(' ', "T")

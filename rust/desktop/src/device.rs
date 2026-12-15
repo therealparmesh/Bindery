@@ -182,6 +182,14 @@ impl Devices {
     pub(crate) fn set_wireless_autostart(&mut self, enabled: bool) {
         self.wireless_autostart = enabled;
     }
+    #[cfg(test)]
+    pub(crate) fn arm_xteink_test_confirm(&mut self, expanded: bool) {
+        self.xteink.arm_test_confirm(expanded);
+    }
+    #[cfg(test)]
+    pub(crate) fn has_xteink_confirm(&self) -> bool {
+        self.xteink.has_confirm()
+    }
     pub(crate) fn set_mounted_folder(
         &mut self,
         dir: PathBuf,
@@ -200,6 +208,7 @@ impl Devices {
         self.storage_edit = None;
         self.kobo_cover = None;
         self.kobo_epub = None;
+        self.kobo_visibility = None;
         self.confirm_mounted = None;
     }
     fn dismiss_inline_state(&mut self) -> bool {
@@ -208,8 +217,15 @@ impl Devices {
             self.confirm_delete = false;
             dismissed = true;
         }
-        if self.confirm_mounted.take().is_some() {
-            dismissed = true;
+        if let Some(confirm_path) = self.confirm_mounted.take() {
+            let visible = self.folder.as_ref().is_some_and(|folder| {
+                self.mounted_selected
+                    .and_then(|i| self.books.get(i))
+                    .is_some_and(|b| folder.join(&b.path) == confirm_path)
+            });
+            if visible {
+                dismissed = true;
+            }
         }
         if self.mtp.dismiss_inline_state() {
             dismissed = true;
@@ -238,7 +254,6 @@ impl Devices {
         self.folder = None;
         self.model = None;
         self.books.clear();
-        self.kobo_visibility = None;
         self.clear_mounted_editors();
     }
     pub(crate) fn is_connected(&self) -> bool {
@@ -2022,7 +2037,10 @@ fn folder_card(s: &State, p: Palette) -> El {
         let mut row_el = rune_kit::SidebarRow::new(&b.title)
             .detail(&b.path)
             .selected(chosen)
-            .on_select(move |s: &mut State, _| s.devices.mounted_selected = Some(i));
+            .on_select(move |s: &mut State, _| {
+                s.devices.mounted_selected = Some(i);
+                s.devices.confirm_mounted = None;
+            });
         if !b.collections.is_empty() {
             row_el = row_el.badge(b.collections.join(", "));
         }
@@ -2185,13 +2203,7 @@ fn handle_devices_key(s: &mut State, k: &rune::KeyEvent, _: &mut Tx) -> bool {
     if s.busy || s.shortcuts_open || s.popup_menu.is_some() || s.devices.conversion.is_some() {
         return false;
     }
-    if !k.mods.ctrl
-        && !k.mods.alt
-        && !k.mods.cmd
-        && !k.mods.logo
-        && !k.mods.shift
-        && matches!(k.key, rune::Key::Escape)
-    {
+    if crate::ui::is_plain_escape(k) {
         if s.devices.dismiss_inline_state() {
             s.focused_inputs.clear();
             return true;

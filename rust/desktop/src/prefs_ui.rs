@@ -317,7 +317,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                         p,
                         ready,
                         move |s, _| {
-                            s.tools_visible = false;
+                            s.close_tools();
                             s.open_library_path(path.clone(), false);
                         },
                     )),
