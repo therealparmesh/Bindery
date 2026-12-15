@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-struct Settings {
+pub(super) struct Settings {
     configured: bool,
     key: TextEdit,
 }
@@ -30,7 +30,7 @@ enum RepairScope {
 }
 
 pub(super) struct RepairTools {
-    settings: Option<Settings>,
+    pub(super) settings: Option<Settings>,
     scope: RepairScope,
     mode: Mode,
     previews: Vec<Preview>,
@@ -324,7 +324,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 ready,
                 |s, _| {
                     s.reset_repair();
-                    s.tools.tab = Tab::Library;
+                    s.tools.set_tab(Tab::Library);
                 },
             )),
     );

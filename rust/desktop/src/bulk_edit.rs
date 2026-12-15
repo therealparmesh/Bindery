@@ -419,6 +419,7 @@ impl State {
     pub(crate) fn open_bulk_editor(&mut self) {
         self.tools_visible = true;
         self.close_devices();
+        self.conversion_editor = None;
         self.protected = Default::default();
         self.tools.bulk.confirm = None;
         self.tools.bulk.sr_preview.clear();

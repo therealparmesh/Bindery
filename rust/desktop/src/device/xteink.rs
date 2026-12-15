@@ -129,6 +129,9 @@ impl Panel {
     pub(super) fn books(&self) -> &[Book] {
         self.state.as_ref().map_or(&[], |st| st.books.as_slice())
     }
+    pub(super) fn dismiss_inline_state(&mut self) -> bool {
+        self.confirm.take().is_some()
+    }
 }
 impl Default for Panel {
     fn default() -> Self {

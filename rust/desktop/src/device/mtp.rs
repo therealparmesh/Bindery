@@ -35,6 +35,15 @@ impl Panel {
     pub(super) fn books(&self) -> &[CatalogueBook] {
         self.live.as_ref().map_or(&[], |b| b.books.as_slice())
     }
+    pub(super) fn dismiss_inline_state(&mut self) -> bool {
+        let had_remove = self
+            .live
+            .as_mut()
+            .and_then(|browser| browser.pending_remove.take())
+            .is_some();
+        let had_rename = self.rename.take().is_some();
+        had_remove || had_rename
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Browser {
@@ -521,6 +530,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         if let Some(edit) = &panel.rename {
             section_ui = section_ui.child(
                 row()
+                    .w_full()
+                    .flex_wrap()
                     .gap(6.)
                     .center_y()
                     .child(

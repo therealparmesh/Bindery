@@ -44,7 +44,7 @@ pub struct Tools {
     confirm_empty_trash: bool,
 }
 #[derive(Debug, PartialEq)]
-enum Tab {
+pub(super) enum Tab {
     Library,
     Columns,
     Categories,
@@ -107,15 +107,20 @@ impl Tools {
         self.prefs.output_format_combo.close();
         self.bulk.close_popovers();
     }
-    fn set_tab(&mut self, tab: Tab) {
+    pub(super) fn set_tab(&mut self, tab: Tab) {
         self.close_popovers();
+        self.confirm_empty_trash = false;
+        self.confirm_delete_column = None;
+        self.confirm_delete_category = None;
+        self.recover_folder = None;
+        self.bulk.confirm = None;
+        self.repair.settings = None;
         self.tab = tab;
     }
     pub(crate) fn open_bulk_tab(&mut self) {
         self.set_tab(Tab::Bulk);
     }
     pub(crate) fn open_columns_tab(&mut self) {
-        self.confirm_delete_column = None;
         self.set_tab(Tab::Columns);
     }
     pub(crate) fn open_virtual_libraries_tab(&mut self, current_query: &str) {
@@ -135,7 +140,6 @@ impl Tools {
         self.cat_field = field.to_owned();
         self.cat_old = TextEdit::new(value);
         self.cat_new = TextEdit::new("");
-        self.confirm_delete_category = None;
     }
     pub(crate) fn select_preferences_tab(&mut self) {
         self.set_tab(Tab::AddingPrefs);
@@ -146,6 +150,13 @@ impl Tools {
     }
 }
 impl State {
+    fn set_tools_tab(&mut self, tab: Tab) {
+        if self.tools.tab == Tab::ConversionPrefs && tab != Tab::ConversionPrefs {
+            self.conversion_editor = None;
+        }
+        self.tools.set_tab(tab);
+    }
+
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
         self.close_devices();
@@ -157,6 +168,7 @@ impl State {
         self.tools.confirm_empty_trash = false;
         self.tools.confirm_delete_column = None;
         self.tools.confirm_delete_category = None;
+        self.tools.repair.settings = None;
         self.tools.close_popovers();
         self.focused_inputs.clear();
         self.clear_message();
@@ -565,20 +577,14 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 "Bulk metadata edit",
                                 s.tools.tab == Tab::Bulk,
                                 ready && has_lib,
-                                |s| {
-                                    s.tools.bulk.confirm = None;
-                                    s.tools.set_tab(Tab::Bulk);
-                                },
+                                |s| s.set_tools_tab(Tab::Bulk),
                             ))
                             .row(nav_row(
                                 "manage-categories",
                                 "Manage categories",
                                 s.tools.tab == Tab::Categories,
                                 ready && has_lib,
-                                |s| {
-                                    s.tools.confirm_delete_category = None;
-                                    s.tools.set_tab(Tab::Categories);
-                                },
+                                |s| s.set_tools_tab(Tab::Categories),
                             ))
                             .row(nav_row(
                                 "virtual-libraries",
@@ -586,6 +592,9 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 s.tools.tab == Tab::VirtualLibraries,
                                 ready && has_lib,
                                 |s| {
+                                    if s.tools.tab == Tab::ConversionPrefs {
+                                        s.conversion_editor = None;
+                                    }
                                     let q = s.query.text.clone();
                                     s.tools.open_virtual_libraries_tab(&q);
                                 },
@@ -596,7 +605,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 s.tools.tab == Tab::Searches,
                                 ready && has_lib,
                                 |s| {
-                                    s.tools.set_tab(Tab::Searches);
+                                    s.set_tools_tab(Tab::Searches);
                                     if s.tools.search_query.text.trim().is_empty()
                                         && !s.query.text.trim().is_empty()
                                     {
@@ -609,10 +618,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 "Custom columns",
                                 s.tools.tab == Tab::Columns,
                                 ready && has_lib,
-                                |s| {
-                                    s.tools.confirm_delete_column = None;
-                                    s.tools.set_tab(Tab::Columns);
-                                },
+                                |s| s.set_tools_tab(Tab::Columns),
                             )),
                     )
                     .section(
@@ -624,7 +630,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                 matches!(s.tools.tab, Tab::Library | Tab::Catalogue | Tab::Repair),
                                 ready,
                                 |s| {
-                                    s.tools.set_tab(Tab::Library);
+                                    s.set_tools_tab(Tab::Library);
                                     s.refresh_trash();
                                 },
                             )),
@@ -641,7 +647,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                     if !s.tools.prefs.loaded {
                                         s.reload_prefs();
                                     }
-                                    s.tools.set_tab(Tab::AddingPrefs);
+                                    s.set_tools_tab(Tab::AddingPrefs);
                                 },
                             ))
                             .row(nav_row(
@@ -653,7 +659,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                     if !s.tools.prefs.loaded {
                                         s.reload_prefs();
                                     }
-                                    s.tools.set_tab(Tab::ConversionPrefs);
+                                    s.set_tools_tab(Tab::ConversionPrefs);
                                 },
                             ))
                             .row(nav_row(
@@ -665,7 +671,7 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                                     if !s.tools.prefs.loaded {
                                         s.reload_prefs();
                                     }
-                                    s.tools.set_tab(Tab::MetadataPrefs);
+                                    s.set_tools_tab(Tab::MetadataPrefs);
                                 },
                             ))
                             .row(nav_row(
@@ -737,7 +743,7 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
                     "Back to maintenance",
                     p,
                     ready,
-                    |s, _| s.tools.set_tab(Tab::Library),
+                    |s, _| s.set_tools_tab(Tab::Library),
                 )),
         )
         .child(
@@ -842,7 +848,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     "Generate catalogue…",
                     p,
                     ready,
-                    |s, _| s.tools.set_tab(Tab::Catalogue),
+                    |s, _| s.set_tools_tab(Tab::Catalogue),
                 ))
                 .child(tonal_button(
                     "edition-repair",
@@ -851,7 +857,7 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
                     ready,
                     |s, _| {
                         s.reset_repair();
-                        s.tools.set_tab(Tab::Repair);
+                        s.set_tools_tab(Tab::Repair);
                     },
                 ))
                 .child(button(
@@ -1918,19 +1924,44 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
     {
         return false;
     }
-    if matches!(k.key, rune::Key::Escape) {
-        if s.tools.confirm_empty_trash
-            || s.tools.confirm_delete_column.is_some()
-            || s.tools.confirm_delete_category.is_some()
-            || s.tools.recover_folder.is_some()
-        {
-            s.tools.confirm_empty_trash = false;
-            s.tools.confirm_delete_column = None;
-            s.tools.confirm_delete_category = None;
-            s.tools.recover_folder = None;
-            return true;
+    if !k.mods.ctrl
+        && !k.mods.alt
+        && !k.mods.cmd
+        && !k.mods.logo
+        && !k.mods.shift
+        && matches!(k.key, rune::Key::Escape)
+    {
+        match s.tools.tab {
+            Tab::Library
+                if s.library.is_some()
+                    && (s.tools.confirm_empty_trash || s.tools.recover_folder.is_some()) =>
+            {
+                s.tools.confirm_empty_trash = false;
+                s.tools.recover_folder = None;
+                return true;
+            }
+            Tab::Columns if s.library.is_some() && s.tools.confirm_delete_column.is_some() => {
+                s.tools.confirm_delete_column = None;
+                return true;
+            }
+            Tab::Categories if s.library.is_some() && s.tools.confirm_delete_category.is_some() => {
+                s.tools.confirm_delete_category = None;
+                return true;
+            }
+            Tab::ConversionPrefs if s.conversion_editor.is_some() => {
+                s.conversion_editor = None;
+                s.focused_inputs.clear();
+                return true;
+            }
+            Tab::Repair if s.library.is_some() && s.tools.repair.settings.is_some() => {
+                s.tools.repair.settings = None;
+                s.focused_inputs.clear();
+                return true;
+            }
+            _ => {}
         }
         s.tools.close_popovers();
+        s.conversion_editor = None;
         s.tools_visible = false;
         s.focused_inputs.clear();
         return true;

@@ -67,6 +67,14 @@ impl Context<'_> {
                 .join(if key == "authors" { " & " } else { ", " }),
             Value::String(s) => s.clone(),
             Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+            Value::Object(map)
+                if map.get("__class__").and_then(Value::as_str) == Some("datetime.datetime") =>
+            {
+                map.get("__value__")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| default.unwrap_or("None"))
+                    .into()
+            }
             v => v.to_string(),
         }
     }
@@ -1166,5 +1174,85 @@ mod tests {
             "expected nesting depth error, got: {err}"
         );
         assert_eq!(ctx.render("  program:'ok'").unwrap(), "ok");
+    }
+
+    #[test]
+    fn raw_field_and_format_date_field_unwrap_jsoncodec_datetime() {
+        let meta = json!({
+            "timestamp": {
+                "__class__": "datetime.datetime",
+                "__value__": "2024-05-01T12:00:00+00:00"
+            },
+            "empty_dt": {
+                "__class__": "datetime.datetime",
+                "__value__": null
+            },
+            "missing_dt": {
+                "__class__": "datetime.datetime"
+            },
+            "identifiers": {
+                "isbn": "9780441172719"
+            },
+            "user_metadata": {
+                "#read_at": {
+                    "datatype": "datetime",
+                    "#value#": {
+                        "__class__": "datetime.datetime",
+                        "__value__": "2025-01-15T08:30:00+00:00"
+                    }
+                }
+            }
+        });
+        let lookup = |k: &str| Ok(meta[k].as_str().unwrap_or_default().to_owned());
+        let ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: None,
+        };
+        assert_eq!(
+            ctx.render("program: raw_field('timestamp')").unwrap(),
+            "2024-05-01T12:00:00+00:00"
+        );
+        assert_eq!(
+            ctx.render("program: $$timestamp").unwrap(),
+            "2024-05-01T12:00:00+00:00"
+        );
+        assert_eq!(
+            ctx.render("program: format_date_field('timestamp', 'yyyy-MM-dd')")
+                .unwrap(),
+            "2024-05-01"
+        );
+        assert_eq!(
+            ctx.render("program: raw_field('#read_at')").unwrap(),
+            "2025-01-15T08:30:00+00:00"
+        );
+        assert_eq!(
+            ctx.render("program: format_date_field('#read_at', 'yyyy-MM-dd')")
+                .unwrap(),
+            "2025-01-15"
+        );
+        assert_eq!(
+            ctx.render("program: raw_field('empty_dt')").unwrap(),
+            "None"
+        );
+        assert_eq!(
+            ctx.render("program: raw_field('empty_dt', 'fallback')")
+                .unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            ctx.render("program: raw_field('missing_dt', 'fallback')")
+                .unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            ctx.render("program: format_date_field('empty_dt', 'yyyy-MM-dd')")
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            ctx.render("program: raw_field('identifiers')").unwrap(),
+            r#"{"isbn":"9780441172719"}"#
+        );
     }
 }

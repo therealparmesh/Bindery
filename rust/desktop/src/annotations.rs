@@ -925,10 +925,6 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .gap(12.)
         .child(annotations_controls_card(s, pane, active_book, p));
 
-    if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, s.message_level, s.busy, p));
-    }
-
     if pane.add_open
         && let Some(book) = active_book
     {
@@ -985,7 +981,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         }
     }
 
-    col()
+    let mut root = col()
         .key("annotations-pane")
         .w_full()
         .h_full()
@@ -1022,5 +1018,16 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             content.child(list),
             960.,
             p,
-        ))
+        ));
+    if !s.message.is_empty() {
+        root = root.child(
+            row()
+                .key("annotations-status")
+                .w_full()
+                .px(16.)
+                .pb(12.)
+                .child(status_banner(&s.message, s.message_level, s.busy, p)),
+        );
+    }
+    root
 }

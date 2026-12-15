@@ -4400,3 +4400,252 @@ fn round3_narrow_details_conversion_panel_and_driver_inventory_render_cleanly() 
         );
     }
 }
+
+#[test]
+fn round4_tools_set_tab_clears_confirmations_and_escape_dismisses_sub_editors() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_tools();
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Arming category delete confirmation is cleared when switching tabs via set_tab.
+    rt.state.tools.open_manage_category("tags", "fiction");
+    click(&mut rt, "cat-delete");
+    assert!(rt.find("cat-confirm-delete").is_some());
+    rt.state.tools.set_tab(crate::tools::Tab::Library);
+    rt.state.tools.set_tab(crate::tools::Tab::Categories);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("cat-confirm-delete").is_none(),
+        "set_tab must clear armed category delete confirmation"
+    );
+
+    // 2. Arming empty-trash confirmation is cleared when switching tabs via set_tab.
+    rt.state.tools.set_tab(crate::tools::Tab::Library);
+    rt.state.tools.set_trash(vec![], vec![1]);
+    click(&mut rt, "trash-empty-start");
+    assert!(rt.find("trash-confirm-empty").is_some());
+    rt.state.tools.set_tab(crate::tools::Tab::Columns);
+    rt.state.tools.set_tab(crate::tools::Tab::Library);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("trash-confirm-empty").is_none(),
+        "set_tab must clear armed empty-trash confirmation"
+    );
+
+    // 3. On ConversionPrefs, Escape dismisses conversion_editor before closing Tools,
+    //    and switching away from ConversionPrefs clears conversion_editor.
+    click(&mut rt, "prefs-conversion");
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "first Escape should dismiss conversion_editor, not close Tools"
+    );
+    assert!(rt.state.conversion_editor.is_none());
+
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    click(&mut rt, "prefs-adding");
+    assert!(
+        rt.state.conversion_editor.is_none(),
+        "leaving ConversionPrefs must clear conversion_editor"
+    );
+
+    // 4. On Repair, Escape dismisses repair settings before closing Tools.
+    click(&mut rt, "library-settings");
+    click(&mut rt, "edition-repair");
+    rt.state.on_repair_settings_loaded(false);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("repair-key-cancel").is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "first Escape should dismiss repair settings, not close Tools"
+    );
+    assert!(rt.find("repair-key-cancel").is_none());
+
+    // 5. Back to maintenance returns via set_tab, and final Escape closes Tools.
+    click(&mut rt, "repair-close");
+    assert!(rt.find("tools-tab-Library").is_some());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.tools_visible);
+}
+
+#[test]
+fn round4_devices_escape_dismisses_inline_state_before_closing() {
+    let (_dir, lib_path) = make_library(1);
+    let device_dir = tempfile::tempdir().unwrap();
+    let book_file = device_dir.path().join("sample.epub");
+    fs::write(&book_file, b"epub").unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.devices.visible = true;
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![bindery_devices::DeviceBook {
+            title: "Sample Book".into(),
+            authors: vec!["Author".into()],
+            path: "sample.epub".into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }],
+        None,
+    );
+    rt.state.devices.mounted_selected = Some(0);
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Arm inline folder removal confirmation; first Escape dismisses it without closing Devices.
+    let (rx, ry) = rt.find("mounted-remove").expect("mounted-remove");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    assert!(rt.find("mounted-confirm-remove-box").is_some());
+
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.devices.visible,
+        "first Escape must dismiss mounted removal confirmation, not close Devices"
+    );
+    assert!(rt.find("mounted-confirm-remove-box").is_none());
+
+    // 2. Open an inline editor (storage_edit); Escape dismisses it without closing Devices.
+    rt.state.devices.storage_edit = Some(rune::TextEdit::new("My Reader"));
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.devices.visible,
+        "Escape must dismiss inline storage editor before closing Devices"
+    );
+    assert!(rt.state.devices.storage_edit.is_none());
+
+    // 3. Modified Escape (Shift+Escape) is ignored.
+    let mut shifted = rune::KeyEvent::from(rune::Key::Escape);
+    shifted.mods.shift = true;
+    rt.key(shifted);
+    rt.frame(0.5);
+    assert!(rt.state.devices.visible);
+
+    // 4. With no inline confirmation/editor open, unmodified Escape closes Devices.
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.devices.visible);
+}
+
+#[test]
+fn round4_status_banners_pinned_outside_scroll_viewports() {
+    let (dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (900., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book_id = rt.state.selected.unwrap();
+
+    let assert_pinned_outside = |rt: &mut rune::Runtime<State>,
+                                 scroll_key: &str,
+                                 status_key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let elements = rt.elements();
+        let scroll = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(scroll_key))
+            .unwrap_or_else(|| panic!("missing scroll viewport `{scroll_key}`"))
+            .rect;
+        let status_before = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(status_key))
+            .unwrap_or_else(|| panic!("missing status banner `{status_key}`"))
+            .rect;
+        assert!(
+            status_before[1] >= scroll[1] + scroll[3] - 1.0,
+            "`{status_key}` ({status_before:?}) should be mounted below `{scroll_key}` ({scroll:?})"
+        );
+        assert!(
+            status_before[1] + status_before[3] <= 521.0,
+            "`{status_key}` ({status_before:?}) should remain visible in the 520pt window"
+        );
+        rt.wheel(
+            scroll[0] + scroll[2] * 0.5,
+            scroll[1] + scroll[3] * 0.5,
+            -800.,
+        );
+        rt.frame(0.5);
+        rt.frame(0.5);
+        let status_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(status_key))
+            .unwrap()
+            .rect;
+        assert!(
+            (status_after[1] - status_before[1]).abs() < 0.5,
+            "`{status_key}` should stay pinned during scroll: before={status_before:?} after={status_after:?}"
+        );
+    };
+
+    // 1. Export settings screen
+    crate::export_settings::Editor::open(&mut rt.state);
+    drain_job(&mut rt.state);
+    rt.state.set_error("Export status pinned.");
+    assert_pinned_outside(&mut rt, "export-settings-scroll", "export-status");
+    rt.state.export_editor = None;
+
+    // 2. Annotations screen
+    rt.state.annotations = Some(crate::annotations::Pane::new(Some(book_id)));
+    rt.state.set_error("Annotations status pinned.");
+    assert_pinned_outside(&mut rt, "ann-scroll", "annotations-status");
+    rt.state.annotations = None;
+
+    // 3. Duplicates screen
+    let dup_file = dir.path().join("Shared Title.txt");
+    fs::write(&dup_file, "duplicate test prose").unwrap();
+    let mut batch = crate::duplicates::Batch::default();
+    batch.consider(&lib_path, &dup_file, None).unwrap();
+    batch.consider(&lib_path, &dup_file, None).unwrap();
+    rt.state.duplicate_review = Some(batch);
+    rt.state.set_error("Duplicates status pinned.");
+    assert_pinned_outside(&mut rt, "duplicates-scroll", "duplicates-status");
+}

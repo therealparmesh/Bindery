@@ -2809,6 +2809,7 @@ fn details_formats_section(
             row()
                 .w_full()
                 .gap(6.)
+                .flex_wrap()
                 .child(
                     button(
                         "convert-library",
@@ -2946,12 +2947,17 @@ fn details_formats_section(
                 ),
         );
     } else {
-        let mut fmt_row = row().key("format-actions-row").w_full().gap(6.).child(
-            button("attach-format", "Add format…", p, !s.busy, |s, tx| {
-                s.attach_format(tx)
-            })
-            .grow(1.),
-        );
+        let mut fmt_row = row()
+            .key("format-actions-row")
+            .w_full()
+            .gap(6.)
+            .flex_wrap()
+            .child(
+                button("attach-format", "Add format…", p, !s.busy, |s, tx| {
+                    s.attach_format(tx)
+                })
+                .grow(1.),
+            );
         let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
         if let Some(format) = book.formats.get(fmt_idx) {
             let fmt = format.name.clone();
@@ -3016,6 +3022,7 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
         row()
             .w_full()
             .gap(6.)
+            .flex_wrap()
             .child(
                 button("save-to-disk", "Export book…", p, !s.busy, |s, tx| {
                     s.save_to_disk(tx)

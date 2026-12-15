@@ -202,6 +202,38 @@ impl Devices {
         self.kobo_epub = None;
         self.confirm_mounted = None;
     }
+    fn dismiss_inline_state(&mut self) -> bool {
+        let mut dismissed = false;
+        if self.confirm_delete {
+            self.confirm_delete = false;
+            dismissed = true;
+        }
+        if self.confirm_mounted.take().is_some() {
+            dismissed = true;
+        }
+        if self.mtp.dismiss_inline_state() {
+            dismissed = true;
+        }
+        if self.xteink.dismiss_inline_state() {
+            dismissed = true;
+        }
+        if self.driver_editor.take().is_some() {
+            dismissed = true;
+        }
+        if self.kobo_cover.take().is_some() {
+            dismissed = true;
+        }
+        if self.kobo_epub.take().is_some() {
+            dismissed = true;
+        }
+        if self.kobo_visibility.take().is_some() {
+            dismissed = true;
+        }
+        if self.storage_edit.take().is_some() {
+            dismissed = true;
+        }
+        dismissed
+    }
     pub(crate) fn disconnect_folder(&mut self) {
         self.folder = None;
         self.model = None;
@@ -2149,6 +2181,28 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
     )
 }
 
+fn handle_devices_key(s: &mut State, k: &rune::KeyEvent, _: &mut Tx) -> bool {
+    if s.busy || s.shortcuts_open || s.popup_menu.is_some() || s.devices.conversion.is_some() {
+        return false;
+    }
+    if !k.mods.ctrl
+        && !k.mods.alt
+        && !k.mods.cmd
+        && !k.mods.logo
+        && !k.mods.shift
+        && matches!(k.key, rune::Key::Escape)
+    {
+        if s.devices.dismiss_inline_state() {
+            s.focused_inputs.clear();
+            return true;
+        }
+        s.close_devices();
+        s.focused_inputs.clear();
+        return true;
+    }
+    false
+}
+
 pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
@@ -2191,6 +2245,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .child(advanced_device_settings_card(s, p)),
         )
         .scroll_bar(kit)
+        .key_layer(handle_devices_key)
 }
 
 #[cfg(test)]

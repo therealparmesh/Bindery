@@ -62,7 +62,8 @@ pub fn apply_with_stored<'a>(
         let Some(field) = op[1].as_str() else {
             continue;
         };
-        let escape_authors = field == "authors";
+        let escape_names =
+            field == "authors" || output["user_metadata"][field]["display"]["is_names"] == true;
         let lookup = |key: &str| -> Result<String> {
             let key = match key.to_lowercase().as_str() {
                 "date" => "timestamp".to_owned(),
@@ -109,10 +110,10 @@ pub fn apply_with_stored<'a>(
                     .flatten()
                     .filter_map(Value::as_str)
                     .map(|s| {
-                        if escape_authors {
-                            s.replace('&', "&&")
+                        if escape_names {
+                            Cow::Owned(s.replace('&', "&&"))
                         } else {
-                            s.to_owned()
+                            Cow::Borrowed(s)
                         }
                     })
                     .collect::<Vec<_>>()
@@ -153,13 +154,17 @@ pub fn apply_with_stored<'a>(
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
                     Value::Array(xs) => {
-                        let sep = if custom_def.is_some_and(|d| d["display"]["is_names"] == true) {
-                            " & "
-                        } else {
-                            ", "
-                        };
+                        let is_names = custom_def.is_some_and(|d| d["display"]["is_names"] == true);
+                        let sep = if is_names { " & " } else { ", " };
                         xs.iter()
                             .filter_map(Value::as_str)
+                            .map(|s| {
+                                if is_names && escape_names {
+                                    Cow::Owned(s.replace('&', "&&"))
+                                } else {
+                                    Cow::Borrowed(s)
+                                }
+                            })
                             .collect::<Vec<_>>()
                             .join(sep)
                     }
@@ -247,23 +252,45 @@ pub fn apply_with_stored<'a>(
     Ok(Cow::Owned(output))
 }
 
+fn is_undefined_datetime(trimmed: &str) -> bool {
+    use chrono::Datelike;
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.starts_with("0101-01-01")
+    {
+        return true;
+    }
+    let iso = if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
+        format!("{}T{}", &trimmed[..10], &trimmed[11..])
+    } else {
+        trimmed.to_owned()
+    };
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+        return dt.with_timezone(&chrono::Utc).year() <= 101;
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&iso, fmt) {
+            return dt.with_timezone(&chrono::Utc).year() <= 101;
+        }
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M"))
+    {
+        return naive.year() <= 101;
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d") {
+        return date.year() <= 101;
+    }
+    false
+}
+
 fn format_datetime(v: &Value) -> String {
     match v
         .as_str()
         .or_else(|| v.get("__value__").and_then(Value::as_str))
     {
-        Some(s) => {
-            let trimmed = s.trim();
-            if !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("none")
-                && !trimmed.starts_with("0101-01-01")
-            {
-                s.to_owned()
-            } else {
-                String::new()
-            }
-        }
-        None => String::new(),
+        Some(s) if !is_undefined_datetime(s.trim()) => s.to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -495,10 +522,13 @@ mod tests {
         });
         for sentinel in [
             json!("0101-01-01 00:00:00+00:00"),
+            json!("0101-01-01T00:00:00Z"),
+            json!("0100-12-31T18:00:00-06:00"),
             json!("None"),
             json!("none"),
             json!(""),
             json!({"__class__": "datetime.datetime", "__value__": "0101-01-01T00:00:00+00:00"}),
+            json!({"__class__": "datetime.datetime", "__value__": "0100-12-31T18:00:00-06:00"}),
         ] {
             let book = json!({
                 "title": "Dune",
@@ -535,5 +565,39 @@ mod tests {
         assert_eq!(out["author_sort"], "2024-05-01T12:00:00+00:00");
         assert_eq!(out["title_sort"], "2024-06-02 08:30:00+00:00");
         assert_eq!(out["comments"], "2025-01-15T00:00:00+00:00");
+    }
+
+    #[test]
+    fn is_names_ampersand_escaping_preserves_names_and_non_name_display() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["{authors}", "#editors"],
+                    ["{#editors}", "authors"],
+                    ["{authors}", "title"],
+                    ["{#editors}", "publisher"]
+                ]
+            }
+        });
+        let book = json!({
+            "title": "Dune",
+            "authors": ["Bob & Co"],
+            "user_metadata": {
+                "#editors": {
+                    "datatype": "text",
+                    "is_multiple": {"ui_to_list": "&", "list_to_ui": " & ", "cache_to_list": "|"},
+                    "display": {"is_names": true},
+                    "#value#": ["Alice", "Carol & Sons"]
+                }
+            }
+        });
+        let out = apply(&book, &boards, "epub", "any device").unwrap();
+        assert_eq!(
+            out["user_metadata"]["#editors"]["#value#"],
+            json!(["Bob & Co"])
+        );
+        assert_eq!(out["authors"], json!(["Alice", "Carol & Sons"]));
+        assert_eq!(out["title"], "Bob & Co");
+        assert_eq!(out["publisher"], "Alice & Carol & Sons");
     }
 }

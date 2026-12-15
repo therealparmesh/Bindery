@@ -61,7 +61,7 @@ impl Batch {
         }
         batch
     }
-    fn consider(
+    pub(crate) fn consider(
         &mut self,
         root: &Path,
         file: &Path,
@@ -344,11 +344,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             |s, _| s.finish_duplicate_review(),
         )));
     }
-    if !s.message.is_empty() {
-        content = content.child(status_banner(&s.message, s.message_level, s.busy, p));
-    }
-
-    col()
+    let mut root = col()
         .key("screen-duplicates")
         .fill(p.surface)
         .w_full()
@@ -369,7 +365,18 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             content,
             880.,
             p,
-        ))
+        ));
+    if !s.message.is_empty() {
+        root = root.child(
+            row()
+                .key("duplicates-status")
+                .w_full()
+                .px(16.)
+                .pb(12.)
+                .child(status_banner(&s.message, s.message_level, s.busy, p)),
+        );
+    }
+    root
 }
 
 #[cfg(test)]
