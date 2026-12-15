@@ -49,7 +49,12 @@ enum Update {
         Option<String>,
         bool,
     ),
-    Attachments(PathBuf, i64, Vec<bindery_catalogue::data_files::Entry>),
+    Attachments(
+        PathBuf,
+        i64,
+        Vec<bindery_catalogue::data_files::Entry>,
+        Option<String>,
+    ),
     Duplicates(Library, duplicates::Batch),
     Kobo(PathBuf, Vec<bindery_catalogue::protected::kobo::Book>),
     Repair(PathBuf, Result<Vec<bindery_repair::Preview>>),
@@ -425,6 +430,12 @@ impl State {
         if switching_root {
             self.full_text = None;
             self.annotations = None;
+            self.attachments = None;
+            self.format_change = None;
+            self.confirming_removal = false;
+            self.conversion_visible = false;
+            self.conversion_editor = None;
+            self.format = 0;
             self.devices.disconnect();
             self.duplicate_review = None;
             self.protected = Default::default();
@@ -840,7 +851,7 @@ impl State {
             Update::CalibreMigrated(report) => self.calibre_migrated(report),
             Update::DriverPrefsSaved => {
                 self.devices.driver_editor = None;
-                self.set_success("Saved device driver settings.");
+                self.set_success("Saved transfer settings.");
             }
             Update::KoboCoverSaved => {
                 self.devices.kobo_cover = None;
@@ -857,7 +868,16 @@ impl State {
             Update::KoboVisibilitySaved => {
                 self.devices.kobo_visibility = None;
                 if let Some(path) = self.devices.folder.clone() {
-                    self.read_mounted(path, self.devices.model.clone());
+                    self.read_mounted_with_notice(
+                        path,
+                        self.devices.model.clone(),
+                        Some((
+                            "Kobo store visibility saved.".into(),
+                            theme::StatusLevel::Success,
+                        )),
+                    );
+                } else {
+                    self.set_success("Kobo store visibility saved.");
                 }
             }
             Update::WirelessStarted(service) => {
@@ -944,7 +964,9 @@ impl State {
             Update::Repair(path, result) => self.received_repair(path, result),
             Update::RepairSettingsLoaded(configured) => self.on_repair_settings_loaded(configured),
             Update::RepairKeySaved(cleared) => self.on_repair_key_saved(cleared),
-            Update::Attachments(root, id, entries) => self.attachment_result(&root, id, entries),
+            Update::Attachments(root, id, entries, notice) => {
+                self.attachment_result(&root, id, entries, notice)
+            }
             Update::Notice(m, level) => self.set_status(m, level),
         }
     }
@@ -1720,9 +1742,15 @@ impl State {
         if self.bulk_panel != Some(BulkPanel::Remove) {
             return;
         }
-        let Some(root) = self.root() else { return };
-        let ids = self.selected_book_ids();
-        if ids.is_empty() {
+        let Some(lib) = &self.library else { return };
+        let root = lib.root.clone();
+        let targets: Vec<(i64, String)> = lib
+            .books
+            .iter()
+            .filter(|b| self.selected_books.contains(&b.id))
+            .map(|b| (b.id, b.title.clone()))
+            .collect();
+        if targets.is_empty() {
             return;
         }
         self.bulk_panel = None;
@@ -1730,10 +1758,17 @@ impl State {
         self.run("Removing selected books…", move || {
             let mut removed = 0usize;
             let mut errors = Vec::new();
-            for id in ids {
+            for (id, title) in targets {
                 match bindery_catalogue::remove(&root, id) {
                     Ok(()) => removed += 1,
-                    Err(e) => errors.push(format!("#{id}: {e}")),
+                    Err(e) => {
+                        let label = if title.trim().is_empty() {
+                            format!("Book {id}")
+                        } else {
+                            format!("“{title}”")
+                        };
+                        errors.push(format!("{label}: {e}"));
+                    }
                 }
             }
             let (msg, level) = if errors.is_empty() {
@@ -1747,9 +1782,10 @@ impl State {
             } else {
                 (
                     format!(
-                        "Moved {} to library trash ({}).",
+                        "Moved {} to library trash ({}: {}).",
                         theme::plural(removed, "book", "books"),
-                        theme::plural(errors.len(), "error", "errors")
+                        theme::plural(errors.len(), "error", "errors"),
+                        errors.join("; ")
                     ),
                     theme::StatusLevel::Error,
                 )
@@ -1816,11 +1852,11 @@ impl State {
         }
         self.run("Converting selected books…", move || {
             let order = bindery_catalogue::preferences::input_format_order();
-            let jobs: Vec<(i64, PathBuf)> = candidates
+            let jobs: Vec<(i64, String, PathBuf)> = candidates
                 .iter()
                 .filter_map(|b| {
                     let fmt = preferred_convertible_format(&b.formats, &order)?;
-                    Some((b.id, b.file(&root, fmt).ok()?))
+                    Some((b.id, b.title.clone(), b.file(&root, fmt).ok()?))
                 })
                 .collect();
             if jobs.is_empty() {
@@ -1832,13 +1868,20 @@ impl State {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let mut converted = 0usize;
             let mut errors = Vec::new();
-            for (id, src) in jobs {
+            for (id, title, src) in jobs {
                 let out = temp.path().join(format!("book-{id}.{ext}"));
                 match bindery_catalogue::conversion::convert(&root, id, &src, &out)
                     .and_then(|()| bindery_catalogue::attach_format(&root, id, &out, false))
                 {
                     Ok(()) => converted += 1,
-                    Err(e) => errors.push(format!("#{id}: {e}")),
+                    Err(e) => {
+                        let label = if title.trim().is_empty() {
+                            format!("Book {id}")
+                        } else {
+                            format!("“{title}”")
+                        };
+                        errors.push(format!("{label}: {e}"));
+                    }
                 }
             }
             let (msg, level) = if errors.is_empty() {
@@ -1904,7 +1947,7 @@ impl State {
                 .with_extension(&default_ext)
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned()),
-            ..dialog("Convert to file · choose the output format by filename extension")
+            ..dialog("Save converted book (choose format by file extension)")
         };
         tx.save_file(options, move |s: &mut State, answer, _| {
             if let Some(out) = s.picked(answer) {

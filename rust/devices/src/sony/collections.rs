@@ -264,14 +264,13 @@ pub(crate) fn plan(
             m["_rune_sony_collections"] = json!(generated.keys().collect::<Vec<_>>());
             if rules.auto && new_path != Some(b.path.as_str()) {
                 let file = root.join(&b.path).metadata()?;
-                let m = bindery_catalogue::plugboard::apply_with_stored(
+                let m = folder::apply_device_plugboard(
                     &m,
                     &boards,
                     "device_db",
                     &profile.config,
                     stored.as_ref(),
-                )
-                .map_err(io::Error::other)?;
+                )?;
                 let title = m["title"]
                     .as_str()
                     .filter(|s| !s.is_empty())

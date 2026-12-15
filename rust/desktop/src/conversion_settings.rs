@@ -346,8 +346,8 @@ pub fn view(s: &State, p: Palette) -> El {
                         text_field(
                             pat,
                             format!("conv-sr-pat-{idx}"),
-                            "Text or regex to find",
-                            "Text or regex to find (e.g. --)…",
+                            "Text or pattern (regex) to find",
+                            "Text or pattern (regex) to find",
                             p,
                             ready,
                             move |s: &mut State| {
@@ -367,8 +367,8 @@ pub fn view(s: &State, p: Palette) -> El {
                         text_field(
                             rep,
                             format!("conv-sr-rep-{idx}"),
-                            "Replace with",
-                            "Replace with (use \\1 for matched groups)…",
+                            "Replacement text",
+                            "Replacement text",
                             p,
                             ready,
                             move |s: &mut State| {

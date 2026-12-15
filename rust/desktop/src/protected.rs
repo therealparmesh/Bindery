@@ -236,7 +236,7 @@ pub fn view(s: &State, p: Palette) -> El {
                 )
                 .child(
                     source_panel(
-                        "Kobo Desktop or mounted Kobo reader",
+                        "Kobo Desktop or connected Kobo reader",
                         "Choose your Kobo Desktop library or a connected Kobo reader to see which books are available to import.",
                     )
                         .child(row().child(tonal_button(
@@ -246,7 +246,9 @@ pub fn view(s: &State, p: Palette) -> El {
                             ready,
                             |_, tx| {
                                 tx.open_folder(
-                                    dialog("Choose the Kobo Desktop library or mounted Kobo reader"),
+                                    dialog(
+                                        "Choose the Kobo Desktop library or connected Kobo reader",
+                                    ),
                                     |s: &mut State, result, _| {
                                         if !s.protected.visible {
                                             return;

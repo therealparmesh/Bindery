@@ -228,7 +228,7 @@ impl State {
         self.tools.repair.page = 0;
         self.tools.repair.artwork = None;
         self.repair_cover_loader.cancel();
-        self.run("Applying reviewed repairs…", move || {
+        self.run("Saving repairs…", move || {
             let mut count = 0;
             let mut errors = vec![];
             for p in rows {
@@ -244,7 +244,7 @@ impl State {
             let level = if errors.is_empty() {
                 crate::theme::StatusLevel::Success
             } else {
-                status += &format!(" {}", errors.join(" · "));
+                status += &format!(" {}", errors.join("; "));
                 crate::theme::StatusLevel::Error
             };
             Ok(Update::Catalogue(
@@ -346,7 +346,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             ),
             RepairScope::Selected => s
                 .book()
-                .map(|book| format!("Selected book: {}", book.title))
+                .map(|book| {
+                    if checked_count > 0 {
+                        format!("Current book: {}", book.title)
+                    } else {
+                        format!("Selected book: {}", book.title)
+                    }
+                })
                 .unwrap_or_else(|| "Select a book in the library first.".into()),
         };
         let help = if pane.mode == Mode::Merge {
@@ -493,19 +499,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         ready && page + 1 < pane.previews.len(),
                         |s, _| s.repair_page(s.tools.repair.page + 1),
                     ))
-                    .child(filled_button(
-                        "repair-apply",
-                        &format!("Save {}", crate::theme::plural(count, "repair", "repairs")),
-                        p,
-                        ready && count > 0,
-                        |s, _| s.commit_repair(),
-                    ))
                     .child(button(
                         "repair-discard",
                         "Discard preview",
                         p,
                         ready,
                         |s, _| s.reset_repair(),
+                    ))
+                    .child(filled_button(
+                        "repair-apply",
+                        &format!("Save {}", crate::theme::plural(count, "repair", "repairs")),
+                        p,
+                        ready && count > 0,
+                        |s, _| s.commit_repair(),
                     )),
             );
         if let Some(reason) = &preview.skipped {
@@ -533,21 +539,17 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 row()
                     .gap(16.)
                     .child(
-                        col()
+                        crate::theme::inset_panel(p)
+                            .w(130.)
                             .padding(10.)
-                            .radius(10.)
-                            .fill(p.surface_container_lowest)
-                            .border(1., p.outline_variant)
                             .gap(6.)
                             .child(section("Library cover", p))
                             .child(library),
                     )
                     .child(
-                        col()
+                        crate::theme::inset_panel(p)
+                            .w(130.)
                             .padding(10.)
-                            .radius(10.)
-                            .fill(p.surface_container_lowest)
-                            .border(1., p.primary.alpha(0.4))
                             .gap(6.)
                             .child(section("Proposed cover", p))
                             .child(picture(new)),

@@ -95,7 +95,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         |s, tx| {
             if s.library.is_some() && s.return_to_catalogue() {
                 tx.open_folder(
-                    dialog("Choose a folder of books to import recursively"),
+                    dialog("Choose a folder of books to import"),
                     |s: &mut State, result, _| {
                         if let Some(dir) = s.picked(result) {
                             s.import_folder_recursive(&dir);
@@ -179,7 +179,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
     menu_entry(
         "Book",
         "menu-embed-metadata",
-        "Embed Metadata",
+        "Update Metadata Inside Files",
         None,
         |s, _| {
             if let Some(id) = s.selected
@@ -189,21 +189,15 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
             }
         },
     ),
-    menu_entry(
-        "Book",
-        "menu-save-disk",
-        "Save to Disk…",
-        None,
-        |s, tx| {
-            if !s.busy && s.selected.is_some() {
-                s.save_to_disk(tx);
-            }
-        },
-    ),
+    menu_entry("Book", "menu-save-disk", "Export Book…", None, |s, tx| {
+        if !s.busy && s.selected.is_some() {
+            s.save_to_disk(tx);
+        }
+    }),
     menu_entry(
         "Book",
         "menu-reveal-folder",
-        "Reveal Book Folder",
+        "Show in Folder",
         None,
         |s, tx| {
             if !s.busy && s.selected.is_some() {
@@ -214,7 +208,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
     menu_entry(
         "Book",
         "menu-copy-metadata",
-        "Copy Book Metadata",
+        "Copy Details",
         None,
         |s, tx| {
             if !s.busy && s.selected.is_some() {

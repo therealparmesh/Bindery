@@ -86,6 +86,14 @@ fn collect_asset_licenses(dir: &Path, out: &mut BTreeMap<PathBuf, ()>) {
     }
 }
 
+fn is_vendored_manifest(rust_dir: &Path, canon_rust: &Path, manifest: &Path) -> bool {
+    manifest
+        .strip_prefix(rust_dir)
+        .or_else(|_| manifest.strip_prefix(canon_rust))
+        .ok()
+        .is_some_and(|rel| rel.components().any(|c| c.as_os_str() == "vendor"))
+}
+
 pub(crate) fn write_notices(
     rust_dir: &Path,
     destination: &Path,
@@ -151,6 +159,7 @@ pub(crate) fn write_notices(
         }
     }
 
+    let canon_rust = fs::canonicalize(rust_dir).unwrap_or_else(|_| rust_dir.to_path_buf());
     let mut packages: Vec<&Value> = graph["packages"]
         .as_array()
         .into_iter()
@@ -159,9 +168,7 @@ pub(crate) fn write_notices(
             p["id"].as_str().is_some_and(|id| used.contains(id))
                 && (!p["source"].is_null()
                     || p["manifest_path"].as_str().is_some_and(|mp| {
-                        Path::new(mp)
-                            .components()
-                            .any(|c| c.as_os_str() == "vendor")
+                        is_vendored_manifest(rust_dir, &canon_rust, Path::new(mp))
                     }))
         })
         .collect();
@@ -255,5 +262,38 @@ mod tests {
             notices.contains("mtp-rs "),
             "expected vendored mtp-rs crate in generated third-party notices"
         );
+    }
+
+    #[test]
+    fn is_vendored_manifest_ignores_parent_vendor_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout_rust = dir.path().join("vendor").join("bindery").join("rust");
+        fs::create_dir_all(checkout_rust.join("desktop")).unwrap();
+        fs::create_dir_all(checkout_rust.join("devices/vendor/mtp-rs")).unwrap();
+        let canon_rust = fs::canonicalize(&checkout_rust).unwrap_or_else(|_| checkout_rust.clone());
+
+        // First-party crate under a parent folder named `vendor` is NOT third-party.
+        assert!(!is_vendored_manifest(
+            &checkout_rust,
+            &canon_rust,
+            &checkout_rust.join("desktop/Cargo.toml"),
+        ));
+        assert!(!is_vendored_manifest(
+            &checkout_rust,
+            &canon_rust,
+            &canon_rust.join("desktop/Cargo.toml"),
+        ));
+
+        // Vendored third-party crate inside `rust/` IS detected via raw or canonical path.
+        assert!(is_vendored_manifest(
+            &checkout_rust,
+            &canon_rust,
+            &checkout_rust.join("devices/vendor/mtp-rs/Cargo.toml"),
+        ));
+        assert!(is_vendored_manifest(
+            &checkout_rust,
+            &canon_rust,
+            &canon_rust.join("devices/vendor/mtp-rs/Cargo.toml"),
+        ));
     }
 }

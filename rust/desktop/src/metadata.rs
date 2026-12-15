@@ -6,7 +6,7 @@ use crate::{
     theme::{self, Palette},
     ui::{
         button, card, danger_button, field_label, filled_button, headline, multiline_field, muted,
-        section, segmented_control, status_banner, text_field, top_bar,
+        section, segmented_control, status_banner, text_field, title_sm, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -249,7 +249,7 @@ pub(crate) struct Editor {
     selected_format: usize,
     cover_dims: Option<(u32, u32)>,
     cover_path: Option<PathBuf>,
-    kindle_editions: Vec<(String, PathBuf)>,
+    kindle_editions: Vec<KindleEditionCover>,
     original_cover: Option<PathBuf>,
     preview: Option<rune::Image>,
     crop_box: TextEdit,
@@ -281,6 +281,13 @@ pub(crate) struct LookupQuery {
     source: Option<&'static str>,
 }
 
+#[derive(Clone)]
+pub(super) struct KindleEditionCover {
+    pub(super) asin: String,
+    pub(super) dimensions: (u32, u32),
+    pub(super) path: PathBuf,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Downloaded {
     choices: Vec<bindery_providers::BookMetadata>,
@@ -288,7 +295,7 @@ pub(crate) struct Downloaded {
     values: Values,
     cover: Option<PathBuf>,
     notices: Vec<String>,
-    kindle_editions: Vec<(String, PathBuf)>,
+    kindle_editions: Vec<KindleEditionCover>,
     from_edition_choice: bool,
 }
 
@@ -957,7 +964,9 @@ fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
         });
     }
     let Some(book) = editions.pop() else {
-        return Err("No results found".into());
+        return Err(
+            "No matching editions found. Check the title, author, or ISBN and try again.".into(),
+        );
     };
     let mut result = stage_download(book, &dir)?;
     result.preferences = providers.desktop_apply_preferences();
@@ -982,11 +991,11 @@ fn stage_download(result: bindery_providers::BookMetadata, dir: &Path) -> Result
             &edition.image,
             dir.join(format!("kindle-{}.jpg", edition.asin)),
         )?;
-        let label = format!(
-            "{} · {} × {}",
-            edition.asin, edition.dimensions.0, edition.dimensions.1
-        );
-        kindle_editions.push((label, path));
+        kindle_editions.push(KindleEditionCover {
+            asin: edition.asin,
+            dimensions: edition.dimensions,
+            path,
+        });
     }
     Ok(Downloaded {
         values: result.values,
@@ -1903,10 +1912,24 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
     if editor.lookup_diff.is_empty() && editor.lookup_prev_cover.is_none() {
         return None;
     }
-    let kit = theme::kit_ref(p);
-    let mut diff_card = Card::new()
-        .accent(p.primary)
-        .title("Downloaded metadata changes", Some(&theme::INFO_ICON));
+    let mut diff_panel = theme::inset_panel(p)
+        .key("lookup-diff-box")
+        .padding(14.)
+        .gap(8.)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(title_sm("Downloaded metadata changes", p).grow(1.))
+                .child(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
+                    if let Some(ed) = s.editor.as_mut() {
+                        ed.lookup_diff.clear();
+                        ed.lookup_prev_cover = None;
+                        ed.lookup_downloaded_cover = None;
+                    }
+                })),
+        );
     for (i, (key, label, before, after)) in editor.lookup_diff.iter().enumerate() {
         let current = editor.value(key);
         let using_new = current == after;
@@ -1923,7 +1946,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
                 s.to_owned()
             }
         };
-        diff_card = diff_card.child(
+        diff_panel = diff_panel.child(
             row()
                 .w_full()
                 .center_y()
@@ -1958,7 +1981,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
         let prev_path = prev.clone();
         let dl_path = downloaded.clone();
         let using_downloaded = editor.cover_path.as_ref() == Some(downloaded);
-        diff_card = diff_card.child(row().child(theme::switch_control(
+        diff_panel = diff_panel.child(row().child(theme::switch_control(
             "lookup-diff-cover",
             "Use downloaded cover",
             using_downloaded,
@@ -1978,20 +2001,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
             },
         )));
     }
-    Some(
-        diff_card
-            .action(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.lookup_diff.clear();
-                    ed.lookup_prev_cover = None;
-                    ed.lookup_downloaded_cover = None;
-                }
-            }))
-            .build(kit)
-            .fill(p.surface_container)
-            .border(1., p.primary.alpha(0.35))
-            .key("lookup-diff-box"),
-    )
+    Some(diff_panel)
 }
 
 fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {

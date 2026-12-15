@@ -300,14 +300,14 @@ impl State {
         let session = st.session.clone();
         let browse_dir = st.dir.clone();
         let dir = self.devices.xteink.saved.directory.clone();
-        let send_ids = ids.to_vec();
+        let send_targets = self.book_send_targets(ids);
         let send = move || {
             let accepted = send_formats();
             let transfer = |id| {
                 let book = TransferBook::from_library(&root, id, &accepted)?;
                 session.send(&dir, &book)
             };
-            let (message, level) = if let [id] = send_ids.as_slice() {
+            let (message, level) = if let [(id, _)] = send_targets.as_slice() {
                 match transfer(*id) {
                     Ok(path) => (
                         format!("Sent and verified {path}."),
@@ -316,7 +316,7 @@ impl State {
                     Err(e) => (e.to_string(), crate::theme::StatusLevel::Error),
                 }
             } else {
-                send_books(&send_ids, "X4", transfer)
+                send_books(&send_targets, "X4", transfer)
             };
             Ok(Update::Xteink(Response {
                 identity: session.reader.identity.clone(),
@@ -421,7 +421,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .child(
             row()
                 .gap(8.)
-                .center_y()
+                .items_end()
                 .flex_wrap()
                 .child(
                     rune_kit::Field::new()
@@ -482,16 +482,23 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .as_u64()
                 .or_else(|| info[k].as_str().and_then(|v| v.parse().ok()))
         };
-        let mut details = vec![crate::theme::plural(st.books.len(), "book", "books")];
+        let mut details_row = row().w_full().center_y().gap(6.).flex_wrap().child(badge(
+            crate::theme::plural(st.books.len(), "book", "books"),
+            BadgeTone::Neutral,
+            p,
+        ));
         if let Some(v) = info["version"].as_str() {
-            details.push(v.to_owned());
+            details_row = details_row.child(badge(v, BadgeTone::Subtle, p));
         }
         if let Some(total) = number("totalBytes") {
             let free = total.saturating_sub(number("usedBytes").unwrap_or(0));
-            details.push(format!(
-                "{} of {} free",
-                crate::ui::format_file_size(free),
-                crate::ui::format_file_size(total)
+            details_row = details_row.child(muted(
+                format!(
+                    "{} of {} free",
+                    crate::ui::format_file_size(free),
+                    crate::ui::format_file_size(total)
+                ),
+                p,
             ));
         }
         let mut send_row = row().gap(6.).center_y().flex_wrap().child(filled_button(
@@ -523,7 +530,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(badge("Connected", BadgeTone::Success, p))
                     .child(heading(&reader.identity, 15., p)),
             )
-            .child(muted(details.join(" · "), p))
+            .child(details_row)
             .child(
                 send_row
                     .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
@@ -563,7 +570,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .gap(8.)
                     .child(muted(
                         format!(
-                            "Delete {}{} from this reader permanently?",
+                            "Remove {}{} from this reader?",
                             e.name,
                             if e.folder {
                                 " and everything inside it"
@@ -581,7 +588,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             }))
                             .child(danger_button(
                                 "xteink-confirm",
-                                "Delete permanently",
+                                "Remove from reader",
                                 p,
                                 !s.busy,
                                 true,
@@ -591,7 +598,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                     move |s, _| {
                                         let dir = dir.clone();
                                         let entry = entry.clone();
-                                        s.xteink_work("Deleting from X4…", None, move |r| {
+                                        s.xteink_work("Removing from X4…", None, move |r| {
                                             r.remove(&dir, &entry).map_err(|e| e.to_string())?;
                                             Ok(format!("Removed {}.", entry.name))
                                         });
@@ -635,9 +642,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
             for (i, e) in st.entries.iter().enumerate() {
                 let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);
-                let mut line = row().gap(6.).center_y();
+                let mut line = row().w_full().gap(8.).center_y();
                 if e.folder {
-                    line = line.child(button(
+                    line = line.child(row().grow(1.).min_w(0.).child(button(
                         &format!("xteink-enter-{i}"),
                         &format!("{}/", e.name),
                         p,
@@ -647,14 +654,14 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                 Ok(String::new())
                             })
                         },
-                    ))
+                    )))
                 } else {
-                    line = line.child(muted(&e.name, p))
+                    line = line.child(muted(&e.name, p).truncate().grow(1.).min_w(0.))
                 }
                 let selection = (st.dir.clone(), e.clone());
                 browser = browser.child(line.child(danger_button(
                     &format!("xteink-file-remove-{i}"),
-                    "Remove from reader…",
+                    "Remove…",
                     p,
                     !s.busy,
                     false,
@@ -702,7 +709,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     );
                     actions = actions.child(danger_button(
                         "xteink-remove",
-                        "Remove from reader…",
+                        "Remove…",
                         p,
                         !s.busy,
                         false,

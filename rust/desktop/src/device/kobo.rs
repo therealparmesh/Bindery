@@ -120,25 +120,28 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
             }
         })
     };
-    let mut controls = col().key("kobo-cover-editor").gap(6.).child(
-        row()
-            .gap(6.)
-            .flex_wrap()
-            .child(toggle(
-                "kobo-cover-upload",
-                "Upload covers",
-                options.upload_covers,
-                true,
-                |o| &mut o.upload_covers,
-            ))
-            .child(toggle(
-                "kobo-cover-gray",
-                "Grayscale",
-                options.upload_grayscale,
-                options.upload_covers,
-                |o| &mut o.upload_grayscale,
-            )),
-    );
+    let mut controls = crate::theme::inset_panel(p)
+        .key("kobo-cover-editor")
+        .gap(8.)
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child(toggle(
+                    "kobo-cover-upload",
+                    "Upload covers",
+                    options.upload_covers,
+                    true,
+                    |o| &mut o.upload_covers,
+                ))
+                .child(toggle(
+                    "kobo-cover-gray",
+                    "Grayscale",
+                    options.upload_grayscale,
+                    options.upload_covers,
+                    |o| &mut o.upload_grayscale,
+                )),
+        );
     if !legacy {
         controls = controls
             .child(
@@ -275,7 +278,9 @@ fn visibility(s: &State, p: Palette) -> El {
             },
         );
     };
-    let mut panel = row().gap(6.).flex_wrap();
+    let mut panel = crate::theme::inset_panel(p)
+        .key("kobo-visibility-editor")
+        .gap(8.);
     for (key, label, enabled) in [
         ("archives", "Archived books", options.show_archived_books),
         ("previews", "Previews", options.show_previews),
@@ -285,7 +290,7 @@ fn visibility(s: &State, p: Palette) -> El {
             options.show_recommendations,
         ),
     ] {
-        panel = panel.child(crate::theme::switch_control(
+        panel = panel.child(row().child(crate::theme::switch_control(
             key,
             label,
             enabled,
@@ -301,31 +306,34 @@ fn visibility(s: &State, p: Palette) -> El {
                     _ => vis.show_recommendations = !enabled,
                 };
             },
-        ));
+        )));
     }
-    panel
-        .child(button(
-            "kobo-cancel-visibility",
-            "Cancel",
-            p,
-            !s.busy,
-            |s, _| s.devices.kobo_visibility = None,
-        ))
-        .child(filled_button(
-            "kobo-save-visibility",
-            "Save settings",
-            p,
-            !s.busy,
-            |s, _| {
-                let Some(vis) = s.devices.kobo_visibility else {
-                    return;
-                };
-                s.run("Saving Kobo store visibility settings…", move || {
-                    vis.save().map_err(|e| e.to_string())?;
-                    Ok(Update::KoboVisibilitySaved)
-                });
-            },
-        ))
+    panel.child(
+        row()
+            .gap(6.)
+            .child(button(
+                "kobo-cancel-visibility",
+                "Cancel",
+                p,
+                !s.busy,
+                |s, _| s.devices.kobo_visibility = None,
+            ))
+            .child(filled_button(
+                "kobo-save-visibility",
+                "Save settings",
+                p,
+                !s.busy,
+                |s, _| {
+                    let Some(vis) = s.devices.kobo_visibility else {
+                        return;
+                    };
+                    s.run("Saving Kobo store visibility settings…", move || {
+                        vis.save().map_err(|e| e.to_string())?;
+                        Ok(Update::KoboVisibilitySaved)
+                    });
+                },
+            )),
+    )
 }
 
 fn shelves(s: &State, p: Palette) -> Option<El> {

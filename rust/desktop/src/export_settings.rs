@@ -59,7 +59,7 @@ impl Editor {
             prefs: loaded.prefs,
             fields,
             root: loaded.root,
-            target: ["epub", "save_to_disk"].map(TextEdit::new),
+            target: ["epub", "Save to disk"].map(TextEdit::new),
             existing: loaded.existing,
             rules: None,
         }
@@ -72,7 +72,7 @@ impl Editor {
             return;
         };
         let format = ed.target[0].text.trim().to_lowercase();
-        let device = ed.target[1].text.trim().to_owned();
+        let device = storage_destination(&ed.target[1].text);
         if format.is_empty() || device.is_empty() {
             s.set_error("Enter both format and destination.");
             return;
@@ -147,6 +147,19 @@ fn display_destination(dev: &str) -> &str {
         "SMART_DEVICE_APP" => "Wireless reader",
         "any device" => "Any reader",
         other => other,
+    }
+}
+
+fn storage_destination(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("Save to disk") {
+        "save_to_disk".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("Wireless reader") {
+        "SMART_DEVICE_APP".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("Any reader") {
+        "any device".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -448,7 +461,8 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                         .disabled(busy)
                         .on_press(move |s: &mut State| {
                             if let Some(ed) = s.export_editor.as_mut() {
-                                ed.target = [TextEdit::new(&f), TextEdit::new(&d)];
+                                ed.target =
+                                    [TextEdit::new(&f), TextEdit::new(display_destination(&d))];
                             }
                             Editor::load_rules(s);
                         })
@@ -470,7 +484,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             ),
             ("rule-preset-any", "Any reader", "any device"),
         ] {
-            let active = e.target[1].text.trim() == preset_val;
+            let active = storage_destination(&e.target[1].text) == preset_val;
             dest_presets = dest_presets.child(
                 rune_kit::Button::new(preset_label)
                     .variant(if active {
@@ -483,7 +497,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                     .disabled(busy)
                     .on_press(move |s: &mut State| {
                         if let Some(ed) = s.export_editor.as_mut() {
-                            ed.target[1] = TextEdit::new(preset_val);
+                            ed.target[1] = TextEdit::new(preset_label);
                         }
                     })
                     .build(kit)
@@ -524,7 +538,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                                 &e.target[1],
                                 "rule-target-1",
                                 "Destination",
-                                "e.g. save_to_disk, SMART_DEVICE_APP, or any device",
+                                "e.g. Save to disk, Wireless reader, or Any reader",
                                 p,
                                 !busy,
                                 |s: &mut State| {
@@ -589,4 +603,24 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             920.,
             p,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_labels_round_trip_with_calibre_tokens() {
+        for (raw, friendly) in [
+            ("save_to_disk", "Save to disk"),
+            ("SMART_DEVICE_APP", "Wireless reader"),
+            ("any device", "Any reader"),
+        ] {
+            assert_eq!(display_destination(raw), friendly);
+            assert_eq!(storage_destination(friendly), raw);
+            assert_eq!(storage_destination(raw), raw);
+        }
+        assert_eq!(display_destination("KOBOTOUCH"), "KOBOTOUCH");
+        assert_eq!(storage_destination("KOBOTOUCH"), "KOBOTOUCH");
+    }
 }

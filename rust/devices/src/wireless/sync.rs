@@ -230,7 +230,7 @@ impl Peer {
         if (!updates.is_empty() || !sent_sideloads)
             && let Some(collections) = self.send_metadata(&updates, inventory.iter(), true)?
         {
-            super::cache::remember_collections_in_slice(inventory, &updates, &collections);
+            super::cache::remember_collections_in_slice(inventory, &collections);
         }
         let transfer_error = match self.refresh_formats(files, inventory) {
             Ok(()) => None,

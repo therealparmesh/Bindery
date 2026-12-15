@@ -28,78 +28,77 @@ fn router<'a>(table: &'a [Value], obj: &'a Value, name: &str) -> Option<&'a Valu
 fn bn_product(doc: &Html, key: &str) -> Option<Edition> {
     for script in doc.select(&sel("script")) {
         let s = script.inner_html();
-        let Some(cap) = BN_STREAM_ARG.captures(&s) else {
-            continue;
-        };
-        let Ok(payload) = serde_json::from_str::<String>(&cap[1]) else {
-            continue;
-        };
-        let Ok(table) = serde_json::from_str::<Vec<Value>>(&payload) else {
-            continue;
-        };
-        for obj in &table {
-            let field = |n| router(&table, obj, n);
-            let nested = |n| {
-                field(n)
-                    .and_then(|v| router(&table, v, "value"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            };
-            if field("productType").and_then(Value::as_str) != Some("eBook")
-                || field("handle").and_then(Value::as_str) != Some(key)
-                || nested("ean") != key
-            {
-                continue;
-            }
-            let Some(publisher) = field("vendor")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+        for cap in BN_STREAM_ARG.captures_iter(&s) {
+            let Ok(payload) = serde_json::from_str::<String>(&cap[1]) else {
                 continue;
             };
-            let mut r = Edition {
-                source: "Barnes & Noble".into(),
-                title: field("title")?.as_str()?.into(),
-                publisher: publisher.into(),
-                pubdate: nested("publicationDate").chars().take(10).collect(),
-                language: language(nested("language")),
-                series: nested("seriesTitle").into(),
-                ..Default::default()
+            let Ok(table) = serde_json::from_str::<Vec<Value>>(&payload) else {
+                continue;
             };
-            for meta in field("metafields")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| table.get(v.as_u64()? as usize))
-            {
-                let value = router(&table, meta, "value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                match router(&table, meta, "key").and_then(Value::as_str) {
-                    Some("seriesNumber") => {
-                        r.number = value
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|n| n.is_finite() && *n >= 0.)
-                    }
-                    Some("keyContributor") => {
-                        if let Ok(list) = serde_json::from_str::<Vec<Value>>(value) {
-                            r.authors = list
-                                .iter()
-                                .filter(|v| v["jobName"] == "Author")
-                                .filter_map(|v| {
-                                    v["fullName"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                })
-                                .collect()
-                        }
-                    }
-                    _ => (),
+            for obj in &table {
+                let field = |n| router(&table, obj, n);
+                let nested = |n| {
+                    field(n)
+                        .and_then(|v| router(&table, v, "value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                };
+                if field("productType").and_then(Value::as_str) != Some("eBook")
+                    || field("handle").and_then(Value::as_str) != Some(key)
+                    || nested("ean") != key
+                {
+                    continue;
                 }
+                let Some(publisher) = field("vendor")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mut r = Edition {
+                    source: "Barnes & Noble".into(),
+                    title: field("title")?.as_str()?.into(),
+                    publisher: publisher.into(),
+                    pubdate: nested("publicationDate").chars().take(10).collect(),
+                    language: language(nested("language")),
+                    series: nested("seriesTitle").into(),
+                    ..Default::default()
+                };
+                for meta in field("metafields")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| table.get(v.as_u64()? as usize))
+                {
+                    let value = router(&table, meta, "value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match router(&table, meta, "key").and_then(Value::as_str) {
+                        Some("seriesNumber") => {
+                            r.number = value
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|n| n.is_finite() && *n >= 0.)
+                        }
+                        Some("keyContributor") => {
+                            if let Ok(list) = serde_json::from_str::<Vec<Value>>(value) {
+                                r.authors = list
+                                    .iter()
+                                    .filter(|v| v["jobName"] == "Author")
+                                    .filter_map(|v| {
+                                        v["fullName"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .collect()
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                return Some(r);
             }
-            return Some(r);
         }
     }
     None
@@ -376,5 +375,58 @@ mod tests {
         )
         .unwrap();
         assert!(untrusted[0].covers.is_empty());
+    }
+
+    #[test]
+    fn bn_product_parses_multiple_stream_enqueues_in_single_script() {
+        let first_payload = serde_json::json!(["unrelated", {"_0": 0}]).to_string();
+        let second_table = serde_json::json!([
+            {
+                "_1": 2,
+                "_3": 4,
+                "_5": 6,
+                "_7": 8,
+                "_9": 10,
+                "_11": 12,
+                "_13": 14,
+                "_15": 16
+            },
+            "productType",
+            "eBook",
+            "handle",
+            "9780743273565",
+            "ean",
+            { "_17": 4 },
+            "vendor",
+            "Scribner",
+            "title",
+            "Night Harbor",
+            "publicationDate",
+            { "_17": 18 },
+            "language",
+            { "_17": 19 },
+            "metafields",
+            [20],
+            "value",
+            "2024-05-14T00:00:00Z",
+            "English",
+            { "_21": 22, "_17": 23 },
+            "key",
+            "keyContributor",
+            "[{\"jobName\":\"Author\",\"fullName\":\"Jane Doe\"}]"
+        ])
+        .to_string();
+        let arg1 = serde_json::to_string(&first_payload).unwrap();
+        let arg2 = serde_json::to_string(&second_table).unwrap();
+        let html = format!(
+            "<html><head><script>streamController.enqueue({arg1});streamController.enqueue({arg2});</script></head><body></body></html>"
+        );
+        let editions = barnes(html.as_bytes(), "9780743273565").unwrap();
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].title, "Night Harbor");
+        assert_eq!(editions[0].publisher, "Scribner");
+        assert_eq!(editions[0].pubdate, "2024-05-14");
+        assert_eq!(editions[0].language, "eng");
+        assert_eq!(editions[0].authors, vec!["Jane Doe"]);
     }
 }

@@ -220,6 +220,40 @@ pub(crate) struct PreparedBook {
     pub metadata: Value,
     _temporary: Option<tempfile::TempDir>,
 }
+/// Apply a device plugboard to 0–10 device-scale metadata while presenting
+/// `rating` on the 0–5 star scale expected by templates, then restore the
+/// original 0–10 `rating` on the returned metadata.
+pub(crate) fn apply_device_plugboard(
+    source: &Value,
+    boards: &Value,
+    format: &str,
+    device: &str,
+    stored: Option<&bindery_catalogue::template::Stored>,
+) -> io::Result<Value> {
+    let original_rating = source
+        .get("rating")
+        .filter(|v| v.as_f64().is_some_and(f64::is_finite))
+        .cloned();
+    let adjusted = original_rating.as_ref().map(|r| {
+        let mut copy = source.clone();
+        copy["rating"] = json!(r.as_f64().unwrap() / 2.0);
+        copy
+    });
+    let mut output = bindery_catalogue::plugboard::apply_with_stored(
+        adjusted.as_ref().unwrap_or(source),
+        boards,
+        format,
+        device,
+        stored,
+    )
+    .map_err(io::Error::other)?
+    .into_owned();
+    if let Some(rating) = original_rating {
+        output["rating"] = rating;
+    }
+    Ok(output)
+}
+
 impl TransferBook {
     pub(crate) fn template_metadata(&self) -> std::borrow::Cow<'_, Value> {
         if self.template_fields.is_empty() {
@@ -232,15 +266,13 @@ impl TransferBook {
     /// Compute plugboard-transformed metadata for a given device & format.
     pub(crate) fn plugboarded(&self, device: &str, format: &str) -> io::Result<Value> {
         let source = self.template_metadata();
-        let metadata = bindery_catalogue::plugboard::apply_with_stored(
+        apply_device_plugboard(
             &source,
             &self.plugboards,
             format,
             device,
             Some(&self.stored),
         )
-        .map_err(io::Error::other)?;
-        Ok(metadata.into_owned())
     }
     /// DeviceManager writes the library's current metadata into a disposable
     /// book before invoking any transport. The library format itself stays intact.
@@ -1782,15 +1814,13 @@ pub fn update_mounted_metadata(
                 None => "epub".into(),
             };
             let pb_device = profile.plugboard_device(&plugboards, &fmt);
-            let mut fresh = bindery_catalogue::plugboard::apply_with_stored(
+            let mut fresh = apply_device_plugboard(
                 &source_for_pb,
                 &plugboards,
                 &fmt,
                 pb_device,
                 Some(&stored),
-            )
-            .map_err(io::Error::other)?
-            .into_owned();
+            )?;
             if !fresh["user_metadata"].is_object() {
                 fresh["user_metadata"] = Value::Object(custom.clone());
             }
@@ -2872,5 +2902,52 @@ mod driver_prefs_tests {
 
         std::os::unix::fs::symlink(&outside, dev.join("driveinfo.calibre")).unwrap();
         assert!(update_driveinfo(&dev, &Profile::folder(), Storage::Main, None, None).is_err());
+    }
+
+    #[test]
+    fn device_plugboard_scales_ten_point_rating_for_templates_and_restores_output() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["{rating:rating_to_stars()} {title}", "title"]
+                ]
+            }
+        });
+        let book = TransferBook {
+            file: PathBuf::new(),
+            format: "epub".into(),
+            metadata: json!({
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "rating": 6
+            }),
+            plugboards: boards,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let out = book.plugboarded("KOBOTOUCH", "epub").unwrap();
+        assert_eq!(out["title"], "★★★ Dune");
+        assert_eq!(out["rating"], 6);
+
+        let half_star_boards = json!({
+            "device_db": {
+                "PRST1": [
+                    ["{rating:rating_to_stars(1)} {title}", "title"]
+                ]
+            }
+        });
+        let sony_source = json!({"title": "Dune", "rating": 7.0});
+        let sony_out =
+            apply_device_plugboard(&sony_source, &half_star_boards, "device_db", "PRST1", None)
+                .unwrap();
+        assert_eq!(sony_out["title"], "★★★⯨ Dune");
+        assert_eq!(sony_out["rating"], 7.0);
+
+        let unrated = json!({"title": "Dune", "rating": Value::Null});
+        let unrated_out =
+            apply_device_plugboard(&unrated, &half_star_boards, "device_db", "PRST1", None)
+                .unwrap();
+        assert_eq!(unrated_out["title"], "Dune");
+        assert!(unrated_out["rating"].is_null());
     }
 }

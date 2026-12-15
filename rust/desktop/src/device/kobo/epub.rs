@@ -149,25 +149,28 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 }
             })
         };
-    let mut controls = col().key("kobo-epub-editor").gap(6.).child(
-        row()
-            .gap(6.)
-            .flex_wrap()
-            .child(toggle(
-                "kobo-kepubify",
-                "Convert EPUB to Kobo format (KEPUB)",
-                opts.kepubify,
-                true,
-                |o| &mut o.kepubify,
-            ))
-            .child(toggle(
-                "kobo-update-size",
-                "Update file size when replacing books",
-                opts.override_kobo_replace_existing,
-                true,
-                |o| &mut o.override_kobo_replace_existing,
-            )),
-    );
+    let mut controls = crate::theme::inset_panel(p)
+        .key("kobo-epub-editor")
+        .gap(8.)
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child(toggle(
+                    "kobo-kepubify",
+                    "Convert EPUB to Kobo format (KEPUB)",
+                    opts.kepubify,
+                    true,
+                    |o| &mut o.kepubify,
+                ))
+                .child(toggle(
+                    "kobo-update-size",
+                    "Update file size when replacing books",
+                    opts.override_kobo_replace_existing,
+                    true,
+                    |o| &mut o.override_kobo_replace_existing,
+                )),
+        );
     let kit = crate::theme::kit_ref(p);
     controls = controls.child(
         rune_kit::Field::new()

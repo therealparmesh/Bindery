@@ -239,13 +239,13 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     if let (Some(src), Some(dst)) = (st.calibre_dir.clone(), st.bindery_dir.clone()) {
         migrate_actions = migrate_actions.child(tonal_button(
             "pref-migrate-detected",
-            "Import detected calibre settings",
+            "Import detected Calibre settings",
             p,
             ready,
             move |s, _| {
                 let src = src.clone();
                 let dst = dst.clone();
-                s.run("Importing calibre settings…", move || {
+                s.run("Importing Calibre settings…", move || {
                     let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
                         .map_err(|e| e.to_string())?;
                     Ok(Update::CalibreMigrated(report))
@@ -255,7 +255,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     }
     migrate_actions = migrate_actions.child(tonal_button(
         "pref-migrate-choose",
-        "Choose calibre settings folder…",
+        "Choose Calibre settings folder…",
         p,
         ready,
         |s, tx| {
@@ -266,14 +266,14 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 .clone()
                 .or_else(cat_prefs::bindery_config_dir)
             else {
-                s.set_error("No Bindery settings directory available.");
+                s.set_error("Could not find Bindery’s settings folder on this computer.");
                 return;
             };
             tx.open_folder(
-                crate::dialog("Choose calibre settings folder to import"),
+                crate::dialog("Choose Calibre settings folder to import"),
                 move |s: &mut State, answer, _| {
                     if let Some(src) = s.picked(answer) {
-                        s.run("Importing calibre settings…", move || {
+                        s.run("Importing Calibre settings…", move || {
                             let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
                                 .map_err(|e| e.to_string())?;
                             Ok(Update::CalibreMigrated(report))
@@ -413,7 +413,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                                     )
                                     .grow(1.).min_w(0.),
                                 )
-                                .child(filled_button(
+                                .child(tonal_button(
                                     "pref-save-input-order",
                                     "Save order",
                                     p,

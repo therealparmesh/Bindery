@@ -272,13 +272,15 @@ fn check_pe32_plus(binary: &Path) -> Result<(), String> {
 }
 
 fn output_parent(path: &Path) -> Result<&Path, String> {
-    if path
-        .as_os_str()
-        .as_encoded_bytes()
-        .last()
-        .is_some_and(|&b| std::path::is_separator(char::from(b)))
-        || path.file_name().is_none()
-    {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let invalid_tail = matches!(
+        bytes,
+        [.., last] if std::path::is_separator(char::from(*last))
+    ) || matches!(
+        bytes,
+        [.., sep, b'.'] if std::path::is_separator(char::from(*sep))
+    );
+    if invalid_tail || path.file_name().is_none() {
         return Err("invalid output path".into());
     }
     Ok(match path.parent() {
@@ -814,6 +816,23 @@ mod tests {
     }
 
     #[test]
+    fn output_parent_rejects_trailing_curdir() {
+        assert!(output_parent(Path::new("dist/.")).is_err());
+        assert!(output_parent(Path::new("/.")).is_err());
+        assert!(output_parent(Path::new("dist/./.")).is_err());
+        #[cfg(windows)]
+        assert!(output_parent(Path::new(r"dist\.")).is_err());
+        assert_eq!(
+            output_parent(Path::new("dist/.hidden")).unwrap(),
+            Path::new("dist")
+        );
+        assert_eq!(
+            output_parent(Path::new("dist/Bindery.")).unwrap(),
+            Path::new("dist")
+        );
+    }
+
+    #[test]
     fn windows_default_target_matches_host_environment() {
         let cmd = parse_args(["windows"].into_iter().map(str::to_owned)).unwrap();
         let expected = if cfg!(all(target_os = "windows", target_env = "msvc")) {
@@ -978,7 +997,7 @@ mod tests {
     #[test]
     fn package_commands_validate_output_path_before_exists_and_refuse_dangling_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        for invalid in ["/", ".", ".."] {
+        for invalid in ["/", ".", "..", "dist/."] {
             let err = package_linux(
                 dir.path(),
                 dir.path(),

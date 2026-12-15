@@ -2706,3 +2706,204 @@ fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
     assert_eq!(count2, 0, "expected 0 updates on reconnect, got {sent2:?}");
     assert!(sent2.is_empty());
 }
+
+#[test]
+fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collections() {
+    let child = "BINDERY_TRANSFER_WIRELESS_ON_CONNECT_COLLECTIONS_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_on_connect_zero_count_and_resolve_new_books_update_device_collections",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    fs::write(
+        cfg.join("global.py.json"),
+        serde_json::to_vec(&json!({"manage_device_metadata": "on_connect"})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.join(wireless::preferences::FILE),
+        serde_json::to_vec(&json!({
+            "extra_customization": [
+                false, "", "", "", false, "9090", false, "",
+                "tags, aba:AllBooks", "", false, "", true, "75", false, "", "", true
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let id_a = add_txt_book(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "book a",
+        BTreeMap::from([
+            ("title".into(), "Book A".into()),
+            ("authors".into(), "Author A".into()),
+            ("tags".into(), "FreshTag".into()),
+        ]),
+    );
+    let meta_a = bindery_catalogue::metadata(&lib, id_a).unwrap();
+    let uuid_a = meta_a["uuid"].as_str().unwrap().to_owned();
+    let lm_a = meta_a["last_modified"].as_str().unwrap().replace(' ', "T");
+    let sideload_bytes: &'static [u8] = include_bytes!("../../formats/tests/fixtures/harbour.epub");
+
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "OnConnectLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: Default::default(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let port = server.port;
+
+    let run_session = |include_sideload: bool| -> (BTreeMap<String, Vec<String>>, Vec<Value>) {
+        let uuid_a = uuid_a.clone();
+        let lm_a = lm_a.clone();
+        let booklists: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let booklists_client = booklists.clone();
+
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let (code, body) = read_wireless_frame(&mut reader);
+                match code {
+                    9 => write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "versionOK": true,
+                            "canStreamBooks": true,
+                            "canStreamMetadata": true,
+                            "canReceiveBookBinary": true,
+                            "canDeleteMultipleBooks": true,
+                            "maxBookContentPacketLen": 65536,
+                            "deviceName": "OnConnect Reader",
+                            "acceptedExtensions": ["txt", "epub"],
+                            "canUseCachedMetadata": false,
+                            "canSendOkToSendbook": true,
+                            "canAcceptLibraryInfo": false
+                        }),
+                    ),
+                    3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
+                    1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                    6 => {
+                        let count = if include_sideload { 2 } else { 1 };
+                        write_wireless_frame(reader.get_mut(), 0, json!({"count": count}));
+                        // Current book (matching last_modified => zero metadata updates)
+                        // with stale device_collections that on_connect must rebuild.
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            0,
+                            json!({
+                                "title": "Book A",
+                                "authors": ["Author A"],
+                                "tags": ["FreshTag"],
+                                "lpath": "a.txt",
+                                "device_collections": ["StaleTag"],
+                                "uuid": uuid_a,
+                                "size": 6,
+                                "last_modified": lm_a
+                            }),
+                        );
+                        if include_sideload {
+                            write_wireless_frame(
+                                reader.get_mut(),
+                                0,
+                                json!({
+                                    "title": "Unknown",
+                                    "authors": ["Unknown"],
+                                    "tags": ["SideTag"],
+                                    "lpath": "sideload.epub",
+                                    "device_collections": ["StaleSide"],
+                                    "size": sideload_bytes.len(),
+                                    "_new_book_": true
+                                }),
+                            );
+                        }
+                    }
+                    14 => {
+                        assert_eq!(body["lpath"], "sideload.epub");
+                        write_wireless_frame(
+                            reader.get_mut(),
+                            0,
+                            json!({"fileLength": sideload_bytes.len()}),
+                        );
+                        reader.get_mut().write_all(sideload_bytes).unwrap();
+                    }
+                    7 => booklists_client.lock().unwrap().push(body),
+                    16 => {}
+                    12 => {
+                        if body["ejecting"] == true {
+                            break;
+                        }
+                        write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    }
+                    other => panic!("unexpected opcode {other}: {body}"),
+                }
+            }
+        });
+
+        let by_path = match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Connected { books, .. } => books
+                .into_iter()
+                .map(|b| (b.path, b.collections))
+                .collect::<BTreeMap<_, _>>(),
+            other => panic!("expected Connected, got {other:?}"),
+        };
+        server.connection.eject().unwrap();
+        client.join().unwrap();
+        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Disconnected(_) => {}
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+        let sent = booklists.lock().unwrap().clone();
+        (by_path, sent)
+    };
+
+    // Session 1: zero-count SEND_BOOKLISTS in on_connect mode rebuilds device_collections
+    // for all non-empty-lpath books (including aba:AllBooks).
+    let (books1, sent1) = run_session(false);
+    assert_eq!(sent1.len(), 1);
+    assert_eq!(sent1[0]["count"], 0);
+    assert_eq!(books1["a.txt"], vec!["AllBooks", "FreshTag"]);
+
+    // Session 2: resolve_new_books sends SEND_BOOKLISTS with sent_sideloads=true and
+    // synchronize has zero updates, so resolve_new_books itself must rebuild
+    // device_collections across the entire inventory.
+    let (books2, sent2) = run_session(true);
+    assert_eq!(sent2.len(), 1);
+    assert_eq!(sent2[0]["count"], 1);
+    assert_eq!(books2["a.txt"], vec!["AllBooks", "FreshTag"]);
+    assert!(books2["sideload.epub"].contains(&"AllBooks".to_string()));
+    assert!(!books2["sideload.epub"].contains(&"StaleSide".to_string()));
+}

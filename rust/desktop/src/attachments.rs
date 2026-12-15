@@ -33,11 +33,12 @@ impl Default for Pane {
 impl State {
     pub fn open_attachments(&mut self) {
         self.attachments = Some(Pane::default());
-        self.change_attachment("Loading attached files…", |_| Ok(()));
+        self.change_attachment("Loading attached files…", None, |_| Ok(()));
     }
     fn change_attachment(
         &mut self,
         label: &str,
+        done_message: Option<String>,
         action: impl FnOnce(&BookData) -> bindery_catalogue::Result<()> + Send + 'static,
     ) {
         let (Some(root), Some(id)) = (self.root(), self.selected) else {
@@ -53,10 +54,17 @@ impl State {
                 root.clone(),
                 id,
                 operation().map_err(|e| e.to_string())?,
+                done_message,
             ))
         });
     }
-    pub fn attachment_result(&mut self, root: &Path, id: i64, entries: Vec<Entry>) {
+    pub fn attachment_result(
+        &mut self,
+        root: &Path,
+        id: i64,
+        entries: Vec<Entry>,
+        notice: Option<String>,
+    ) {
         if self.selected == Some(id)
             && self.root().as_deref() == Some(root)
             && let Some(p) = self.attachments.as_mut()
@@ -65,7 +73,11 @@ impl State {
             p.confirm = false;
             p.selected = None;
             p.name = TextEdit::new("");
-            self.clear_message();
+            if let Some(msg) = notice {
+                self.set_success(msg);
+            } else {
+                self.clear_message();
+            }
         }
     }
 }
@@ -115,11 +127,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .center()
                 .child(title_sm("No attached files yet", p))
                 .child(
-                    muted(
-                        "Add companion files such as notes, maps, or fonts to keep them alongside this book.",
-                        p,
-                    )
-                    .align(rune::Align::Center),
+                    muted("Add a file to keep it alongside this book.", p)
+                        .align(rune::Align::Center),
                 ),
         );
     } else {
@@ -177,7 +186,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         .to_string_lossy()
                         .into_owned();
                     let replace = a.replace;
-                    s.change_attachment("Adding attached file…", move |book| {
+                    let notice = format!("Added “{name}”.");
+                    s.change_attachment("Adding attached file…", Some(notice), move |book| {
                         book.add(&name, std::fs::File::open(path)?, replace)
                     });
                 });
@@ -235,8 +245,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                                         return;
                                     }
                                     if let Some(path) = s.picked(reply) {
+                                        let notice = format!("Saved copy to {}.", path.display());
                                         s.change_attachment(
                                             "Saving attached file…",
+                                            Some(notice),
                                             move |book| book.save(&source, &path, true),
                                         );
                                     }
@@ -258,9 +270,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                                 };
                                 let new = a.name.text.to_string();
                                 let replace = a.replace;
-                                s.change_attachment("Renaming attached file…", move |book| {
-                                    book.rename(&name, &new, replace)
-                                });
+                                let notice = format!("Renamed to “{}”.", new.trim());
+                                s.change_attachment(
+                                    "Renaming attached file…",
+                                    Some(notice),
+                                    move |book| book.rename(&name, &new, replace),
+                                );
                             },
                         )
                         .grow(1.),
@@ -288,8 +303,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             true,
                             move |s, _| {
                                 let file = name.clone();
+                                let notice = format!("Moved “{file}” to library trash.");
                                 s.change_attachment(
                                     "Moving file to library trash…",
+                                    Some(notice),
                                     move |book| book.remove(&file, false),
                                 );
                             },

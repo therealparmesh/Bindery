@@ -3951,3 +3951,199 @@ fn pass3b_tools_escape_categories_catalogue_and_devices_polish() {
     assert!(rt.find("wireless-bind").is_some());
     assert!(rt.find("wireless-port").is_some());
 }
+
+#[test]
+fn round2_escape_in_tools_respects_all_bulk_popovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("BulkEscapeLib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "read_on",
+        "Read on",
+        "datetime",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let src = dir.path().join("book.txt");
+    std::fs::write(&src, b"Chapter one.").unwrap();
+    bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Dawn".into(),
+            authors: vec!["Ada North".into()],
+            fields: [("publisher".into(), "Harbor Press".into())].into(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 860.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.open_bulk_editor();
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Basic tab: publication date picker
+    click(&mut rt, "bulk-input-pubdate-picker");
+    assert!(rt.state.tools.bulk.pubdate_field.is_picker_open());
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "Escape should close pubdate picker, not Library Tools"
+    );
+    assert!(!rt.state.tools.bulk.pubdate_field.is_picker_open());
+
+    // 2. Basic tab: Pick combobox
+    click(&mut rt, "bulk-pick-toggle-authors");
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "Escape should close pick combobox, not Library Tools"
+    );
+    assert!(!rt.state.tools.bulk.has_open_popover());
+
+    // 3. Custom tab: custom date picker
+    click(&mut rt, "bulk-tabs/segment1");
+    click(&mut rt, "bulk-custom-input-#read_on-picker");
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "Escape should close custom date picker, not Library Tools"
+    );
+    assert!(!rt.state.tools.bulk.has_open_popover());
+
+    // 4. Search & replace tab: search field combobox
+    click(&mut rt, "bulk-tabs/segment2");
+    click(&mut rt, "bulk-sr-field-trigger");
+    assert!(rt.state.tools.bulk.sr_field_combo.is_open());
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "Escape should close sr_field combobox, not Library Tools"
+    );
+    assert!(!rt.state.tools.bulk.sr_field_combo.is_open());
+
+    // 5. Search & replace tab: destination field combobox
+    click(&mut rt, "bulk-sr-dest-trigger");
+    assert!(rt.state.tools.bulk.sr_dest_combo.is_open());
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "Escape should close sr_dest combobox, not Library Tools"
+    );
+    assert!(!rt.state.tools.bulk.sr_dest_combo.is_open());
+
+    // 6. With all popovers closed, Escape exits Library Tools cleanly.
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.tools_visible);
+}
+
+#[test]
+fn round2_switching_to_empty_library_resets_attachments_and_details_state() {
+    let (_dir_a, lib_a) = make_library(2);
+    let (_dir_b, lib_b) = make_library(0);
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_a).unwrap());
+    let book_id = state.selected.unwrap();
+
+    // Populate per-book details and attachments state on Library A.
+    state.attachments = Some(crate::attachments::Pane::default());
+    state.format_change = Some(crate::attachments::FormatChange::Remove {
+        root: lib_a,
+        id: book_id,
+        fmt: "TXT".into(),
+    });
+    state.confirming_removal = true;
+    state.conversion_visible = true;
+    state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        bindery_catalogue::conversion_preferences::Defaults::default(),
+    ));
+    state.format = 2;
+
+    // Switch to empty Library B.
+    state.set_library(Library::open(&lib_b).unwrap());
+
+    assert!(state.selected.is_none());
+    assert!(state.attachments.is_none());
+    assert!(state.format_change.is_none());
+    assert!(!state.confirming_removal);
+    assert!(!state.conversion_visible);
+    assert!(state.conversion_editor.is_none());
+    assert_eq!(state.format, 0);
+
+    let mut rt = rune::Runtime::new(state, ui::view, (1200., 800.), rune::Env::new(false, 1.));
+    rt.frame(0.5);
+    assert!(rt.find("attachments-scroll").is_none());
+    assert!(rt.find("detail-confirm-remove").is_none());
+}
+
+#[test]
+fn round2_bulk_summary_uses_human_field_names() {
+    let custom_cols = vec![bindery_catalogue::library::CustomColumnSummary {
+        key: "#shelf".into(),
+        name: "Reading shelf".into(),
+        kind: "text".into(),
+        multiple: false,
+        separator: ", ".into(),
+        editable: true,
+        enum_values: Vec::new(),
+    }];
+    let mut bulk = crate::bulk_edit::BulkState::default();
+    bulk.custom_values
+        .insert("#shelf".into(), TextEdit::new("Favorites"));
+    bulk.sr_field = "comments".into();
+    bulk.sr_dest = Some("title_sort".into());
+    bulk.sr_search = TextEdit::new("Draft");
+    bulk.sr_replace = TextEdit::new("Final");
+
+    let (_spec, summary) = bulk.build_spec_with_columns(&custom_cols);
+    assert!(
+        summary
+            .iter()
+            .any(|s| s == "Set Reading shelf to “Favorites”"),
+        "{summary:?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|s| s == "Replace “Draft” with “Final” from Description into Title sort"),
+        "{summary:?}"
+    );
+    assert!(
+        !summary
+            .iter()
+            .any(|s| s.contains("#shelf") || s.contains("comments") || s.contains("title_sort")),
+        "raw keys leaked into summary: {summary:?}"
+    );
+}

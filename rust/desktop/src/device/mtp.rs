@@ -2,8 +2,8 @@ use crate::{
     State, Update, dialog,
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted,
-        segmented_control, text_field, tonal_button,
+        BadgeTone, badge, button, card, danger_button, field_label, filled_button, heading, muted,
+        segmented_control, text_field, title_sm, tonal_button,
     },
 };
 use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
@@ -56,7 +56,7 @@ pub(crate) enum Response {
         Vec<bindery_devices::UsbReader>,
         Option<(std::path::PathBuf, super::Mounted)>,
     ),
-    Page(Browser),
+    Page(Browser, Option<String>),
     Ignored(Vec<(String, String)>, bool),
 }
 
@@ -125,7 +125,10 @@ impl Browser {
     fn parent(&self) -> Option<u64> {
         self.path.last().map(|(id, _)| *id)
     }
-    fn reload(mut self) -> Result<Update, String> {
+    fn reload(self) -> Result<Update, String> {
+        self.reload_with_notice(None)
+    }
+    fn reload_with_notice(mut self, notice: Option<String>) -> Result<Update, String> {
         self.selected = None;
         self.pending_remove = None;
         self.books.clear();
@@ -140,7 +143,7 @@ impl Browser {
                 .map_err(|e| e.to_string())?,
             None => vec![],
         };
-        Ok(Update::Mtp(Response::Page(self)))
+        Ok(Update::Mtp(Response::Page(self, notice)))
     }
 }
 
@@ -180,11 +183,15 @@ impl State {
                     self.set_info("Reader restored. Scan again to connect.");
                 }
             }
-            Response::Page(browser) => {
+            Response::Page(browser, notice) => {
                 self.devices.mtp.rename = None;
                 self.devices.mtp.live = Some(browser);
                 self.sync_on_device_filter();
-                self.clear_message();
+                if let Some(msg) = notice {
+                    self.set_success(msg);
+                } else {
+                    self.clear_message();
+                }
             }
         }
     }
@@ -204,6 +211,7 @@ impl State {
             return;
         };
         let formats_device = browser.device.clone();
+        let title = self.book().map(|b| b.title.clone()).unwrap_or_default();
         self.device_send(
             move || formats_device.formats(),
             super::convert::SendTarget::Mtp,
@@ -217,7 +225,12 @@ impl State {
                     .device
                     .send_default(volume_id, &book)
                     .map_err(|e| e.to_string())?;
-                browser.reload()
+                let notice = if title.trim().is_empty() {
+                    "Sent book to reader.".into()
+                } else {
+                    format!("Sent “{title}” to reader.")
+                };
+                browser.reload_with_notice(Some(notice))
             },
         );
     }
@@ -242,18 +255,21 @@ impl State {
                 .err()
                 .map(|e| format!("Reader catalogue: {e}"));
             let volumes = device.volumes().map_err(|e| e.to_string())?;
-            Ok(Update::Mtp(Response::Page(Browser {
-                device,
-                volumes,
-                volume: None,
-                path: vec![],
-                entries: vec![],
-                catalogue: catalogue_warning.is_none(),
-                books: vec![],
-                catalogue_warning,
-                selected: None,
-                pending_remove: None,
-            })))
+            Ok(Update::Mtp(Response::Page(
+                Browser {
+                    device,
+                    volumes,
+                    volume: None,
+                    path: vec![],
+                    entries: vec![],
+                    catalogue: catalogue_warning.is_none(),
+                    books: vec![],
+                    catalogue_warning,
+                    selected: None,
+                    pending_remove: None,
+                },
+                None,
+            )))
         })
     }
     fn download_mtp(&mut self, index: usize, tx: &mut Tx, import: bool) {
@@ -402,10 +418,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     let path = path.clone();
                     let model = model.clone();
                     let mut drive_row = row().w_full().center_y().gap(8.).child(
-                        muted(format!("{} — {volume_name}", profile.gui_name), p)
-                            .truncate()
+                        col()
                             .grow(1.)
-                            .help(full_path.clone()),
+                            .min_w(0.)
+                            .gap(2.)
+                            .help(full_path.clone())
+                            .child(title_sm(&profile.gui_name, p).truncate())
+                            .child(muted(&volume_name, p).truncate()),
                     );
                     if slot != 0 {
                         drive_row = drive_row.child(badge(label, BadgeTone::Subtle, p));
@@ -540,7 +559,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                 next.device
                                     .rename_storage(id, &name)
                                     .map_err(|e| e.to_string())?;
-                                next.reload()
+                                next.reload_with_notice(Some(format!(
+                                    "Renamed storage to “{}”.",
+                                    name.trim()
+                                )))
                             })
                         },
                     )),
@@ -616,17 +638,23 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     if volume.writable
         && let Some(book) = s.book()
     {
-        section_ui = section_ui.child(filled_button(
-            "mtp-send",
-            &if browser.device.is_kindle() {
-                format!("Send “{}” to Kindle", book.title)
-            } else {
-                format!("Send “{}” to reader", book.title)
-            },
-            p,
-            !s.busy,
-            |s, _| s.send_mtp_default(),
-        ));
+        let dest_label = if browser.device.is_kindle() {
+            "Send to Kindle"
+        } else {
+            "Send to reader"
+        };
+        section_ui = section_ui
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.)
+                    .child(field_label("Selected book:", p))
+                    .child(muted(&book.title, p).truncate().grow(1.)),
+            )
+            .child(filled_button("mtp-send", dest_label, p, !s.busy, |s, _| {
+                s.send_mtp_default()
+            }));
     }
     if volume.writable
         && !browser.device.is_kindle()
@@ -648,6 +676,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     return;
                 };
                 let formats_device = browser.device.clone();
+                let title = s.book().map(|b| b.title.clone()).unwrap_or_default();
                 s.device_send(
                     move || formats_device.formats(),
                     super::convert::SendTarget::Mtp,
@@ -661,7 +690,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             .device
                             .send(volume_id, browser.parent(), &book)
                             .map_err(|e| e.to_string())?;
-                        browser.reload()
+                        let notice = if title.trim().is_empty() {
+                            "Sent book to folder.".into()
+                        } else {
+                            format!("Sent “{title}” to folder.")
+                        };
+                        browser.reload_with_notice(Some(notice))
                     },
                 );
             },
@@ -750,6 +784,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                         return;
                                     };
                                     let volume = volume.id;
+                                    let removed_label = browser
+                                        .books
+                                        .iter()
+                                        .find(|b| b.entry.id == entry.id)
+                                        .map(|b| b.title.clone())
+                                        .unwrap_or_else(|| entry.name.clone());
                                     s.run("Removing book from reader…", move || {
                                         let folders = browser
                                             .books
@@ -761,7 +801,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                             .device
                                             .remove(volume, folders, &entry)
                                             .map_err(|e| e.to_string())?;
-                                        browser.reload()
+                                        browser.reload_with_notice(Some(format!(
+                                            "Removed “{removed_label}” from reader."
+                                        )))
                                     });
                                 },
                             )),

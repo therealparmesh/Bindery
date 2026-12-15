@@ -112,7 +112,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
     let bar = if second_row {
         bar.child(el().grow(1.))
     } else {
-        library_controls(bar, s, p, width < 900.)
+        library_controls(bar, s, p, width < 900., false)
     };
     let theme_label = match s.theme_override {
         None => "Auto",
@@ -148,12 +148,19 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
             .key("navigation-stacked")
             .w_full()
             .child(header)
-            .child(library_controls(
-                row().w_full().px(20.).pt(8.).gap(10.).center_y(),
-                s,
-                p,
-                false,
-            ))
+            .child(
+                col()
+                    .w_full()
+                    .fill(p.surface_container_low)
+                    .child(library_controls(
+                        row().w_full().px(16.).py(8.).gap(10.).center_y(),
+                        s,
+                        p,
+                        false,
+                        true,
+                    ))
+                    .child(Divider::horizontal().build(kit)),
+            )
     } else {
         header.key("navigation-inline")
     }
@@ -215,7 +222,7 @@ fn navigation_tabs(s: &State, p: Palette) -> El {
     )
 }
 
-fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool) -> El {
+fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: bool) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
     if let Some(lib) = &s.library {
@@ -230,7 +237,10 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool) -> El {
             ));
         }
         let count_label = theme::plural(lib.books.len(), "book", "books");
-        bar = bar.child(Divider::vertical().build(kit).h(20.)).child(
+        if !stacked {
+            bar = bar.child(Divider::vertical().build(kit).h(20.));
+        }
+        bar = bar.child(
             row()
                 .center_y()
                 .gap(8.)
@@ -1403,7 +1413,6 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
                 .radius(8.)
                 .padding(10.)
                 .fill(p.surface_container_high)
-                .border(1., p.outline_variant)
                 .center()
                 .child(
                     text(&book.title)
@@ -1867,13 +1876,15 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
             .disabled(s.busy)
             .variant(rune_kit::ButtonVariant::Outline)
     };
-    let toggle = |label: &str, active: bool| {
-        let button = control(label).pressed(active);
+    let toggle = |key: &'static str, label: &str, active: bool, action: fn(&mut State)| {
+        let btn = control(label).pressed(active).on_press(action);
         if active {
-            button.variant(rune_kit::ButtonVariant::Neutral)
+            btn.variant(rune_kit::ButtonVariant::Neutral)
+                .build(theme::tonal_kit_ref(p))
         } else {
-            button
+            btn.build(kit)
         }
+        .key(key)
     };
     let mut filter_bar = row()
         .key("catalogue-filter-bar")
@@ -1884,12 +1895,12 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         .py(10.)
         .gap(8.)
         .fill(p.surface_container_low)
-        .child(
-            toggle(&tb_label, s.tag_browser_open || !s.tag_filters.is_empty())
-                .on_press(|s: &mut State| s.tag_browser_open = !s.tag_browser_open)
-                .build(kit)
-                .key("toggle-tag-browser"),
-        )
+        .child(toggle(
+            "toggle-tag-browser",
+            &tb_label,
+            s.tag_browser_open || !s.tag_filters.is_empty(),
+            |s: &mut State| s.tag_browser_open = !s.tag_browser_open,
+        ))
         .child(catalogue_search(s, p));
     if !s.query.text.is_empty() {
         filter_bar = filter_bar.child(
@@ -1904,25 +1915,46 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         );
     }
     if !lib.saved_searches.is_empty() {
-        filter_bar = filter_bar.child(
-            toggle("Saved searches", s.saved_searches_open)
-                .on_press(|s: &mut State| s.saved_searches_open = !s.saved_searches_open)
-                .build(kit)
-                .key("toggle-saved-searches"),
-        );
+        filter_bar = filter_bar.child(toggle(
+            "toggle-saved-searches",
+            "Saved searches",
+            s.saved_searches_open,
+            |s: &mut State| s.saved_searches_open = !s.saved_searches_open,
+        ));
     }
     if s.devices.is_connected() {
-        filter_bar = filter_bar.child(
-            toggle("On device", s.on_device_only)
+        filter_bar = filter_bar.child(toggle(
+            "filter-on-device",
+            "On device",
+            s.on_device_only,
+            |s: &mut State| {
+                s.on_device_only = !s.on_device_only;
+                s.filter();
+            },
+        ));
+    }
+    let research_group = row()
+        .center_y()
+        .gap(6.)
+        .child(
+            control("Find in book text")
                 .on_press(|s: &mut State| {
-                    s.on_device_only = !s.on_device_only;
-                    s.filter();
+                    s.full_text = Some(Default::default());
+                    s.clear_message();
                 })
                 .build(kit)
-                .key("filter-on-device"),
+                .key("find-book-text"),
+        )
+        .child(
+            control("Annotations")
+                .on_press(|s: &mut State| s.open_annotations(None))
+                .build(kit)
+                .key("open-annotations"),
         );
-    }
-    filter_bar = filter_bar
+    let mut view_group = row()
+        .center_y()
+        .gap(6.)
+        .flex_wrap()
         .child(catalogue_sort(s, p, overlays))
         .child(sort_direction(s, p))
         .child(segmented_control(
@@ -1941,36 +1973,24 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
             },
         ));
     if !s.cover_grid {
-        filter_bar = filter_bar.child(
+        view_group = view_group.child(
             control("Columns")
                 .on_press_tx(|s: &mut State, tx| open_columns_menu(s, "choose-columns", tx))
                 .build(kit)
                 .key("choose-columns"),
         );
     }
+    view_group = view_group.child(toggle(
+        "toggle-details-pane",
+        "Details",
+        s.details_visible,
+        |s: &mut State| s.details_visible = !s.details_visible,
+    ));
     filter_bar
-        .child(
-            control("Find in book text")
-                .variant(rune_kit::ButtonVariant::Neutral)
-                .on_press(|s: &mut State| {
-                    s.full_text = Some(Default::default());
-                    s.clear_message();
-                })
-                .build(theme::tonal_kit_ref(p))
-                .key("find-book-text"),
-        )
-        .child(
-            control("Annotations")
-                .on_press(|s: &mut State| s.open_annotations(None))
-                .build(kit)
-                .key("open-annotations"),
-        )
-        .child(
-            toggle("Details", s.details_visible)
-                .on_press(|s: &mut State| s.details_visible = !s.details_visible)
-                .build(kit)
-                .key("toggle-details-pane"),
-        )
+        .child(Divider::vertical().build(kit).h(20.))
+        .child(research_group)
+        .child(Divider::vertical().build(kit).h(20.))
+        .child(view_group)
 }
 
 fn catalogue_bulk_bar(
@@ -2011,10 +2031,13 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
         menu = menu.item(rune::PopupItem::new("merge", "Merge…"));
     }
     menu = menu
-        .item(rune::PopupItem::new("embed", "Embed metadata"))
-        .item(rune::PopupItem::new("copy", "Copy to library…"))
-        .item(rune::PopupItem::new("move", "Move to library…"))
-        .item(rune::PopupItem::new("save", "Save to disk…"));
+        .item(rune::PopupItem::new(
+            "embed",
+            "Update metadata inside files",
+        ))
+        .item(rune::PopupItem::new("copy", "Copy to another library…"))
+        .item(rune::PopupItem::new("move", "Move to another library…"))
+        .item(rune::PopupItem::new("save", "Export books…"));
     if !connected {
         menu = menu
             .separator()
@@ -3028,9 +3051,9 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     let book_id = book.id;
     let ann_count = book.extra.get("annotations").map_or(0, Vec::len);
     let ann_label = if ann_count > 0 {
-        format!("Notes & highlights ({ann_count})")
+        format!("Annotations ({ann_count})")
     } else {
-        "Notes & highlights".to_owned()
+        "Annotations".to_owned()
     };
     let mut panel = col()
         .w_full()

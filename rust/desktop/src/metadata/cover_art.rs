@@ -280,17 +280,41 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
             .gap(6.)
             .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Kindle editions", p));
-        for (i, (label, path)) in editor.kindle_editions.iter().enumerate() {
-            let selected = path.clone();
-            list = list.child(button(
-                &format!("kindle-edition-{i}"),
-                label,
-                p,
-                ready,
-                move |s, _| {
-                    let _ = s.set_cover_draft(Some(selected.clone()));
-                },
-            ));
+        for (i, edition) in editor.kindle_editions.iter().enumerate() {
+            let selected = edition.path.clone();
+            let active = editor.cover_path.as_ref() == Some(&edition.path);
+            let title = format!("Kindle cover {}", i + 1);
+            let (w, h) = edition.dimensions;
+            let detail = format!("{w} × {h} px ({})", edition.asin);
+            let row_el = col()
+                .key(format!("kindle-edition-{i}"))
+                .role("button")
+                .label(format!("{title}, {w} by {h} pixels"))
+                .help(format!("ASIN: {}", edition.asin))
+                .focusable(ready)
+                .focus_highlight(p.primary)
+                .w_full()
+                .padding(10.)
+                .gap(2.)
+                .radius(10.)
+                .fill(if active {
+                    p.primary_container
+                } else {
+                    p.surface_container
+                })
+                .hover(if active {
+                    p.primary_container
+                } else {
+                    p.surface_container_high
+                })
+                .on_press(move |s: &mut State| {
+                    if !s.busy {
+                        let _ = s.set_cover_draft(Some(selected.clone()));
+                    }
+                })
+                .child(title_sm(title, p).truncate())
+                .child(muted(detail, p).truncate());
+            list = list.child(row_el);
         }
         art = art.child(list);
     }

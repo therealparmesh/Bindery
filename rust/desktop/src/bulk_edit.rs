@@ -123,6 +123,23 @@ impl Default for BulkState {
 }
 
 impl BulkState {
+    pub(crate) fn has_open_popover(&self) -> bool {
+        self.confirm.is_some()
+            || self.case_select_open
+            || self.cover_select_open
+            || self.pubdate_field.is_picker_open()
+            || self.sr_field_combo.is_open()
+            || self.sr_dest_combo.is_open()
+            || self
+                .pick_combos
+                .values()
+                .any(rune_kit::ComboboxState::is_open)
+            || self
+                .custom_dates
+                .values()
+                .any(rune_kit::DateFieldState::is_picker_open)
+    }
+
     pub(crate) fn reset_fields(&mut self) {
         *self = Self::default();
     }
@@ -149,7 +166,15 @@ impl BulkState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn build_spec(&self) -> (BulkEdit, Vec<String>) {
+        self.build_spec_with_columns(&[])
+    }
+
+    pub(crate) fn build_spec_with_columns(
+        &self,
+        custom_cols: &[bindery_catalogue::library::CustomColumnSummary],
+    ) -> (BulkEdit, Vec<String>) {
         let mut spec = BulkEdit::default();
         let mut summary = Vec::new();
         let non_empty = |te: &TextEdit| {
@@ -280,7 +305,8 @@ impl BulkState {
             spec.cover = Some(cover);
         }
         for key in &self.custom_clears {
-            summary.push(format!("Clear {key}"));
+            let label = bulk_field_display_name(key, custom_cols);
+            summary.push(format!("Clear {label}"));
             spec.custom.insert(key.clone(), String::new());
         }
         for (key, te) in &self.custom_values {
@@ -288,7 +314,8 @@ impl BulkState {
                 continue;
             }
             if let Some(val) = non_empty(te) {
-                summary.push(format!("Set {key} to “{val}”"));
+                let label = bulk_field_display_name(key, custom_cols);
+                summary.push(format!("Set {label} to “{val}”"));
                 spec.custom.insert(key.clone(), val);
             }
         }
@@ -302,21 +329,45 @@ impl BulkState {
                 regex: self.sr_regex,
                 case_sensitive: self.sr_case_sensitive,
             };
+            let source_label = bulk_field_display_name(&sr.field, custom_cols);
             let target = sr.destination.as_deref().unwrap_or(&sr.field);
             if target == sr.field {
                 summary.push(format!(
-                    "Replace “{}” with “{}” in {}",
-                    sr.search, sr.replace, sr.field
+                    "Replace “{}” with “{}” in {source_label}",
+                    sr.search, sr.replace
                 ));
             } else {
+                let target_label = bulk_field_display_name(target, custom_cols);
                 summary.push(format!(
-                    "Replace “{}” with “{}” from {} into {}",
-                    sr.search, sr.replace, sr.field, target
+                    "Replace “{}” with “{}” from {source_label} into {target_label}",
+                    sr.search, sr.replace
                 ));
             }
             spec.search_replace = Some(sr);
         }
         (spec, summary)
+    }
+}
+
+fn bulk_field_display_name(
+    key: &str,
+    custom_cols: &[bindery_catalogue::library::CustomColumnSummary],
+) -> String {
+    match key {
+        "title" => "Title".into(),
+        "title_sort" => "Title sort".into(),
+        "authors" => "Authors".into(),
+        "author_sort" => "Author sort".into(),
+        "series" => "Series".into(),
+        "publisher" => "Publisher".into(),
+        "tags" => "Tags".into(),
+        "identifiers" => "Identifiers".into(),
+        "comments" => "Description".into(),
+        other => custom_cols
+            .iter()
+            .find(|c| c.key == other)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| other.trim_start_matches('#').to_owned()),
     }
 }
 
@@ -390,7 +441,11 @@ impl State {
             self.set_error("Select or filter at least one book before reviewing changes.");
             return;
         }
-        let (spec, summary) = self.tools.bulk.build_spec();
+        let custom_cols = self
+            .library
+            .as_ref()
+            .map_or(&[][..], |l| l.custom_columns.as_slice());
+        let (spec, summary) = self.tools.bulk.build_spec_with_columns(custom_cols);
         if summary.is_empty() {
             self.set_error("Enter at least one change before reviewing.");
             return;
@@ -678,12 +733,22 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     if let Some(today) = theme::local_today_date() {
         pubdate_picker = pubdate_picker.today(today);
     }
-    let pubdate_col = Field::new()
-        .label("Publication date")
-        .control(pubdate_picker.build(kit, overlays))
-        .build(kit)
-        .grow(1.)
-        .min_w(0.);
+    let paired_field = |label: &str, control: El| {
+        col()
+            .w_full()
+            .min_w(0.)
+            .gap(4.)
+            .child(
+                row()
+                    .w_full()
+                    .min_h(32.)
+                    .center_y()
+                    .child(field_label(label, p)),
+            )
+            .child(control)
+            .grow(1.)
+    };
+    let pubdate_col = paired_field("Publication date", pubdate_picker.build(kit, overlays));
 
     let mut tab_body = col()
         .key("bulk-tab-basic")
@@ -712,22 +777,18 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                     )
                     .grow(1.),
                 )
-                .child(
-                    Field::new()
-                        .label("Author sort")
-                        .control(text_field(
-                            &bulk.author_sort,
-                            "bulk-input-author-sort",
-                            "Author sort",
-                            "Leave blank to keep",
-                            p,
-                            ready && !bulk.auto_author_sort,
-                            |s| &mut s.tools.bulk.author_sort,
-                        ))
-                        .build(kit)
-                        .grow(1.)
-                        .min_w(0.),
-                ),
+                .child(paired_field(
+                    "Author sort",
+                    text_field(
+                        &bulk.author_sort,
+                        "bulk-input-author-sort",
+                        "Author sort",
+                        "Leave blank to keep",
+                        p,
+                        ready && !bulk.auto_author_sort,
+                        |s| &mut s.tools.bulk.author_sort,
+                    ),
+                )),
         )
         .child(
             row()

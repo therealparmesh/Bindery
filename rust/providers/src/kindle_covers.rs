@@ -26,7 +26,10 @@ pub(crate) struct KindleCovers {
 }
 
 fn asin(s: &str) -> bool {
-    s.len() == 10 && s.starts_with('B') && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    s.len() == 10
+        && s.starts_with('B')
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 pub(crate) fn image_url(id: &str) -> String {
     format!("https://{CDN}/images/P/{id}.01.MAIN._SCRM_.jpg")
@@ -278,5 +281,31 @@ impl Providers {
             std::cmp::Reverse(u64::from(v.dimensions.0) * u64::from(v.dimensions.1))
         });
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asin_rejects_lowercase_words_and_accepts_uppercase_asins() {
+        assert!(asin("B008474UT8"));
+        assert!(asin("B012345678"));
+        assert!(!asin("Bloomsbury"));
+        assert!(!asin("Blackstone"));
+        assert!(!asin("Belarusian"));
+        assert!(!asin("b008474ut8"));
+        assert!(!asin("A008474UT8"));
+        assert!(!asin("B008474UT"));
+
+        let html = br#"<html><body>
+            <div class="dataValue">Bloomsbury</div>
+            <div class="dataValue">Blackstone</div>
+            <div class="dataValue">Belarusian</div>
+            <div class="dataValue">  B008474UT8  </div>
+        </body></html>"#;
+        let ids = edition_ids(html).unwrap();
+        assert_eq!(ids, BTreeSet::from(["B008474UT8".to_owned()]));
     }
 }

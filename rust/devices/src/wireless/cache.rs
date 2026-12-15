@@ -36,43 +36,35 @@ fn directory() -> Option<PathBuf> {
 }
 
 fn collection_memberships<'a>(
-    updated: &'a [Value],
     collections: &'a super::peer::Collections,
 ) -> HashMap<&'a str, Vec<&'a str>> {
-    let mut memberships: HashMap<_, Vec<&str>> = updated
-        .iter()
-        .filter_map(|book| book["lpath"].as_str().map(|path| (path, Vec::new())))
-        .collect();
-    if memberships.is_empty() {
-        return memberships;
-    }
+    let mut memberships: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
     for (name, paths) in collections {
         for path in paths {
-            if let Some(names) = memberships.get_mut(path.as_str()) {
-                names.push(name);
-            }
+            memberships.entry(path.as_str()).or_default().push(name);
         }
     }
     memberships
 }
 
-pub(super) fn remember_collections_in_slice(
-    inventory: &mut [Value],
-    updated: &[Value],
+fn apply_collections<'a>(
+    books: impl IntoIterator<Item = &'a mut Value>,
     collections: &super::peer::Collections,
 ) {
-    let memberships = collection_memberships(updated, collections);
-    if memberships.is_empty() {
-        return;
-    }
-    for book in inventory {
-        if let Some(names) = book["lpath"]
-            .as_str()
-            .and_then(|path| memberships.get(path))
-        {
+    let memberships = collection_memberships(collections);
+    for book in books {
+        if let Some(path) = book["lpath"].as_str().filter(|s| !s.is_empty()) {
+            let names = memberships.get(path).map(Vec::as_slice).unwrap_or(&[]);
             book["device_collections"] = serde_json::json!(names);
         }
     }
+}
+
+pub(super) fn remember_collections_in_slice(
+    inventory: &mut [Value],
+    collections: &super::peer::Collections,
+) {
+    apply_collections(inventory.iter_mut(), collections);
 }
 
 impl BookCache {
@@ -111,16 +103,8 @@ impl BookCache {
         books.sort_by(|a, b| a.path.cmp(&b.path));
         books
     }
-    pub(super) fn remember_collections(
-        &mut self,
-        uploaded: &[Value],
-        collections: &super::peer::Collections,
-    ) {
-        for (path, names) in collection_memberships(uploaded, collections) {
-            if let Some(book) = self.books.get_mut(path) {
-                book["device_collections"] = serde_json::json!(names);
-            }
-        }
+    pub(super) fn remember_collections(&mut self, collections: &super::peer::Collections) {
+        apply_collections(self.books.values_mut(), collections);
     }
 
     pub(super) fn persist(&self) -> io::Result<()> {

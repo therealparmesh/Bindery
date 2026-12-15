@@ -615,8 +615,10 @@ impl Peer {
             }
             updates.push(item.clone());
         }
-        if !updates.is_empty() {
-            self.send_metadata(&updates, metadata.iter(), false)?;
+        if !updates.is_empty()
+            && let Some(collections) = self.send_metadata(&updates, metadata.iter(), false)?
+        {
+            super::cache::remember_collections_in_slice(metadata, &collections);
         }
         Ok(!updates.is_empty())
     }
@@ -828,7 +830,7 @@ impl Peer {
             cache.books.insert(path, merged.clone());
         }
         if let Some(collections) = collections {
-            cache.remember_collections(&updates, &collections);
+            cache.remember_collections(&collections);
         }
         let _ = cache.persist();
         Ok(Some(cache.device_books()))
@@ -975,7 +977,7 @@ impl Peer {
             // Later batches treat these as existing books. Keep the memberships
             // acknowledged by the reader, including any it already owned.
             if let Some(collections) = collections {
-                cache.remember_collections(&uploaded, &collections);
+                cache.remember_collections(&collections);
             }
             let _ = cache.persist();
         }
@@ -1047,7 +1049,7 @@ impl Peer {
         if !refreshed.is_empty()
             && let Some(collections) = self.send_metadata(&refreshed, inventory.iter(), true)?
         {
-            super::cache::remember_collections_in_slice(inventory, &refreshed, &collections);
+            super::cache::remember_collections_in_slice(inventory, &collections);
         }
         if let Some(err) = refused {
             return Err(err);

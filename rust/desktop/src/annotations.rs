@@ -641,56 +641,65 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
             p,
         ))
         .child(meta_row)
-        .child(
+        .child({
+            let text_label = if pane.new_type == 1 {
+                "Bookmark title"
+            } else {
+                "Highlighted passage"
+            };
+            let text_placeholder = if pane.new_type == 1 {
+                "Bookmark title…"
+            } else {
+                "Highlighted passage or quote…"
+            };
             row()
                 .w_full()
                 .gap(8.)
                 .child(
-                    text_field(
-                        &pane.new_text,
-                        "ann-new-text",
-                        if pane.new_type == 1 {
-                            "Bookmark title"
-                        } else {
-                            "Highlighted passage"
-                        },
-                        if pane.new_type == 1 {
-                            "Bookmark title…"
-                        } else {
-                            "Highlighted passage or quote…"
-                        },
-                        p,
-                        ready,
-                        |s: &mut State| {
-                            if let Some(a) = s.annotations.as_mut() {
-                                &mut a.new_text
-                            } else {
-                                &mut s.scratch_edit
-                            }
-                        },
-                    )
-                    .grow(2.)
-                    .min_w(0.),
+                    Field::new()
+                        .label(text_label)
+                        .control(text_field(
+                            &pane.new_text,
+                            "ann-new-text",
+                            text_label,
+                            text_placeholder,
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(a) = s.annotations.as_mut() {
+                                    &mut a.new_text
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        ))
+                        .build(kit)
+                        .grow(2.)
+                        .min_w(0.),
                 )
                 .child(
-                    text_field(
-                        &pane.new_location,
-                        "ann-new-location",
-                        "Location / chapter / page",
-                        "Page, chapter, or location…",
-                        p,
-                        ready,
-                        |s: &mut State| {
-                            if let Some(a) = s.annotations.as_mut() {
-                                &mut a.new_location
-                            } else {
-                                &mut s.scratch_edit
-                            }
-                        },
-                    )
-                    .grow(1.),
-                ),
-        )
+                    Field::new()
+                        .label("Location")
+                        .control(text_field(
+                            &pane.new_location,
+                            "ann-new-location",
+                            "Location / chapter / page",
+                            "Page, chapter, or location…",
+                            p,
+                            ready,
+                            |s: &mut State| {
+                                if let Some(a) = s.annotations.as_mut() {
+                                    &mut a.new_location
+                                } else {
+                                    &mut s.scratch_edit
+                                }
+                            },
+                        ))
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
+                )
+        })
         .child(
             Field::new()
                 .label("Note")

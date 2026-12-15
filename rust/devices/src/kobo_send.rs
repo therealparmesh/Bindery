@@ -275,6 +275,9 @@ impl Copy {
 fn condition_matches(template: &str, book: &TransferBook) -> bool {
     // The desktop supplies this name before the driver applies its save template.
     let mut data = book.template_metadata().into_owned();
+    if let Some(rating) = data["rating"].as_f64().filter(|r| r.is_finite()) {
+        data["rating"] = serde_json::json!(rating / 2.0);
+    }
     let title = data["title"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -310,15 +313,11 @@ pub(super) fn prepare(
         return Ok(None);
     }
     let prefs = Settings::from_config(settings)?;
-    let can_convert =
-        book.format == "epub" && prefs.kepubify && !kobo_covers::is_tolino(product, main);
-    if can_convert
-        && !prefs.template_for_kepubify.is_empty()
-        && !condition_matches(&prefs.template_for_kepubify, book)
-    {
-        return Ok(None);
-    }
-    let convert = can_convert;
+    let convert = book.format == "epub"
+        && prefs.kepubify
+        && !kobo_covers::is_tolino(product, main)
+        && (prefs.template_for_kepubify.is_empty()
+            || condition_matches(&prefs.template_for_kepubify, book));
     let mut css = css_for(main, product, &prefs)?;
     if convert {
         let hyphens = prefs.hyphenation();
@@ -530,6 +529,93 @@ mod tests {
         assert!(book.metadata.get("kte_calibre_name").is_none());
         assert!(condition_matches("program: bad('x')", &book));
         assert!(!condition_matches("  FALSE  ", &book));
+    }
+
+    #[test]
+    fn conversion_condition_evaluates_rating_on_five_star_scale() {
+        let book = TransferBook {
+            file: PathBuf::new(),
+            format: "epub".into(),
+            metadata: serde_json::json!({
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "rating": 6
+            }),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        assert!(!condition_matches(
+            "program: if field('rating') >=# 4 then 'yes' else 'no' fi",
+            &book,
+        ));
+        assert!(condition_matches(
+            "program: if field('rating') ==# 3 then 'yes' else 'no' fi",
+            &book,
+        ));
+        assert!(condition_matches(
+            "program: if rating_to_stars(field('rating')) == '★★★' then 'yes' else 'no' fi",
+            &book,
+        ));
+        assert_eq!(book.metadata["rating"], 6);
+    }
+
+    #[test]
+    fn prepare_still_modifies_css_when_template_for_kepubify_declines() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("Kobo");
+        fs::create_dir_all(&main).unwrap();
+        let marker = "body { color: #123456; }";
+        fs::write(main.join("kobo_extra.css"), marker).unwrap();
+        let source = dir.path().join("harbour.epub");
+        fs::write(
+            &source,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let book = TransferBook {
+            file: source.clone(),
+            format: "epub".into(),
+            metadata: serde_json::json!({"title": "Harbour Ledger", "authors": ["Ada"]}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let settings = serde_json::json!({
+            "kepubify": true,
+            "template_for_kepubify": "no",
+            "modify_css": true
+        });
+        let prepared = prepare(Some(&main), 0x4234, &settings, &book, &source)
+            .unwrap()
+            .expect("plain EPUB should still receive extra_css when kepubify is declined");
+        assert!(!prepared.kepub);
+        assert_eq!(
+            prepared.file().extension().and_then(|s| s.to_str()),
+            Some("epub")
+        );
+        let mut archive = ZipArchive::new(File::open(prepared.file()).unwrap()).unwrap();
+        let mut found = false;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut text = String::new();
+            if entry.read_to_string(&mut text).is_ok() && text.contains(marker) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "expected extra_css marker in styled plain EPUB");
+
+        let no_css = serde_json::json!({
+            "kepubify": true,
+            "template_for_kepubify": "no",
+            "modify_css": false
+        });
+        assert!(
+            prepare(Some(&main), 0x4234, &no_css, &book, &source)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

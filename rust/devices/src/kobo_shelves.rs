@@ -219,7 +219,10 @@ fn configured(
         }
     }
 
-    let (book_meta, strict_columns) = if let Some(b) = cached_entry {
+    let (book_meta, strict_columns) = if let Some(mut b) = cached_entry {
+        if let Some(rating) = b["rating"].as_f64().filter(|r| r.is_finite()) {
+            b["rating"] = serde_json::json!(rating / 2.0);
+        }
         (b, true)
     } else if let (Some(lib_dir), Some(lib_db)) = (lib_dir.as_deref(), lib_db.as_ref()) {
         let mut dev_book = DeviceBook {
@@ -1075,6 +1078,51 @@ mod tests {
         assert_eq!(
             names.shelves,
             BTreeSet::from(["Visible", "Smith, Jane", "Books", "4.0", "3.5"].map(String::from))
+        );
+    }
+
+    #[test]
+    fn configured_normalizes_cached_ten_point_rating_to_five_star_scale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        fs::write(
+            root.join(&profile.cache),
+            serde_json::to_vec(&json!([{
+                "lpath": "Dune.epub",
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "rating": 8.0,
+                "tags": ["Sci-Fi"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let prefs = json!({
+            "manage_collections": true,
+            "use_collections_columns": true,
+            "collections_columns": "rating, tags",
+            "use_collections_template": true,
+            "collections_template": "{rating:rating_to_stars()}",
+            "create_collections": true
+        });
+        let (shelves, create) = configured(
+            &root,
+            &root,
+            profile,
+            Storage::Main,
+            "Dune.epub",
+            &prefs,
+            None,
+        )
+        .unwrap();
+        assert!(create);
+        assert_eq!(
+            shelves,
+            BTreeSet::from(["4.0", "Sci-Fi", "★★★★"].map(String::from))
         );
     }
 }

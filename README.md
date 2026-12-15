@@ -10,7 +10,7 @@ Bindery is a Rust adaptation of [Calibre](https://github.com/kovidgoyal/calibre)
 cargo run --locked --manifest-path rust/desktop/Cargo.toml
 ```
 
-Use **View** to open a book in your default reader. Bindery supports PDF, annotations, metadata downloads and Calibre template expressions. It does not run Python templates or third-party plugins. The built-in viewer, ebook editor, content server, CLI, news, bookstore search, email delivery, social and AI features, LRF and Topaz are outside its scope.
+Use **Open** to open a book in your default reader. Bindery supports PDF, annotations, metadata downloads and Calibre template expressions. It does not run Python templates or third-party plugins. The built-in viewer, ebook editor, content server, CLI, news, bookstore search, email delivery, social and AI features, LRF and Topaz are outside its scope.
 
 ## Library and export safety
 

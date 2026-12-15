@@ -372,9 +372,10 @@ fn kindle_edition_covers_are_individually_selectable_drafts() {
         (48, 64)
     );
     assert_eq!(staged.kindle_editions.len(), 2);
-    let (label, path) = &staged.kindle_editions[1];
-    assert!(label.contains("B000000001"));
-    assert_eq!(image::image_dimensions(path).unwrap(), (24, 32));
+    let edition = &staged.kindle_editions[1];
+    assert_eq!(edition.asin, "B000000001");
+    assert_eq!(edition.dimensions, (24, 32));
+    assert_eq!(image::image_dimensions(&edition.path).unwrap(), (24, 32));
 }
 
 #[test]

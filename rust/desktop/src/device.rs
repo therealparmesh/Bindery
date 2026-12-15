@@ -324,16 +324,25 @@ fn matches_library_book(
     })
 }
 fn send_books<T>(
-    ids: &[i64],
+    items: &[(i64, String)],
     destination: &str,
     mut send: impl FnMut(i64) -> std::io::Result<T>,
 ) -> (String, crate::theme::StatusLevel) {
     use crate::theme::{StatusLevel, plural};
-    let errors: Vec<_> = ids
+    let errors: Vec<_> = items
         .iter()
-        .filter_map(|&id| send(id).err().map(|e| format!("#{id}: {e}")))
+        .filter_map(|(id, title)| {
+            send(*id).err().map(|e| {
+                let label = if title.trim().is_empty() {
+                    format!("Book {id}")
+                } else {
+                    format!("“{title}”")
+                };
+                format!("{label}: {e}")
+            })
+        })
         .collect();
-    let count = plural(ids.len() - errors.len(), "book", "books");
+    let count = plural(items.len() - errors.len(), "book", "books");
     if errors.is_empty() {
         (
             format!("Sent {count} to {destination}."),
@@ -348,6 +357,19 @@ fn send_books<T>(
 }
 
 impl State {
+    pub(super) fn book_send_targets(&self, ids: &[i64]) -> Vec<(i64, String)> {
+        ids.iter()
+            .map(|&id| {
+                let title = self
+                    .library
+                    .as_ref()
+                    .and_then(|lib| lib.books.iter().find(|b| b.id == id))
+                    .map(|b| b.title.clone())
+                    .unwrap_or_default();
+                (id, title)
+            })
+            .collect()
+    }
     pub(crate) fn send_current_to_connected(&mut self) {
         if self.devices.reader.is_some() {
             self.send_wireless(false);
@@ -370,6 +392,7 @@ impl State {
             return;
         }
         self.devices.drivers = bindery_devices::drivers();
+        let mut fixed_port: u16 = 0;
         if let Ok(v) = folder::config_file(bindery_devices::wireless::preferences::FILE) {
             let prefs = &v["extra_customization"];
             self.devices.ignore_reader_space = prefs
@@ -391,15 +414,14 @@ impl State {
                 self.devices.password = TextEdit::new(p).secure();
             }
             if prefs.get(4).and_then(|v| v.as_bool()) == Some(true) {
-                let port = prefs
+                fixed_port = prefs
                     .get(5)
                     .and_then(|v| {
                         v.as_str()
                             .and_then(|s| s.trim().parse::<u16>().ok())
                             .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
                     })
-                    .filter(|&p| p != 0);
-                self.devices.port = NumberFieldState::new(port.map(f64::from));
+                    .unwrap_or(0);
             }
             if let Some(p) = prefs
                 .get(11)
@@ -409,6 +431,7 @@ impl State {
                 self.devices.bind = TextEdit::new(p);
             }
         }
+        self.devices.port = NumberFieldState::new(Some(f64::from(fixed_port)));
         self.devices.auto_convert = bindery_devices::conversion::auto_confirm().unwrap_or(false);
         self.devices.loaded = true;
     }
@@ -609,7 +632,7 @@ impl State {
     }
     fn open_mounted(model: Option<Mounted>, tx: &mut Tx) {
         tx.open_folder(
-            dialog("Select the mounted reader storage"),
+            dialog("Connected reader storage"),
             move |s: &mut State, answer, tx| {
                 if let Some(dir) = s.picked(answer) {
                     s.choose_storage(dir, model, tx);
@@ -625,7 +648,7 @@ impl State {
         }) {
             let mut model = m.clone();
             tx.open_folder(
-                dialog("Choose the Sony main volume for its shared record IDs"),
+                dialog("Choose your Sony reader’s main storage folder"),
                 move |s: &mut State, answer, _| {
                     if let Some(main) = s.picked(answer) {
                         model.profile.main_storage = Some(main);
@@ -638,6 +661,14 @@ impl State {
         }
     }
     pub(super) fn read_mounted(&mut self, dir: PathBuf, model: Option<Mounted>) {
+        self.read_mounted_with_notice(dir, model, None);
+    }
+    pub(crate) fn read_mounted_with_notice(
+        &mut self,
+        dir: PathBuf,
+        model: Option<Mounted>,
+        notice: Option<(String, crate::theme::StatusLevel)>,
+    ) {
         let library = self.root();
         self.run("Reading reader storage…", move || {
             let mut model = model;
@@ -656,13 +687,8 @@ impl State {
             {
                 m.name = name;
             }
-            Ok(Update::Folder(
-                dir,
-                books,
-                model,
-                String::new(),
-                crate::theme::StatusLevel::Info,
-            ))
+            let (msg, level) = notice.unwrap_or((String::new(), crate::theme::StatusLevel::Info));
+            Ok(Update::Folder(dir, books, model, msg, level))
         });
     }
     fn rename_mounted(&mut self) {
@@ -775,12 +801,13 @@ impl State {
         let book_ids: Vec<i64> = library.books.iter().map(|b| b.id).collect();
         let model = self.devices.model.clone();
         let current_books = self.devices.books.clone();
-        self.run("Updating cached metadata on reader…", move || {
+        self.run("Syncing metadata to reader…", move || {
             let (profile, storage) = match &model {
                 Some(m) => ((*m.profile).clone(), m.storage),
                 None => (folder::Profile::folder(), folder::Storage::Main),
             };
-            let updated_cache = folder::update_mounted_metadata(&dir, &lib, &profile, storage, &book_ids)
+            let updated_cache =
+                folder::update_mounted_metadata(&dir, &lib, &profile, storage, &book_ids)
                     .map_err(|e| e.to_string())?;
             let kobo_updated = if profile.kobo() {
                 let kobo_root = profile.main_storage.as_deref().unwrap_or(&dir);
@@ -811,15 +838,19 @@ impl State {
             let msg = match kobo_updated {
                 Some((kobo, shelves)) if shelves > 0 => {
                     format!(
-                        "Updated cached metadata ({updated_cache} cache, {kobo} Kobo database, {}).",
+                        "Synced metadata for {} on your reader ({kobo} in Kobo database, {}).",
+                        crate::theme::plural(updated_cache, "book", "books"),
                         crate::theme::plural(shelves, "shelf change", "shelf changes")
                     )
                 }
                 Some((kobo, _)) => {
-                    format!("Updated cached metadata ({updated_cache} cache, {kobo} Kobo database).")
+                    format!(
+                        "Synced metadata for {} on your reader ({kobo} in Kobo database).",
+                        crate::theme::plural(updated_cache, "book", "books")
+                    )
                 }
                 None => format!(
-                    "Updated cached metadata for {}.",
+                    "Synced metadata for {} on your reader.",
                     crate::theme::plural(updated_cache, "book", "books")
                 ),
             };
@@ -842,7 +873,7 @@ impl State {
         }
         let model = self.devices.model.clone();
         let formats_model = model.clone();
-        let send_ids = ids.clone();
+        let send_targets = self.book_send_targets(&ids);
         self.device_send_batch(
             &ids,
             move || {
@@ -854,7 +885,7 @@ impl State {
             convert::SendTarget::Mounted,
             "Sending selected books to reader storage…",
             move || {
-                let (msg, level) = send_books(&send_ids, "reader storage", |id| {
+                let (msg, level) = send_books(&send_targets, "reader storage", |id| {
                     if let Some(m) = &model {
                         folder::send_mounted(&dir, &lib, id, &m.profile, m.storage)
                     } else {
@@ -917,7 +948,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|m| m.profile.kobo())
                 && rel.to_ascii_lowercase().ends_with(".kepub.epub");
-            self.run("Adding mounted reader book…", move || {
+            self.run("Adding book from reader…", move || {
                 let source = resolve_mounted_source(&folder, &rel)?;
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let local = temp.path().join(name);
@@ -1016,7 +1047,7 @@ impl State {
         }
         let formats = self.devices.accepted.clone();
         let connection = w.connection.clone();
-        let send_ids = ids.clone();
+        let send_targets = self.book_send_targets(&ids);
         let accepted = formats.clone();
         self.device_send_batch(
             &ids,
@@ -1026,10 +1057,17 @@ impl State {
             move || {
                 let mut batch = Vec::new();
                 let mut errors = Vec::new();
-                for id in send_ids {
+                for (id, title) in send_targets {
                     match TransferBook::from_wireless_library(&root, id, &formats) {
                         Ok(book) => batch.push(book),
-                        Err(e) => errors.push(format!("#{id}: {e}")),
+                        Err(e) => {
+                            let label = if title.trim().is_empty() {
+                                format!("Book {id}")
+                            } else {
+                                format!("“{title}”")
+                            };
+                            errors.push(format!("{label}: {e}"));
+                        }
                     }
                 }
                 let mut sent = 0usize;
@@ -1452,7 +1490,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
             .w_full()
             .pt(6.)
             .gap(10.)
-            .center_y()
+            .items_start()
             .child(
                 Field::new()
                     .label("Listen address")
@@ -1471,10 +1509,10 @@ fn wireless_card(s: &State, p: Palette) -> El {
             )
             .child(
                 Field::new()
-                    .label("TCP port (0 for automatic)")
+                    .label("Port (0 = auto)")
                     .control(
                         NumberField::new(&d.port)
-                            .label("TCP port")
+                            .label("Port")
                             .placeholder("0")
                             .integer()
                             .range(0.0..=65535.0)
@@ -1491,7 +1529,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                             .key("wireless-port"),
                     )
                     .build(kit)
-                    .w(120.),
+                    .w(140.),
             );
         card_el = card_el
             .child(
@@ -1674,9 +1712,9 @@ fn folder_card(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
     let mut card_el = card(p)
-        .child(heading("Mounted folder or e-reader drive", 17., p))
+        .child(heading("USB e-reader drive or local folder", 17., p))
         .child(muted(
-            "Connect any USB-mounted e-reader volume or local folder to send, import, or manage shelves.",
+            "Connect a USB e-reader drive or local folder to send, import, or manage shelves.",
             p,
         ))
         .child(row().child(tonal_button(
@@ -1940,20 +1978,15 @@ fn folder_card(s: &State, p: Palette) -> El {
             continue;
         }
         m_shown += 1;
-        let groups = if b.collections.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", b.collections.join(", "))
-        };
         let chosen = d.mounted_selected == Some(i);
-        card_el = card_el.child(
-            rune_kit::SidebarRow::new(&b.title)
-                .detail(format!("{}{groups}", b.path))
-                .selected(chosen)
-                .on_select(move |s: &mut State, _| s.devices.mounted_selected = Some(i))
-                .build(kit)
-                .key(format!("mounted-book-{i}")),
-        );
+        let mut row_el = rune_kit::SidebarRow::new(&b.title)
+            .detail(&b.path)
+            .selected(chosen)
+            .on_select(move |s: &mut State, _| s.devices.mounted_selected = Some(i));
+        if !b.collections.is_empty() {
+            row_el = row_el.badge(b.collections.join(", "));
+        }
+        card_el = card_el.child(row_el.build(kit).key(format!("mounted-book-{i}")));
     }
     if d.books.is_empty() {
         card_el = card_el.child(muted("No books found in this folder or reader.", p));
@@ -1985,7 +2018,7 @@ fn reading_app_presets(s: &State, p: Palette) -> El {
         ));
     for (key, label, transport) in [
         ("usb", "USB storage", Transport::Android),
-        ("mtp", "MTP", Transport::Mtp),
+        ("mtp", "Direct USB (MTP)", Transport::Mtp),
     ] {
         let mut controls = row()
             .w_full()
@@ -2027,7 +2060,7 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
     }
     let drivers_section = crate::theme::inset_panel(p).child(
         Collapsible::new(
-            format!("Supported device drivers ({})", d.drivers.len()),
+            format!("Supported e-readers ({})", d.drivers.len()),
             d.inventory_visible,
         )
         .arrow_always()
@@ -2475,7 +2508,12 @@ mod transfer_tests {
     #[test]
     fn batch_send_reports_failure_and_continues_with_remaining_books() {
         let mut attempted = Vec::new();
-        let (msg, status) = send_books(&[3, 4, 5], "X4", |id| {
+        let targets = [
+            (3, "Alpha".to_owned()),
+            (4, "Beta".to_owned()),
+            (5, "Gamma".to_owned()),
+        ];
+        let (msg, status) = send_books(&targets, "X4", |id| {
             attempted.push(id);
             if id == 4 {
                 Err(std::io::Error::other("collision"))
@@ -2486,7 +2524,7 @@ mod transfer_tests {
         assert_eq!(attempted, [3, 4, 5]);
         assert_eq!(status, crate::theme::StatusLevel::Error);
         assert!(
-            msg.contains("2 books") && msg.contains("#4: collision"),
+            msg.contains("2 books") && msg.contains("“Beta”: collision"),
             "{msg}"
         );
     }
@@ -2603,5 +2641,65 @@ mod transfer_tests {
         assert!(s.devices.folder.is_none());
         assert!(s.devices.model.is_none());
         assert!(s.devices.books.is_empty());
+    }
+
+    #[test]
+    fn wireless_fixed_port_zero_blank_and_reload_never_leave_port_empty() {
+        use bindery_devices::wireless::preferences::FILE;
+        use std::{env, process::Command};
+        let child = "BINDERY_WIRELESS_PORT_INIT_CHILD";
+        if env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "device::transfer_tests::wireless_fixed_port_zero_blank_and_reload_never_leave_port_empty",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cfg = PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        let write_profile = |use_fixed: bool, port: serde_json::Value| {
+            let profile = serde_json::json!({
+                "extra_customization": [true, "", "", "", use_fixed, port, false, "", "", "", false, "127.0.0.1"]
+            });
+            fs::write(cfg.join(FILE), profile.to_string()).unwrap();
+        };
+
+        let mut s = State::default();
+        // 1. Fixed port enabled with a real port number
+        write_profile(true, serde_json::json!("9090"));
+        s.load_device_settings();
+        assert_eq!(s.devices.port.text(), "9090");
+        assert_eq!(s.wireless_settings().unwrap().1, 9090);
+
+        // 2. Reload after fixed port set to "0", 0, or blank — must never leave NumberField empty
+        for port_val in [
+            serde_json::json!("0"),
+            serde_json::json!(0),
+            serde_json::json!(""),
+        ] {
+            write_profile(true, port_val);
+            s.devices.invalidate_settings_if_idle();
+            s.load_device_settings();
+            assert_eq!(s.devices.port.text(), "0");
+            assert_eq!(s.wireless_settings().unwrap().1, 0);
+        }
+
+        // 3. Reload after switching back to non-zero, then turning use_fixed_port off
+        write_profile(true, serde_json::json!(8081));
+        s.devices.invalidate_settings_if_idle();
+        s.load_device_settings();
+        assert_eq!(s.devices.port.text(), "8081");
+
+        write_profile(false, serde_json::json!(8081));
+        s.devices.invalidate_settings_if_idle();
+        s.load_device_settings();
+        assert_eq!(s.devices.port.text(), "0");
+        assert_eq!(s.wireless_settings().unwrap().1, 0);
     }
 }

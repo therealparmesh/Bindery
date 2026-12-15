@@ -202,19 +202,19 @@ impl State {
         self.devices.invalidate_settings_if_idle();
         self.reload_prefs();
         let msg = match (n_files, n_libs) {
-            (0, 0) => "No calibre settings files or libraries were found to import.".into(),
+            (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
             (0, l) => format!(
                 "Settings already share this folder; found {}.",
-                theme::plural(l, "calibre library", "calibre libraries")
+                theme::plural(l, "Calibre library", "Calibre libraries")
             ),
             (f, 0) => format!(
                 "Imported {}.",
-                theme::plural(f, "calibre settings file", "calibre settings files")
+                theme::plural(f, "Calibre settings file", "Calibre settings files")
             ),
             (f, l) => format!(
                 "Imported {} and found {}.",
-                theme::plural(f, "calibre settings file", "calibre settings files"),
-                theme::plural(l, "calibre library", "calibre libraries")
+                theme::plural(f, "Calibre settings file", "Calibre settings files"),
+                theme::plural(l, "Calibre library", "Calibre libraries")
             ),
         };
         if n_files == 0 && n_libs == 0 {
@@ -264,7 +264,7 @@ impl State {
                 message.push_str(&format!(
                     " {}: {}.",
                     theme::plural(report.problems.len(), "recovery issue", "recovery issues"),
-                    report.problems.join(" · ")
+                    report.problems.join("; ")
                 ));
             }
             let level = if report.problems.is_empty() {
@@ -359,14 +359,14 @@ impl State {
             ))
         });
     }
-    fn delete_column(&mut self, key: String) {
+    fn delete_column(&mut self, key: String, name: String) {
         let Some(root) = self.root() else { return };
         self.tools.confirm_delete_column = None;
-        self.run("Removing custom column…", move || {
+        self.run("Deleting custom column…", move || {
             bindery_catalogue::custom::delete(&root, &key).map_err(|e| e.to_string())?;
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
-                format!("Removed custom column {key}."),
+                format!("Deleted custom column “{name}”."),
                 theme::StatusLevel::Success,
             ))
         });
@@ -721,6 +721,13 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
                     ),
                     BadgeTone::Neutral,
                     p,
+                ))
+                .child(button(
+                    "leave-catalogue",
+                    "Back to maintenance",
+                    p,
+                    ready,
+                    |s, _| s.tools.tab = Tab::Library,
                 )),
         )
         .child(
@@ -761,54 +768,42 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
                 ))
                 .build(kit),
         )
-        .child(
-            row()
-                .gap(8.)
-                .pt(4.)
-                .child(filled_button(
-                    "save-catalogue",
-                    "Save catalogue…",
-                    p,
-                    ready && !s.matches.is_empty(),
-                    |s, tx| {
-                        let Some(lib) = &s.library else { return };
-                        let root = lib.root.clone();
-                        let ids: Vec<_> = s.matches.iter().map(|&i| lib.books[i].id).collect();
-                        let title = s.tools.catalog_title.text.clone();
-                        let fields = s.tools.catalog_fields.text.clone();
-                        let sort = s.tools.catalog_sort.clone();
-                        let options = rune::FileDialogOptions {
-                            file_name: Some("Catalogue.csv".to_owned()),
-                            ..crate::dialog("Save book catalogue")
-                        };
-                        tx.save_file(options, move |s: &mut State, answer, _| {
-                            if let Some(out) = s.picked(answer) {
-                                s.run("Generating catalogue…", move || {
-                                    bindery_catalogue::catalog::generate(
-                                        &root, &ids, &out, &title, &fields, &sort,
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                    Ok(Update::Notice(
-                                        format!(
-                                            "Saved catalogue of {} to {}.",
-                                            theme::plural(ids.len(), "book", "books"),
-                                            out.display()
-                                        ),
-                                        theme::StatusLevel::Success,
-                                    ))
-                                });
-                            }
+        .child(row().gap(8.).pt(4.).child(filled_button(
+            "save-catalogue",
+            "Save catalogue…",
+            p,
+            ready && !s.matches.is_empty(),
+            |s, tx| {
+                let Some(lib) = &s.library else { return };
+                let root = lib.root.clone();
+                let ids: Vec<_> = s.matches.iter().map(|&i| lib.books[i].id).collect();
+                let title = s.tools.catalog_title.text.clone();
+                let fields = s.tools.catalog_fields.text.clone();
+                let sort = s.tools.catalog_sort.clone();
+                let options = rune::FileDialogOptions {
+                    file_name: Some("Catalogue.csv".to_owned()),
+                    ..crate::dialog("Save book catalogue")
+                };
+                tx.save_file(options, move |s: &mut State, answer, _| {
+                    if let Some(out) = s.picked(answer) {
+                        s.run("Generating catalogue…", move || {
+                            bindery_catalogue::catalog::generate(
+                                &root, &ids, &out, &title, &fields, &sort,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(Update::Notice(
+                                format!(
+                                    "Saved catalogue of {} to {}.",
+                                    theme::plural(ids.len(), "book", "books"),
+                                    out.display()
+                                ),
+                                theme::StatusLevel::Success,
+                            ))
                         });
-                    },
-                ))
-                .child(button(
-                    "leave-catalogue",
-                    "Back to maintenance",
-                    p,
-                    ready,
-                    |s, _| s.tools.tab = Tab::Library,
-                )),
-        )
+                    }
+                });
+            },
+        )))
 }
 
 fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
@@ -929,7 +924,7 @@ fn book_label(lib: Option<&crate::Library>, id: i64) -> String {
     lib.and_then(|l| l.books.iter().find(|b| b.id == id))
         .map(|b| b.title.clone())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("Book #{id}"))
+        .unwrap_or_else(|| format!("Removed book {id}"))
 }
 
 fn duplicate_groups(
@@ -1054,7 +1049,7 @@ fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
                     ready,
                     |_, tx| {
                         tx.open_folder(
-                            crate::dialog("Choose a folder of ebooks to import recursively"),
+                            crate::dialog("Choose a folder of books to import"),
                             |s: &mut State, answer, _| {
                                 if let Some(dir) = s.picked(answer) {
                                     s.tools_visible = false;
@@ -1133,20 +1128,25 @@ impl State {
     fn restore_all_trash(&mut self) {
         let Some(root) = self.root() else { return };
         let books = self.tools.removed.clone();
-        let fmts = self.tools.removed_formats.clone();
+        let fmts: Vec<(i64, String, String)> = self
+            .tools
+            .removed_formats
+            .iter()
+            .map(|(id, fmt)| (*id, fmt.clone(), book_label(self.library.as_ref(), *id)))
+            .collect();
         self.run("Restoring all trashed items…", move || {
             let mut restored = 0usize;
             let mut errors = Vec::new();
             for id in books {
                 match bindery_catalogue::restore_book(&root, id) {
                     Ok(()) => restored += 1,
-                    Err(e) => errors.push(format!("book #{id}: {e}")),
+                    Err(e) => errors.push(format!("Removed book {id}: {e}")),
                 }
             }
-            for (id, fmt) in fmts {
+            for (id, fmt, title) in fmts {
                 match bindery_catalogue::restore_format(&root, id, &fmt) {
                     Ok(()) => restored += 1,
-                    Err(e) => errors.push(format!("book #{id} {fmt}: {e}")),
+                    Err(e) => errors.push(format!("{title} ({fmt}): {e}")),
                 }
             }
             let (msg, level) = if errors.is_empty() {
@@ -1565,6 +1565,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                     .child(muted(&col_info.key, p).grow(1.));
                 if confirming {
                     let k = key_del;
+                    let col_name = col_info.name.clone();
                     line = line
                         .child(button(
                             &format!("cancel-del-col-{}", col_info.key),
@@ -1579,7 +1580,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                             p,
                             ready,
                             true,
-                            move |s, _| s.delete_column(k.clone()),
+                            move |s, _| s.delete_column(k.clone(), col_name.clone()),
                         ));
                 } else {
                     line = line.child(danger_button(
@@ -1671,7 +1672,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     .key("cat-confirm-delete")
                     .w_full()
                     .gap(8.)
-                    .child(muted(format!("Remove “{current_old}” from all books?"), p))
+                    .child(muted(format!("Delete “{current_old}” from all books?"), p))
                     .child(
                         row()
                             .gap(8.)
@@ -1680,7 +1681,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                             }))
                             .child(danger_button(
                                 "cat-delete-confirm",
-                                "Remove everywhere",
+                                "Delete from library",
                                 p,
                                 ready,
                                 true,
@@ -1699,7 +1700,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     ))
                     .child(danger_button(
                         "cat-delete",
-                        "Delete from library",
+                        "Delete from library…",
                         p,
                         ready && !current_old.is_empty(),
                         false,
@@ -1903,9 +1904,7 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
         || s.tools.catalog_sort_open
         || s.tools.prefs.amazon_domain_open
         || s.tools.prefs.output_format_combo.is_open()
-        || s.tools.bulk.confirm.is_some()
-        || s.tools.bulk.case_select_open
-        || s.tools.bulk.cover_select_open
+        || s.tools.bulk.has_open_popover()
     {
         return false;
     }
