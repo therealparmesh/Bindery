@@ -112,6 +112,14 @@ fn load_annotations(
     Ok(items)
 }
 
+pub(crate) fn import_status_level(imported: usize) -> theme::StatusLevel {
+    if imported == 0 {
+        theme::StatusLevel::Info
+    } else {
+        theme::StatusLevel::Success
+    }
+}
+
 impl State {
     pub fn open_annotations(&mut self, book_id: Option<i64>) {
         self.annotations = Some(Pane::new(book_id));
@@ -133,7 +141,7 @@ impl State {
     pub fn annotations_loaded(
         &mut self,
         items: Vec<Annotation>,
-        notice: Option<String>,
+        notice: Option<(String, theme::StatusLevel)>,
         clear_draft: bool,
     ) {
         if let Some(pane) = self.annotations.as_mut() {
@@ -147,8 +155,8 @@ impl State {
                 pane.add_open = false;
             }
         }
-        if let Some(msg) = notice {
-            self.set_success(msg);
+        if let Some((msg, level)) = notice {
+            self.set_status(msg, level);
         } else {
             self.clear_message();
         }
@@ -200,7 +208,7 @@ impl State {
             let items = load_annotations(&root, &filter)?;
             Ok(Update::Annotations(
                 items,
-                Some("Saved annotation.".into()),
+                Some(("Saved annotation.".into(), theme::StatusLevel::Success)),
                 true,
             ))
         });
@@ -224,7 +232,10 @@ impl State {
             let items = load_annotations(&root, &filter)?;
             Ok(Update::Annotations(
                 items,
-                Some("Updated annotation note.".into()),
+                Some((
+                    "Updated annotation note.".into(),
+                    theme::StatusLevel::Success,
+                )),
                 false,
             ))
         });
@@ -240,7 +251,7 @@ impl State {
             let items = load_annotations(&root, &filter)?;
             Ok(Update::Annotations(
                 items,
-                Some("Deleted annotation.".into()),
+                Some(("Deleted annotation.".into(), theme::StatusLevel::Success)),
                 false,
             ))
         });
@@ -286,11 +297,15 @@ impl State {
                 )
                 .map_err(|e| e.to_string())?;
                 let items = load_annotations(&root, &filter)?;
+                let level = import_status_level(n);
                 Ok(Update::Annotations(
                     items,
-                    Some(format!(
-                        "Imported {}.",
-                        theme::plural(n, "annotation", "annotations")
+                    Some((
+                        format!(
+                            "Imported {}.",
+                            theme::plural(n, "annotation", "annotations")
+                        ),
+                        level,
                     )),
                     false,
                 ))
@@ -320,10 +335,12 @@ impl State {
                     theme::plural(imported, "annotation", "annotations")
                 )
             };
+            let level = import_status_level(imported);
             Ok(Update::ReaderAnnotations(
                 bindery_catalogue::library::Library::open(&root)?,
                 items,
                 msg,
+                level,
             ))
         });
     }
@@ -530,11 +547,19 @@ fn annotations_controls_card(
                                     )
                                     .map_err(|e| e.to_string())?;
                                     let items = load_annotations(&root, &filter)?;
+                                    let level = import_status_level(n);
                                     Ok(Update::Annotations(
                                         items,
-                                        Some(format!(
-                                            "Imported {}.",
-                                            theme::plural(n, "PDF annotation", "PDF annotations")
+                                        Some((
+                                            format!(
+                                                "Imported {}.",
+                                                theme::plural(
+                                                    n,
+                                                    "PDF annotation",
+                                                    "PDF annotations"
+                                                )
+                                            ),
+                                            level,
                                         )),
                                         false,
                                     ))
@@ -748,7 +773,7 @@ fn display_annot_type(raw: &str) -> &str {
 fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) -> El {
     let id = ann.id;
     let mut item_card = card(p).key(format!("ann-item-{id}")).padding(14.).gap(6.);
-    let mut hdr = row()
+    let hdr = row()
         .w_full()
         .center_y()
         .gap(6.)
@@ -764,10 +789,17 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             BadgeTone::Neutral,
             p,
         ));
-    if !ann.location.is_empty() {
-        hdr = hdr.child(badge(&ann.location, BadgeTone::Subtle, p));
-    }
     item_card = item_card.child(hdr);
+    if !ann.location.is_empty() {
+        item_card = item_card.child(
+            muted(&ann.location, p)
+                .key(format!("ann-location-{id}"))
+                .w_full()
+                .min_w(0.)
+                .truncate()
+                .help(&ann.location),
+        );
+    }
 
     let quote = if !ann.highlighted_text.is_empty() {
         &ann.highlighted_text

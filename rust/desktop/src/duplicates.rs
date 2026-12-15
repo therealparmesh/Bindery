@@ -195,12 +195,7 @@ impl State {
     fn finish_duplicate_review(&mut self) {
         if let Some(mut b) = self.duplicate_review.take() {
             b.skipped += b.pending.len();
-            let level = if b.had_errors {
-                crate::theme::StatusLevel::Error
-            } else {
-                crate::theme::StatusLevel::Info
-            };
-            self.set_status(b.summary(), level);
+            self.set_status(b.summary(), b.status_level());
         }
     }
 }

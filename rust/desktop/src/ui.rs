@@ -1383,10 +1383,9 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
         .item(rune::PopupItem::new("folder", "Show in folder"))
         .item(rune::PopupItem::new("copy-meta", "Copy details"));
     if connected {
-        menu = menu.item(rune::PopupItem::new(
-            "send-device",
-            "Send to connected reader",
-        ));
+        menu = menu.item(
+            rune::PopupItem::new("send-device", "Send to connected reader").enabled(has_formats),
+        );
     }
     menu = menu
         .separator()
@@ -3131,7 +3130,8 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         .shrink_by(0.)
         .child(details_hero(s, book, p));
 
-    if !book.formats.is_empty() {
+    let has_formats = !book.formats.is_empty();
+    if has_formats {
         panel = panel.child(
             row()
                 .w_full()
@@ -3160,9 +3160,13 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         };
         panel = panel.child(
             row().w_full().child(
-                tonal_button("detail-send-device", &send_label, p, !s.busy, |s, _| {
-                    s.send_current_to_connected()
-                })
+                tonal_button(
+                    "detail-send-device",
+                    &send_label,
+                    p,
+                    !s.busy && has_formats,
+                    |s, _| s.send_current_to_connected(),
+                )
                 .grow(1.),
             ),
         );

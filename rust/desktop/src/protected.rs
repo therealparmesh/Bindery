@@ -3,7 +3,7 @@ use crate::{
     theme::Palette,
     ui::{
         BadgeTone, badge, button, card, filled_button, heading, headline, muted, segmented_control,
-        tonal_button,
+        title_sm, tonal_button,
     },
 };
 use bindery_catalogue::protected::{
@@ -340,6 +340,14 @@ pub fn view(s: &State, p: Palette) -> El {
         let id = book.id.clone();
         let selected = pane.selected.contains(&id);
         let row_key = format!("kobo-book-{idx}");
+        let mut info = col()
+            .grow(1.)
+            .min_w(0.)
+            .gap(2.)
+            .child(title_sm(&book.title, p).min_w(0.).truncate());
+        if !book.author.is_empty() {
+            info = info.child(muted(&book.author, p).min_w(0.).truncate());
+        }
         let mut book_row = row()
             .w_full()
             .center_y()
@@ -355,6 +363,7 @@ pub fn view(s: &State, p: Palette) -> El {
             .child(
                 rune_kit::Checkbox::new(selected)
                     .label(&book.title)
+                    .hide_label()
                     .disabled(!(ready && book.downloaded))
                     .on_toggle(move |s: &mut State| {
                         if !s.protected.selected.remove(&id) {
@@ -363,16 +372,17 @@ pub fn view(s: &State, p: Palette) -> El {
                     })
                     .build(kit)
                     .key(row_key),
-            );
-        if !book.author.is_empty() {
-            book_row = book_row.child(muted(&book.author, p).truncate().grow(1.).min_w(0.));
-        } else {
-            book_row = book_row.child(rune::el().grow(1.));
-        }
+            )
+            .child(info);
         if !book.downloaded {
-            book_row = book_row.child(badge("Not downloaded", BadgeTone::Subtle, p));
+            book_row = book_row.child(
+                badge("Not downloaded", BadgeTone::Subtle, p)
+                    .key(format!("kobo-book-status-{idx}")),
+            );
         } else if book.protected {
-            book_row = book_row.child(badge("Key needed", BadgeTone::Tertiary, p));
+            book_row = book_row.child(
+                badge("Key needed", BadgeTone::Tertiary, p).key(format!("kobo-book-status-{idx}")),
+            );
         }
         list_inner = list_inner.child(book_row);
     }

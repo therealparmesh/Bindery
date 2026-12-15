@@ -5820,3 +5820,487 @@ fn round7_inline_form_labels_and_narrow_headings_render_cleanly() {
     );
     rt.state.close_devices();
 }
+
+#[test]
+fn round8_open_external_files_closes_transient_screens() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("alpha.txt");
+    fs::write(&src, b"alpha body").unwrap();
+    bindery_catalogue::import_file(&root, &src).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1180., 760.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&root).unwrap());
+
+    // Dirty editor must still block OS file open and request discard confirmation.
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (fx, fy) = rt.find("field-0").expect("missing title field in editor");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text(" Edited".into()).into());
+    rt.frame(0.5);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    rt.state.open_external_files(std::slice::from_ref(&src));
+    assert!(!rt.state.busy);
+    assert!(rt.state.editor.as_ref().is_some_and(|e| e.confirm_discard));
+    rt.state.editor = None;
+
+    // Open transient screens, tools, and devices, then trigger OS file open with a duplicate.
+    rt.state.full_text = Some(crate::full_text::Pane::default());
+    rt.state.annotations = Some(crate::annotations::Pane::new(None));
+    rt.state.tools_visible = true;
+    rt.state.devices.visible = true;
+    rt.state.protected.visible = true;
+
+    rt.state.open_external_files(std::slice::from_ref(&src));
+    assert!(rt.state.full_text.is_none());
+    assert!(rt.state.annotations.is_none());
+    assert!(!rt.state.tools_visible);
+    assert!(!rt.state.devices.visible);
+    assert!(!rt.state.protected.visible);
+    drain_job(&mut rt.state);
+    assert!(
+        rt.state.duplicate_review.is_some(),
+        "duplicate review must appear after OS file open closes transient screens"
+    );
+
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("screen-duplicates").is_some(),
+        "duplicate review screen must not be shadowed"
+    );
+}
+
+#[test]
+fn round8_pending_edit_book_syncs_page_and_set_library_clears_stale_state() {
+    let (_dir, lib_path) = make_library(45);
+    let mut s = State::default();
+    s.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(s.page, 0);
+
+    // Pick a book on page 1 (index >= PAGE_SIZE) and set pending_edit_book.
+    let target_id = {
+        let lib = s.library.as_ref().unwrap();
+        let idx = s.matches[PAGE_SIZE + 2];
+        lib.books[idx].id
+    };
+    s.pending_edit_book = Some(target_id);
+    s.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(s.page, 1, "pending_edit_book must sync self.page");
+    assert_eq!(s.selected, Some(target_id));
+    assert_eq!(s.editor.as_ref().map(|e| e.book_id), Some(target_id));
+    s.editor = None;
+
+    // Stale bulk_panel cleanup when selection shrinks to < 2 or empty.
+    let lib = s.library.as_ref().unwrap();
+    let id_a = lib.books[0].id;
+    let id_b = lib.books[1].id;
+    s.selected_books.insert(id_a);
+    s.selected_books.insert(id_b);
+    s.last_checked = Some(id_b);
+    s.bulk_panel = Some(BulkPanel::Merge);
+
+    // Removing id_b leaves 1 selected book -> Merge panel must clear.
+    bindery_catalogue::remove(&lib_path, id_b).unwrap();
+    s.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(s.selected_books.len(), 1);
+    assert_eq!(
+        s.bulk_panel, None,
+        "BulkPanel::Merge must clear when fewer than 2 selected books remain"
+    );
+
+    // With 1 book selected, BulkPanel::Remove stays valid until selection becomes empty.
+    s.bulk_panel = Some(BulkPanel::Remove);
+    s.last_checked = Some(id_a);
+    s.bulk_convert_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(s.bulk_convert_combo.is_open());
+    bindery_catalogue::remove(&lib_path, id_a).unwrap();
+    s.set_library(Library::open(&lib_path).unwrap());
+    assert!(s.selected_books.is_empty());
+    assert_eq!(s.bulk_panel, None);
+    assert_eq!(s.last_checked, None);
+    assert!(!s.bulk_convert_combo.is_open());
+
+    // Stale conversion_visible cleanup when selected book loses convertible format.
+    let empty_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import::default(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    s.set_library(Library::open(&lib_path).unwrap());
+    s.select(Some(empty_id));
+    s.conversion_visible = true;
+    s.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
+    s.convert_target_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(s.convert_target_combo.is_open());
+    s.set_library(Library::open(&lib_path).unwrap());
+    assert!(!s.conversion_visible);
+    assert!(s.conversion_editor.is_none());
+    assert!(!s.convert_target_combo.is_open());
+}
+
+#[test]
+fn round8_zero_result_status_level_info_and_menu_embed_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src1 = dir.path().join("dup1.txt");
+    let src2 = dir.path().join("dup2.txt");
+    fs::write(&src1, b"body one").unwrap();
+    fs::write(&src2, b"body two").unwrap();
+    bindery_catalogue::import_file(&root, &src1).unwrap();
+    bindery_catalogue::import_file(&root, &src2).unwrap();
+    let empty_id =
+        bindery_catalogue::add_checked(&root, None, &bindery_catalogue::Import::default(), true)
+            .unwrap()
+            .unwrap();
+
+    // 1. Annotations import status levels (file/PDF/reader).
+    assert_eq!(
+        crate::annotations::import_status_level(0),
+        crate::theme::StatusLevel::Info
+    );
+    assert_eq!(
+        crate::annotations::import_status_level(2),
+        crate::theme::StatusLevel::Success
+    );
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1180., 760.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&root).unwrap());
+    rt.state.apply_update(
+        Ok(crate::Update::Annotations(
+            vec![],
+            Some((
+                "Imported 0 annotations.".into(),
+                crate::theme::StatusLevel::Info,
+            )),
+            false,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    rt.state.apply_update(
+        Ok(crate::Update::ReaderAnnotations(
+            Library::open(&root).unwrap(),
+            vec![],
+            "Imported 0 annotations from reader.".into(),
+            crate::theme::StatusLevel::Info,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    rt.state.apply_update(
+        Ok(crate::Update::ReaderAnnotations(
+            Library::open(&root).unwrap(),
+            vec![],
+            "Imported 2 annotations from reader.".into(),
+            crate::theme::StatusLevel::Success,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+
+    // 2. menu-embed-metadata guard on empty book + embed_metadata_for zero-result Info.
+    rt.state.select(Some(empty_id));
+    rt.state.edit();
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-embed-metadata", tx)));
+    assert!(
+        rt.state.editor.is_some(),
+        "menu-embed-metadata must not dismiss editor on an empty book"
+    );
+    assert!(!rt.state.busy);
+    rt.state.editor = None;
+
+    rt.state.embed_metadata_for(vec![empty_id]);
+    drain_job(&mut rt.state);
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Info,
+        "embed_metadata_for with 0 updated formats must report Info, got: {}",
+        rt.state.message
+    );
+
+    // 3. apply_bulk_edit with 0 updated books emits StatusLevel::Info.
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_search = TextEdit::new("NO_SUCH_SUBSTRING_XYZ");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("REPLACED");
+    rt.state.preview_bulk_edit();
+    assert!(rt.state.tools.bulk.confirm.is_some());
+    rt.state.apply_bulk_edit();
+    drain_job(&mut rt.state);
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Info,
+        "apply_bulk_edit with 0 updated books must report Info, got: {}",
+        rt.state.message
+    );
+
+    // 4. apply_category_change with 0 affected books emits StatusLevel::Info.
+    rt.state.open_tools();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (tx, ty) = rt.find("manage-categories").expect("manage-categories tab");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.5);
+    let (ox, oy) = rt.find("tools-cat-old").expect("tools-cat-old");
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text("nonexistent-tag-round8".into()).into());
+    rt.frame(0.5);
+    let (nx, ny) = rt.find("tools-cat-new").expect("tools-cat-new");
+    rt.pointer_down(nx, ny);
+    rt.pointer_up(nx, ny);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text("renamed-tag".into()).into());
+    rt.frame(0.5);
+    let (rx, ry) = rt.find("cat-rename").expect("cat-rename");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.5);
+    drain_job(&mut rt.state);
+    rt.state.close_tools();
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Info,
+        "apply_category_change with 0 books must report Info, got: {}",
+        rt.state.message
+    );
+
+    // 5. finish_duplicate_review uses b.status_level(): Info when 0 added, Success after 1 added.
+    let batch_info = crate::duplicates::Batch::read(&root, vec![src1.clone(), src2.clone()]);
+    rt.state.apply_update(
+        Ok(crate::Update::Duplicates(
+            Library::open(&root).unwrap(),
+            batch_info,
+        )),
+        None,
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt.find("duplicate-stop").expect("duplicate-stop");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.state.duplicate_review.is_none());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+
+    // Now add a fresh file + 2 duplicates so batch.added == 1 before stopping remaining duplicates.
+    let fresh = dir.path().join("fresh.txt");
+    fs::write(&fresh, b"fresh body").unwrap();
+    let batch_success = crate::duplicates::Batch::read(&root, vec![fresh, src1, src2]);
+    rt.state.apply_update(
+        Ok(crate::Update::Duplicates(
+            Library::open(&root).unwrap(),
+            batch_success,
+        )),
+        None,
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt.find("duplicate-stop").expect("duplicate-stop");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(rt.state.duplicate_review.is_none());
+    assert_eq!(
+        rt.state.message_level,
+        crate::theme::StatusLevel::Success,
+        "finish_duplicate_review must preserve Success when earlier books were added"
+    );
+}
+
+#[test]
+fn round8_bulk_edit_on_device_scope_and_empty_book_send_gate() {
+    let (_dir, lib_path) = make_library(2);
+    let empty_id = bindery_catalogue::add_checked(
+        &lib_path,
+        None,
+        &bindery_catalogue::Import::default(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1180., 760.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let first_book = rt.state.library.as_ref().unwrap().books[0].clone();
+
+    // Connect a mounted reader containing the first book.
+    let device_dir = tempfile::tempdir().unwrap();
+    rt.state.devices.set_mounted_folder(
+        device_dir.path().to_path_buf(),
+        vec![bindery_devices::DeviceBook {
+            path: "book.txt".into(),
+            title: first_book.title.clone(),
+            authors: first_book.authors.clone(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: None,
+        }],
+        None,
+    );
+    rt.state.refresh_on_device_ids();
+    rt.state.on_device_only = true;
+    rt.state.filter();
+
+    // 1. Bulk Edit scope badge shows "On device (N)" when only on_device_only is active.
+    let (ids, label) = rt.state.bulk_target_ids();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(label, "On device (1)");
+
+    // Combining with a search query shows "Current search (N)".
+    rt.state.query = TextEdit::new(&first_book.title);
+    rt.state.filter();
+    let (_, search_label) = rt.state.bulk_target_ids();
+    assert_eq!(search_label, "Current search (1)");
+    rt.state.query = TextEdit::new("");
+    rt.state.filter();
+
+    // 2. detail-send-device is disabled for an empty book (clicking does nothing).
+    rt.state.on_device_only = false;
+    rt.state.filter();
+    rt.state.select(Some(empty_id));
+    rt.state.details_visible = true;
+    rt.state.clear_message();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (x, y) = rt
+        .find("detail-send-device")
+        .expect("detail-send-device button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(
+        !rt.state.busy && rt.state.message.is_empty(),
+        "disabled detail-send-device on empty book must not trigger send, got: {}",
+        rt.state.message
+    );
+
+    // Disconnecting reader while on_device_only is true falls back to "Entire library (N)".
+    rt.state.devices.disconnect_folder();
+    rt.state.on_device_only = true;
+    rt.state.filter();
+    let (_, disc_label) = rt.state.bulk_target_ids();
+    assert_eq!(disc_label, "Entire library (3)");
+}
+
+#[test]
+fn round8_annotations_location_and_kobo_row_truncation_at_780x520() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (780., 520.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book_id = rt.state.selected.unwrap();
+
+    // 1. Long CFI/xpointer location in annotation_item_card stays within 780px width.
+    let long_loc = "epubcfi(/6/42[chapter-19-very-long-xhtml-section-identifier-for-regression-testing]!/4/2/1:0,/4/2/1:245)";
+    let ann_id = bindery_catalogue::annotations::add(
+        &lib_path,
+        &bindery_catalogue::annotations::NewAnnotation {
+            book_id,
+            format: "EPUB".into(),
+            annot_type: "highlight".into(),
+            highlighted_text: "A meaningful passage.".into(),
+            notes: "Note".into(),
+            location: long_loc.into(),
+            color: "yellow".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .id;
+    rt.state.open_annotations(Some(book_id));
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.5);
+    let loc_key = format!("ann-location-{ann_id}");
+    let loc_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(loc_key.as_str()))
+        .expect("ann-location element")
+        .rect;
+    assert!(
+        loc_rect[0] + loc_rect[2] <= 781.0,
+        "ann-location ({loc_rect:?}) must stay within 780px width"
+    );
+    rt.state.annotations = None;
+
+    // 2. Long Kobo book titles in protected.rs truncate without pushing status badges off-screen.
+    rt.state.open_protected();
+    rt.state.set_kobo_source(
+        PathBuf::from("Kobo"),
+        vec![
+            bindery_catalogue::protected::kobo::Book {
+                id: "k1".into(),
+                title: "An Extraordinarily Long Kobo Edition Title With Subtitle And Collector Metadata That Would Otherwise Overflow A Narrow Window".into(),
+                author: "An Extraordinarily Long Author Name With Middle Initials And Honorifics".into(),
+                series: String::new(),
+                protected: true,
+                downloaded: true,
+            },
+            bindery_catalogue::protected::kobo::Book {
+                id: "k2".into(),
+                title: "Another Extremely Long Unsynced Cloud Book Title That Should Truncate Cleanly Before The Status Badge".into(),
+                author: "Second Author".into(),
+                series: String::new(),
+                protected: false,
+                downloaded: false,
+            },
+        ],
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    for key in ["kobo-book-status-0", "kobo-book-status-1"] {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect;
+        assert!(
+            rect[0] + rect[2] <= 781.0,
+            "{key} ({rect:?}) must stay within 780px width"
+        );
+    }
+    // Checkbox for downloaded row still toggles selection.
+    let (cx, cy) = rt.find("kobo-book-0").expect("kobo-book-0");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.5);
+    let add_btn = rt.find("kobo-add").expect("kobo-add");
+    assert!(add_btn.0 > 0.0);
+}

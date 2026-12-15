@@ -43,10 +43,11 @@ enum Update {
         Library,
         Vec<bindery_catalogue::annotations::Annotation>,
         String,
+        theme::StatusLevel,
     ),
     Annotations(
         Vec<bindery_catalogue::annotations::Annotation>,
-        Option<String>,
+        Option<(String, theme::StatusLevel)>,
         bool,
     ),
     Attachments(
@@ -471,7 +472,11 @@ impl State {
             let valid: BTreeSet<i64> = lib.books.iter().map(|b| b.id).collect();
             self.selected_books.retain(|id| valid.contains(id));
             if self.selected_books.is_empty() {
+                self.bulk_panel = None;
+                self.last_checked = None;
                 self.bulk_convert_combo.close();
+            } else if self.selected_books.len() < 2 && self.bulk_panel == Some(BulkPanel::Merge) {
+                self.bulk_panel = None;
             }
             if let Some(vl) = &self.active_virtual_library
                 && !lib.virtual_libraries.contains_key(vl)
@@ -551,6 +556,11 @@ impl State {
         if self.selected == prev_selected {
             self.load_cover();
         }
+        if !self.selected_format_convertible() {
+            self.conversion_visible = false;
+            self.conversion_editor = None;
+            self.convert_target_combo.close();
+        }
         if let Some(ed) = preserved_editor {
             self.editor = Some(ed);
         } else if let Some(target_id) = self.pending_edit_book.take()
@@ -559,6 +569,17 @@ impl State {
                 .as_ref()
                 .is_some_and(|l| l.books.iter().any(|b| b.id == target_id))
         {
+            if let Some(pos) = self.library.as_ref().and_then(|l| {
+                self.matches
+                    .iter()
+                    .position(|&i| l.books[i].id == target_id)
+            }) {
+                let next_page = pos / PAGE_SIZE;
+                if next_page != self.page {
+                    self.page = next_page;
+                    self.refresh_grid_covers();
+                }
+            }
             self.select(Some(target_id));
             self.edit();
         }
@@ -989,10 +1010,10 @@ impl State {
                 self.set_info(msg);
             }
             Update::FullText(results) => self.text_results(results),
-            Update::ReaderAnnotations(library, items, notice) => {
+            Update::ReaderAnnotations(library, items, notice, level) => {
                 if self.root().as_deref() == Some(library.root.as_path()) {
                     self.set_library(library);
-                    self.annotations_loaded(items, Some(notice), false);
+                    self.annotations_loaded(items, Some((notice, level)), false);
                 }
             }
             Update::Annotations(items, notice, clear_draft) => {
@@ -1084,8 +1105,9 @@ impl State {
 
     pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
         if self.library.is_some() && !self.busy && !files.is_empty() && self.can_leave_editor() {
-            self.editor = None;
-            self.focused_inputs.clear();
+            self.leave_transient_screens();
+            self.close_tools();
+            self.close_devices();
             self.import(files.to_vec());
         }
     }
@@ -1424,7 +1446,12 @@ impl State {
                         rep.skipped_formats
                     )
                 };
-                (msg, theme::StatusLevel::Success)
+                let level = if rep.updated_formats == 0 {
+                    theme::StatusLevel::Info
+                } else {
+                    theme::StatusLevel::Success
+                };
+                (msg, level)
             } else {
                 (
                     format!(

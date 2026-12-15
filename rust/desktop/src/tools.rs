@@ -440,11 +440,12 @@ impl State {
                     theme::plural(count, "book", "books")
                 )
             };
-            Ok(Update::Catalogue(
-                crate::Library::open(&root)?,
-                msg,
-                theme::StatusLevel::Success,
-            ))
+            let level = if count == 0 {
+                theme::StatusLevel::Info
+            } else {
+                theme::StatusLevel::Success
+            };
+            Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
         });
     }
 }

@@ -182,6 +182,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         None,
         |s, _| {
             if let Some(id) = s.selected
+                && s.book().is_some_and(|b| !b.formats.is_empty())
                 && s.dismiss_editor()
             {
                 s.embed_metadata_for(vec![id]);

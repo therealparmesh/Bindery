@@ -406,10 +406,16 @@ impl State {
             return (ids, label);
         }
         let ids: Vec<i64> = self.matches.iter().map(|&i| lib.books[i].id).collect();
+        let on_device = self.on_device_only && self.devices.is_connected();
+        let has_search_or_tags = !self.query.text.trim().is_empty() || !self.tag_filters.is_empty();
         let label = if let Some(vl) = &self.active_virtual_library {
             format!("Virtual library “{vl}” ({})", ids.len())
-        } else if self.query.text.trim().is_empty() && self.tag_filters.is_empty() {
-            format!("Entire library ({})", ids.len())
+        } else if !has_search_or_tags {
+            if on_device {
+                format!("On device ({})", ids.len())
+            } else {
+                format!("Entire library ({})", ids.len())
+            }
         } else {
             format!("Current search ({})", ids.len())
         };
@@ -483,12 +489,17 @@ impl State {
         self.run("Applying bulk metadata changes…", move || {
             let report = bulk::apply(&root, &ids, &spec).map_err(|e| e.to_string())?;
             let (msg, level) = if report.errors.is_empty() {
+                let level = if report.updated == 0 {
+                    theme::StatusLevel::Info
+                } else {
+                    theme::StatusLevel::Success
+                };
                 (
                     format!(
                         "Updated {}.",
                         theme::plural(report.updated, "book", "books")
                     ),
-                    theme::StatusLevel::Success,
+                    level,
                 )
             } else {
                 (
