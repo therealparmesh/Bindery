@@ -620,7 +620,7 @@ fn leaving_import_purchased_via_top_nav_clears_key_selection() {
     rt.frame(1. / 60.);
 
     let (x, y) = rt
-        .find("primary-nav/segment1")
+        .find("primary-nav/segments/#0/segment1")
         .expect("missing devices nav tab");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -852,10 +852,10 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     };
 
     // Virtual library tab scopes both book list and Tag Browser
-    click(&mut rt, "vl-tabs/segment1");
+    click(&mut rt, "vl-tabs/segments/#0/segment1");
     assert_eq!(rt.state.matches.len(), 2);
     assert_eq!(rt.state.virtual_library_indices().len(), 2);
-    click(&mut rt, "vl-tabs/segment0");
+    click(&mut rt, "vl-tabs/segments/#0/segment0");
     assert_eq!(rt.state.matches.len(), 3);
 
     // Tag Browser include -> exclude -> clear cycle
@@ -884,7 +884,7 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     assert_eq!(target_ids.len(), 2);
     click(&mut rt, "bulk-edit-selected");
     assert!(rt.state.tools_visible);
-    click(&mut rt, "bulk-tabs/segment2");
+    click(&mut rt, "bulk-tabs/segments/#0/segment2");
     rt.state.tools.bulk.sr_search = TextEdit::new("Alpha");
     rt.state.tools.bulk.sr_replace = TextEdit::new("Omega");
     click(&mut rt, "bulk-sr-preview");
@@ -1501,9 +1501,9 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     assert!(rt.find("bulk-clear-series").is_some());
     assert!(rt.find("bulk-auto-author-sort").is_some());
     assert!(rt.find("bulk-input-pubdate-picker").is_some());
-    click(&mut rt, "bulk-tabs/segment1");
+    click(&mut rt, "bulk-tabs/segments/#0/segment1");
     assert!(rt.find("bulk-custom-row-#shelf").is_some());
-    click(&mut rt, "bulk-tabs/segment2");
+    click(&mut rt, "bulk-tabs/segments/#0/segment2");
     assert!(rt.find("bulk-sr-dest-trigger").is_some());
     assert!(rt.find("bulk-sr-mode/segment2").is_some());
 }
@@ -3542,7 +3542,7 @@ fn desktop_controls_fit_small_and_regular_windows() {
         check(&mut rt, &["cancel", "save"]);
         rt.state.editor = None;
         rt.state.open_bulk_editor();
-        check(&mut rt, &["bulk-tabs/segment0"]);
+        check(&mut rt, &["bulk-tabs/segments/#0/segment0"]);
     }
 }
 
@@ -4032,7 +4032,7 @@ fn round2_escape_in_tools_respects_all_bulk_popovers() {
     assert!(!rt.state.tools.bulk.has_open_popover());
 
     // 3. Custom tab: custom date picker
-    click(&mut rt, "bulk-tabs/segment1");
+    click(&mut rt, "bulk-tabs/segments/#0/segment1");
     click(&mut rt, "bulk-custom-input-#read_on-picker");
     assert!(rt.state.tools.bulk.has_open_popover());
     rt.key(rune::Key::Escape.into());
@@ -4044,7 +4044,7 @@ fn round2_escape_in_tools_respects_all_bulk_popovers() {
     assert!(!rt.state.tools.bulk.has_open_popover());
 
     // 4. Search & replace tab: search field combobox
-    click(&mut rt, "bulk-tabs/segment2");
+    click(&mut rt, "bulk-tabs/segments/#0/segment2");
     click(&mut rt, "bulk-sr-field-trigger");
     assert!(rt.state.tools.bulk.sr_field_combo.is_open());
     assert!(rt.state.tools.bulk.has_open_popover());

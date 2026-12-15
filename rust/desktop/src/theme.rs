@@ -223,11 +223,11 @@ fn build_kits(dark: bool) -> CachedKits {
         ..Default::default()
     }]);
 
-    base.metrics.checkbox = Some(CheckboxColors {
-        fill: p.primary,
-        border: p.primary,
-        mark: p.on_primary,
-    });
+    let mut checkbox = CheckboxColors::kit(&base);
+    checkbox.fill = p.primary;
+    checkbox.border = p.primary;
+    checkbox.mark = p.on_primary;
+    base.metrics.checkbox = Some(checkbox);
     let bm = |height, padding_x, radius, icon| ButtonMetrics {
         height,
         padding_x,
@@ -492,7 +492,7 @@ pub fn filled_button(
         .variant(ButtonVariant::Contrast)
         .control_size(ControlSize::Large)
         .disabled(!enabled)
-        .on_press_tx(action)
+        .on_press(action)
         .build(kit_ref(p))
         .key(key.to_owned())
 }
@@ -509,7 +509,7 @@ pub fn tonal_button(
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Large)
         .disabled(!enabled)
-        .on_press_tx(action)
+        .on_press(action)
         .build(&cached_kits(p.dark).tonal)
         .key(key.to_owned())
 }
@@ -526,7 +526,7 @@ pub fn button(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Large)
         .disabled(!enabled)
-        .on_press_tx(action)
+        .on_press(action)
         .build(kit_ref(p))
         .key(key.to_owned())
 }
@@ -560,7 +560,7 @@ pub fn danger_button(
         .variant(variant)
         .control_size(size)
         .disabled(!enabled)
-        .on_press_tx(action)
+        .on_press(action)
         .build(k)
         .key(key.to_owned())
 }

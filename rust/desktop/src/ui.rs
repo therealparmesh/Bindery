@@ -36,7 +36,7 @@ fn mount_overlays(
         let _ = rune_kit::Menu::from_popup_menu(
             "in-window-popup-menu",
             req,
-            |s: &mut State, picked, tx| {
+            |s: &mut State, picked, tx: &mut rune::Tx| {
                 s.popup_menu = None;
                 tx.resolve_popup_menu(picked);
             },
@@ -126,7 +126,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
                 .control_size(ControlSize::Large)
                 .help("Switch appearance (Auto, Light, Dark)")
                 .disabled(!ready)
-                .on_press_tx(|s: &mut State, tx| s.cycle_theme(tx))
+                .on_press(|s: &mut State, tx: &mut rune::Tx| s.cycle_theme(tx))
                 .build(kit)
                 .key("toggle-theme"),
         )
@@ -258,9 +258,13 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
         );
         if !s.tools_visible && !s.devices.visible && !s.protected.visible {
             bar = bar
-                .child(filled_button("add", "Add books…", p, ready, |_, tx| {
-                    State::choose_books(tx)
-                }))
+                .child(filled_button(
+                    "add",
+                    "Add books…",
+                    p,
+                    ready,
+                    |_, tx: &mut rune::Tx| State::choose_books(tx),
+                ))
                 .child(tonal_button(
                     "import-more",
                     "Import…",
@@ -284,26 +288,30 @@ fn open_import_menu(_: &mut State, tx: &mut rune::Tx) {
         .item(rune::PopupItem::new("add-empty", "Add empty book"))
         .separator()
         .item(rune::PopupItem::new("purchased", "Import purchased books…"));
-    tx.popup_menu(menu, "import-more", |s: &mut State, picked, tx| {
-        if s.busy {
-            return;
-        }
-        match picked {
-            Some("add-folder") => {
-                tx.open_folder(
-                    crate::dialog("Choose a folder of books to import"),
-                    |s: &mut State, result, _| {
-                        if let Some(dir) = s.picked(result) {
-                            s.import_folder_recursive(&dir);
-                        }
-                    },
-                );
+    tx.popup_menu(
+        menu,
+        "import-more",
+        |s: &mut State, picked, tx: &mut rune::Tx| {
+            if s.busy {
+                return;
             }
-            Some("add-empty") => s.add_empty_book(),
-            Some("purchased") => s.open_protected(),
-            _ => {}
-        }
-    });
+            match picked {
+                Some("add-folder") => {
+                    tx.open_folder(
+                        crate::dialog("Choose a folder of books to import"),
+                        |s: &mut State, result, _| {
+                            if let Some(dir) = s.picked(result) {
+                                s.import_folder_recursive(&dir);
+                            }
+                        },
+                    );
+                }
+                Some("add-empty") => s.add_empty_book(),
+                Some("purchased") => s.open_protected(),
+                _ => {}
+            }
+        },
+    );
 }
 
 fn switch_library(s: &mut State, tx: &mut rune::Tx) {
@@ -326,19 +334,23 @@ fn switch_library(s: &mut State, tx: &mut rune::Tx) {
         .separator()
         .item(rune::PopupItem::new("browse", "Browse for library…"))
         .item(rune::PopupItem::new("create", "Create new library…"));
-    tx.popup_menu(menu, "open", move |s: &mut State, picked, tx| {
-        let Some(id) = picked else { return };
-        if id == "browse" {
-            State::open(tx, false);
-        } else if id == "create" {
-            State::open(tx, true);
-        } else if let Some(rest) = id.strip_prefix("recent:")
-            && let Ok(i) = rest.parse::<usize>()
-            && let Some(path) = recent.get(i)
-        {
-            s.open_library_path(path.clone(), false);
-        }
-    });
+    tx.popup_menu(
+        menu,
+        "open",
+        move |s: &mut State, picked, tx: &mut rune::Tx| {
+            let Some(id) = picked else { return };
+            if id == "browse" {
+                State::open(tx, false);
+            } else if id == "create" {
+                State::open(tx, true);
+            } else if let Some(rest) = id.strip_prefix("recent:")
+                && let Ok(i) = rest.parse::<usize>()
+                && let Some(path) = recent.get(i)
+            {
+                s.open_library_path(path.clone(), false);
+            }
+        },
+    );
 }
 
 fn workspace(s: &State, p: Palette, height: f32, overlays: &mut Vec<El>) -> El {
@@ -974,7 +986,7 @@ fn tag_browser_section(
                     })
                     .build(kit)
                     .key(format!("tb-item-{field}-{idx}"))
-                    .on_secondary_press(move |s: &mut State, press, tx| {
+                    .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
                         if s.busy {
                             return;
                         }
@@ -1393,28 +1405,32 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
     menu = menu
         .separator()
         .item(rune::PopupItem::new("remove", "Remove from library…"));
-    tx.popup_menu(menu, press, move |s: &mut State, picked, tx| {
-        let Some(action) = picked else { return };
-        match action {
-            "view" => s.view_book(tx),
-            "edit" => s.edit(),
-            "convert" => {
-                s.open_conversion_panel(false);
+    tx.popup_menu(
+        menu,
+        press,
+        move |s: &mut State, picked, tx: &mut rune::Tx| {
+            let Some(action) = picked else { return };
+            match action {
+                "view" => s.view_book(tx),
+                "edit" => s.edit(),
+                "convert" => {
+                    s.open_conversion_panel(false);
+                }
+                "embed" => s.embed_metadata_for(vec![id]),
+                "save" => s.save_to_disk(tx),
+                "copy" => s.copy_books_to_library(tx, vec![id], false),
+                "move" => s.copy_books_to_library(tx, vec![id], true),
+                "folder" => s.open_book_folder(tx),
+                "copy-meta" => s.copy_book_metadata(tx),
+                "send-device" => s.send_current_to_connected(),
+                "remove" => {
+                    s.details_visible = true;
+                    s.confirming_removal = true;
+                }
+                _ => {}
             }
-            "embed" => s.embed_metadata_for(vec![id]),
-            "save" => s.save_to_disk(tx),
-            "copy" => s.copy_books_to_library(tx, vec![id], false),
-            "move" => s.copy_books_to_library(tx, vec![id], true),
-            "folder" => s.open_book_folder(tx),
-            "copy-meta" => s.copy_book_metadata(tx),
-            "send-device" => s.send_current_to_connected(),
-            "remove" => {
-                s.details_visible = true;
-                s.confirming_removal = true;
-            }
-            _ => {}
-        }
-    });
+        },
+    );
 }
 
 fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Palette) -> El {
@@ -1511,7 +1527,7 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
             card_item = card_item.child(badge("On device", BadgeTone::Success, p));
         }
         card_item = card_item
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if !s.busy {
                     let mods = tx.mods();
                     if mods.shift {
@@ -1523,13 +1539,13 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
                     }
                 }
             })
-            .on_double_press_tx(move |s: &mut State, tx| {
+            .on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if !s.busy {
                     s.select(Some(id));
                     s.view_book(tx);
                 }
             })
-            .on_secondary_press(move |s: &mut State, press, tx| {
+            .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
                 open_book_context_menu(id, s, press, tx);
             })
             .drag_out(move |s: &State| s.drag_item_for_book(id));
@@ -1578,7 +1594,7 @@ fn book_cell(s: &State, i: usize, col_id: &str, p: Palette) -> rune_kit::Cell {
                 .label(format!("Select {}", book.title))
                 .hide_label()
                 .disabled(s.busy)
-                .on_toggle_tx(move |s: &mut State, tx| {
+                .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
                     if tx.mods().shift {
                         s.select_range_checked(id);
                     } else {
@@ -1788,7 +1804,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
                 return r;
             };
             let id = lib.books[idx].id;
-            r.on_secondary_press(move |s: &mut State, press, tx| {
+            r.on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
                 open_book_context_menu(id, s, press, tx);
             })
             .drag_out(move |s: &State| s.drag_item_for_book(id))
@@ -1827,7 +1843,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
                 s.view_book(tx);
             }
         })
-        .on_header_secondary_press(|s: &mut State, _col_id: &str, press, tx| {
+        .on_header_secondary_press(|s: &mut State, _col_id: &str, press, tx: &mut rune::Tx| {
             if !s.busy {
                 open_columns_menu(s, press, tx);
             }
@@ -2008,7 +2024,9 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
     if !s.cover_grid {
         view_group = view_group.child(
             control("Columns")
-                .on_press_tx(|s: &mut State, tx| open_columns_menu(s, "choose-columns", tx))
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    open_columns_menu(s, "choose-columns", tx)
+                })
                 .build(kit)
                 .key("choose-columns"),
         );
@@ -2082,20 +2100,24 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
             .separator()
             .item(rune::PopupItem::new("send-device", "Send to reader…").enabled(has_formats));
     }
-    tx.popup_menu(menu, "bulk-more-actions", |s: &mut State, picked, tx| {
-        if s.busy {
-            return;
-        }
-        match picked {
-            Some("merge") => s.toggle_bulk_panel(BulkPanel::Merge),
-            Some("embed") => s.embed_metadata_for(s.selected_book_ids()),
-            Some("copy") => s.copy_books_to_library(tx, s.selected_book_ids(), false),
-            Some("move") => s.copy_books_to_library(tx, s.selected_book_ids(), true),
-            Some("save") => s.bulk_save_to_disk(tx),
-            Some("send-device") => open_devices_for_bulk_selection(s),
-            _ => {}
-        }
-    });
+    tx.popup_menu(
+        menu,
+        "bulk-more-actions",
+        |s: &mut State, picked, tx: &mut rune::Tx| {
+            if s.busy {
+                return;
+            }
+            match picked {
+                Some("merge") => s.toggle_bulk_panel(BulkPanel::Merge),
+                Some("embed") => s.embed_metadata_for(s.selected_book_ids()),
+                Some("copy") => s.copy_books_to_library(tx, s.selected_book_ids(), false),
+                Some("move") => s.copy_books_to_library(tx, s.selected_book_ids(), true),
+                Some("save") => s.bulk_save_to_disk(tx),
+                Some("send-device") => open_devices_for_bulk_selection(s),
+                _ => {}
+            }
+        },
+    );
 }
 
 fn open_devices_for_bulk_selection(s: &mut State) {
@@ -2296,9 +2318,13 @@ fn empty_catalogue(s: &State, empty_library: bool, p: Palette) -> El {
         (
             "Your library is empty",
             "Add books or drop ebook files here to start your library.",
-            filled_button("empty-add-books", "Add books…", p, !s.busy, |_, tx| {
-                State::choose_books(tx)
-            }),
+            filled_button(
+                "empty-add-books",
+                "Add books…",
+                p,
+                !s.busy,
+                |_, tx: &mut rune::Tx| State::choose_books(tx),
+            ),
         )
     } else {
         (
@@ -2968,9 +2994,13 @@ fn details_formats_section(
                 .gap(8.)
                 .child(
                     row().w_full().child(
-                        button("attach-format", "Add format…", p, !s.busy, |s, tx| {
-                            s.attach_format(tx)
-                        })
+                        button(
+                            "attach-format",
+                            "Add format…",
+                            p,
+                            !s.busy,
+                            |s, tx: &mut rune::Tx| s.attach_format(tx),
+                        )
                         .grow(1.),
                     ),
                 )
@@ -3002,9 +3032,13 @@ fn details_formats_section(
             .gap(6.)
             .flex_wrap()
             .child(
-                button("attach-format", "Add format…", p, !s.busy, |s, tx| {
-                    s.attach_format(tx)
-                })
+                button(
+                    "attach-format",
+                    "Add format…",
+                    p,
+                    !s.busy,
+                    |s, tx: &mut rune::Tx| s.attach_format(tx),
+                )
                 .grow(1.),
             );
         let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
@@ -3050,7 +3084,7 @@ fn open_detail_more_menu(book_id: i64, has_formats: bool, s: &mut State, tx: &mu
     tx.popup_menu(
         menu,
         "detail-more-actions",
-        move |s: &mut State, picked, tx| {
+        move |s: &mut State, picked, tx: &mut rune::Tx| {
             if s.busy {
                 return;
             }
@@ -3089,9 +3123,13 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
                 .grow(1.),
             )
             .child(
-                button("open-folder", "Show in folder", p, !s.busy, |s, tx| {
-                    s.open_book_folder(tx)
-                })
+                button(
+                    "open-folder",
+                    "Show in folder",
+                    p,
+                    !s.busy,
+                    |s, tx: &mut rune::Tx| s.open_book_folder(tx),
+                )
                 .grow(1.),
             ),
         row().w_full().child(

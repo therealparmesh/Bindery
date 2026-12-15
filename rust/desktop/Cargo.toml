@@ -10,8 +10,8 @@ bindery-providers = { path = "../providers" }
 bindery-formats = { path = "../formats" }
 bindery-catalogue = { path = "../catalogue" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3b4c113d6223b61719c23043144d595d2f951de3", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3b4c113d6223b61719c23043144d595d2f951de3", default-features = false }
 bindery-devices = { path = "../devices" }
 tempfile = "3"
 serde_json = "1"
@@ -20,14 +20,9 @@ serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "96cdb8d0c7d75ba23fea0107171741bf876b5b9c" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3b4c113d6223b61719c23043144d595d2f951de3" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3b4c113d6223b61719c23043144d595d2f951de3" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "3b4c113d6223b61719c23043144d595d2f951de3" }
 
 [profile.dev]
 debug = 0
