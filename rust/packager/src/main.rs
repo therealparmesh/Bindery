@@ -20,12 +20,16 @@ Extract the archive for your CPU and launch `./bindery`. Choose **Open library**
 Requires an X11 or Wayland session, a graphics driver, D-Bus, and standard desktop runtime libraries.
 ";
 
-const WINDOWS_README: &str = "\
-Bindery for Windows x64
+fn windows_readme(arch: &str) -> String {
+    format!(
+        "\
+Bindery for Windows {arch}
 
 Extract the archive and open bindery.exe. Choose Open library to use an
 existing library, or Create library to start a new collection.
-";
+"
+    )
+}
 
 const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -104,7 +108,7 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<key>CFBundleIconFile</key>
 	<string>bindery.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.bindery.app</string>
+	<string>io.github.therealparmesh.bindery</string>
 	<key>CFBundleName</key>
 	<string>Bindery</string>
 	<key>CFBundlePackageType</key>
@@ -238,7 +242,12 @@ fn check_elf(binary: &Path, arch: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_pe32_plus(binary: &Path) -> Result<(), String> {
+fn check_pe32_plus(binary: &Path, arch: &str) -> Result<(), String> {
+    let expected_machine: u16 = match arch {
+        "x64" => 0x8664,
+        "arm64" => 0xaa64,
+        other => return Err(format!("unsupported Windows architecture: {other}")),
+    };
     let mut f = File::open(binary).map_err(|e| format!("open {}: {e}", binary.display()))?;
     let mut mz = [0u8; 2];
     f.read_exact(&mut mz).map_err(|e| e.to_string())?;
@@ -256,9 +265,9 @@ fn check_pe32_plus(binary: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut sig = [0u8; 6];
     f.read_exact(&mut sig).map_err(|e| e.to_string())?;
-    if &sig[..4] != b"PE\0\0" || u16::from_le_bytes([sig[4], sig[5]]) != 0x8664 {
+    if &sig[..4] != b"PE\0\0" || u16::from_le_bytes([sig[4], sig[5]]) != expected_machine {
         return Err(format!(
-            "expected AMD64 PE executable at {}",
+            "expected Windows {arch} PE executable at {}",
             binary.display()
         ));
     }
@@ -290,7 +299,13 @@ fn output_parent(path: &Path) -> Result<&Path, String> {
 }
 
 fn default_windows_target() -> &'static str {
-    if cfg!(all(target_os = "windows", target_env = "msvc")) {
+    if cfg!(all(
+        target_os = "windows",
+        target_arch = "aarch64",
+        target_env = "msvc"
+    )) {
+        "aarch64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
         "x86_64-pc-windows-msvc"
     } else {
         "x86_64-pc-windows-gnu"
@@ -306,10 +321,16 @@ fn validate_macos_target(target: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_windows_target(target: &str) -> Result<(), String> {
-    if !matches!(target, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") {
-        return Err(format!("unsupported Windows target: {target}"));
+fn windows_arch_for_target(target: &str) -> Result<&'static str, String> {
+    match target {
+        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => Ok("x64"),
+        "aarch64-pc-windows-msvc" => Ok("arm64"),
+        other => Err(format!("unsupported Windows target: {other}")),
     }
+}
+
+fn validate_windows_target(target: &str) -> Result<(), String> {
+    windows_arch_for_target(target)?;
     Ok(())
 }
 
@@ -375,7 +396,7 @@ fn package_macos(
 
     let built = match bin_dir {
         Some(dir) => dir.join("bindery"),
-        None => build_desktop(rust, target.as_deref(), false, offline)?,
+        None => build_desktop(rust, target.as_deref(), true, offline)?,
     };
     let desktop = mac.join("bindery");
     fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
@@ -494,7 +515,7 @@ fn package_linux(
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let binary = match bin_dir {
         Some(dir) => dir.join("bindery"),
-        None => build_desktop(rust, target.as_deref(), false, offline)?,
+        None => build_desktop(rust, target.as_deref(), true, offline)?,
     };
     check_elf(&binary, arch)?;
 
@@ -528,8 +549,8 @@ fn package_windows(
     output: Option<PathBuf>,
     offline: bool,
 ) -> Result<(), String> {
-    validate_windows_target(&target)?;
-    let name = "Bindery-Standalone-Windows-x64";
+    let arch = windows_arch_for_target(&target)?;
+    let name = format!("Bindery-Standalone-Windows-{arch}");
     let output = output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Windows/{name}.zip")));
     let parent = output_parent(&output)?;
     if fs::symlink_metadata(&output).is_ok() {
@@ -540,14 +561,14 @@ fn package_windows(
     }
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
-    let stage = scratch.path().join(name);
+    let stage = scratch.path().join(&name);
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
 
     let exe = match bin_dir {
         Some(dir) => dir.join("bindery.exe"),
         None => build_desktop(rust, Some(&target), true, offline)?,
     };
-    check_pe32_plus(&exe)?;
+    check_pe32_plus(&exe, arch)?;
     fs::copy(&exe, stage.join("bindery.exe")).map_err(|e| e.to_string())?;
     notices::write_notices(
         rust,
@@ -563,7 +584,7 @@ fn package_windows(
     .map_err(|e| e.to_string())?;
     fs::write(
         stage.join("README.txt"),
-        WINDOWS_README.replace('\n', "\r\n").as_bytes(),
+        windows_readme(arch).replace('\n', "\r\n").as_bytes(),
     )
     .map_err(|e| e.to_string())?;
 
@@ -773,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn pe_validator_checks_pe32_plus_amd64_header() {
+    fn pe_validator_checks_pe32_plus_x64_and_arm64_headers() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("app.exe");
         let mut bytes = vec![0u8; 0x90];
@@ -783,11 +804,17 @@ mod tests {
         bytes[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
         bytes[0x58..0x5a].copy_from_slice(&0x020bu16.to_le_bytes());
         fs::write(&exe, &bytes).unwrap();
-        assert!(check_pe32_plus(&exe).is_ok());
+        assert!(check_pe32_plus(&exe, "x64").is_ok());
+        assert!(check_pe32_plus(&exe, "arm64").is_err());
+
+        bytes[0x44..0x46].copy_from_slice(&0xaa64u16.to_le_bytes());
+        fs::write(&exe, &bytes).unwrap();
+        assert!(check_pe32_plus(&exe, "arm64").is_ok());
+        assert!(check_pe32_plus(&exe, "x64").is_err());
 
         bytes[0x58..0x5a].copy_from_slice(&0x010bu16.to_le_bytes());
         fs::write(&exe, &bytes).unwrap();
-        assert!(check_pe32_plus(&exe).is_err());
+        assert!(check_pe32_plus(&exe, "arm64").is_err());
     }
 
     #[test]
@@ -939,6 +966,22 @@ mod tests {
                 .map(str::to_owned),
         );
         assert!(bad_mac.unwrap_err().contains("unsupported macOS target"));
+
+        let win_arm = parse_args(
+            ["windows", "--target", "aarch64-pc-windows-msvc"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            win_arm,
+            CliCommand::Windows {
+                target: "aarch64-pc-windows-msvc".into(),
+                bin_dir: None,
+                output: None,
+                offline: false,
+            }
+        );
 
         let bad_win = parse_args(
             ["windows", "--target", "aarch64-unknown-linux-gnu"]
@@ -1093,6 +1136,10 @@ mod tests {
                 "--sign",
                 "Developer ID Application: Bindery"
             ]
+        );
+        assert!(
+            MACOS_INFO_PLIST.contains("<string>io.github.therealparmesh.bindery</string>"),
+            "missing reverse-DNS CFBundleIdentifier"
         );
         for ext in ["epub", "kepub", "kfx", "azw3", "mobi", "pdf", "fb2", "cbz"] {
             assert!(
