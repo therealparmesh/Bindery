@@ -7891,6 +7891,41 @@ fn round12_status_banner_wraps_long_unbroken_path_and_keeps_dismiss_on_screen() 
         dismiss_rect[2] >= 20.0,
         "status-dismiss ({dismiss_rect:?}) must not be squished"
     );
+
+    rt.state.message = long_path.repeat(12);
+    rt.invalidate();
+    rt.frame(0.5);
+    let elements = rt.elements();
+    let banner = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("status-message"))
+        .unwrap()
+        .rect;
+    let message = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some(&rt.state.message))
+        .unwrap()
+        .rect;
+    assert!(
+        message[1] >= banner[1],
+        "first line clipped: {message:?} in {banner:?}"
+    );
+    assert!(message[3] > banner[3]);
+    let dismiss = rt.find("status-dismiss").unwrap();
+    rt.wheel(banner[0] + 10., banner[1] + 10., -800.);
+    rt.frame(0.5);
+    rt.frame(0.5);
+    let end = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(&rt.state.message))
+        .unwrap()
+        .rect;
+    assert!(
+        end[1] + end[3] <= banner[1] + banner[3] + 1.,
+        "last line clipped: {end:?} in {banner:?}"
+    );
+    assert_eq!(rt.find("status-dismiss"), Some(dismiss));
 }
 
 #[test]

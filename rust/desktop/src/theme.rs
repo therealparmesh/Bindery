@@ -799,12 +799,23 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
     banner
         .role("status")
         .child(
-            text(message)
-                .font(TextStyle::new(13., 500.))
-                .color(fg)
-                .wrap()
+            col()
+                .key("status-message")
                 .w_full()
-                .wrap_anywhere(),
+                .max_h(68.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(message)
+                        .font(TextStyle::new(13., 500.))
+                        .color(fg)
+                        .wrap()
+                        .w_full()
+                        .wrap_anywhere()
+                        .shrink_by(0.),
+                )
+                .scroll_bar(k),
         )
         .build(k)
         .key("status")
@@ -813,10 +824,6 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
         .px(14.)
         .py(9.)
         .radius(10.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_bar(k)
 }
 
 /// WCAG 2.1 relative contrast ratio between two Rune linear-sRGB colors.
