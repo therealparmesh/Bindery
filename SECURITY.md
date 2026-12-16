@@ -1,7 +1,7 @@
 # Security Policy
 
-Security issues in Bindery are fixed on the active branch and included in the next build.
+Security fixes in Bindery land on `main` and ship in the next build.
 
 ## Reporting a Vulnerability
 
-Please report security issues privately using GitHub Private Security Advisories for this repository rather than opening a public issue.
+Report security issues privately through [GitHub Private Security Advisories](https://github.com/therealparmesh/Bindery/security/advisories/new) rather than opening a public issue.
