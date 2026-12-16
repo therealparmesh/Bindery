@@ -213,6 +213,9 @@ fn build_kits(dark: bool) -> CachedKits {
         large: bm(ACTION_HEIGHT, 12.0, 10.0, 16.0),
         extra_large: bm(36.0, 16.0, 18.0, 16.0),
     });
+    let mut icons = rune_kit::IconButtonMetrics::kit(&base);
+    icons.regular.size = ACTION_HEIGHT;
+    base.metrics.icon_button = Some(icons);
     base.metrics.field = Some(FieldMetrics {
         height: ACTION_HEIGHT,
         large_height: ACTION_HEIGHT,
@@ -230,7 +233,7 @@ fn build_kits(dark: bool) -> CachedKits {
         height: ACTION_HEIGHT,
         padding_x: 12.0,
         radius: 10.0,
-        inset: 3.0,
+        inset: 0.0,
         gap: 2.0,
     });
     base.metrics.disclosure_header_height = Some(30.0);

@@ -114,26 +114,26 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
     } else {
         library_controls(bar, s, p, width < 900., false)
     };
-    let theme_label = match s.theme_override {
-        None => "Auto",
-        Some(false) => "Light",
-        Some(true) => "Dark",
+    let (theme_label, theme_help) = match s.theme_override {
+        None => ("Auto", "Using system appearance. Switch to light mode"),
+        Some(false) => ("Light", "Switch to dark mode"),
+        Some(true) => ("Dark", "Use system appearance"),
     };
     let bar = bar
         .child(
             rune_kit::Button::new(theme_label)
                 .variant(rune_kit::ButtonVariant::Outline)
                 .control_size(ControlSize::Large)
-                .help("Switch appearance (Auto, Light, Dark)")
+                .help(theme_help)
                 .disabled(!ready)
                 .on_press(|s: &mut State, tx: &mut rune::Tx| s.cycle_theme(tx))
                 .build(kit)
+                .w(64.)
                 .key("toggle-theme"),
         )
         .child(
             IconButton::new(&glyphs::KEYBOARD)
                 .variant(IconButtonVariant::Neutral)
-                .side(theme::ACTION_HEIGHT)
                 .label("Keyboard shortcuts & gestures")
                 .help("Keyboard shortcuts & gestures")
                 .shortcut("mod+slash")
@@ -1884,7 +1884,6 @@ fn sort_direction(s: &State, p: Palette) -> El {
     };
     IconButton::new(glyph)
         .variant(IconButtonVariant::Neutral)
-        .side(theme::ACTION_HEIGHT)
         .label(label)
         .help("Toggle sort direction")
         .disabled(s.busy)

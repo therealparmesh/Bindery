@@ -218,7 +218,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
     let bar = row()
         .w_full()
         .center_y()
-        .gap(10.)
+        .gap(8.)
         .child(headline("Book already in your library", p).grow(1.))
         .child(badge(count_badge, BadgeTone::Tertiary, p));
 

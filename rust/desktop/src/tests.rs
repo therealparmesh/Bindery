@@ -3462,7 +3462,7 @@ fn discard_draft(rt: &mut rune::Runtime<State>) {
 #[test]
 fn desktop_controls_fit_small_and_regular_windows() {
     let (_dir, lib) = make_library(3);
-    for (width, height) in [(780., 520.), (1180., 760.), (1440., 900.)] {
+    for (width, height) in [(780., 520.), (1119., 760.), (1120., 760.), (1440., 900.)] {
         let mut rt = rune::Runtime::new(
             State::default(),
             ui::view,
@@ -3521,6 +3521,19 @@ fn desktop_controls_fit_small_and_regular_windows() {
         };
         check_row(&["add", "import-more", "refresh"]);
         check_row(&["toggle-theme", "toggle-shortcuts"]);
+        for tab in ["segment0", "segment1", "segment2"] {
+            assert_eq!(
+                rect(tab)[1],
+                rect("toggle-theme")[1],
+                "{tab} alignment at {width}"
+            );
+            assert_eq!(
+                rect(tab)[3],
+                crate::theme::ACTION_HEIGHT,
+                "{tab} height at {width}"
+            );
+        }
+        assert_eq!(rect("add")[1] > rect("toggle-theme")[1], width < 1120.);
         check_row(&["sort-library-trigger", "sort-direction"]);
         assert!(rect("open")[0] + rect("open")[2] <= rect("add")[0]);
         rt.state.shortcuts_open = true;
