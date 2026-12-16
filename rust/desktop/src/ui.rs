@@ -99,8 +99,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
         .w_full()
         .center_y()
         .gap(8.)
-        .child(brand(p))
-        .child(Divider::vertical().build(kit).h(20.))
+        .child(brand(p).pr(4.))
         .child(navigation_tabs(s, p));
 
     // Keep the library identity and its actions together when the toolbar runs out of room.
@@ -133,7 +132,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
         )
         .child(
             IconButton::new(&glyphs::KEYBOARD)
-                .variant(IconButtonVariant::Neutral)
+                .variant(IconButtonVariant::Outline)
                 .label("Keyboard shortcuts & gestures")
                 .help("Keyboard shortcuts & gestures")
                 .shortcut("mod+slash")
@@ -237,25 +236,24 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
             ));
         }
         let count_label = theme::plural(lib.books.len(), "book", "books");
+        let mut identity = row()
+            .center_y()
+            .gap(8.)
+            .grow(1.)
+            .min_w(0.)
+            .child(
+                text(name.into_owned())
+                    .font(TextStyle::new(14., 620.))
+                    .color(p.on_surface)
+                    .min_w(0.)
+                    .truncate(),
+            )
+            .child(badge(count_label, BadgeTone::Neutral, p))
+            .child(button("open", "Switch", p, ready, switch_library));
         if !stacked {
-            bar = bar.child(Divider::vertical().build(kit).h(20.));
+            identity = identity.pl(4.);
         }
-        bar = bar.child(
-            row()
-                .center_y()
-                .gap(8.)
-                .grow(1.)
-                .min_w(0.)
-                .child(
-                    text(name.into_owned())
-                        .font(TextStyle::new(14., 620.))
-                        .color(p.on_surface)
-                        .min_w(0.)
-                        .truncate(),
-                )
-                .child(badge(count_label, BadgeTone::Neutral, p))
-                .child(button("open", "Switch", p, ready, switch_library)),
-        );
+        bar = bar.child(identity);
         if !s.tools_visible && !s.devices.visible && !s.protected.visible {
             bar = bar
                 .child(filled_button(
@@ -265,16 +263,13 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
                     ready,
                     |_, tx: &mut rune::Tx| State::choose_books(tx),
                 ))
-                .child(tonal_button(
-                    "import-more",
-                    "Import…",
-                    p,
-                    ready,
-                    open_import_menu,
-                ))
+                .child(button("import-more", "Import…", p, ready, open_import_menu))
                 .child(button("refresh", "Refresh", p, ready, |s, _| {
                     s.refresh_explicit()
                 }));
+            if !stacked {
+                bar = bar.child(Divider::vertical().build(kit).h(18.));
+            }
         }
     } else {
         bar = bar.child(el().grow(1.));
@@ -1883,7 +1878,7 @@ fn sort_direction(s: &State, p: Palette) -> El {
         (&glyphs::CHEVRON_UP, "Sort ascending")
     };
     IconButton::new(glyph)
-        .variant(IconButtonVariant::Neutral)
+        .variant(IconButtonVariant::Outline)
         .label(label)
         .help("Toggle sort direction")
         .disabled(s.busy)

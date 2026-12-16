@@ -662,7 +662,10 @@ fn segmented_choice(
             ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
         }
     }
-    ctrl.build(kit_ref(spec.p)).key(spec.key)
+    ctrl.build(kit_ref(spec.p))
+        .fill(spec.p.surface_container)
+        .radius(10.)
+        .key(spec.key)
 }
 
 /// Exclusive segmented choice control backed directly by [`rune_kit::SegmentedControl`].
