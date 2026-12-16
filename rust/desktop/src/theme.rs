@@ -125,6 +125,8 @@ fn with_accent_pair(base: &Kit, bg: Color, fg: Color) -> Kit {
     k
 }
 
+pub(crate) const ACTION_HEIGHT: f32 = 34.;
+
 fn build_kits(dark: bool) -> CachedKits {
     let p = palette(dark);
     let mut base = Kit::from_palette_focus(
@@ -208,12 +210,12 @@ fn build_kits(dark: bool) -> CachedKits {
         mini: bm(24.0, 8.0, 6.0, 12.0),
         small: bm(28.0, 10.0, 8.0, 14.0),
         regular: bm(32.0, 11.0, 8.0, 16.0),
-        large: bm(34.0, 12.0, 10.0, 16.0),
+        large: bm(ACTION_HEIGHT, 12.0, 10.0, 16.0),
         extra_large: bm(36.0, 16.0, 18.0, 16.0),
     });
     base.metrics.field = Some(FieldMetrics {
-        height: 38.0,
-        large_height: 38.0,
+        height: ACTION_HEIGHT,
+        large_height: ACTION_HEIGHT,
         padding_x: 12.0,
         radius: 10.0,
         focus_width: 1.5,
@@ -225,7 +227,7 @@ fn build_kits(dark: bool) -> CachedKits {
     });
     base.metrics.text_area_min_height = Some(76.0);
     base.metrics.segmented = Some(SegmentedMetrics {
-        height: 34.0,
+        height: ACTION_HEIGHT,
         padding_x: 12.0,
         radius: 10.0,
         inset: 3.0,
@@ -351,12 +353,14 @@ pub fn top_bar(content: El, p: Palette) -> El {
         .w_full()
         .fill(p.surface_container_low)
         .child(
-            rune_kit::Toolbar::new()
+            // Kit Toolbar centers its middle slot at intrinsic width. Page actions span both edges.
+            content
+                .key("toolbar")
+                .role("toolbar")
                 .label("Page actions")
-                .center(content.min_w(0.))
-                .build(kit_ref(p))
+                .window_drag()
                 .h(56.)
-                .px(12.),
+                .px(20.),
         )
         .child(Divider::horizontal().build(kit_ref(p)))
 }
@@ -484,6 +488,29 @@ pub fn inset_panel(p: Palette) -> El {
         .fill(p.surface_container)
 }
 
+/// Keep library-supplied labels readable on hover and available to assistive technology.
+pub(crate) fn value_button(label: impl Into<String>) -> Button {
+    let label = label.into();
+    action_button(&label)
+        .control_size(ControlSize::Small)
+        .help(label)
+}
+
+fn action_button(label: &str) -> Button {
+    let label = label.to_owned();
+    Button::new(&label)
+        .control_size(ControlSize::Large)
+        .label_with(move |font, ink| {
+            text(label)
+                .key("label")
+                .font(font)
+                .color(ink)
+                .min_w(0.)
+                .shrink()
+                .truncate()
+        })
+}
+
 /// Primary Filled Button backed by [`rune_kit::Button`] (`ButtonVariant::Contrast`).
 pub fn filled_button(
     key: &str,
@@ -492,12 +519,12 @@ pub fn filled_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    Button::new(label)
+    action_button(label)
         .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::Large)
         .disabled(!enabled)
         .on_press(action)
         .build(kit_ref(p))
+        .max_w_full()
         .key(key.to_owned())
 }
 
@@ -509,12 +536,12 @@ pub fn tonal_button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    Button::new(label)
+    action_button(label)
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Large)
         .disabled(!enabled)
         .on_press(action)
         .build(&cached_kits(p.dark).tonal)
+        .max_w_full()
         .key(key.to_owned())
 }
 
@@ -526,12 +553,12 @@ pub fn button(
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    Button::new(label)
+    action_button(label)
         .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Large)
         .disabled(!enabled)
         .on_press(action)
         .build(kit_ref(p))
+        .max_w_full()
         .key(key.to_owned())
 }
 
@@ -547,25 +574,17 @@ pub fn danger_button(
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let kits = cached_kits(p.dark);
-    let (k, variant, size) = if solid {
-        (
-            &kits.danger_solid,
-            ButtonVariant::Contrast,
-            ControlSize::Large,
-        )
+    let (k, variant) = if solid {
+        (&kits.danger_solid, ButtonVariant::Contrast)
     } else {
-        (
-            &kits.danger_tonal,
-            ButtonVariant::Danger,
-            ControlSize::Large,
-        )
+        (&kits.danger_tonal, ButtonVariant::Danger)
     };
-    Button::new(label)
+    action_button(label)
         .variant(variant)
-        .control_size(size)
         .disabled(!enabled)
         .on_press(action)
         .build(k)
+        .max_w_full()
         .key(key.to_owned())
 }
 

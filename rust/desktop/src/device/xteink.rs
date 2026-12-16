@@ -530,7 +530,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 p,
             ));
         }
-        let mut send_row = row().gap(6.).center_y().flex_wrap().child(filled_button(
+        let mut send_row = row().gap(8.).center_y().flex_wrap().child(filled_button(
             "xteink-send",
             "Send selected book",
             p,
@@ -670,7 +670,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
                 let mut actions = row()
                     .key("xteink-selection-actions")
-                    .gap(6.)
+                    .gap(8.)
                     .flex_wrap()
                     .child(button(
                         "xteink-save",
@@ -679,19 +679,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         !s.busy,
                         |s, tx| s.xteink_receive(tx, false),
                     ))
-                    .child(button(
-                        "xteink-match",
-                        "Find in library",
-                        p,
-                        !s.busy && s.library.is_some(),
-                        |s, _| s.xteink_library_match(),
-                    ))
                     .child(tonal_button(
                         "xteink-import",
                         "Add to library",
                         p,
                         !s.busy && s.library.is_some(),
                         |s, tx| s.xteink_receive(tx, true),
+                    ))
+                    .child(button(
+                        "xteink-match",
+                        "Find in library",
+                        p,
+                        !s.busy && s.library.is_some(),
+                        |s, _| s.xteink_library_match(),
                     ));
                 if let Ok((dir, name)) = bindery_devices::xteink::split_file(&b.path) {
                     let selection = (
@@ -704,7 +704,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     );
                     actions = actions.child(danger_button(
                         "xteink-remove",
-                        "Remove…",
+                        "Remove from reader…",
                         p,
                         !s.busy,
                         false,

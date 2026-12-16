@@ -299,9 +299,6 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(
                 row()
                     .gap(8.)
-                    .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
-                        s.tools.repair.settings = None
-                    }))
                     .child(danger_button(
                         "repair-key-clear",
                         "Clear saved key",
@@ -310,6 +307,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         false,
                         |s, _| s.save_repair_key(true),
                     ))
+                    .child(rune::el().grow(1.))
+                    .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
+                        s.tools.repair.settings = None
+                    }))
                     .child(filled_button(
                         "repair-key-save",
                         "Save key",
@@ -443,19 +444,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 row()
                     .gap(8.)
                     .pt(4.)
-                    .child(filled_button(
-                        "repair-preview",
-                        "Preview repairs",
-                        p,
-                        ready && scope_has_books,
-                        |s, _| s.preview_repair(),
-                    ))
                     .child(tonal_button(
                         "repair-settings",
                         "Repair settings…",
                         p,
                         ready,
                         |s, _| s.open_repair_settings(),
+                    ))
+                    .child(filled_button(
+                        "repair-preview",
+                        "Preview repairs",
+                        p,
+                        ready && scope_has_books,
+                        |s, _| s.preview_repair(),
                     )),
             );
         if pane.cancel.is_some() {

@@ -226,7 +226,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
     controls.child(
         row()
             .key("kobo-cover-actions")
-            .gap(6.)
+            .gap(8.)
             .child(button(
                 "kobo-cancel-covers",
                 "Cancel",
@@ -324,7 +324,7 @@ fn visibility(s: &State, p: Palette) -> El {
     }
     panel.child(
         row()
-            .gap(6.)
+            .gap(8.)
             .child(button(
                 "kobo-cancel-visibility",
                 "Cancel",
@@ -394,7 +394,7 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
             .child(
                 row()
                     .w_full()
-                    .gap(6.)
+                    .gap(8.)
                     .items_end()
                     .flex_wrap()
                     .child(input)
@@ -415,7 +415,7 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
             )
             .child(
                 row()
-                    .gap(6.)
+                    .gap(8.)
                     .flex_wrap()
                     .child(button(
                         "kobo-remove-shelf",

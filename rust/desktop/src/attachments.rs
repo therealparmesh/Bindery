@@ -225,7 +225,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             )
             .child(
                 row()
-                    .gap(6.)
+                    .gap(8.)
                     .child(
                         tonal_button("data-save", "Save copy…", p, ready, move |s, tx| {
                             let (Some(root), Some(id)) = (s.root(), s.selected) else {
@@ -288,7 +288,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             el = el.child(
                 row()
                     .w_full()
-                    .gap(6.)
+                    .gap(8.)
                     .child(
                         button("data-remove-cancel", "Cancel", p, ready, |s, _| {
                             if let Some(a) = s.attachments.as_mut() {

@@ -137,7 +137,7 @@ fn choose_cover(_: &mut State, tx: &mut Tx) {
 fn pair(left: El, right: El) -> El {
     row()
         .w_full()
-        .gap(6.)
+        .gap(8.)
         .child(left.grow(1.))
         .child(right.grow(1.))
 }
@@ -320,9 +320,6 @@ fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
         .key("metadata-cover-tools")
         .gap(8.)
         .child(pair(
-            button("paste-cover", "Paste", p, ready, |_, tx| {
-                State::paste_cover_from_clipboard(tx)
-            }),
             button(
                 "copy-cover",
                 "Copy",
@@ -330,6 +327,9 @@ fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
                 ready && editor.preview.is_some(),
                 |s, _| s.copy_cover_to_clipboard(),
             ),
+            button("paste-cover", "Paste", p, ready, |_, tx| {
+                State::paste_cover_from_clipboard(tx)
+            }),
         ));
     if has_cover {
         drawer = drawer

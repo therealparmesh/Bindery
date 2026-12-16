@@ -98,13 +98,13 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
     let bar = row()
         .w_full()
         .center_y()
-        .gap(12.)
+        .gap(8.)
         .child(brand(p))
         .child(Divider::vertical().build(kit).h(20.))
         .child(navigation_tabs(s, p));
 
     // Keep the library identity and its actions together when the toolbar runs out of room.
-    let second_row = width < 1040.
+    let second_row = width < 1120.
         && s.library.is_some()
         && !s.tools_visible
         && !s.devices.visible
@@ -133,7 +133,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
         .child(
             IconButton::new(&glyphs::KEYBOARD)
                 .variant(IconButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
+                .side(theme::ACTION_HEIGHT)
                 .label("Keyboard shortcuts & gestures")
                 .help("Keyboard shortcuts & gestures")
                 .shortcut("mod+slash")
@@ -153,7 +153,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
                     .w_full()
                     .fill(p.surface_container_low)
                     .child(library_controls(
-                        row().w_full().px(16.).py(8.).gap(10.).center_y(),
+                        row().w_full().px(20.).py(8.).gap(8.).center_y(),
                         s,
                         p,
                         false,
@@ -466,7 +466,7 @@ fn welcome(s: &State, p: Palette) -> El {
         )
         .child(
             row()
-                .gap(10.)
+                .gap(8.)
                 .pt(8.)
                 .child(filled_button(
                     "open",
@@ -1861,6 +1861,7 @@ fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .label("Sort books by")
         .current(Some(s.order.label()))
         .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::Large)
         .width(108.)
         .open(s.sort_select_open)
         .disabled(s.busy)
@@ -1883,7 +1884,7 @@ fn sort_direction(s: &State, p: Palette) -> El {
     };
     IconButton::new(glyph)
         .variant(IconButtonVariant::Neutral)
-        .control_size(ControlSize::Regular)
+        .side(theme::ACTION_HEIGHT)
         .label(label)
         .help("Toggle sort direction")
         .disabled(s.busy)
@@ -1901,7 +1902,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
     };
     let control = |label: &str| {
         rune_kit::Button::new(label)
-            .control_size(ControlSize::Regular)
+            .control_size(ControlSize::Large)
             .disabled(s.busy)
             .variant(rune_kit::ButtonVariant::Outline)
     };
@@ -1964,7 +1965,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
     }
     let research_group = row()
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .child(
             control("Find in book text")
                 .on_press(|s: &mut State| {
@@ -1982,7 +1983,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         );
     let mut view_group = row()
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .flex_wrap()
         .child(catalogue_sort(s, p, overlays))
         .child(sort_direction(s, p))
@@ -2017,11 +2018,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         s.details_visible,
         |s: &mut State| s.toggle_details_pane(),
     ));
-    filter_bar
-        .child(Divider::vertical().build(kit).h(20.))
-        .child(research_group)
-        .child(Divider::vertical().build(kit).h(20.))
-        .child(view_group)
+    filter_bar.child(research_group).child(view_group)
 }
 
 fn catalogue_bulk_bar(
@@ -2369,7 +2366,7 @@ fn catalogue_footer(s: &State, lib: &crate::Library, p: Palette) -> El {
         .center_y()
         .px(14.)
         .py(8.)
-        .gap(6.)
+        .gap(8.)
         .flex_wrap()
         .fill(p.surface_container_low)
         .child(muted(count_summary, p).grow(1.))
@@ -2432,13 +2429,12 @@ fn saved_searches(s: &State, lib: &crate::Library, p: Palette) -> El {
         let apply = expr.clone();
         let active = s.query.text.trim() == expr.trim();
         ss_row = ss_row.child(
-            rune_kit::Button::new(name)
+            crate::theme::value_button(name)
                 .variant(if active {
                     rune_kit::ButtonVariant::Neutral
                 } else {
                     rune_kit::ButtonVariant::Outline
                 })
-                .control_size(ControlSize::Small)
                 .pressed(active)
                 .disabled(s.busy)
                 .on_press(move |s: &mut State| {
@@ -2448,6 +2444,7 @@ fn saved_searches(s: &State, lib: &crate::Library, p: Palette) -> El {
                     s.filter();
                 })
                 .build(kit)
+                .max_w_full()
                 .key(format!("quick-ss-{idx}")),
         );
     }
@@ -2593,7 +2590,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             )
     };
 
-    let mut hero_meta = col().grow(1.).min_w(0.).gap(5.).child(
+    let mut hero_meta = col().grow(1.).min_w(0.).items_start().gap(4.).child(
         text(&book.title)
             .font(TextStyle::new(17.5, 650.))
             .color(p.on_surface)
@@ -2609,12 +2606,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         for (i, author) in book.authors.iter().enumerate() {
             let a = author.clone();
             authors_row = authors_row.child(
-                rune_kit::Button::new(author)
+                crate::theme::value_button(author)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Mini)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("authors", &a))
                     .build(kit)
+                    .max_w_full()
                     .key(format!("detail-author-{i}"))
                     .label(format!("Filter by author {author}")),
             );
@@ -2625,12 +2622,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     if let (Some(series_raw), Some(series_label)) = (&book.series, format_series_label(book)) {
         let sr = series_raw.clone();
         hero_meta = hero_meta.child(
-            rune_kit::Button::new(series_label)
+            crate::theme::value_button(series_label)
                 .variant(rune_kit::ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
                 .disabled(s.busy)
                 .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
                 .build(kit)
+                .max_w_full()
                 .key("detail-series")
                 .label(format!("Filter by series {series_raw}")),
         );
@@ -2638,12 +2635,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     if let Some(pub_name) = book.extra.get("publisher").and_then(|v| v.first()) {
         let pn = pub_name.clone();
         hero_meta = hero_meta.child(
-            rune_kit::Button::new(pub_name)
+            crate::theme::value_button(pub_name)
                 .variant(rune_kit::ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Mini)
                 .disabled(s.busy)
                 .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
                 .build(kit)
+                .max_w_full()
                 .key("detail-publisher")
                 .label(format!("Filter by publisher {pub_name}")),
         );
@@ -2661,12 +2658,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         for (i, tag) in book.tags.iter().take(limit).enumerate() {
             let t = tag.clone();
             tags = tags.child(
-                rune_kit::Button::new(tag)
+                crate::theme::value_button(tag)
                     .variant(rune_kit::ButtonVariant::Neutral)
-                    .control_size(ControlSize::Mini)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("tags", &t))
                     .build(kit)
+                    .max_w_full()
                     .key(format!("detail-tag-{i}"))
                     .label(format!("Filter by tag {tag}")),
             );
@@ -2680,7 +2677,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             tags = tags.child(
                 rune_kit::Button::new(&more_label)
                     .variant(rune_kit::ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
+                    .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| s.details_tags_expanded = !s.details_tags_expanded)
                     .build(kit)
                     .key("detail-tags-toggle"),
@@ -2839,7 +2836,7 @@ fn details_formats_section(
         items.push(
             row()
                 .w_full()
-                .gap(6.)
+                .gap(8.)
                 .flex_wrap()
                 .child(
                     button(
@@ -2897,6 +2894,7 @@ fn details_formats_section(
                 .placeholder("Choose target format…")
                 .label("Target format")
                 .appearance(rune_kit::SelectAppearance::Field)
+                .control_size(rune_kit::ControlSize::Large)
                 .fill()
                 .open(s.convert_target_combo.is_open())
                 .disabled(s.busy)
@@ -2986,7 +2984,7 @@ fn details_formats_section(
         let mut fmt_row = row()
             .key("format-actions-row")
             .w_full()
-            .gap(6.)
+            .gap(8.)
             .flex_wrap()
             .child(
                 button(
@@ -3067,7 +3065,7 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
         section("Files & export", p),
         row()
             .w_full()
-            .gap(6.)
+            .gap(8.)
             .flex_wrap()
             .child(
                 button(

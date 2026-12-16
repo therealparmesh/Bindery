@@ -483,6 +483,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .label("Amazon store region")
         .current(Some(current_domain.as_str()))
         .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::Large)
         .width(200.)
         .open(s.tools.prefs.amazon_domain_open)
         .disabled(!ready)

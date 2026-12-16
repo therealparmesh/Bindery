@@ -1553,17 +1553,17 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
     if suggestions.is_empty() {
         return None;
     }
-    let mut chips = row().w_full().gap(5.).flex_wrap();
+    let mut chips = row().w_full().gap(6.).flex_wrap();
     for (idx, val) in suggestions.into_iter().enumerate() {
         let key_owned = key.to_owned();
         let val_owned = val.clone();
         chips = chips.child(
-            rune_kit::Button::new(&val)
+            crate::theme::value_button(&val)
                 .variant(rune_kit::ButtonVariant::Outline)
-                .control_size(rune_kit::ControlSize::Small)
                 .disabled(!ready)
                 .on_press(move |s: &mut State| s.pick_metadata_suggestion(&key_owned, &val_owned))
                 .build(theme::kit_ref(p))
+                .max_w_full()
                 .key(format!("pick-{key}-{idx}")),
         );
     }
@@ -1608,7 +1608,7 @@ fn value_picker_combobox(
     let current_val = editor.field_text(key).trim().to_owned();
     let trigger = rune_kit::Button::new("Pick…")
         .variant(rune_kit::ButtonVariant::Outline)
-        .control_size(rune_kit::ControlSize::Regular)
+        .control_size(rune_kit::ControlSize::Large)
         .disabled(!ready)
         .build(kit)
         .key(format!("toggle-pick-{key}"));
@@ -1763,7 +1763,7 @@ fn metadata_header(
         .w_full()
         .min_h(32.)
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .child(field_label(label, p).grow(1.));
 
     if key != "tags"
@@ -2167,7 +2167,7 @@ fn custom_field_row(
     let mut header = row()
         .w_full()
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .child(field_label(name, p).grow(1.));
     let mut supports_suggestions = false;
 
@@ -2346,6 +2346,7 @@ fn custom_choice(
     };
     Select::new(field_key, &options)
         .appearance(SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::Large)
         .fill()
         .label(cf.name.clone())
         .current(Some(current))
@@ -2424,7 +2425,7 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
     let mut bar = row()
         .w_full()
         .center_y()
-        .gap(10.)
+        .gap(8.)
         .child(headline("Edit metadata", p));
     bar = bar.child(
         theme::title_sm(title_preview, p)
@@ -2437,7 +2438,7 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
         bar = bar.child(
             row()
                 .key("metadata-prev-next")
-                .gap(6.)
+                .gap(8.)
                 .center_y()
                 .child(button(
                     "edit-prev-book",

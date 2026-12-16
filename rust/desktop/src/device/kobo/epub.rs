@@ -324,7 +324,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     controls.child(
         row()
             .key("kobo-epub-actions")
-            .gap(6.)
+            .gap(8.)
             .child(button(
                 "kobo-cancel-epub-settings",
                 "Cancel",

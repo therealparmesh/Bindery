@@ -713,6 +713,7 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
         .label("Sort by")
         .current(Some(current_sort_label))
         .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::Large)
         .width(180.)
         .open(s.tools.catalog_sort_open)
         .disabled(!ready)
@@ -1220,7 +1221,7 @@ fn trash_card(s: &State, ready: bool, p: Palette) -> El {
             "Recently removed books and formats can be restored or permanently deleted.",
             p,
         ));
-    let mut items = row().w_full().gap(6.).flex_wrap();
+    let mut items = row().w_full().gap(8.).flex_wrap();
     for (id, fmt) in &s.tools.removed_formats {
         let id = *id;
         let fmt = fmt.clone();
@@ -1457,6 +1458,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
         .label("Column type")
         .current(Some(current_label))
         .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::Large)
         .width(176.)
         .open(s.tools.kind_select_open)
         .disabled(!ready)
@@ -1535,7 +1537,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
             p,
         ));
     }
-    let mut create_actions = row().gap(14.).center_y();
+    let mut create_actions = row().gap(8.).center_y();
     if current_kind == "text" {
         create_actions = create_actions.child(theme::switch_control(
             "multiple-values",
@@ -1762,13 +1764,12 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
             let picked = val.clone();
             let active = s.tools.cat_old.text.trim().eq_ignore_ascii_case(val);
             chips = chips.child(
-                rune_kit::Button::new(format!("{val} ({count})"))
+                crate::theme::value_button(format!("{val} ({count})"))
                     .variant(if active {
                         rune_kit::ButtonVariant::Neutral
                     } else {
                         rune_kit::ButtonVariant::Outline
                     })
-                    .control_size(rune_kit::ControlSize::Small)
                     .pressed(active)
                     .disabled(!ready)
                     .on_press(move |s: &mut State| {
@@ -1776,6 +1777,7 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                         s.tools.confirm_delete_category = None;
                     })
                     .build(kit)
+                    .max_w_full()
                     .key(format!("cat-val-{i}")),
             );
         }
@@ -1884,13 +1886,13 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                         .center_y()
                         .gap(8.)
                         .child(
-                            rune_kit::Button::new(name)
+                            crate::theme::value_button(name)
                                 .variant(if active {
                                     rune_kit::ButtonVariant::Neutral
                                 } else {
                                     rune_kit::ButtonVariant::Outline
                                 })
-                                .control_size(rune_kit::ControlSize::Small)
+                                .control_size(rune_kit::ControlSize::Large)
                                 .pressed(active)
                                 .disabled(!ready)
                                 .on_press(move |s: &mut State| {
@@ -1900,6 +1902,9 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                     s.filter();
                                 })
                                 .build(kit)
+                                .shrink()
+                                .min_w(0.)
+                                .max_w_full()
                                 .key(format!("open-vl-{idx}")),
                         )
                         .child(muted(query, p).min_w(0.).truncate().grow(1.).help(query))

@@ -479,12 +479,11 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     if let Some(warning) = &browser.device.cover_warning {
         section_ui = section_ui.child(crate::theme::reader_warning(warning, p));
     }
-    let mut conn_actions = row().gap(6.).flex_wrap().child(danger_button(
+    let mut conn_actions = row().gap(8.).flex_wrap().child(button(
         "mtp-disconnect",
         "Disconnect reader",
         p,
         !s.busy,
-        false,
         |s, _| {
             s.devices.mtp.live = None;
             s.devices.mtp.rename = None;
@@ -493,11 +492,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     ));
     if let Some(serial) = browser.device.serial_number() {
         let serial = serial.to_owned();
-        conn_actions = conn_actions.child(button(
+        conn_actions = conn_actions.child(danger_button(
             "mtp-ignore",
             "Disconnect and ignore",
             p,
             !s.busy,
+            false,
             move |s, _| s.ignore_mtp(serial.clone(), true),
         ));
     }
@@ -542,7 +542,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .key("mtp-storage-edit-row")
                     .w_full()
                     .flex_wrap()
-                    .gap(6.)
+                    .gap(8.)
                     .items_end()
                     .child(
                         rune_kit::Field::new()
@@ -603,7 +603,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
 
     let mut nav_bar = row()
-        .gap(6.)
+        .gap(8.)
         .center_y()
         .flex_wrap()
         .child(segmented_control(
@@ -735,7 +735,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .unwrap_or(&entry.name);
         let mut actions = row()
             .key("mtp-selection-actions")
-            .gap(6.)
+            .gap(8.)
             .flex_wrap()
             .child(button(
                 &format!("mtp-save-{id}"),

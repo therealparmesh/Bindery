@@ -3495,17 +3495,34 @@ fn desktop_controls_fit_small_and_regular_windows() {
             &mut rt,
             &["open", "add", "import-more", "refresh", "toggle-shortcuts"],
         );
-        let mut end = 0.;
-        for key in ["open", "add", "import-more", "refresh"] {
-            let [x, _, w, _] = rt
-                .elements()
-                .into_iter()
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
                 .find(|e| e.key.as_deref() == Some(key))
                 .unwrap()
-                .rect;
-            assert!(x >= end, "{key} overlaps its preceding action");
-            end = x + w;
-        }
+                .rect
+        };
+        let check_row = |keys: &[&str]| {
+            let mut end: Option<f32> = None;
+            let top = rect(keys[0])[1];
+            for key in keys {
+                let [x, y, w, h] = rect(key);
+                assert_eq!(h, crate::theme::ACTION_HEIGHT, "{key} height at {width}");
+                assert_eq!(y, top, "{key} alignment at {width}");
+                if let Some(previous) = end {
+                    assert!(
+                        (x - previous - 8_f32).abs() < 0.5,
+                        "{key} spacing at {width}"
+                    );
+                }
+                end = Some(x + w);
+            }
+        };
+        check_row(&["add", "import-more", "refresh"]);
+        check_row(&["toggle-theme", "toggle-shortcuts"]);
+        check_row(&["sort-library-trigger", "sort-direction"]);
+        assert!(rect("open")[0] + rect("open")[2] <= rect("add")[0]);
         rt.state.shortcuts_open = true;
         check(&mut rt, &["close-shortcuts"]);
         rt.state.shortcuts_open = false;
@@ -8185,7 +8202,7 @@ fn round12_details_and_kobo_metadata_wrap_unbroken_tokens_at_780px() {
         None,
         &bindery_catalogue::Import {
             title: "Long Meta Book".into(),
-            authors: vec!["Author".into()],
+            authors: vec![long_token.into()],
             ..Default::default()
         },
         true,
@@ -8194,6 +8211,9 @@ fn round12_details_and_kobo_metadata_wrap_unbroken_tokens_at_780px() {
     .unwrap();
     let mut fields = std::collections::BTreeMap::new();
     let long_identifier = format!("isbn:{long_token}");
+    for field in ["publisher", "series", "tags"] {
+        fields.insert(field.into(), long_token.into());
+    }
     fields.insert("identifiers".into(), long_identifier.clone());
     bindery_catalogue::edit(&lib_path, book_id, &fields, None).unwrap();
 
@@ -8207,6 +8227,21 @@ fn round12_details_and_kobo_metadata_wrap_unbroken_tokens_at_780px() {
     rt.state.select(Some(book_id));
     rt.invalidate();
     rt.frame(0.5);
+
+    for key in [
+        "detail-author-0",
+        "detail-series",
+        "detail-publisher",
+        "detail-tag-0",
+    ] {
+        let [x, _, w, _] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect;
+        assert!(w > 0. && x + w <= 780., "{key} overflows the details pane");
+    }
 
     // 1. Book Details metadata row wraps within the 780px viewport.
     let detail_rect = rt

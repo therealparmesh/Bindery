@@ -251,19 +251,19 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 row()
                     .gap(8.)
                     .pt(6.)
-                    .child(filled_button(
-                        "duplicate-new",
-                        "Add as new book",
-                        p,
-                        ready,
-                        |s, _| s.resolve_duplicate(Choice::New),
-                    ))
                     .child(button(
                         "duplicate-skip",
                         "Skip this file",
                         p,
                         ready,
                         |s, _| s.resolve_duplicate(Choice::Skip),
+                    ))
+                    .child(filled_button(
+                        "duplicate-new",
+                        "Add as new book",
+                        p,
+                        ready,
+                        |s, _| s.resolve_duplicate(Choice::New),
                     )),
             ),
     );

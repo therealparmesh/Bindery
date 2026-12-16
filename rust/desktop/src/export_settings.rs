@@ -458,9 +458,8 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                     crate::theme::plural(*count, "rule", "rules")
                 );
                 saved_row = saved_row.child(
-                    rune_kit::Button::new(&label)
+                    crate::theme::value_button(&label)
                         .variant(rune_kit::ButtonVariant::Outline)
-                        .control_size(rune_kit::ControlSize::Small)
                         .disabled(busy)
                         .on_press(move |s: &mut State| {
                             if let Some(ed) = s.export_editor.as_mut() {
@@ -470,6 +469,7 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                             Editor::load_rules(s);
                         })
                         .build(crate::theme::kit_ref(p))
+                        .max_w_full()
                         .key(format!("existing-plugboard-{i}")),
                 );
             }

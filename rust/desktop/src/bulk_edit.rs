@@ -578,7 +578,7 @@ fn bulk_field_with_picker(
         .w_full()
         .min_h(32.)
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .child(field_label(label, p).grow(1.));
     if !values.is_empty() {
         let options: Vec<rune_kit::ComboboxOption> = values
@@ -593,7 +593,7 @@ fn bulk_field_with_picker(
         };
         let trigger = rune_kit::Button::new("Pick…")
             .variant(rune_kit::ButtonVariant::Outline)
-            .control_size(rune_kit::ControlSize::Regular)
+            .control_size(rune_kit::ControlSize::Large)
             .disabled(!ready)
             .build(kit)
             .key(format!("bulk-pick-toggle-{key}"));
@@ -646,13 +646,12 @@ fn bulk_field_with_picker(
     if focused && !values.is_empty() {
         let ranked = completion_suggestions(completion_key, &edit.text, &values, false, 8);
         if !ranked.is_empty() {
-            let mut chips = row().w_full().gap(5.).flex_wrap();
+            let mut chips = row().w_full().gap(6.).flex_wrap();
             for (i, val) in ranked.into_iter().enumerate() {
                 let picked = val.clone();
                 chips = chips.child(
-                    rune_kit::Button::new(&val)
+                    crate::theme::value_button(&val)
                         .variant(rune_kit::ButtonVariant::Outline)
-                        .control_size(rune_kit::ControlSize::Small)
                         .disabled(!ready)
                         .on_press(move |s: &mut State| {
                             let current = accessor(s).text.clone();
@@ -664,6 +663,7 @@ fn bulk_field_with_picker(
                             }
                         })
                         .build(theme::kit_ref(p))
+                        .max_w_full()
                         .key(format!("bulk-pick-{key}-{i}")),
                 );
             }
@@ -723,6 +723,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .label("Change title case")
             .current(Some(case_current))
             .appearance(rune_kit::SelectAppearance::Field)
+            .control_size(rune_kit::ControlSize::Large)
             .width(200.)
             .open(bulk.case_select_open)
             .disabled(!ready)
@@ -762,6 +763,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .label("Cover action")
             .current(Some(cover_current))
             .appearance(rune_kit::SelectAppearance::Field)
+            .control_size(rune_kit::ControlSize::Large)
             .width(200.)
             .open(bulk.cover_select_open)
             .disabled(!ready)
@@ -1202,7 +1204,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         let mut hdr = row()
             .w_full()
             .center_y()
-            .gap(6.)
+            .gap(8.)
             .child(field_label(&col_info.name, p).grow(1.))
             .child(badge(
                 crate::tools::custom_column_type_label(&col_info.kind),
@@ -1229,7 +1231,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             hdr = hdr.child(
                 rune_kit::Button::new("Today")
                     .variant(rune_kit::ButtonVariant::Outline)
-                    .control_size(rune_kit::ControlSize::Small)
+                    .control_size(rune_kit::ControlSize::Large)
                     .disabled(!ready)
                     .on_press(move |s: &mut State| {
                         let today = bindery_catalogue::local_today();
@@ -1325,16 +1327,15 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 ));
                 let existing_vals = s.completion_values(&key);
                 if !existing_vals.is_empty() {
-                    let mut chips = row().w_full().gap(4.).flex_wrap();
+                    let mut chips = row().w_full().gap(6.).flex_wrap();
                     for (i, val) in existing_vals.into_iter().take(10).enumerate() {
                         let k_pick = key.clone();
                         let v_pick = val.clone();
                         let multi = col_info.multiple;
                         let is_names = col_info.separator == " & ";
                         chips = chips.child(
-                            rune_kit::Button::new(&val)
+                            crate::theme::value_button(&val)
                                 .variant(rune_kit::ButtonVariant::Outline)
-                                .control_size(rune_kit::ControlSize::Small)
                                 .disabled(!ready)
                                 .on_press(move |s: &mut State| {
                                     let cur = s
@@ -1353,6 +1354,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                         .insert(k_pick.clone(), TextEdit::new(next));
                                 })
                                 .build(kit)
+                                .max_w_full()
                                 .key(format!("bulk-custom-pick-{key}-{i}")),
                         );
                     }
@@ -1716,18 +1718,18 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             row()
                 .gap(8.)
                 .pt(2.)
+                .child(button("reset-bulk", "Clear fields", p, ready, |s, _| {
+                    s.tools.bulk.reset_fields();
+                    if let Some(lib) = &s.library {
+                        s.tools.bulk.sync_custom_columns(&lib.custom_columns);
+                    }
+                }))
                 .child(filled_button(
                     "preview-bulk",
                     "Review changes…",
                     p,
                     ready && !target_ids.is_empty(),
                     |s, _| s.preview_bulk_edit(),
-                ))
-                .child(button("reset-bulk", "Clear fields", p, ready, |s, _| {
-                    s.tools.bulk.reset_fields();
-                    if let Some(lib) = &s.library {
-                        s.tools.bulk.sync_custom_columns(&lib.custom_columns);
-                    }
-                })),
+                )),
         )
 }

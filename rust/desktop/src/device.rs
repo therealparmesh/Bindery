@@ -1388,16 +1388,23 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     )),
             );
             let can_send_book = !s.busy && s.book().is_some_and(|b| !b.formats.is_empty());
-            let mut actions = row()
-                .gap(6.)
-                .flex_wrap()
-                .child(filled_button(
-                    "send-wireless",
-                    "Send selected book",
+            let mut actions = row().gap(8.).flex_wrap().child(filled_button(
+                "send-wireless",
+                "Send selected book",
+                p,
+                can_send_book,
+                |s, _| s.send_wireless(false),
+            ));
+            if s.selected_books.len() >= 2 {
+                actions = actions.child(tonal_button(
+                    "wireless-send-selected",
+                    &format!("Send {} selected books", s.selected_books.len()),
                     p,
-                    can_send_book,
-                    |s, _| s.send_wireless(false),
-                ))
+                    !s.busy && s.any_selected_book_has_formats(),
+                    |s, _| s.send_selected_wireless(),
+                ));
+            }
+            actions = actions
                 .child(tonal_button(
                     "wireless-update-metadata",
                     "Sync book details",
@@ -1437,15 +1444,6 @@ fn wireless_card(s: &State, p: Palette) -> El {
                         ))
                     })
                 }));
-            if s.selected_books.len() >= 2 {
-                actions = actions.child(tonal_button(
-                    "wireless-send-selected",
-                    &format!("Send {} selected books", s.selected_books.len()),
-                    p,
-                    !s.busy && s.any_selected_book_has_formats(),
-                    |s, _| s.send_selected_wireless(),
-                ));
-            }
             if d.selected.is_some() {
                 actions = actions
                     .child(button(
@@ -1464,7 +1462,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     ));
             }
             active = active.child(actions);
-            let mut manage = row().gap(6.).flex_wrap().child(button(
+            let mut manage = row().gap(8.).flex_wrap().child(button(
                 "wireless-eject",
                 "Eject reader",
                 p,
@@ -1797,7 +1795,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
     }
     box_el.child(
         row()
-            .gap(6.)
+            .gap(8.)
             .child(button("driver-cancel", "Cancel", p, !s.busy, |s, _| {
                 s.devices.driver_editor = None;
             }))
@@ -1872,7 +1870,7 @@ fn folder_card(s: &State, p: Palette) -> El {
             p,
         ));
     }
-    let mut device_actions = row().gap(6.).flex_wrap().child(tonal_button(
+    let mut device_actions = row().gap(8.).flex_wrap().child(tonal_button(
         "mounted-update-metadata",
         "Sync metadata to reader",
         p,
@@ -1918,7 +1916,7 @@ fn folder_card(s: &State, p: Palette) -> El {
         card_el = card_el.child(
             row()
                 .key("mounted-storage-edit-row")
-                .gap(6.)
+                .gap(8.)
                 .items_end()
                 .flex_wrap()
                 .child(
@@ -1957,7 +1955,7 @@ fn folder_card(s: &State, p: Palette) -> El {
                 )),
         );
     }
-    let mut send_row = row().w_full().gap(6.).flex_wrap();
+    let mut send_row = row().w_full().gap(8.).flex_wrap();
     if let Some(b) = s.book() {
         let dest_label = if d.model.is_some() {
             "reader"
@@ -2017,7 +2015,7 @@ fn folder_card(s: &State, p: Palette) -> El {
     if selected.is_some_and(|b| b.kobo.as_ref().is_none_or(|k| k.available_file)) {
         card_el = card_el.child(
             row()
-                .gap(6.)
+                .gap(8.)
                 .child(button(
                     "mounted-save",
                     "Save copy…",
@@ -2155,7 +2153,7 @@ fn reading_app_presets(s: &State, p: Palette) -> El {
         let mut controls = row()
             .w_full()
             .center_y()
-            .gap(6.)
+            .gap(8.)
             .flex_wrap()
             .child(muted(label, p).grow(1.));
         for (id, name, app) in [

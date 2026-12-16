@@ -854,7 +854,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             .child(Field::new().label("Note").control(note_area).build(kit))
             .child(
                 row()
-                    .gap(6.)
+                    .gap(8.)
                     .child(button(
                         &format!("ann-edit-cancel-{id}"),
                         "Cancel",
@@ -880,7 +880,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
         }
         let existing_note = ann.notes.clone();
         let confirming = pane.confirm_delete == Some(id);
-        let mut actions = row().gap(6.).child(button(
+        let mut actions = row().gap(8.).child(button(
             &format!("ann-edit-{id}"),
             "Edit note",
             p,
