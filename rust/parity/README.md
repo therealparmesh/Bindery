@@ -6,10 +6,10 @@ The [compatibility workflow](../../.github/workflows/compatibility.yml) runs in 
 
 | Area | What Is Verified |
 | --- | --- |
-| **Library and schema** | Creates schema 26 (Calibre 8.16.2) and schema 28 (Calibre 9.20.0) libraries with multi-format books, multiple authors, tags, ISBN, language, fractional series, and custom columns. Verifies in-place upgrade, OPF rebuild in Calibre 9.20, byte-exact format preservation, and round-trip edits back from Calibre. |
-| **Device transfers** | Sends books to temporary folders, validates Calibre 9.20 cache decoding/rewriting, and exercises mounted storage, virtual MTP, and loopback wireless transfers (UUID-checked replacements, partial batches, case-only renames, damaged caches, unreadable drive info, and Unicode paths). |
-| **Templates and drivers** | Compares 54 template expressions against Calibre 9.20, 15 recorded `KOBOTOUCH.set_core_metadata` cases, all 106 driver registrations, 103 USB storage profiles, 1,519 MTP vendor/product IDs, and 2,430 MTP/wireless upload paths. |
-| **Full storage round-trip** | Runs Bindery and Calibre 9.20 side by side across all 104 storage profiles (3 destinations each), comparing paths, metadata, drive records, and file lists after send, sync, and delete. |
+| **Library and schema** | Creates schema 26 (legacy Calibre 8.16.2) and schema 28 (Calibre 9.20.0) libraries with multi-format books, multiple authors, tags, ISBN, language, fractional series, and custom columns. Verifies in-place upgrade, OPF rebuild in Calibre 9.20.0, byte-exact format preservation, and round-trip edits back from Calibre. |
+| **Device transfers** | Sends books to temporary folders, validates Calibre 9.20.0 cache decoding/rewriting, and exercises mounted storage, virtual MTP, and loopback wireless transfers (UUID-checked replacements, partial batches, case-only renames, damaged caches, unreadable drive info, and Unicode paths). |
+| **Templates and drivers** | Compares 54 template expressions against Calibre 9.20.0, 15 recorded `KOBOTOUCH.set_core_metadata` cases, all 106 driver registrations, 103 USB storage profiles, 1,519 MTP vendor/product IDs, and 2,430 MTP/wireless upload paths. |
+| **Full storage round-trip** | Runs Bindery and Calibre 9.20.0 side by side across all 104 storage profiles (3 destinations each), comparing paths, metadata, drive records, and file lists after send, sync, and delete. |
 
 Note: Bindery intentionally rewrites `NUL.txt` to `NUL_.txt` to avoid reserved Windows filenames.
 

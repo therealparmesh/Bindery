@@ -1676,9 +1676,9 @@ fn book_cell(s: &State, i: usize, col_id: &str, p: Palette) -> rune_kit::Cell {
 fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let (series_w, rating_w, format_w) = if s.tag_browser_open {
-        (110., 76., 72.)
+        (110., 92., 88.)
     } else {
-        (152., 76., 88.)
+        (152., 92., 96.)
     };
     let show_series = s.list_columns.contains("series");
     let show_rating = s.list_columns.contains("rating");
@@ -1751,7 +1751,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         table = table.column(
             rune_kit::TableColumn::new("rating", "Rating")
                 .width(rating_w)
-                .min(64.)
+                .min(88.)
                 .sortable(),
         );
     }
@@ -1771,7 +1771,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         table = table.column(
             rune_kit::TableColumn::new("format", "Format")
                 .width(format_w)
-                .min(68.)
+                .min(84.)
                 .align(rune::Align::End)
                 .sortable(),
         );
@@ -2621,27 +2621,31 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     if let (Some(series_raw), Some(series_label)) = (&book.series, format_series_label(book)) {
         let sr = series_raw.clone();
         hero_meta = hero_meta.child(
-            crate::theme::value_button(series_label)
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .disabled(s.busy)
-                .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
-                .build(kit)
-                .max_w_full()
-                .key("detail-series")
-                .label(format!("Filter by series {series_raw}")),
+            row().w_full().child(
+                crate::theme::value_button(series_label)
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
+                    .build(kit)
+                    .max_w_full()
+                    .key("detail-series")
+                    .label(format!("Filter by series {series_raw}")),
+            ),
         );
     }
     if let Some(pub_name) = book.extra.get("publisher").and_then(|v| v.first()) {
         let pn = pub_name.clone();
         hero_meta = hero_meta.child(
-            crate::theme::value_button(pub_name)
-                .variant(rune_kit::ButtonVariant::GhostMuted)
-                .disabled(s.busy)
-                .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
-                .build(kit)
-                .max_w_full()
-                .key("detail-publisher")
-                .label(format!("Filter by publisher {pub_name}")),
+            row().w_full().child(
+                crate::theme::value_button(pub_name)
+                    .variant(rune_kit::ButtonVariant::GhostMuted)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
+                    .build(kit)
+                    .max_w_full()
+                    .key("detail-publisher")
+                    .label(format!("Filter by publisher {pub_name}")),
+            ),
         );
     }
     if let Some(stars) = format_rating_stars(book) {

@@ -27,7 +27,7 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 - **Copy vs. move:** Copying assigns a new UUID. Moving preserves the UUID and sends the original to the trash after saving to the destination. Create matching custom columns in the destination library first.
 - **Merging books:** Check the destination book's `merge conflict` folder for duplicate filenames after a merge.
 - **Interrupted exports:** If an export stops mid-run, leave the hidden staging folder intact and retry with the same profile and destination. Bindery restores the interrupted book and keeps completed ones; if it detects a later edit, move that file aside and retry.
-- **HTML archives and KFX-ZIP:** Choose HTMLZ when Calibre needs to read title and author from an HTML archive. Calibre 9.19 and 9.20 can skip hyphenated extensions such as `.kfx-zip` during database rebuilds.
+- **HTML archives and KFX-ZIP:** Choose HTMLZ when Calibre needs to read title and author from an HTML archive. Calibre 9.20.0 can skip hyphenated extensions such as `.kfx-zip` during database rebuilds.
 
 ## Documentation
 

@@ -19,6 +19,6 @@
 
 ## Edition Merging and Rate Limiting
 
-- **Multi-edition grouping:** Matches Calibre 9.20's identification merger—grouping candidates by exact ISBN and case-insensitive title/author order, applying per-source field exclusions and global merge options (tag limits, author inversion, comment appending, field mappings). When multiple editions match, Bindery lets you choose one before downloading its cover.
+- **Multi-edition grouping:** Matches Calibre 9.20.0's identification merger—grouping candidates by exact ISBN and case-insensitive title/author order, applying per-source field exclusions and global merge options (tag limits, author inversion, comment appending, field mappings). When multiple editions match, Bindery lets you choose one before downloading its cover.
 - **Rate limiting:** HTTP `403`, `429`, `503`, CAPTCHA, or verification redirects stop the active provider immediately. `Retry-After` deadlines persist across processes in SQLite by origin, web search pacing reserves 2-second slots per engine, and the metadata editor caches identical queries for 2 minutes.
 - **Shared configuration:** Reads existing source enable/disable choices, Amazon region, `MOBI-ASIN` preference, and cover priorities from the Bindery or Calibre configuration directory.
