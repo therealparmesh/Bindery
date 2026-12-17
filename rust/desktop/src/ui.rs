@@ -99,7 +99,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
         .w_full()
         .center_y()
         .gap(8.)
-        .child(brand(p).pr(4.))
+        .child(brand(p).pr(4.).key("header-brand"))
         .child(navigation_tabs(s, p));
 
     // Keep the library identity and its actions together when the toolbar runs out of room.
@@ -253,7 +253,7 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
         if !stacked {
             identity = identity.pl(4.);
         }
-        bar = bar.child(identity);
+        bar = bar.child(identity.key("header-library-identity"));
         if !s.tools_visible && !s.devices.visible && !s.protected.visible {
             bar = bar
                 .child(filled_button(
@@ -268,7 +268,12 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
                     s.refresh_explicit()
                 }));
             if !stacked {
-                bar = bar.child(Divider::vertical().build(kit).h(18.));
+                bar = bar.child(
+                    Divider::vertical()
+                        .build(kit)
+                        .h(18.)
+                        .key("header-actions-divider"),
+                );
             }
         }
     } else {
