@@ -4,6 +4,7 @@ use bindery_catalogue as catalogue;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -93,14 +94,40 @@ fn contents(file: &Path) -> &'static [u8] {
     }
 }
 
-fn schema(library: &Path) -> i64 {
+fn database(library: &Path) -> Connection {
     Connection::open_with_flags(
         library.join("metadata.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap()
-    .pragma_query_value(None, "user_version", |row| row.get(0))
-    .unwrap()
+}
+
+fn pragma(library: &Path, name: &str) -> i64 {
+    database(library)
+        .pragma_query_value(None, name, |row| row.get(0))
+        .unwrap()
+}
+
+fn definitions(library: &Path) -> BTreeMap<String, String> {
+    let db = database(library);
+    let mut query = db
+        .prepare(
+            "SELECT type || ' ' || name, sql FROM sqlite_schema WHERE sql IS NOT NULL
+             AND name NOT GLOB 'sqlite_*'
+             AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow')",
+        )
+        .unwrap();
+    query
+        .query_map([], |row| {
+            let sql: String = row.get(1)?;
+            Ok((
+                row.get(0)?,
+                sql.split_whitespace().collect::<Vec<_>>().join(" "),
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
 fn seed(source: &Calibre, root: &Path, library: &Path) -> Value {
@@ -216,11 +243,31 @@ fn round_trip(source_bin: &str, version: i64) {
     let library = root.join("Source library");
     let restored = root.join("Recovered library");
     let source = Calibre::new(source_bin, root.join("writer"));
+    if version == 28 {
+        // Compare the fresh databases before either application adds custom columns.
+        source.db(&library, &["list", "--for-machine"]);
+        let fresh = root.join("Bindery library");
+        catalogue::create(&fresh).unwrap();
+        assert_eq!(pragma(&fresh, "user_version"), version);
+        assert_eq!(
+            pragma(&fresh, "application_id"),
+            pragma(&library, "application_id")
+        );
+        let mut actual = definitions(&fresh);
+        for (name, expected) in definitions(&library) {
+            assert_eq!(actual.remove(&name), Some(expected), "Schema object {name}");
+        }
+        assert!(
+            actual.is_empty(),
+            "Unexpected schema objects: {:?}",
+            actual.keys()
+        );
+    }
     let mut expected = seed(&source, root, &library);
-    assert_eq!(schema(&library), version);
+    assert_eq!(pragma(&library, "user_version"), version);
     let stock = Calibre::new("CALIBRE_CURRENT_BIN", root.join("reader"));
     let before = catalogue::metadata(&library, 1).unwrap();
-    assert_eq!(schema(&library), 28);
+    assert_eq!(pragma(&library, "user_version"), 28);
     assert_eq!(before["uuid"], expected["uuid"]);
     assert_eq!(before["title"], "First title");
     expected["title"] = json!("El año de la luz");
@@ -234,7 +281,7 @@ fn round_trip(source_bin: &str, version: i64) {
     if version == 26 {
         // The release that created this library must still be able to read it.
         assert_eq!(source.record(&library), expected);
-        assert_eq!(schema(&library), 28);
+        assert_eq!(pragma(&library, "user_version"), 28);
     }
     check_device(&stock, &library, &root.join("Device"), &expected["uuid"]);
     source.db(
