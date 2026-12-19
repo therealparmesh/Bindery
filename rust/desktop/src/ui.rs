@@ -165,24 +165,27 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
     }
 }
 
+fn brand_icon() -> &'static rune::Pixels {
+    static ICON: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = image::load_from_memory(crate::APP_ICON_PNG)
+            .expect("bundled app icon must be valid PNG")
+            .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        rune::Pixels::from_rgba(img.width(), img.height(), img.into_raw())
+    })
+}
+
 fn brand(p: Palette) -> El {
     row()
         .center_y()
         .gap(8.)
         .child(
-            row()
-                .w(28.)
+            el().w(28.)
                 .h(28.)
-                .radius(8.)
-                .fill(p.primary)
-                .center()
-                .child(
-                    text("B")
-                        .font(TextStyle::new(15., 700.))
-                        .color(p.on_primary),
-                ),
+                .pixels_fit(brand_icon(), rune::SurfaceFit::Fit),
         )
-        .child(heading("Bindery", 18., p))
+        .child(heading(crate::APP_NAME, 18., p))
 }
 
 fn navigation_tabs(s: &State, p: Palette) -> El {
@@ -443,17 +446,9 @@ fn welcome(s: &State, p: Palette) -> El {
         .padding(36.)
         .gap(14.)
         .child(
-            row()
-                .w(52.)
+            el().w(52.)
                 .h(52.)
-                .radius(14.)
-                .fill(p.primary_container)
-                .center()
-                .child(
-                    text("B")
-                        .font(TextStyle::new(26., 700.))
-                        .color(p.on_primary_container),
-                ),
+                .pixels_fit(brand_icon(), rune::SurfaceFit::Fit),
         )
         .child(display("Welcome to Bindery", p))
         .child(

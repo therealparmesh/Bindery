@@ -37,6 +37,9 @@ use std::{
 };
 
 const PAGE_SIZE: usize = 40;
+pub(crate) const APP_NAME: &str = "Bindery";
+pub(crate) const APP_ID: &str = "io.github.therealparmesh.bindery";
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 enum Update {
     FullText(bindery_catalogue::full_text::Results),
     ReaderAnnotations(
@@ -2135,6 +2138,8 @@ pub(crate) fn dialog(title: &str) -> FileDialogOptions {
 }
 
 fn main() {
+    rune::set_app_id(APP_ID);
+    let _ = rune::set_app_icon(APP_ICON_PNG);
     let spec = AppSpec {
         min_size: Some((780.0, 520.0)),
         setup: Some(|s: &mut State, w| {
@@ -2158,9 +2163,10 @@ fn main() {
             s.sync_window(tx);
             zoom_changed || wireless_changed || job_changed || bg_changed
         }),
-        ..AppSpec::new("Bindery", (1180.0, 760.0), State::init, ui::view)
+        ..AppSpec::new(APP_NAME, (1180.0, 760.0), State::init, ui::view)
     };
     let mut app = rune::App::new(spec)
+        .app_menu_title(APP_NAME)
         .on_popup_menu(|s: &mut State, req, _| {
             s.popup_menu = Some(req);
         })
@@ -2173,6 +2179,20 @@ fn main() {
             }
             rune::CloseResponse::Close
         });
+    #[cfg(target_os = "macos")]
+    {
+        app = app.menu_item(rune::MenuItem::about(
+            format!("About {APP_NAME}"),
+            |_, _| {
+                let _ = rune::AboutPanel::new()
+                    .name(APP_NAME)
+                    .version(env!("CARGO_PKG_VERSION"))
+                    .copyright("Licensed under GPL-3.0-only")
+                    .icon(APP_ICON_PNG)
+                    .show();
+            },
+        ));
+    }
     for item in native_menu_items() {
         app = app.menu_item(item);
     }

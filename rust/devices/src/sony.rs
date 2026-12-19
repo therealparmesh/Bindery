@@ -739,7 +739,7 @@ fn reconnect_xml(
     let new = lists.reconcile(plan, None, &mut edits)?;
     append(&raw, &mut edits, parent, new)?;
     if !edits.is_empty() {
-        if next != before {
+        let master_bump = if next != before {
             if storage == Storage::Main {
                 set_attr(
                     &raw,
@@ -748,6 +748,7 @@ fn reconnect_xml(
                     "nextID",
                     &next.to_string(),
                 );
+                None
             } else {
                 let (path, s) = master.ok_or_else(|| {
                     io::Error::other(
@@ -757,10 +758,19 @@ fn reconnect_xml(
                 let d = Document::parse(&s).map_err(io::Error::other)?;
                 let mut bump = Edits::new();
                 set_attr(&s, &mut bump, d.root_element(), "nextID", &next.to_string());
-                write_at(&path, finish(s, bump)?.as_bytes())?;
+                Some((path, finish(s, bump)?))
             }
+        } else {
+            None
+        };
+        let xml = finish(raw, edits)?;
+        if storage != Storage::Main {
+            subdir(root, Path::new(CARD).parent().unwrap(), true)?;
         }
-        write_at(&target, finish(raw, edits)?.as_bytes())?;
+        if let Some((path, master_xml)) = master_bump {
+            write_at(&path, master_xml.as_bytes())?;
+        }
+        write_at(&target, xml.as_bytes())?;
     }
     Ok(())
 }
@@ -1009,5 +1019,71 @@ mod tests {
         let master_raw = fs::read_to_string(main.join("database/cache/media.xml")).unwrap();
         let master_doc = Document::parse(&master_raw).unwrap();
         assert_eq!(master_doc.root_element().attribute("nextID"), Some("12"));
+    }
+
+    #[test]
+    fn reconnect_xml_creates_missing_card_database_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("Main");
+        let card = dir.path().join("Card");
+        fs::create_dir_all(main.join("database/cache")).unwrap();
+        fs::create_dir_all(&card).unwrap();
+        fs::write(
+            main.join("database/cache/media.xml"),
+            r#"<cache xmlns="http://www.kinoma.com/FskCache/1" nextID="10"><records/></cache>"#,
+        )
+        .unwrap();
+
+        let mut profile = crate::DRIVERS
+            .iter()
+            .find(|d| d.profile.as_ref().is_some_and(|p| p.config == "PRS505"))
+            .unwrap()
+            .profile
+            .clone()
+            .unwrap();
+        profile.main_storage = Some(main.clone());
+
+        let mut plan = Plan::default();
+        plan.titles.insert(
+            "book.epub".into(),
+            collections::FirmwareBook {
+                title: "Recovered".into(),
+                author: "Ada".into(),
+                sort: "Recovered".into(),
+                size: 123,
+                modified: 1_700_000_000_000,
+            },
+        );
+        plan.order.insert("SciFi".into(), vec!["book.epub".into()]);
+
+        assert!(!card.join("Sony Reader/database").exists());
+        reconnect_xml(&card, &profile, Storage::CardA, &plan).unwrap();
+
+        let raw = fs::read_to_string(card.join("Sony Reader/database/cache.xml")).unwrap();
+        let doc = Document::parse(&raw).unwrap();
+        let text = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "text" && n.attribute("path") == Some("book.epub"))
+            .expect("recovered text record created");
+        assert_eq!(text.attribute("sourceid"), Some("10"));
+        assert_eq!(text.attribute("id"), Some("11"));
+        assert_eq!(text.attribute("title"), Some("Recovered"));
+        assert_eq!(text.attribute("author"), Some("Ada"));
+
+        let playlist = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "playlist" && n.attribute("title") == Some("SciFi"))
+            .expect("SciFi playlist created");
+        assert_eq!(playlist.attribute("sourceid"), Some("10"));
+        assert_eq!(playlist.attribute("id"), Some("12"));
+        assert!(
+            playlist
+                .children()
+                .any(|n| n.tag_name().name() == "item" && n.attribute("id") == Some("11"))
+        );
+
+        let master_raw = fs::read_to_string(main.join("database/cache/media.xml")).unwrap();
+        let master_doc = Document::parse(&master_raw).unwrap();
+        assert_eq!(master_doc.root_element().attribute("nextID"), Some("13"));
     }
 }
