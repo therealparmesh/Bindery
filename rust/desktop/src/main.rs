@@ -224,6 +224,7 @@ struct State {
     pending_edit_book: Option<i64>,
     saving_editor: bool,
     pending_refresh: bool,
+    pending_external_files: Vec<PathBuf>,
     recent_libraries: Vec<PathBuf>,
     editor: Option<metadata::Editor>,
     page: usize,
@@ -321,6 +322,7 @@ impl Default for State {
             pending_edit_book: None,
             saving_editor: false,
             pending_refresh: false,
+            pending_external_files: Vec::new(),
             recent_libraries: Vec::new(),
             editor: None,
             page: 0,
@@ -722,6 +724,7 @@ impl State {
         self.busy = false;
         self.apply_update(res, Some(tx));
         self.library_device_connections();
+        self.flush_pending_external_files();
         true
     }
 
@@ -786,6 +789,15 @@ impl State {
         false
     }
 
+    pub(crate) fn flush_pending_external_files(&mut self) -> bool {
+        if self.pending_external_files.is_empty() || self.busy {
+            return false;
+        }
+        let files = std::mem::take(&mut self.pending_external_files);
+        self.open_external_files(&files);
+        true
+    }
+
     pub(crate) fn poll_background_loads(&mut self) -> bool {
         let mut changed = self.poll_cover_loaders();
         if let Some(res) = self.trash_loader.take() {
@@ -808,6 +820,9 @@ impl State {
                 Err(m) if !self.busy => self.set_error(m),
                 Err(_) => {}
             }
+            changed = true;
+        }
+        if self.flush_pending_external_files() {
             changed = true;
         }
         if self.flush_pending_refresh() {
@@ -1088,7 +1103,11 @@ impl State {
     }
 
     pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
-        if self.busy || files.is_empty() {
+        if files.is_empty() {
+            return;
+        }
+        if self.busy {
+            self.pending_external_files.extend(files.iter().cloned());
             return;
         }
         if self.library.is_none() {
@@ -2205,11 +2224,18 @@ pub(crate) fn collect_folder_books(
                 .into(),
         );
     }
-    let root_entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("Could not read folder {}: {e}", dir.display()))?;
     let mut files = Vec::new();
-    let mut stack: Vec<std::fs::ReadDir> = vec![root_entries];
-    while let Some(rd) = stack.pop() {
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    let mut is_root = true;
+    while let Some(current) = stack.pop() {
+        let rd = match std::fs::read_dir(&current) {
+            Ok(rd) => rd,
+            Err(e) if is_root => {
+                return Err(format!("Could not read folder {}: {e}", dir.display()));
+            }
+            Err(_) => continue,
+        };
+        is_root = false;
         for entry in rd.flatten() {
             let path = entry.path();
             let Ok(ft) = entry.file_type() else {
@@ -2224,9 +2250,7 @@ pub(crate) fn collect_folder_books(
                 {
                     continue;
                 }
-                if let Ok(sub) = std::fs::read_dir(&path) {
-                    stack.push(sub);
-                }
+                stack.push(path);
             } else if ft.is_file()
                 && let Some(ext) = path.extension().and_then(|e| e.to_str())
                 && is_importable_extension(ext)

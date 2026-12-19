@@ -9101,3 +9101,131 @@ fn round14_narrow_780x520_dynamic_text_wraps_within_bounds() {
         "xteink confirm prompt",
     );
 }
+
+#[test]
+fn collect_folder_books_traverses_many_subdirs_without_holding_open_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let imports = dir.path().join("imports");
+    fs::create_dir(&imports).unwrap();
+
+    // Create 320 sibling subdirectories (> macOS GUI default RLIMIT_NOFILE of 256)
+    // plus a nested subdirectory, a hidden directory, and an active library subtree.
+    const SUBDIR_COUNT: usize = 320;
+    for i in 0..SUBDIR_COUNT {
+        let sub = imports.join(format!("author_{i:03}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join(format!("book_{i:03}.txt")), format!("book {i}")).unwrap();
+    }
+    let nested = imports.join("author_000").join("series_a");
+    fs::create_dir(&nested).unwrap();
+    let nested_book = nested.join("nested.txt");
+    fs::write(&nested_book, "nested book").unwrap();
+
+    let hidden = imports.join(".hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("ignored.txt"), "hidden").unwrap();
+
+    let active_lib = imports.join("active_library");
+    fs::create_dir(&active_lib).unwrap();
+    fs::write(active_lib.join("inside_lib.txt"), "inside library").unwrap();
+
+    let files = crate::collect_folder_books(&imports, Some(&active_lib))
+        .expect("traversing 320+ subdirectories must succeed");
+    assert_eq!(files.len(), SUBDIR_COUNT + 1);
+    assert!(files.windows(2).all(|w| w[0] <= w[1]));
+    assert!(files.contains(&nested_book));
+    assert!(!files.iter().any(|p| p.ends_with("ignored.txt")));
+    assert!(!files.iter().any(|p| p.ends_with("inside_lib.txt")));
+
+    // Root validation still reports errors for unreadable/non-directory roots and paths in library.
+    let err = crate::collect_folder_books(&nested_book, Some(&active_lib)).unwrap_err();
+    assert!(
+        err.contains("Could not read folder"),
+        "unexpected error for non-directory root: {err}"
+    );
+    let inside_err = crate::collect_folder_books(&active_lib, Some(&active_lib)).unwrap_err();
+    assert!(
+        inside_err.contains("inside the active library"),
+        "unexpected error for library root: {inside_err}"
+    );
+}
+
+#[test]
+fn open_external_files_queues_while_busy_and_flushes_on_completion() {
+    let (dir, lib_path) = make_library(1);
+    let first = dir.path().join("QueuedOne.txt");
+    let second = dir.path().join("QueuedTwo.txt");
+    let third = dir.path().join("QueuedThree.txt");
+    let fourth = dir.path().join("QueuedFour.txt");
+    fs::write(&first, "queued book one").unwrap();
+    fs::write(&second, "queued book two").unwrap();
+    fs::write(&third, "queued book three").unwrap();
+    fs::write(&fourth, "queued book four").unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1180., 760.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Queue files while a real background job is running, then flush via poll_job().
+    rt.state.refresh();
+    assert!(rt.state.busy);
+    rt.state.open_external_files(std::slice::from_ref(&first));
+    rt.state.open_external_files(std::slice::from_ref(&second));
+    assert_eq!(
+        rt.state.pending_external_files,
+        vec![first.clone(), second.clone()]
+    );
+
+    drain_job(&mut rt.state);
+    assert!(
+        rt.state.pending_external_files.is_empty(),
+        "poll_job must drain pending_external_files once the in-flight job finishes"
+    );
+    assert!(
+        rt.state.busy,
+        "flushing queued external files must start their import job"
+    );
+    drain_job(&mut rt.state);
+    assert!(!rt.state.busy);
+    assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 3);
+
+    // 2. Queued files also flush via poll_background_loads() once !busy.
+    rt.state.busy = true;
+    rt.state.open_external_files(std::slice::from_ref(&third));
+    assert_eq!(rt.state.pending_external_files, vec![third.clone()]);
+    assert!(!rt.state.poll_background_loads());
+    assert_eq!(rt.state.pending_external_files, vec![third]);
+    rt.state.busy = false;
+    assert!(rt.state.poll_background_loads());
+    assert!(rt.state.pending_external_files.is_empty());
+    assert!(rt.state.busy);
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 4);
+
+    // 3. Queued files still respect a dirty metadata editor when flushed and clear the queue.
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    let (fx, fy) = rt.find("field-0").expect("missing title field in editor");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.5);
+    rt.key(rune::Key::Text(" Edited".into()).into());
+    rt.frame(0.5);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    rt.state.busy = true;
+    rt.state.open_external_files(std::slice::from_ref(&fourth));
+    assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
+    rt.state.busy = false;
+    assert!(rt.state.poll_background_loads());
+    assert!(rt.state.pending_external_files.is_empty());
+    assert!(!rt.state.busy);
+    assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert!(!rt.state.poll_background_loads());
+    assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 4);
+}

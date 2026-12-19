@@ -127,11 +127,12 @@ fn clean_html(src: &str) -> Result<String, String> {
     let mut result = without_ranges(src, cuts);
     if result.contains("calibre-removed-css-for-kobo") {
         let doc = parse_xml_dtd(&result).map_err(|e| e.to_string())?;
+        let is_css_style = |n: &Node<'_, '_>| {
+            n.has_tag_name("style") && n.attribute("type").unwrap_or("text/css") == "text/css"
+        };
         let styles: Vec<_> = doc
             .descendants()
-            .filter(|n| {
-                n.has_tag_name("style") && n.attribute("type").unwrap_or("text/css") == "text/css"
-            })
+            .filter(|n| is_css_style(n) && !n.ancestors().skip(1).any(|a| is_css_style(&a)))
             .map(|n| n.range())
             .collect();
         for r in styles.into_iter().rev() {
@@ -207,8 +208,11 @@ pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
     let mut removed = HashSet::new();
     let mut documents = HashMap::new();
     let opf = clean_package(&src, &package, &mut removed, &mut documents)?;
-    let mut stage = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     let mut writer = ZipWriter::new(stage.as_file_mut());
     for i in 0..archive.len() {
         let name = archive
@@ -348,5 +352,46 @@ mod tests {
             assert_eq!(unkepubify_staged(&path).is_ok(), encrypted);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn clean_html_handles_nested_style_elements_without_panicking() {
+        let src = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><style><style>/* calibre-removed-css-for-kobo: a */</style></style></head><body/></html>"#;
+        assert_eq!(
+            clean_html(src).unwrap(),
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><style><style>a</style></style></head><body/></html>"#
+        );
+
+        let mixed = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><style type="text/plain"><style>/* calibre-removed-css-for-kobo: a */</style></style><style>/* calibre-removed-css-for-kobo: b */<style type="text/css">p{-calibre-removed-css-for-kobo-widows:2}</style></style></head><body/></html>"#;
+        assert_eq!(
+            clean_html(mixed).unwrap(),
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><style type="text/plain"><style>a</style></style><style>b<style type="text/css">p{widows:2}</style></style></head><body/></html>"#
+        );
+    }
+
+    #[test]
+    fn unkepubify_staged_accepts_bare_relative_filename() {
+        let temp_path = tempfile::Builder::new()
+            .prefix(".kepub-bare-rel-test-")
+            .suffix(".epub")
+            .tempfile_in(".")
+            .unwrap()
+            .into_temp_path();
+        let bare = std::path::PathBuf::from(temp_path.file_name().unwrap());
+        assert_eq!(bare.parent(), Some(Path::new("")));
+        fixture(
+            &bare,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p><span class="koboSpan" id="kobo.1.1">hi</span></p></body></html>"#,
+            false,
+        );
+        unkepubify_staged(&bare).unwrap();
+        let mut zip = ZipArchive::new(File::open(&bare).unwrap()).unwrap();
+        assert_eq!(
+            xml(&mut zip, "OPS/chapter 1.xhtml").unwrap(),
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>hi</p></body></html>"#
+        );
+        drop(zip);
+        drop(temp_path);
+        assert!(!bare.exists());
     }
 }

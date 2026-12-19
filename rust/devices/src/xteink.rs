@@ -226,26 +226,28 @@ impl Session {
             .join(" - ");
         let ext = book.format.to_ascii_lowercase();
         let leaf = filename_with_ext(&label, &ext);
-        let path = transport::join(&folder_path(dir)?, &leaf);
+        let dir_path = folder_path(dir)?;
+        let path = transport::join(&dir_path, &leaf);
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
         let mut matches = cache
             .iter()
             .filter(|(key, _)| UniCase::new(key.as_str()) == UniCase::new(path.as_str()));
         let prior = matches.next().filter(|_| matches.next().is_none());
-        let size = self.reader.upload_book(
+        let (actual_name, size) = self.reader.upload_book(
             dir,
             &leaf,
             &prepared.path,
             book.metadata["uuid"].as_str(),
             prior.map(|(_, row)| row),
         )?;
+        let actual_path = transport::join(&dir_path, &actual_name);
         if let Some((key, _)) = prior {
             let key = key.clone();
             cache.remove(&key);
         }
-        cache.insert(path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":prepared.metadata["uuid"],"size":size}));
+        cache.insert(actual_path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":prepared.metadata["uuid"],"size":size}));
         folder::save_json(&self.catalog, &cache)?;
-        Ok(path)
+        Ok(actual_path)
     }
     pub fn download(&self, remote: &str, dest: &Path) -> io::Result<()> {
         self.reader.check(3)?;

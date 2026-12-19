@@ -464,7 +464,7 @@ pub(crate) fn write(
         .optional()?;
     let image = match row {
         Some(Some(id)) if !id.is_empty() => id,
-        None if !legacy => image_id(&id, tolino, db_version),
+        _ if !legacy => image_id(&id, tolino, db_version),
         _ => return Ok(()),
     };
     if image.contains(['/', '\\'])
@@ -579,5 +579,83 @@ mod tests {
         assert_eq!(main_volume(&roots), Some(roots[1].clone()));
         std::fs::write(roots[2].join(".kobo/KoboReader.sqlite"), []).unwrap();
         assert_eq!(main_volume(&roots), None);
+    }
+
+    #[test]
+    fn write_uploads_covers_when_existing_content_row_has_null_or_empty_image_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Kobo");
+        let kobo_dir = root.join(".kobo");
+        fs::create_dir_all(&kobo_dir).unwrap();
+        fs::write(
+            kobo_dir.join("version"),
+            "N418,4.1.15,4.38.21908,4.1.15,4.1.15,00000000-0000-0000-0000-000000000387",
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(kobo_dir.join("KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (175);
+             CREATE TABLE content (ContentID TEXT PRIMARY KEY, BookID TEXT, ImageId TEXT);
+             INSERT INTO content (ContentID, BookID, ImageId) VALUES
+               ('file:///mnt/onboard/Author/NullCover.epub', NULL, NULL),
+               ('file:///mnt/onboard/Author/EmptyCover.epub', NULL, '');",
+        )
+        .unwrap();
+        drop(db);
+
+        let cover_path = tmp.path().join("cover.jpg");
+        RgbImage::from_pixel(12, 18, Rgb([40, 80, 120]))
+            .save(&cover_path)
+            .unwrap();
+
+        let mut profile = Profile::folder();
+        profile.config = "KOBOTOUCH".into();
+        profile.usb_product = 0x4232;
+        let config = serde_json::json!({"upload_covers": true});
+
+        for rel_str in ["Author/NullCover.epub", "Author/EmptyCover.epub"] {
+            write(
+                &root,
+                Path::new(rel_str),
+                &profile,
+                Storage::Main,
+                &cover_path,
+                &config,
+            )
+            .unwrap();
+            let content_id = format!("file:///mnt/onboard/{rel_str}");
+            let img_id = image_id(&content_id, false, 175);
+            let hash = image_hash(&img_id);
+            let full = root
+                .join(".kobo-images")
+                .join((hash & 255).to_string())
+                .join(((hash >> 8) & 255).to_string())
+                .join(format!("{img_id}{FULL}"));
+            assert!(
+                fs::metadata(&full).is_ok_and(|m| m.len() > 0),
+                "expected cover file at {} for {rel_str}",
+                full.display()
+            );
+        }
+
+        // Legacy KOBO still skips when ImageId is NULL or empty.
+        let legacy_images = kobo_dir.join("images");
+        fs::create_dir_all(&legacy_images).unwrap();
+        let mut legacy_profile = Profile::folder();
+        legacy_profile.config = "KOBO".into();
+        let legacy_config = serde_json::json!({"extra_customization": ["tags", true, true]});
+        for rel_str in ["Author/NullCover.epub", "Author/EmptyCover.epub"] {
+            write(
+                &root,
+                Path::new(rel_str),
+                &legacy_profile,
+                Storage::Main,
+                &cover_path,
+                &legacy_config,
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read_dir(&legacy_images).unwrap().count(), 0);
     }
 }

@@ -862,7 +862,13 @@ mod tests {
     #[test]
     fn windows_default_target_matches_host_environment() {
         let cmd = parse_args(["windows"].into_iter().map(str::to_owned)).unwrap();
-        let expected = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        let expected = if cfg!(all(
+            target_os = "windows",
+            target_arch = "aarch64",
+            target_env = "msvc"
+        )) {
+            "aarch64-pc-windows-msvc"
+        } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
             "x86_64-pc-windows-msvc"
         } else {
             "x86_64-pc-windows-gnu"

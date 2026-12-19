@@ -2243,12 +2243,32 @@ pub fn send_mounted(
         if !dest.exists() {
             fs::create_dir(&dest)?;
         }
-        if !dest.canonicalize()?.starts_with(&root) {
+        dest = dest.canonicalize()?;
+        if !dest.starts_with(&root) {
             return Err(io::Error::other(
                 "Device path points outside the mounted folder",
             ));
         }
     }
+    let rel_parent = dest
+        .strip_prefix(&root)
+        .map_err(|_| io::Error::other("Device path points outside the mounted folder"))?;
+    let leaf = rel
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| io::Error::other("Invalid relative device path"))?;
+    let mut parts = Vec::new();
+    for c in rel_parent.components() {
+        let Component::Normal(part) = c else {
+            return Err(io::Error::other("Unsafe device path"));
+        };
+        parts.push(
+            part.to_str()
+                .ok_or_else(|| io::Error::other("Invalid relative device path"))?,
+        );
+    }
+    parts.push(leaf);
+    let name = parts.join("/");
     let (name, replace) = resolve_send_name(&root, name, book.metadata["uuid"].as_str(), &records)?;
     let rel = Path::new(&name);
     let mut file = NamedTempFile::new_in(&dest)?;

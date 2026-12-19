@@ -1413,7 +1413,8 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
             )
             .unwrap()
     };
-    let size = upload(b"OLD FAT32 BYTES");
+    let (actual_name, size) = upload(b"OLD FAT32 BYTES");
+    assert_eq!(actual_name, "Dune.epub");
     assert_eq!(size, b"NEW FAT32 CONTENT 123".len() as u64);
     assert_eq!(
         delete_count.load(Ordering::Acquire),
@@ -1433,7 +1434,8 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
         map.clear();
         map.insert("/Dune.epub".into(), b"OLD CASE SENSITIVE".to_vec());
     }
-    let size2 = upload(b"OLD CASE SENSITIVE");
+    let (actual_name2, size2) = upload(b"OLD CASE SENSITIVE");
+    assert_eq!(actual_name2, "dune.epub");
     assert_eq!(size2, b"NEW FAT32 CONTENT 123".len() as u64);
     assert_eq!(delete_count.load(Ordering::Acquire), 1);
     let final_files = files.lock().unwrap();
@@ -1608,7 +1610,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
                 Some(&json!({"uuid":"append", "size":3}))
             )
             .unwrap(),
-        4
+        ("Append.txt".to_owned(), 4)
     );
     assert_eq!(append_delete_count.load(Ordering::Acquire), 1);
     assert_eq!(
@@ -1630,7 +1632,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
                 Some(&json!({"uuid":"flush", "size":4}))
             )
             .unwrap(),
-        4
+        ("Flush.txt".to_owned(), 4)
     );
     assert_eq!(
         flush_delete_count.load(Ordering::Acquire),
@@ -1657,6 +1659,228 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
 
     stop.store(true, Ordering::Release);
     handle.join().unwrap();
+}
+
+#[test]
+fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let child = "BINDERY_TRANSFER_XTEINK_FAT32_RENAME_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let server_files = files.clone();
+    let server_stop = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !server_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let target = parts[1];
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+            if method == "GET" && target == "/status" {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32-RENAME"}"#,
+                );
+            } else if method == "GET" && target.starts_with("/list") {
+                let list: Vec<Value> = server_files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, data)| {
+                        json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
+                    })
+                    .collect();
+                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
+            } else if method == "POST" && target == "/edit" {
+                let text = String::from_utf8_lossy(&body);
+                let fname_start = text.find("filename=\"").unwrap() + 10;
+                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+                let remote_path = text[fname_start..fname_end].to_owned();
+                let data_start = text.find("\r\n\r\n").unwrap() + 4;
+                let data_end = text.rfind("\r\n--").unwrap();
+                let payload = body[data_start..data_end].to_vec();
+                let mut map = server_files.lock().unwrap();
+                if let Some(existing_key) = map
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&remote_path))
+                    .cloned()
+                {
+                    map.insert(existing_key, payload);
+                } else {
+                    map.insert(remote_path, payload);
+                }
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" {
+                let decoded = percent_encoding::percent_decode_str(target)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                let map = server_files.lock().unwrap();
+                let found = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
+                    .map(|(_, v)| v.clone());
+                if let Some(data) = found {
+                    respond(&mut stream, "200 OK", &data);
+                } else {
+                    respond(&mut stream, "404 Not Found", b"");
+                }
+            }
+        }
+    });
+
+    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("dune.txt");
+    fs::write(&src, "FIRST EDITION").unwrap();
+
+    let mut book = TransferBook {
+        file: src.clone(),
+        metadata: json!({
+            "title": "Dune",
+            "authors": ["Frank Herbert"],
+            "uuid": "uuid-dune-fat32"
+        }),
+        format: "txt".into(),
+        plugboards: Value::Null,
+        stored: Default::default(),
+        template_fields: Default::default(),
+    };
+    let first = session.send("/", &book).unwrap();
+    assert_eq!(first, "/Dune - Frank Herbert.txt");
+
+    // Case-only title rename on FAT32: reader preserves existing filename casing.
+    fs::write(&src, "SECOND EDITION WITH MORE BYTES").unwrap();
+    book.metadata["title"] = json!("DUNE");
+    let second = session.send("/", &book).unwrap();
+    assert_eq!(second, "/Dune - Frank Herbert.txt");
+
+    // Listing must still match the catalog entry and preserve UUID.
+    let listed = session.books().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "/Dune - Frank Herbert.txt");
+    assert_eq!(listed[0].title, "DUNE");
+    assert_eq!(listed[0].uuid.as_deref(), Some("uuid-dune-fat32"));
+
+    // Subsequent re-send must succeed rather than failing with AlreadyExists.
+    fs::write(&src, "THIRD EDITION").unwrap();
+    let third = session.send("/", &book).unwrap();
+    assert_eq!(third, "/Dune - Frank Herbert.txt");
+    assert_eq!(
+        files
+            .lock()
+            .unwrap()
+            .get("/Dune - Frank Herbert.txt")
+            .map(Vec::as_slice),
+        Some(&b"THIRD EDITION"[..])
+    );
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn send_mounted_rebases_parent_directory_casing_and_allows_resends() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    let dev = dir.path().join("Device");
+    bindery_catalogue::create(&lib).unwrap();
+    fs::create_dir_all(dev.join("herbert, frank")).unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("title".into(), "Dune".into());
+    fields.insert("authors".into(), "Frank Herbert".into());
+    fields.insert("author_sort".into(), "Herbert, Frank".into());
+    let id = add_txt_book(&lib, dir.path(), "dune.txt", "Desert planet", fields);
+
+    let case_insensitive = dev.join("Herbert, Frank").exists();
+    let sent = send_to_folder(&dev, &lib, id).unwrap();
+    if case_insensitive {
+        assert!(
+            sent.path.starts_with("herbert, frank/"),
+            "expected canonical parent casing, got {}",
+            sent.path
+        );
+    } else {
+        assert!(
+            sent.path.starts_with("Herbert, Frank/"),
+            "expected template parent casing on case-sensitive FS, got {}",
+            sent.path
+        );
+    }
+
+    let opened =
+        folder::open_mounted(&dev, &folder::Profile::folder(), folder::Storage::Main).unwrap();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].path, sent.path);
+    assert_eq!(opened[0].uuid, sent.uuid);
+
+    let cache_path = dev.join(folder::Profile::folder().mounted_cache());
+    let records: Vec<Value> = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["lpath"].as_str(), Some(sent.path.as_str()));
+
+    let resent = send_to_folder(&dev, &lib, id).unwrap();
+    assert_eq!(resent.path, sent.path);
+    assert_eq!(resent.uuid, sent.uuid);
 }
 
 #[test]

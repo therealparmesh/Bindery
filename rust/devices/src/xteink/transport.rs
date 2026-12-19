@@ -389,7 +389,7 @@ impl Reader {
         path: &str,
         size: u64,
         digest: &[u8; 32],
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<(String, u64)>> {
         for delay in [0, 300, 800] {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
@@ -401,14 +401,14 @@ impl Reader {
                     .download(path, Some(size), &mut io::sink())
                     .is_ok_and(|actual| actual == *digest)
             {
-                return Ok(true);
+                return Ok(Some((entry.name, size)));
             }
         }
-        Ok(false)
+        Ok(None)
     }
     /// A raw file has no book identity and can only create a new destination.
     pub fn upload(&self, directory: &str, name: &str, source: &Path) -> io::Result<u64> {
-        self.upload_book(directory, name, source, None, None)
+        Ok(self.upload_book(directory, name, source, None, None)?.1)
     }
 
     /// X4 firmware exposes names and sizes but no UUIDs. Only a matching
@@ -420,7 +420,7 @@ impl Reader {
         source: &Path,
         incoming: Option<&str>,
         cached: Option<&Value>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<(String, u64)> {
         let dir = folder_path(directory)?;
         if !valid_name(name) || name.contains('"') {
             return Err(io::Error::other("Invalid destination filename."));
@@ -477,10 +477,10 @@ impl Reader {
         }
         let digest: [u8; 32] = digest.finalize().into();
         if original == Some(digest) && existing.as_ref().is_some_and(|e| e.name == name) {
-            return Ok(size);
+            return Ok((name.to_owned(), size));
         }
         self.post_upload(&path, &mut file, size)?;
-        if self.verify_upload(&dir, name, &path, size, &digest)? {
+        if let Some((actual_name, size)) = self.verify_upload(&dir, name, &path, size, &digest)? {
             if let Some(ref old) = existing
                 && old.name != name
             {
@@ -493,7 +493,7 @@ impl Reader {
                     let _ = self.delete(&dir, &stale);
                 }
             }
-            return Ok(size);
+            return Ok((actual_name, size));
         }
         // A stale or failed readback is not permission to delete the original.
         // Retry only after confirming the exact old bytes followed by our upload.
@@ -505,8 +505,8 @@ impl Reader {
         {
             self.delete(&dir, &current)?;
             self.post_upload(&path, &mut file, size)?;
-            if self.verify_upload(&dir, name, &path, size, &digest)? {
-                return Ok(size);
+            if let Some(verified) = self.verify_upload(&dir, name, &path, size, &digest)? {
+                return Ok(verified);
             }
         }
         Err(io::Error::other(format!(
