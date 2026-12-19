@@ -8,6 +8,8 @@ use std::{
 };
 use url::Url;
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) struct Reply {
     pub status: u16,
     pub retry_after: Option<String>,
@@ -104,7 +106,7 @@ pub struct Providers {
 
 impl Providers {
     pub fn new() -> Result<Self, String> {
-        Self::with_timeout(Duration::from_secs(30))
+        Self::with_timeout(REQUEST_TIMEOUT)
     }
 
     fn with_timeout(timeout: Duration) -> Result<Self, String> {
@@ -169,14 +171,22 @@ impl Providers {
             .map_err(|e| e.to_string())?;
         let now = self.seconds();
         let reserved = last.map_or(now, |last| now.max(last + 2.0));
+        // A clock correction or a full queue must not stall the worker or
+        // reserve another slot beyond the normal request timeout.
+        let wait = reserved - now;
+        if wait > REQUEST_TIMEOUT.as_secs_f64() {
+            return Err(FetchError::Refused(format!(
+                "The next {engine} request would take too long. Try again later."
+            )));
+        }
         tx.execute(
             "INSERT OR REPLACE INTO provider_pacing VALUES(?1,?2)",
             params![engine, reserved],
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        if reserved > now {
-            (self.sleep)(Duration::from_secs_f64(reserved - now));
+        if wait > 0.0 {
+            (self.sleep)(Duration::from_secs_f64(wait));
         }
         Ok(())
     }

@@ -425,6 +425,14 @@ fn pacing_reserves_a_slot_across_clients() {
     second.api.pace_search("google").unwrap();
     second.api.pace_search("bing").unwrap();
     assert_eq!(*second.waits.lock().unwrap(), [Duration::from_secs(1)]);
+
+    // A wall-clock correction must not put a metadata worker to sleep for hours.
+    r.clock.store(1, Ordering::Relaxed);
+    assert!(r.api.pace_search("google").is_err());
+    assert!(r.waits.lock().unwrap().is_empty());
+    r.clock.store(1004, Ordering::Relaxed);
+    r.api.pace_search("google").unwrap();
+    assert!(r.waits.lock().unwrap().is_empty());
 }
 #[test]
 fn configured_workers_and_open_library() {

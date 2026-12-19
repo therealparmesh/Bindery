@@ -231,8 +231,10 @@ impl Batch {
                     "{cdn} requests paused for this batch (HTTP {code})"
                 ));
             }
-            if let Some(providers) = &self.providers {
-                let _ = providers.pace_search(cdn);
+            if let Some(providers) = &self.providers
+                && let Err(crate::http::FetchError::Refused(reason)) = providers.pace_search(cdn)
+            {
+                return Err(reason);
             }
             let bytes = self.fetch(url, limit).map_err(|e| e.message)?;
             if crate::kindle_covers::image_size(&bytes).is_some() {

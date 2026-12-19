@@ -277,6 +277,29 @@ fn kindle_download_skips_pace_search_when_cdn_is_paused() {
 }
 
 #[test]
+fn kindle_repair_respects_the_shared_queue_limit() {
+    let (_dir, providers, waits) = test_providers();
+    providers
+        .db()
+        .unwrap()
+        .execute(
+            "INSERT INTO provider_pacing VALUES(?1, 5000)",
+            [crate::kindle_covers::CDN],
+        )
+        .unwrap();
+    let mut batch = Batch::with_providers(Some(providers));
+    batch.captured_http = Some(Box::new(|_, _| panic!("request exceeded the queue limit")));
+    let url = crate::kindle_covers::image_url("B000000022");
+    assert!(
+        batch
+            .download(&url, 12_000_000)
+            .unwrap_err()
+            .contains("too long")
+    );
+    assert!(waits.lock().unwrap().is_empty());
+}
+
+#[test]
 fn kindle_download_caches_valid_covers_and_ignores_cache_open_errors() {
     let (_dir, providers, waits) = test_providers();
     let cover = png_bytes(120, 180);
