@@ -817,6 +817,44 @@ fn backup_recovery_clone_settings_and_integrity_check() {
 }
 
 #[test]
+fn recovery_and_edits_keep_utf16_opf_metadata_and_extensions() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "folio.txt",
+        "Book",
+        import("Café 東京", &["Elena Park"], &[]),
+    );
+    let path = lib
+        .join(&Library::open(&lib).unwrap().books[0].directory)
+        .join("metadata.opf");
+    let opf = String::from_utf8(backup_opf(&lib, id).unwrap())
+        .unwrap()
+        .replace("UTF-8", "UTF-16")
+        .replace(
+            "</metadata>",
+            r#"<meta name="vendor:shelf" content="旅"/><meta name="calibre:author_sort" content="Old sort"/></metadata>"#,
+        );
+    let bytes: Vec<u8> = "\u{feff}"
+        .encode_utf16()
+        .chain(opf.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(&path, bytes).unwrap();
+
+    let report = recovery::restore(&lib).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(metadata(&lib, id).unwrap()["title"], "Café 東京");
+    edit(&lib, id, &fields(&[("author_sort", "Park, Elena")]), None).unwrap();
+    let updated = fs::read_to_string(&path).unwrap();
+    assert!(updated.contains(r#"name="vendor:shelf" content="旅""#));
+    let parsed = bindery_formats::read_opf_metadata(&path).unwrap();
+    assert_eq!(parsed.title, "Café 東京");
+    assert_eq!(parsed.author_sort.as_deref(), Some("Park, Elena"));
+}
+
+#[test]
 fn stored_gpm_template_modules_and_database_functions_work_in_computed_columns() {
     let (dir, lib) = new_library();
     custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();

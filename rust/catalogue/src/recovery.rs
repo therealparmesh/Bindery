@@ -5,8 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -35,11 +34,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
         .modified()?
         .duration_since(UNIX_EPOCH)?
         .as_secs_f64();
-    let mut xml = String::new();
-    file.take(16 * 1024 * 1024 + 1).read_to_string(&mut xml)?;
-    if xml.len() > 16 * 1024 * 1024 {
-        return Err("Metadata file exceeds 16 MiB".into());
-    }
+    let xml = bindery_formats::read_opf_text(file)?;
     let doc = Document::parse(&xml)?;
     let mi = doc
         .root_element()
@@ -108,10 +103,9 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     if record != Some(id) {
         return Err(format!("OPF book ID {record:?} differs from the folder ID {id}").into());
     }
-    let opf_meta = bindery_formats::read_opf_metadata(&path)?;
-    let identifiers = opf_meta.identifiers.clone();
-    let (mut fields, _) = Import::from(opf_meta).into_edit();
-    fields.remove("identifiers");
+    let mut opf_meta = bindery_formats::metadata_from_opf_node(mi);
+    let identifiers = std::mem::take(&mut opf_meta.identifiers);
+    let (fields, _) = Import::from(opf_meta).into_edit();
     Ok(Book {
         id,
         dir,

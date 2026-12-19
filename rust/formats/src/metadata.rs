@@ -1,7 +1,12 @@
 //! Read EPUB 2/3 container and package metadata without expanding the book to disk.
 use percent_encoding::percent_decode_str;
 use roxmltree::{Document, Node};
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Read},
+    path::Path,
+};
 use zip::ZipArchive;
 
 #[derive(Clone, Debug, Default)]
@@ -448,7 +453,8 @@ pub(crate) fn bcp47_or_short(raw: &str) -> String {
     })
 }
 
-pub(crate) fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
+/// Read an OPF metadata element without opening external cover resources.
+pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
     let epub3 = node
         .document()
         .root_element()
@@ -839,21 +845,21 @@ fn html_languages(book: &ebook_rs::Book) -> Vec<String> {
     declared
 }
 
-pub(crate) fn read_opf_text(path: &Path) -> Result<String, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
+/// Read a bounded standalone OPF, respecting the XML encoding declaration and BOM.
+pub fn read_opf_text(file: File) -> io::Result<String> {
     let mut bytes = Vec::new();
-    file.take(XML_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    file.take(XML_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > XML_LIMIT {
-        return Err("OPF is too large".into());
+        return Err(io::Error::other("OPF is too large"));
     }
-    crate::decode_xml_text(&bytes, "OPF")
+    crate::decode_xml_text(&bytes, "OPF").map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Read a standalone OPF, including metadata-only recovery files without a spine or manifest.
 pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
-    let source = read_opf_text(path)?;
+    let source = File::open(path)
+        .and_then(read_opf_text)
+        .map_err(|e| e.to_string())?;
     let doc = parse_xml_dtd(&source).map_err(|e| e.to_string())?;
     let node = doc
         .descendants()

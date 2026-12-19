@@ -30,8 +30,9 @@ mod search_text;
 pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
 pub use kepub::unkepubify_staged;
 pub use metadata::{
-    BookMetadata, epub_has_encrypted_content, package_path as epub_package_path, read_metadata,
-    read_opf_metadata, resolve as resolve_package_href,
+    BookMetadata, epub_has_encrypted_content, opf_metadata as metadata_from_opf_node,
+    package_path as epub_package_path, read_metadata, read_opf_metadata, read_opf_text,
+    resolve as resolve_package_href,
 };
 pub use search_text::searchable_text;
 
@@ -204,7 +205,7 @@ fn check_oeb_destination(dir: &Path) -> io::Result<()> {
     {
         return Err(invalid());
     }
-    let text = metadata::read_opf_text(&opf).map_err(io::Error::other)?;
+    let text = read_opf_text(fs::File::open(&opf)?)?;
     let doc = metadata::parse_xml_dtd(&text).map_err(io::Error::other)?;
     let manifest = doc
         .root_element()

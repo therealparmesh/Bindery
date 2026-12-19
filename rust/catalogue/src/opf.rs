@@ -134,6 +134,7 @@ fn managed(n: Node<'_, '_>) -> bool {
                     | "calibre:rating"
                     | "calibre:timestamp"
                     | "calibre:title_sort"
+                    | "calibre:author_sort"
                     | "calibre:author_link_map"
                     | "calibre:link_maps"
             )
@@ -218,7 +219,7 @@ pub(crate) fn export_cover(xml: &str, name: Option<&str>) -> Result<String> {
 pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
     let info = read_metadata(db, id)?;
     let path = crate::journal::path_inside(dir, Path::new("metadata.opf"))?;
-    let source = match fs::read_to_string(path) {
+    let source = match fs::File::open(path).and_then(bindery_formats::read_opf_text) {
         Ok(s) => s,
         Err(e)
             if matches!(
@@ -230,18 +231,17 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
         }
         Err(e) => return Err(e.into()),
     };
-    let source = match Document::parse(&source) {
+    let (source, doc) = match Document::parse(&source) {
         Ok(doc)
             if doc
                 .root_element()
                 .children()
                 .any(|n| n.tag_name().name() == "metadata") =>
         {
-            source
+            (source.as_str(), doc)
         }
-        _ => EMPTY.into(),
+        _ => (EMPTY, Document::parse(EMPTY)?),
     };
-    let doc = Document::parse(&source)?;
     let root = doc.root_element();
     let metadata = root
         .children()
@@ -291,7 +291,7 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
     }
     let mut edits = vec![(
         metadata.range(),
-        replace_children(&source, metadata, &contents, |n| {
+        replace_children(source, metadata, &contents, |n| {
             managed(n)
                 || n.attribute("name").is_some_and(|v| {
                     v.starts_with("calibre:user_metadata:") || v == "calibre:annotation"
@@ -306,7 +306,7 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
     if let Some(guide) = root.children().find(|n| n.tag_name().name() == "guide") {
         edits.push((
             guide.range(),
-            replace_children(&source, guide, &cover, |n| {
+            replace_children(source, guide, &cover, |n| {
                 n.tag_name().name() == "reference" && n.attribute("type") == Some("cover")
             })?,
         ));
@@ -316,10 +316,19 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
             .ok_or("Invalid OPF package")?;
         edits.push((end..end, format!("<guide xmlns=\"{OPF}\">{cover}</guide>")));
     }
-    let mut result = source.clone();
+    let mut result = source.to_owned();
     edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
     for (range, text) in edits {
         result.replace_range(range, &text);
+    }
+    // Backups and exports are UTF-8 even if another editor wrote the original OPF.
+    static ENCODING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^<\?xml\s+[^?]*\bencoding\s*=\s*["']([^"']+)["']"#).unwrap()
+    });
+    if let Some(label) = ENCODING.captures(&result).and_then(|c| c.get(1))
+        && !label.as_str().eq_ignore_ascii_case("utf-8")
+    {
+        result.replace_range(label.range(), "UTF-8");
     }
     Ok(result.into_bytes())
 }
