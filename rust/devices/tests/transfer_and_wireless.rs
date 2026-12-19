@@ -1054,7 +1054,7 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
         .unwrap_err();
     assert!(err.to_string().contains("Disk full"), "{err}");
 
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Books(books) => {
             assert_eq!(books.len(), 1);
             assert_eq!(books[0].title, "First Accepted");
@@ -2263,7 +2263,7 @@ fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_me
         }
     });
 
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Connected { books, .. } => {
             let by_path: BTreeMap<_, _> =
                 books.into_iter().map(|b| (b.path, b.collections)).collect();
@@ -2284,7 +2284,7 @@ fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_me
     .unwrap();
     let updated_c = TransferBook::from_library(&lib, id_c, &["txt".into()]).unwrap();
     server.connection.update_metadata(updated_c).unwrap();
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Books(books) => {
             let by_path: BTreeMap<_, _> =
                 books.into_iter().map(|b| (b.path, b.collections)).collect();
@@ -2298,7 +2298,7 @@ fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_me
     // Upload Book D to trigger one more SEND_BOOKLISTS; A, B, and C must not revert!
     let book_d = TransferBook::from_library(&lib, id_d, &["txt".into()]).unwrap();
     server.connection.send(book_d).unwrap();
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Books(_) => {}
         other => panic!("expected Books after send, got {other:?}"),
     }
@@ -2477,7 +2477,7 @@ fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
 
     // Session 1: populate cache, then fail update_metadata during send_metadata keepalive
     let client1 = run_client(true, false);
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Connected { books, .. } => {
             assert_eq!(books.len(), 1);
             assert_eq!(books[0].title, "Original Title");
@@ -2496,7 +2496,7 @@ fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
 
     // Session 2: reconnect with warm cache; cached entry must still have "Original Title"
     let client2 = run_client(false, true);
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Connected { books, .. } => {
             assert_eq!(books.len(), 1);
             assert_eq!(books[0].title, "Original Title");

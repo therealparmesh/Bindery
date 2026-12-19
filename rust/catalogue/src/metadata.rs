@@ -1206,11 +1206,17 @@ pub fn read_import(source: &Path) -> (Import, Option<String>) {
         ),
     };
     if mi.title.trim().is_empty() {
-        mi.title = source
+        let stem = source
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
-            .into();
+            .trim()
+            .to_owned();
+        mi.title = if stem.is_empty() {
+            "Unknown".into()
+        } else {
+            stem
+        };
     }
     (mi, warning)
 }

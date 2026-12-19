@@ -702,39 +702,15 @@ impl State {
 
     pub(crate) fn import_folder_recursive(&mut self, dir: &Path) {
         let dir = dir.to_path_buf();
+        let root = self.root();
         self.run("Scanning folder for ebooks…", move || {
-            let mut files = Vec::new();
-            let mut stack = vec![dir.clone()];
-            while let Some(cur) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&cur) else {
-                    continue;
-                };
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_dir() {
-                        if !entry.file_name().to_string_lossy().starts_with('.') {
-                            stack.push(path);
-                        }
-                    } else if ft.is_file()
-                        && let Some(ext) = path.extension().and_then(|e| e.to_str())
-                        && bindery_formats::INPUT_FORMATS
-                            .iter()
-                            .any(|i| i.eq_ignore_ascii_case(ext))
-                    {
-                        files.push(path);
-                    }
-                }
-            }
+            let files = collect_folder_books(&dir, root.as_deref())?;
             if files.is_empty() {
                 return Ok(Update::Notice(
                     format!("No supported ebook files found in {}.", dir.display()),
                     theme::StatusLevel::Error,
                 ));
             }
-            files.sort();
             Ok(Update::FolderFilesFound(files))
         });
     }
@@ -1112,7 +1088,14 @@ impl State {
     }
 
     pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
-        if self.library.is_some() && !self.busy && !files.is_empty() && self.can_leave_editor() {
+        if self.busy || files.is_empty() {
+            return;
+        }
+        if self.library.is_none() {
+            self.set_info("Open or create a library before adding books.");
+            return;
+        }
+        if self.can_leave_editor() {
             self.leave_transient_screens();
             self.close_tools();
             self.close_devices();
@@ -2197,6 +2180,63 @@ fn main() {
         app = app.menu_item(item);
     }
     app.run();
+}
+
+pub(crate) fn is_importable_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("kfx-zip")
+        || bindery_formats::INPUT_FORMATS
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case(ext))
+}
+
+pub(crate) fn collect_folder_books(
+    dir: &Path,
+    library_root: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let canonical_root = library_root.and_then(|r| r.canonicalize().ok());
+    let canonical_dir = dir
+        .canonicalize()
+        .map_err(|e| format!("Could not open folder {}: {e}", dir.display()))?;
+    if let Some(lib_root) = &canonical_root
+        && canonical_dir.starts_with(lib_root)
+    {
+        return Err(
+            "That folder is inside the active library. Choose a folder outside the library to import books."
+                .into(),
+        );
+    }
+    let root_entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("Could not read folder {}: {e}", dir.display()))?;
+    let mut files = Vec::new();
+    let mut stack: Vec<std::fs::ReadDir> = vec![root_entries];
+    while let Some(rd) = stack.pop() {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                if let Some(lib_root) = &canonical_root
+                    && path.canonicalize().is_ok_and(|p| p.starts_with(lib_root))
+                {
+                    continue;
+                }
+                if let Ok(sub) = std::fs::read_dir(&path) {
+                    stack.push(sub);
+                }
+            } else if ft.is_file()
+                && let Some(ext) = path.extension().and_then(|e| e.to_str())
+                && is_importable_extension(ext)
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 pub(crate) fn format_is_convertible(name: &str) -> bool {
