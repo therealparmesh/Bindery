@@ -3449,6 +3449,11 @@ fn oeb_export_keeps_source_and_unrelated_directories_intact() {
     let result = bindery_formats::convert_with_options(&inside, &existing, &Default::default());
     assert!(inside.is_file(), "conversion deleted its own input");
     assert!(result.is_err());
+
+    // A previous export may now contain the reader's own files.
+    let result = convert(&source, &existing);
+    assert_eq!(fs::read(&inside).unwrap(), fs::read(&source).unwrap());
+    assert!(result.is_err());
 }
 
 #[test]

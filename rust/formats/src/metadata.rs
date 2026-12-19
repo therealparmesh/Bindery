@@ -837,8 +837,7 @@ fn html_languages(book: &ebook_rs::Book) -> Vec<String> {
     declared
 }
 
-/// Read a standalone OPF, including metadata-only recovery files without a spine or manifest.
-pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
+pub(crate) fn read_opf_text(path: &Path) -> Result<String, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(XML_LIMIT + 1)
@@ -847,7 +846,12 @@ pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
     if bytes.len() as u64 > XML_LIMIT {
         return Err("OPF is too large".into());
     }
-    let source = decode_xml(&bytes, "OPF")?.0;
+    crate::decode_xml_text(&bytes, "OPF")
+}
+
+/// Read a standalone OPF, including metadata-only recovery files without a spine or manifest.
+pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
+    let source = read_opf_text(path)?;
     let doc = parse_xml_dtd(&source).map_err(|e| e.to_string())?;
     let node = doc
         .descendants()

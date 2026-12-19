@@ -187,24 +187,62 @@ fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+// A directory swap removes the entire old tree. A content.opf alone is not
+// proof that every file in the folder belongs to the exported book.
+fn check_oeb_destination(dir: &Path) -> io::Result<()> {
+    let invalid =
+        || io::Error::other("Choose an empty folder or an OEB export without unrelated files.");
+    if fs::read_dir(dir)?.next().transpose()?.is_none() {
+        return Ok(());
+    }
+    let opf = dir.join("content.opf");
+    if dir.join("metadata.db").try_exists()?
+        || !fs::symlink_metadata(&opf).is_ok_and(|m| m.is_file())
+    {
+        return Err(invalid());
+    }
+    let text = metadata::read_opf_text(&opf).map_err(io::Error::other)?;
+    let doc = metadata::parse_xml_dtd(&text).map_err(io::Error::other)?;
+    let manifest = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("manifest"))
+        .ok_or_else(invalid)?;
+    let mut files = std::collections::HashSet::from([opf]);
+    for item in manifest.children().filter(|n| n.has_tag_name("item")) {
+        if let Some(path) = item
+            .attribute("href")
+            .and_then(|s| metadata::resolve("content.opf", s))
+        {
+            files.insert(dir.join(path));
+        }
+    }
+    let mut pending = vec![dir.to_owned()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() && files.iter().any(|f| f.starts_with(&path)) {
+                pending.push(path);
+            } else if !kind.is_file() || !files.contains(&path) {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> {
     let parent = destination_parent(destination);
     let backup_dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let backup_path = backup_dir.path().join("previous");
     let had_existing = match fs::symlink_metadata(destination) {
         Ok(meta) => {
-            // Replacing a directory recursively removes its previous contents.
-            // Only replace empty folders or a previous OEB export.
-            if !meta.is_dir()
-                || destination.join("metadata.db").exists()
-                || (!destination.join("content.opf").is_file()
-                    && fs::read_dir(destination)
-                        .map_err(|e| e.to_string())?
-                        .next()
-                        .is_some())
-            {
+            if !meta.is_dir() {
                 return Err("Choose an empty folder or an existing OEB export.".into());
             }
+            check_oeb_destination(destination).map_err(|e| e.to_string())?;
             fs::rename(destination, &backup_path)
                 .map_err(|e| format!("Could not stage existing OEB destination: {e}"))?;
             true

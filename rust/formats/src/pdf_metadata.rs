@@ -164,9 +164,6 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
         if let Some(value) = fields.get(key) {
             if value.trim().is_empty() {
                 properties.remove(pdf_key.as_bytes());
-                if key == "tags" {
-                    properties.remove(b"Subject");
-                }
             } else {
                 let stored = if key == "authors" {
                     crate::edit::join_authors(crate::edit::split_authors(value))
@@ -174,9 +171,9 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
                     value.clone()
                 };
                 properties.set(pdf_key, lopdf::text_string(&stored));
-                if key == "tags" {
-                    properties.remove(b"Subject");
-                }
+            }
+            if key == "tags" {
+                properties.remove(b"Subject");
             }
         }
     }
