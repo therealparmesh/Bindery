@@ -195,7 +195,6 @@ fn test_providers() -> (
         config: dir.path().join("config"),
         now: Arc::new(|| std::time::UNIX_EPOCH + Duration::from_secs(1000)),
         sleep: Arc::new(move |d| w.lock().unwrap().push(d)),
-        db_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     (dir, providers, waits)
 }

@@ -760,7 +760,7 @@ fn find_closing_brace(s: &str) -> Option<usize> {
         let mut quote: Option<char> = None;
         let mut parens = 0usize;
         let mut brace_depth = 0usize;
-        let mut chars = s.char_indices().peekable();
+        let mut chars = s.char_indices();
         while let Some((i, c)) = chars.next() {
             if let Some(q) = quote {
                 if c == '\\' {

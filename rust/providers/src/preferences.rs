@@ -3,9 +3,9 @@ use crate::Providers;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 pub const SOURCES: &[&str] = &[
@@ -147,133 +147,6 @@ fn write_calibre_set(items: &BTreeSet<String>) -> Value {
     })
 }
 
-fn bindery_state_dir() -> PathBuf {
-    env::var_os("BINDERY_CONFIG_DIRECTORY")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::http::platform_config_base().map(|p| p.join("bindery")))
-        .unwrap_or_else(|| env::temp_dir().join("bindery-state"))
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    let mut normal_depth = 0usize;
-    let mut has_root = false;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => {
-                out.push(p.as_os_str());
-                normal_depth = 0;
-            }
-            Component::RootDir => {
-                out.push(comp.as_os_str());
-                has_root = true;
-                normal_depth = 0;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normal_depth > 0 {
-                    out.pop();
-                    normal_depth -= 1;
-                } else if !has_root {
-                    out.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(part) => {
-                out.push(part);
-                normal_depth += 1;
-            }
-        }
-    }
-    out
-}
-
-fn canonicalize_for_lock(path: &Path) -> PathBuf {
-    use std::path::Component;
-    if path.as_os_str().is_empty() {
-        return PathBuf::new();
-    }
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    let comps: Vec<Component<'_>> = path.components().collect();
-    let mut probe = PathBuf::new();
-    let mut existing: Option<(PathBuf, usize)> = None;
-    for (i, comp) in comps.iter().enumerate() {
-        probe.push(comp.as_os_str());
-        if matches!(comp, Component::Prefix(_)) {
-            continue;
-        }
-        if let Ok(canon) = probe.canonicalize() {
-            existing = Some((canon, i + 1));
-        } else {
-            break;
-        }
-    }
-    let (mut base, rest) = match existing {
-        Some((canon, idx)) => (canon, &comps[idx..]),
-        None => {
-            let has_anchor = comps
-                .iter()
-                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
-            if !has_anchor && let Ok(canon) = Path::new(".").canonicalize() {
-                (canon, comps.as_slice())
-            } else {
-                return normalize_lexical(path);
-            }
-        }
-    };
-    let mut tail_path = PathBuf::new();
-    for comp in rest {
-        tail_path.push(comp.as_os_str());
-    }
-    let normalized_tail = normalize_lexical(&tail_path);
-    for comp in normalized_tail.components() {
-        match comp {
-            Component::CurDir | Component::RootDir => {}
-            Component::ParentDir => {
-                base.pop();
-            }
-            Component::Normal(part) => base.push(part),
-            Component::Prefix(p) => base.push(p.as_os_str()),
-        }
-    }
-    base.canonicalize().unwrap_or(base)
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// Acquire an advisory lock for a config file inside Bindery's state `locks/` directory
-/// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of `~/.config/calibre`.
-pub(crate) fn acquire_config_lock(path: &Path) -> std::io::Result<fs::File> {
-    let canonical = canonicalize_for_lock(path);
-    let hash = fnv1a64(canonical.as_os_str().as_encoded_bytes());
-    let filename = format!("prov-{hash:016x}.lock");
-    let open_in = |dir: PathBuf| -> std::io::Result<fs::File> {
-        fs::create_dir_all(&dir)?;
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(&filename))?;
-        f.lock()?;
-        Ok(f)
-    };
-    match open_in(bindery_state_dir().join("locks")) {
-        Ok(f) => Ok(f),
-        Err(_) => open_in(env::temp_dir().join("bindery-locks")),
-    }
-}
-
 pub(crate) fn edit_json_object(
     path: &Path,
     change: impl FnOnce(&mut Map<String, Value>),
@@ -282,7 +155,7 @@ pub(crate) fn edit_json_object(
         .parent()
         .ok_or_else(|| "Missing configuration directory".to_owned())?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let _lock = acquire_config_lock(path).map_err(|e| e.to_string())?;
+    let _lock = crate::state::acquire_path_lock("prov", path).map_err(|e| e.to_string())?;
     let mut obj: Map<String, Value> = match fs::read(path) {
         Ok(bytes) if std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) => Map::new(),
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -302,7 +175,7 @@ pub(crate) fn edit_json_object(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::sync::Arc;
     use std::time::Duration;
 
     struct DummyWire;
@@ -324,7 +197,6 @@ mod tests {
             config: dir.path().join("config"),
             now: Arc::new(std::time::SystemTime::now),
             sleep: Arc::new(|_: Duration| {}),
-            db_ready: Arc::new(AtomicBool::new(false)),
         };
         let mut prefs = MetadataSourcePrefs::load(&providers);
         assert_eq!(prefs.amazon_domain, "com");
@@ -383,7 +255,6 @@ mod tests {
             config: dir.path().join("config"),
             now: Arc::new(std::time::SystemTime::now),
             sleep: Arc::new(|_: Duration| {}),
-            db_ready: Arc::new(AtomicBool::new(false)),
         };
 
         let mut prefs = MetadataSourcePrefs::load(&providers);
@@ -419,50 +290,5 @@ mod tests {
         fs::write(&corrupt, b"   {not valid").unwrap();
         assert!(edit_json_object(&corrupt, |_| {}).is_err());
         assert_eq!(fs::read(&corrupt).unwrap(), b"   {not valid");
-    }
-
-    #[test]
-    fn canonicalize_for_lock_resolves_longest_ancestor_and_bare_filenames() {
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("missing_a/missing_b/file.json");
-        let before = canonicalize_for_lock(&nested);
-        fs::create_dir_all(nested.parent().unwrap()).unwrap();
-        fs::write(&nested, b"{}").unwrap();
-        let after = canonicalize_for_lock(&nested);
-        assert_eq!(before, after);
-
-        let bare = canonicalize_for_lock(Path::new("nonexistent-bindery-lock-test.json"));
-        assert_eq!(
-            bare,
-            Path::new(".")
-                .canonicalize()
-                .unwrap()
-                .join("nonexistent-bindery-lock-test.json")
-        );
-
-        let missing_dotdot = dir.path().join("missing/sub/../file.json");
-        let missing_direct = dir.path().join("missing/file.json");
-        assert_eq!(
-            canonicalize_for_lock(&missing_dotdot),
-            canonicalize_for_lock(&missing_direct)
-        );
-
-        let tmp_missing_dotdot = PathBuf::from("/tmp/bindery-missing-providers/sub/../file.json");
-        let tmp_missing_direct = PathBuf::from("/tmp/bindery-missing-providers/file.json");
-        assert_eq!(
-            canonicalize_for_lock(&tmp_missing_dotdot),
-            canonicalize_for_lock(&tmp_missing_direct)
-        );
-
-        // Tail `..` climbing above the missing directory into the canonicalized ancestor.
-        let climb = dir.path().join("missing/../../sibling.json");
-        let expected_climb = dir
-            .path()
-            .canonicalize()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("sibling.json");
-        assert_eq!(canonicalize_for_lock(&climb), expected_climb);
     }
 }

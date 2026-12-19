@@ -88,7 +88,6 @@ fn run(replies: Vec<Reply>) -> Run {
             let w = waits.clone();
             Arc::new(move |d| w.lock().unwrap().push(d))
         },
-        db_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     Run {
         api,
@@ -98,6 +97,14 @@ fn run(replies: Vec<Reply>) -> Run {
         dir,
     }
 }
+#[test]
+fn provider_recreates_its_database_after_cache_cleanup() {
+    let r = run(vec![]);
+    r.api.pace_search("google").unwrap();
+    fs::remove_dir_all(&r.api.cache).unwrap();
+    r.api.pace_search("google").unwrap();
+}
+
 fn query(source: &str, ids: &[(&str, &str)]) -> Lookup {
     Lookup {
         title: "Night Harbor".into(),

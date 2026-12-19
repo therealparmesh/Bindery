@@ -158,12 +158,9 @@ pub fn library(root: &Path) -> Result<Report> {
             issue(&mut report, "invalid_authors", &author, &rel);
             continue;
         }
-        let children = match fs::read_dir(entry.path()) {
-            Ok(entries) => entries,
-            Err(_) => {
-                issue(&mut report, "failed_folders", &author, &rel);
-                continue;
-            }
+        let Ok(children) = fs::read_dir(entry.path()) else {
+            issue(&mut report, "failed_folders", &author, &rel);
+            continue;
         };
         let mut has_books = false;
         for child in children {

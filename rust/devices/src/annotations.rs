@@ -595,12 +595,10 @@ mod tests {
         assert_eq!(read_sidecars(&root, &[]).1.len(), 1);
     }
 
-    #[test]
-    fn imports_kobo_sqlite_and_kindle_clippings_into_library() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("Lib");
+    fn dune_library(dir: &Path) -> (std::path::PathBuf, i64) {
+        let lib = dir.join("Lib");
         bindery_catalogue::create(&lib).unwrap();
-        let src = dir.path().join("dune.epub");
+        let src = dir.join("dune.epub");
         fs::write(&src, b"dummy").unwrap();
         let book_id = bindery_catalogue::add(
             &lib,
@@ -612,6 +610,13 @@ mod tests {
             },
         )
         .unwrap();
+        (lib, book_id)
+    }
+
+    #[test]
+    fn imports_kobo_sqlite_and_kindle_clippings_into_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, book_id) = dune_library(dir.path());
 
         let dev = dir.path().join("Reader");
         fs::create_dir_all(dev.join(".kobo")).unwrap();
@@ -883,20 +888,7 @@ mod tests {
     #[test]
     fn kindle_multiple_notes_at_same_location_do_not_collide() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("Lib");
-        bindery_catalogue::create(&lib).unwrap();
-        let src = dir.path().join("dune.epub");
-        fs::write(&src, b"dummy").unwrap();
-        let book_id = bindery_catalogue::add(
-            &lib,
-            &src,
-            &bindery_catalogue::Import {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (lib, book_id) = dune_library(dir.path());
 
         let dev = dir.path().join("Kindle");
         fs::create_dir_all(dev.join("documents")).unwrap();
@@ -929,20 +921,7 @@ mod tests {
     #[test]
     fn koreader_edge_cases_timestamps_and_bookmark_invariants() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("Lib");
-        bindery_catalogue::create(&lib).unwrap();
-        let src = dir.path().join("dune.epub");
-        fs::write(&src, b"dummy").unwrap();
-        let book_id = bindery_catalogue::add(
-            &lib,
-            &src,
-            &bindery_catalogue::Import {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (lib, book_id) = dune_library(dir.path());
 
         let dev = dir.path().join("Device");
         fs::create_dir_all(dev.join(".kobo")).unwrap();
@@ -1086,20 +1065,7 @@ mod tests {
     #[test]
     fn imports_non_utf8_kindle_clippings_and_legacy_kobo_content_type_16() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("Lib");
-        bindery_catalogue::create(&lib).unwrap();
-        let src = dir.path().join("dune.epub");
-        fs::write(&src, b"dummy").unwrap();
-        let book_id = bindery_catalogue::add(
-            &lib,
-            &src,
-            &bindery_catalogue::Import {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (lib, book_id) = dune_library(dir.path());
 
         let dev = dir.path().join("Reader");
         fs::create_dir_all(dev.join(".kobo")).unwrap();
@@ -1142,20 +1108,7 @@ mod tests {
     #[test]
     fn imports_non_utf8_koreader_sidecar_and_rejects_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("Lib");
-        bindery_catalogue::create(&lib).unwrap();
-        let src = dir.path().join("dune.epub");
-        fs::write(&src, b"dummy").unwrap();
-        let book_id = bindery_catalogue::add(
-            &lib,
-            &src,
-            &bindery_catalogue::Import {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (lib, book_id) = dune_library(dir.path());
 
         let dev = dir.path().join("Reader");
         fs::create_dir_all(dev.join("Dune.sdr")).unwrap();

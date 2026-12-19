@@ -12,6 +12,46 @@ static FONTS: LazyLock<Mutex<FontSystem>> = LazyLock::new(|| {
     Mutex::new(fs)
 });
 
+/// Crop near-uniform margins using the top-left pixel as the reference.
+/// Return None when there is no meaningful crop, so callers can avoid rewriting the cover.
+pub fn trim(img: &image::DynamicImage) -> Option<image::DynamicImage> {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    if w < 3 || h < 3 {
+        return None;
+    }
+    let bg = img.get_pixel(0, 0).0;
+    let similar = |x, y| {
+        let px = img.get_pixel(x, y).0;
+        px[0].abs_diff(bg[0]) <= 18 && px[1].abs_diff(bg[1]) <= 18 && px[2].abs_diff(bg[2]) <= 18
+    };
+    let mut top = 0u32;
+    while top < h && (0..w).all(|x| similar(x, top)) {
+        top += 1;
+    }
+    if top == h {
+        return None;
+    }
+    let mut bottom = h - 1;
+    while bottom > top && (0..w).all(|x| similar(x, bottom)) {
+        bottom -= 1;
+    }
+    let mut left = 0u32;
+    while left < w && (top..=bottom).all(|y| similar(left, y)) {
+        left += 1;
+    }
+    let mut right = w - 1;
+    while right > left && (top..=bottom).all(|y| similar(right, y)) {
+        right -= 1;
+    }
+    let nw = right - left + 1;
+    let nh = bottom - top + 1;
+    if nw == w && nh == h {
+        return None;
+    }
+    Some(img.crop_imm(left, top, nw, nh))
+}
+
 fn draw_text(
     image: &mut RgbImage,
     fonts: &mut FontSystem,

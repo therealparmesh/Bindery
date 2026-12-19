@@ -318,7 +318,7 @@ fn visibility(s: &State, p: Palette) -> El {
                     "archives" => vis.show_archived_books = !enabled,
                     "previews" => vis.show_previews = !enabled,
                     _ => vis.show_recommendations = !enabled,
-                };
+                }
             },
         )));
     }

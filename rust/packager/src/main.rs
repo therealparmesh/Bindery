@@ -6,7 +6,7 @@ mod tar;
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zip::write::SimpleFileOptions;
@@ -478,6 +478,13 @@ fn package_macos(
     Ok(())
 }
 
+// A second build may have published its output while this one was running.
+fn publish_archive(staged: PathBuf, destination: &Path) -> Result<(), String> {
+    tempfile::TempPath::try_from_path(staged)
+        .and_then(|path| path.persist_noclobber(destination).map_err(|e| e.error))
+        .map_err(|e| format!("Could not publish {}: {e}", destination.display()))
+}
+
 fn package_linux(
     rust: &Path,
     root: &Path,
@@ -536,7 +543,7 @@ fn package_linux(
         (&binary, "bindery", 0o755),
     ];
     tar::write_tar_gz(&temp_archive, &folder, &entries).map_err(|e| e.to_string())?;
-    fs::rename(&temp_archive, &archive).map_err(|e| e.to_string())?;
+    publish_archive(temp_archive, &archive)?;
     println!("{}", archive.display());
     Ok(())
 }
@@ -561,68 +568,52 @@ fn package_windows(
     }
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
-    let stage = scratch.path().join(&name);
-    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-
     let exe = match bin_dir {
         Some(dir) => dir.join("bindery.exe"),
         None => build_desktop(rust, Some(&target), true, offline)?,
     };
     check_pe32_plus(&exe, arch)?;
-    fs::copy(&exe, stage.join("bindery.exe")).map_err(|e| e.to_string())?;
-    notices::write_notices(
-        rust,
-        &stage.join("Third-party notices.txt"),
-        Some(&target),
-        offline,
-    )?;
-    fs::copy(root.join("LICENSE"), stage.join("LICENSE")).map_err(|e| e.to_string())?;
-    fs::copy(
-        rust.join("formats/assets/Inter-LICENSE.txt"),
-        stage.join("Inter-LICENSE.txt"),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        stage.join("README.txt"),
-        windows_readme(arch).replace('\n', "\r\n").as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    let notices = scratch.path().join("Third-party notices.txt");
+    notices::write_notices(rust, &notices, Some(&target), offline)?;
+    let readme = scratch.path().join("README.txt");
+    fs::write(&readme, windows_readme(arch).replace('\n', "\r\n")).map_err(|e| e.to_string())?;
 
     let archive = scratch.path().join("package.zip");
-    {
-        let mut z = ZipWriter::new(File::create(&archive).map_err(|e| e.to_string())?);
-        let opts = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(6));
-        let mut files: Vec<PathBuf> = fs::read_dir(&stage)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        files.sort();
-        for path in files {
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("invalid staged file name")?;
-            z.start_file(fname, opts).map_err(|e| e.to_string())?;
-            z.write_all(&fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        }
-        z.finish().map_err(|e| e.to_string())?;
-    }
-    // Verify every ZIP entry reads back cleanly (CRC + deflate integrity check).
-    {
-        let mut z = ZipArchive::new(File::open(&archive).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        let mut sink = Vec::new();
-        for i in 0..z.len() {
-            let mut item = z.by_index(i).map_err(|e| e.to_string())?;
-            sink.clear();
-            item.read_to_end(&mut sink).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::rename(&archive, &output).map_err(|e| e.to_string())?;
+    write_zip(
+        &archive,
+        &[
+            (
+                "Inter-LICENSE.txt",
+                rust.join("formats/assets/Inter-LICENSE.txt"),
+            ),
+            ("LICENSE", root.join("LICENSE")),
+            ("README.txt", readme),
+            ("Third-party notices.txt", notices),
+            ("bindery.exe", exe),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    publish_archive(archive, &output)?;
     println!("{}", output.display());
+    Ok(())
+}
+
+fn write_zip(archive: &Path, entries: &[(&str, PathBuf)]) -> zip::result::ZipResult<()> {
+    let mut writer = ZipWriter::new(File::create(archive)?);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(6));
+    for (name, path) in entries {
+        let mut file = File::open(path)?;
+        writer.start_file(*name, opts)?;
+        io::copy(&mut file, &mut writer)?;
+    }
+    drop(writer.finish()?);
+    // Read every entry to EOF to verify its CRC without buffering the executable.
+    let mut zip = ZipArchive::new(File::open(archive)?)?;
+    for i in 0..zip.len() {
+        io::copy(&mut zip.by_index(i)?, &mut io::sink())?;
+    }
     Ok(())
 }
 
@@ -1023,6 +1014,21 @@ mod tests {
                 .map(str::to_owned),
         );
         assert!(bad_linux.unwrap_err().contains("unsupported Linux target"));
+    }
+
+    #[test]
+    fn archives_require_every_input_and_preserve_concurrent_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("stage.zip");
+        let output = dir.path().join("out.zip");
+        let exe = dir.path().join("bindery.exe");
+        let entries = [("bindery.exe", exe.clone())];
+        assert!(write_zip(&staged, &entries).is_err());
+        fs::write(&exe, b"application").unwrap();
+        write_zip(&staged, &entries).unwrap();
+        fs::write(&output, b"another build").unwrap();
+        assert!(publish_archive(staged, &output).is_err());
+        assert_eq!(fs::read(output).unwrap(), b"another build");
     }
 
     #[test]

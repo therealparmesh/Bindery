@@ -1,6 +1,6 @@
 //! Shared author conventions for Kindle EXTH and KFX metadata.
 use regex::Regex;
-use std::{env, fs, path::PathBuf, sync::LazyLock};
+use std::{fs, sync::LazyLock};
 
 static AUTHOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^,]+?)\s*,\s+([^,]+)$").unwrap());
 
@@ -14,43 +14,8 @@ pub(crate) fn inverted_name(author: &str, copy: bool) -> Option<String> {
     })
 }
 
-fn config() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("BINDERY_CONFIG_DIRECTORY")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("CALIBRE_CONFIG_DIRECTORY").filter(|v| !v.is_empty()))
-    {
-        return Some(PathBuf::from(path));
-    }
-    let base = if cfg!(windows) {
-        env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|p| PathBuf::from(p).join("Library/Preferences"))
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|p| PathBuf::from(p).join(".config"))
-            })
-    }?;
-    let bindery = base.join("bindery");
-    if bindery.is_dir() {
-        return Some(bindery);
-    }
-    let calibre = base.join("calibre");
-    if calibre.is_dir() {
-        return Some(calibre);
-    }
-    Some(bindery)
-}
 pub(crate) fn copy_authors() -> bool {
-    let Some(dir) = config() else {
+    let Some(dir) = crate::config::config_dir() else {
         return false;
     };
     if let Ok(data) = fs::read(dir.join("tweaks.json"))

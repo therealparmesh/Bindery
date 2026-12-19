@@ -279,45 +279,22 @@ pub fn preview_search_replace(
     Ok(rows)
 }
 
-fn trim_cover_bytes(raw: &[u8]) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(raw)?;
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    if w < 3 || h < 3 {
-        return Ok(raw.to_vec());
-    }
-    let bg = rgb.get_pixel(0, 0).0;
-    let similar = |px: [u8; 3]| -> bool {
-        px[0].abs_diff(bg[0]) <= 18 && px[1].abs_diff(bg[1]) <= 18 && px[2].abs_diff(bg[2]) <= 18
+fn trim_cover_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    use image::{DynamicImage, ImageDecoder, ImageReader};
+    let mut decoder = ImageReader::new(std::io::Cursor::new(raw))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let Some(cropped) = bindery_formats::cover::trim(&image) else {
+        return Ok(None);
     };
-    let mut top = 0u32;
-    while top < h && (0..w).all(|x| similar(rgb.get_pixel(x, top).0)) {
-        top += 1;
-    }
-    if top == h {
-        return Ok(raw.to_vec());
-    }
-    let mut bottom = h - 1;
-    while bottom > top && (0..w).all(|x| similar(rgb.get_pixel(x, bottom).0)) {
-        bottom -= 1;
-    }
-    let mut left = 0u32;
-    while left < w && (top..=bottom).all(|y| similar(rgb.get_pixel(left, y).0)) {
-        left += 1;
-    }
-    let mut right = w - 1;
-    while right > left && (top..=bottom).all(|y| similar(rgb.get_pixel(right, y).0)) {
-        right -= 1;
-    }
-    let nw = right - left + 1;
-    let nh = bottom - top + 1;
-    if nw == w && nh == h {
-        return Ok(raw.to_vec());
-    }
-    let cropped = image::imageops::crop_imm(&rgb, left, top, nw, nh).to_image();
     let mut buf = std::io::Cursor::new(Vec::new());
-    cropped.write_to(&mut buf, image::ImageFormat::Jpeg)?;
-    Ok(buf.into_inner())
+    cropped
+        .into_rgb8()
+        .write_to(&mut buf, image::ImageFormat::Jpeg)?;
+    Ok(Some(buf.into_inner()))
 }
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
@@ -557,15 +534,14 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                     .as_ref()
                     .and_then(|l| l.books.iter().find(|b| b.id == id))
                     .and_then(|book| book.cover(root))
-                    .and_then(|path| std::fs::read(path).ok())
-                    .map(|raw| trim_cover_bytes(&raw));
+                    .map(|path| trim_cover_bytes(&std::fs::read(path)?))
+                    .transpose();
                 match trimmed {
-                    Some(Ok(bytes)) => Some(Some(bytes)),
-                    Some(Err(e)) => {
+                    Ok(bytes) => bytes.flatten().map(Some),
+                    Err(e) => {
                         report.errors.push(format!("Book #{id}: {e}"));
                         continue;
                     }
-                    None => None,
                 }
             }
             None => None,
@@ -1657,6 +1633,42 @@ mod tests {
     }
 
     #[test]
+    fn bulk_trim_leaves_uniform_covers_and_metadata_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "text").unwrap();
+        let mut cover = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(12, 16)
+            .write_to(&mut cover, image::ImageFormat::Jpeg)
+            .unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Plain".into(),
+                cover: Some(cover.into_inner()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = metadata(&root, id).unwrap();
+        let report = apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                cover: Some(CoverAction::Trim),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.errors.is_empty());
+        assert_eq!(report.updated, 0);
+        assert_eq!(metadata(&root, id).unwrap(), before);
+    }
+
+    #[test]
     fn trim_cover_bytes_handles_rgba_png_without_failing_jpeg_encode() {
         let mut rgba = image::RgbaImage::from_pixel(20, 20, image::Rgba([255, 255, 255, 255]));
         for y in 5..15 {
@@ -1666,7 +1678,7 @@ mod tests {
         }
         let mut png = std::io::Cursor::new(Vec::new());
         rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let trimmed = trim_cover_bytes(&png.into_inner()).unwrap();
+        let trimmed = trim_cover_bytes(&png.into_inner()).unwrap().unwrap();
         let decoded = image::load_from_memory(&trimmed).unwrap();
         assert_eq!(decoded.width(), 12);
         assert_eq!(decoded.height(), 10);

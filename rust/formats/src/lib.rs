@@ -12,6 +12,8 @@ pub use ebook_rs::kfx::ion as kfx_ion;
 /// XML document parser shared by ebook packages and device catalogues.
 pub use roxmltree as xml;
 
+#[path = "../../shared/config.rs"]
+mod config;
 mod docx_metadata;
 mod edit;
 mod fb2_metadata;

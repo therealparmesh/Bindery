@@ -100,41 +100,8 @@ pub fn crop(
 /// Automatically trim uniform or near-uniform outer margins from a cover image.
 pub fn trim(source: &Path, destination: &Path) -> Result<()> {
     let image = load(source)?;
-    let rgb = image.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    if w < 3 || h < 3 {
-        return save(&image, destination);
-    }
-    // Use the corner background color (top-left pixel) as the trim reference.
-    let bg = rgb.get_pixel(0, 0).0;
-    let similar = |px: [u8; 3]| -> bool {
-        px[0].abs_diff(bg[0]) <= 18 && px[1].abs_diff(bg[1]) <= 18 && px[2].abs_diff(bg[2]) <= 18
-    };
-
-    let mut top = 0u32;
-    while top < h && (0..w).all(|x| similar(rgb.get_pixel(x, top).0)) {
-        top += 1;
-    }
-    if top == h {
-        // Entire image is uniform — preserve original rather than producing a 0×0 image.
-        return save(&image, destination);
-    }
-    let mut bottom = h - 1;
-    while bottom > top && (0..w).all(|x| similar(rgb.get_pixel(x, bottom).0)) {
-        bottom -= 1;
-    }
-    let mut left = 0u32;
-    while left < w && (top..=bottom).all(|y| similar(rgb.get_pixel(left, y).0)) {
-        left += 1;
-    }
-    let mut right = w - 1;
-    while right > left && (top..=bottom).all(|y| similar(rgb.get_pixel(right, y).0)) {
-        right -= 1;
-    }
-
-    let nw = right - left + 1;
-    let nh = bottom - top + 1;
-    save(&image.crop_imm(left, top, nw, nh), destination)
+    let trimmed = bindery_formats::cover::trim(&image);
+    save(trimmed.as_ref().unwrap_or(&image), destination)
 }
 
 pub fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {

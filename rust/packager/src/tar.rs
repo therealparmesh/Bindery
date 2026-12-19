@@ -2,7 +2,7 @@
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -22,6 +22,13 @@ fn write_header<W: Write>(
     size: u64,
     is_dir: bool,
 ) -> io::Result<()> {
+    // The size field holds eleven octal digits plus a terminator.
+    if size >= 1 << 33 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file exceeds ustar size limit",
+        ));
+    }
     let mut header = [0u8; 512];
     let name_bytes = name.as_bytes();
     if name_bytes.len() <= 100 {
@@ -78,11 +85,16 @@ pub(crate) fn write_tar_gz(
     let mut gz = GzEncoder::new(file, Compression::new(6));
     write_header(&mut gz, &format!("{folder_name}/"), 0o755, 0, true)?;
     for &(src, rel, mode) in entries {
-        let bytes = fs::read(src)?;
+        let mut file = File::open(src)?;
+        let size = file.metadata()?.len();
         let tar_path = format!("{folder_name}/{rel}");
-        write_header(&mut gz, &tar_path, mode, bytes.len() as u64, false)?;
-        gz.write_all(&bytes)?;
-        let rem = bytes.len() % 512;
+        write_header(&mut gz, &tar_path, mode, size, false)?;
+        if io::copy(&mut file, &mut gz)? != size {
+            return Err(io::Error::other(format!(
+                "File size changed while packaging {rel}"
+            )));
+        }
+        let rem = (size % 512) as usize;
         if rem != 0 {
             let pad = [0u8; 512];
             gz.write_all(&pad[..512 - rem])?;
@@ -97,7 +109,17 @@ pub(crate) fn write_tar_gz(
 mod tests {
     use super::*;
     use flate2::read::GzDecoder;
+    use std::fs;
     use std::io::Read;
+
+    #[test]
+    fn ustar_rejects_sizes_that_would_wrap_to_zero() {
+        let mut header = Vec::new();
+        assert!(write_header(&mut header, "large", 0o644, 1 << 33, false).is_err());
+        assert!(header.is_empty());
+        write_header(&mut header, "large", 0o644, (1 << 33) - 1, false).unwrap();
+        assert_eq!(&header[124..136], b"77777777777\0");
+    }
 
     #[test]
     fn ustar_archive_has_valid_checksums_and_payload() {

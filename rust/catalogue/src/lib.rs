@@ -19,6 +19,8 @@ mod schema;
 pub mod template;
 mod title_order;
 use bindery_formats::languages;
+#[path = "../../shared/config.rs"]
+mod config;
 pub mod library;
 mod links;
 mod metadata;
@@ -27,6 +29,8 @@ pub mod preferences;
 pub mod recovery;
 pub mod saved;
 pub mod search;
+#[path = "../../shared/state.rs"]
+mod state;
 pub mod wireless_sync;
 pub use metadata::{
     Import, UNDEFINED_DATE, add, add_checked, add_unless_same_title, attach_format, display_date,

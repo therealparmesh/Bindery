@@ -1,13 +1,9 @@
+use crate::config::config_dir;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    env,
-    ffi::OsString,
-    fmt, fs,
+    env, fmt, fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -104,7 +100,6 @@ pub struct Providers {
     pub(crate) config: PathBuf,
     pub(crate) now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     pub(crate) sleep: Arc<dyn Fn(Duration) + Send + Sync>,
-    pub(crate) db_ready: Arc<AtomicBool>,
 }
 
 impl Providers {
@@ -132,7 +127,6 @@ impl Providers {
             config,
             now: Arc::new(SystemTime::now),
             sleep: Arc::new(std::thread::sleep),
-            db_ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -142,14 +136,14 @@ impl Providers {
             .map_err(|e| e.to_string())?;
         conn.busy_timeout(Duration::from_secs(10))
             .map_err(|e| e.to_string())?;
-        if !self.db_ready.load(Ordering::Acquire) {
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS cooldown(origin TEXT PRIMARY KEY, status INTEGER, until REAL);
+        // The cache can be cleared between requests, even while this provider is alive.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cooldown(origin TEXT PRIMARY KEY, status INTEGER, until REAL);
             CREATE TABLE IF NOT EXISTS provider_pacing(engine TEXT PRIMARY KEY, last REAL);
             CREATE TABLE IF NOT EXISTS provider_covers(source TEXT, identifier TEXT, url TEXT, PRIMARY KEY(source, identifier));
-            CREATE TABLE IF NOT EXISTS provider_isbns(source TEXT, isbn TEXT, identifier TEXT, PRIMARY KEY(source, isbn));")
-                .map_err(|e| e.to_string())?;
-            self.db_ready.store(true, Ordering::Release);
-        }
+            CREATE TABLE IF NOT EXISTS provider_isbns(source TEXT, isbn TEXT, identifier TEXT, PRIMARY KEY(source, isbn));",
+        )
+        .map_err(|e| e.to_string())?;
         Ok(conn)
     }
 
@@ -315,53 +309,27 @@ pub(crate) fn public_web_url(url: &Url) -> bool {
         })
 }
 
-fn resolve_config_dir(
-    bindery_env: Option<OsString>,
-    calibre_env: Option<OsString>,
-    default_base: Option<PathBuf>,
-) -> Option<PathBuf> {
-    bindery_env
-        .filter(|v| !v.is_empty())
-        .or_else(|| calibre_env.filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-        .or_else(|| {
-            let base = default_base?;
-            let bindery = base.join("bindery");
-            if bindery.is_dir() {
-                return Some(bindery);
-            }
-            let calibre = base.join("calibre");
-            if calibre.is_dir() {
-                return Some(calibre);
-            }
-            Some(bindery)
-        })
-}
-
-pub(crate) fn platform_config_base() -> Option<PathBuf> {
-    let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
-    if cfg!(target_os = "macos") {
-        non_empty("HOME").map(|path| PathBuf::from(path).join("Library/Preferences"))
-    } else if cfg!(target_os = "windows") {
-        non_empty("APPDATA").map(PathBuf::from)
-    } else {
-        non_empty("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| non_empty("HOME").map(|path| PathBuf::from(path).join(".config")))
-    }
-}
-
-fn config_dir() -> Option<PathBuf> {
-    resolve_config_dir(
-        env::var_os("BINDERY_CONFIG_DIRECTORY"),
-        env::var_os("CALIBRE_CONFIG_DIRECTORY"),
-        platform_config_base(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{platform_config_base, resolve_config_dir};
+    use std::ffi::OsString;
+
+    #[test]
+    fn creating_state_directories_does_not_switch_active_preferences() {
+        let base = tempfile::tempdir().unwrap();
+        let calibre = base.path().join("calibre");
+        let bindery = base.path().join("bindery");
+        let active = || resolve_config_dir(None, None, Some(base.path().to_owned())).unwrap();
+        fs::create_dir(&calibre).unwrap();
+        assert_eq!(active(), calibre);
+        for state in ["locks", "exports", "rune-full-text"] {
+            fs::create_dir_all(bindery.join(state)).unwrap();
+            assert_eq!(active(), calibre);
+        }
+        fs::write(bindery.join("gui.json"), "{}").unwrap();
+        assert_eq!(active(), bindery);
+    }
 
     #[test]
     fn config_dir_ignores_empty_env_vars() {
@@ -437,7 +405,6 @@ mod tests {
             config: dir.path().join("config"),
             now: Arc::new(SystemTime::now),
             sleep: Arc::new(|_| {}),
-            db_ready: Arc::new(AtomicBool::new(false)),
         };
         let conn = providers.db().unwrap();
         let timeout_ms: i64 = conn

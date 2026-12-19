@@ -726,6 +726,34 @@ impl Reader {
 mod tests {
     use super::*;
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+
+    fn virtual_reader(
+        dir: &Path,
+        description: &str,
+        capacity: u64,
+        (vendor, product): (u16, u16),
+    ) -> Reader {
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: description.into(),
+                capacity,
+                backing_dir: dir.to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        Reader {
+            device,
+            vendor,
+            product,
+            catalogue: Default::default(),
+            cover_warning: None,
+        }
+    }
+
     #[test]
     fn usb_table_selects_quirks_by_exact_vendor_and_product() {
         assert!(KNOWN.ids.windows(2).all(|w| w[0] < w[1]));
@@ -899,25 +927,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("Books")).unwrap();
-        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "Reader".into(),
-                capacity: 100_000_000,
-                backing_dir: dir.path().to_owned(),
-                read_only: false,
-            }],
-            event_poll_interval: std::time::Duration::ZERO,
-            watch_backing_dirs: false,
-            ..Default::default()
-        }))
-        .unwrap();
-        let dev = Reader {
-            device,
-            vendor: 0,
-            product: 0,
-            catalogue: Default::default(),
-            cover_warning: None,
-        };
+        let dev = virtual_reader(dir.path(), "Reader", 100_000_000, (0, 0));
         let volume = dev.volumes().unwrap().remove(0).id;
         let folder_id = dev.list(volume, None).unwrap()[0].id;
         let parent = Some(folder_id);
@@ -1059,25 +1069,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("DCIM")).unwrap();
         // Place a KFX file in Books to verify MTP catalogue KFX metadata path runs cleanly
         std::fs::write(dir.path().join("Books/Dune - Frank Herbert.kfx"), b"stub").unwrap();
-        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "Reader".into(),
-                capacity: 100_000_000,
-                backing_dir: dir.path().to_owned(),
-                read_only: false,
-            }],
-            event_poll_interval: std::time::Duration::ZERO,
-            watch_backing_dirs: false,
-            ..Default::default()
-        }))
-        .unwrap();
-        let dev = Reader {
-            device,
-            vendor: 0,
-            product: 0,
-            catalogue: Default::default(),
-            cover_warning: None,
-        };
+        let dev = virtual_reader(dir.path(), "Reader", 100_000_000, (0, 0));
         let serial = dev.serial_number().unwrap();
         let path = cfg.join("mtp_devices.json");
         let original = std::fs::read(&path).unwrap();
@@ -1237,25 +1229,7 @@ mod tests {
             .unwrap();
         std::fs::write(lib_dir.path().join("cover.jpg"), jpg.into_inner()).unwrap();
 
-        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "Kindle".into(),
-                capacity: 100_000_000,
-                backing_dir: dir.path().to_owned(),
-                read_only: false,
-            }],
-            event_poll_interval: std::time::Duration::ZERO,
-            watch_backing_dirs: false,
-            ..Default::default()
-        }))
-        .unwrap();
-        let dev = Reader {
-            device,
-            vendor: 0x1949,
-            product: 0x9981,
-            catalogue: Default::default(),
-            cover_warning: None,
-        };
+        let dev = virtual_reader(dir.path(), "Kindle", 100_000_000, (0x1949, 0x9981));
         let volume = dev.volumes().unwrap().remove(0).id;
         let book = TransferBook {
             stored: Default::default(),
@@ -1365,25 +1339,7 @@ mod tests {
         )
         .unwrap();
 
-        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "Kindle".into(),
-                capacity: 100_000_000,
-                backing_dir: dir.path().to_owned(),
-                read_only: false,
-            }],
-            event_poll_interval: std::time::Duration::ZERO,
-            watch_backing_dirs: false,
-            ..Default::default()
-        }))
-        .unwrap();
-        let dev = Reader {
-            device,
-            vendor: 0x1949,
-            product: 0x9981,
-            catalogue: Default::default(),
-            cover_warning: None,
-        };
+        let dev = virtual_reader(dir.path(), "Kindle", 100_000_000, (0x1949, 0x9981));
         let volume = dev.volumes().unwrap().remove(0).id;
         assert_eq!(dev.catalogue(volume).unwrap().len(), 2);
 
@@ -1479,25 +1435,7 @@ mod tests {
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "Reader".into(),
-                capacity: 1_000_000,
-                backing_dir: dir.path().to_owned(),
-                read_only: false,
-            }],
-            event_poll_interval: std::time::Duration::ZERO,
-            watch_backing_dirs: false,
-            ..Default::default()
-        }))
-        .unwrap();
-        let reader = Reader {
-            device,
-            vendor: 0x1234,
-            product: 0x5678,
-            cover_warning: None,
-            catalogue: Default::default(),
-        };
+        let reader = virtual_reader(dir.path(), "Reader", 1_000_000, (0x1234, 0x5678));
         let settings = reader.settings().unwrap();
         assert!(settings["format_map"].is_array());
         assert!(settings["send_to"].is_array());
@@ -1529,25 +1467,7 @@ mod tests {
         }
         let storage_dir = tempfile::tempdir().unwrap();
         std::fs::write(storage_dir.path().join("book.txt"), b"downloaded payload").unwrap();
-        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "Reader".into(),
-                capacity: 1_000_000,
-                backing_dir: storage_dir.path().to_owned(),
-                read_only: false,
-            }],
-            event_poll_interval: std::time::Duration::ZERO,
-            watch_backing_dirs: false,
-            ..Default::default()
-        }))
-        .unwrap();
-        let reader = Reader {
-            device,
-            vendor: 0x1234,
-            product: 0x5678,
-            cover_warning: None,
-            catalogue: Default::default(),
-        };
+        let reader = virtual_reader(storage_dir.path(), "Reader", 1_000_000, (0x1234, 0x5678));
         let vol = reader.volumes().unwrap()[0].id;
         let entry = reader
             .list(vol, None)
