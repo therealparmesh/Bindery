@@ -29,7 +29,10 @@ mod search_text;
 
 pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
 pub use kepub::unkepubify_staged;
-pub use metadata::{BookMetadata, epub_has_encrypted_content, read_metadata, read_opf_metadata};
+pub use metadata::{
+    BookMetadata, epub_has_encrypted_content, package_path as epub_package_path, read_metadata,
+    read_opf_metadata, resolve as resolve_package_href,
+};
 pub use search_text::searchable_text;
 
 use ebook_rs::{

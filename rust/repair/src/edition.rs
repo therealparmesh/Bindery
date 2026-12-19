@@ -135,26 +135,6 @@ fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, St
     }
     Ok(b)
 }
-fn path_of(package: &str, href: &str) -> Option<String> {
-    let href = percent_encoding::percent_decode_str(href.split('#').next()?)
-        .decode_utf8()
-        .ok()?;
-    if href.starts_with('/') || href.contains(['\\', ':', '\0']) {
-        return None;
-    }
-    let mut parts = package.split('/').collect::<Vec<_>>();
-    parts.pop();
-    for p in href.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            v => parts.push(v),
-        }
-    }
-    Some(parts.join("/"))
-}
 fn values(n: roxmltree::Node<'_, '_>, tag: &str) -> Vec<String> {
     n.children()
         .filter(|c| c.tag_name().name() == tag)
@@ -180,21 +160,17 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     }
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let container = entry(&mut z, "META-INF/container.xml", 256_000)?;
-    let container = bindery_formats::decode_xml_text(&container, "META-INF/container.xml")?;
-    let options = || roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let d = Document::parse_with_options(&container, options()).map_err(|e| e.to_string())?;
-    let pkg = d
-        .descendants()
-        .find(|n| n.tag_name().name() == "rootfile")
-        .and_then(|n| n.attribute("full-path"))
-        .ok_or("No EPUB rootfile")?;
-    let opf = entry(&mut z, pkg, 2_000_000)?;
-    let opf = bindery_formats::decode_xml_text(&opf, pkg)?;
-    let doc = Document::parse_with_options(&opf, options()).map_err(|e| e.to_string())?;
+    let pkg = bindery_formats::epub_package_path(&mut z)?;
+    let opf = entry(&mut z, &pkg, 2_000_000)?;
+    let opf = bindery_formats::decode_xml_text(&opf, &pkg)?;
+    let doc = Document::parse_with_options(
+        &opf,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let m = doc
         .descendants()
         .find(|n| n.tag_name().name() == "metadata")
@@ -224,7 +200,10 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     let mut items = BTreeMap::new();
     let mut pages = vec![];
     for n in doc.descendants().filter(|n| n.tag_name().name() == "item") {
-        let Some(path) = n.attribute("href").and_then(|h| path_of(pkg, h)) else {
+        let Some(path) = n
+            .attribute("href")
+            .and_then(|h| bindery_formats::resolve_package_href(&pkg, h))
+        else {
             continue;
         };
         let id = n.attribute("id").unwrap_or("");

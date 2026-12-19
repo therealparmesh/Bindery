@@ -130,7 +130,8 @@ pub(crate) fn xml(z: &mut ZipArchive<File>, name: &str) -> Result<String, String
 }
 
 /// Resolve a manifest URI against the containing entry in the ZIP namespace.
-pub(crate) fn resolve(base: &str, href: &str) -> Option<String> {
+/// Resolve a local package reference relative to its containing file.
+pub fn resolve(base: &str, href: &str) -> Option<String> {
     let path = percent_decode_str(href.split(['#', '?']).next()?)
         .decode_utf8()
         .ok()?;
@@ -698,7 +699,8 @@ pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-pub(crate) fn package_path(archive: &mut ZipArchive<File>) -> Result<String, String> {
+/// Locate the EPUB package document, preferring the OPF rendition.
+pub fn package_path(archive: &mut ZipArchive<File>) -> Result<String, String> {
     let container = xml(archive, "META-INF/container.xml")?;
     let root = parse_xml_dtd(&container).map_err(|e| e.to_string())?;
     let mut roots = root

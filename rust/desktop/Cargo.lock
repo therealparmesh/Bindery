@@ -310,7 +310,6 @@ dependencies = [
  "bindery-providers",
  "chrono",
  "image",
- "percent-encoding",
  "regex",
  "roxmltree",
  "scraper",

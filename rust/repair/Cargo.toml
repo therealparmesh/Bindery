@@ -11,7 +11,6 @@ bindery-formats = { path = "../formats" }
 bindery-providers = { path = "../providers" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp"] }
-percent-encoding = "2"
 regex = "1"
 roxmltree = "0.21"
 scraper = { version = "0.25", default-features = false }

@@ -19,11 +19,11 @@ fn epub(path: &Path) {
         ("mimetype", "application/epub+zip"),
         (
             "META-INF/container.xml",
-            r#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#,
+            r#"<container><rootfiles><rootfile full-path="preview.pdf" media-type="application/pdf"/><rootfile full-path="OPS/book%20package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
         ),
         (
-            "OPS/book.opf",
-            r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Bitcoin Age</dc:title><dc:creator>Nik Bhatia</dc:creator><dc:identifier>9781736110577</dc:identifier><dc:language>en</dc:language></metadata><manifest><item id="c" href="Text/copyright.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+            "OPS/book package.opf",
+            r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Bitcoin Age</dc:title><dc:creator>Nik Bhatia</dc:creator><dc:identifier>9781736110577</dc:identifier><dc:language>en</dc:language></metadata><manifest><item id="c" href="Text/copyright.xhtml?version=1#isbn" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
         ),
         (
             "OPS/Text/copyright.xhtml",
