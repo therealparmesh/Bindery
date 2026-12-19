@@ -1545,6 +1545,8 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
         ("/Append.txt".to_owned(), b"OLD".to_vec()),
+        ("/Retry.txt".to_owned(), b"OLD".to_vec()),
+        ("/Occupied.txt".to_owned(), b"OLD".to_vec()),
         ("/Stale.txt".to_owned(), b"OLD".to_vec()),
         ("/Flush.txt".to_owned(), b"AAAA".to_vec()),
     ])));
@@ -1636,7 +1638,19 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
                 let mut map = server_files.lock().unwrap();
                 if remote_path == "/Stale.txt" {
                     // A successful HTTP response without a change on the card.
-                } else if remote_path == "/Append.txt" {
+                } else if matches!(remote_path.as_str(), "/Retry.txt" | "/Occupied.txt")
+                    && !map.contains_key(&remote_path)
+                    && payload == b"NEW!"
+                {
+                    if remote_path == "/Occupied.txt" {
+                        map.insert(remote_path, b"OTHER".to_vec());
+                    }
+                    respond(&mut stream, "500 Update failed", b"");
+                    continue;
+                } else if matches!(
+                    remote_path.as_str(),
+                    "/Append.txt" | "/Retry.txt" | "/Occupied.txt"
+                ) {
                     // Simulate append-only firmware when the file already exists
                     map.entry(remote_path)
                         .or_default()
@@ -1704,6 +1718,32 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
         files.lock().unwrap().get("/Append.txt").map(Vec::as_slice),
         Some(&b"NEW!"[..])
     );
+
+    // Firmware appended first, then refused the replacement after deletion.
+    let retry = |name| {
+        reader
+            .upload_book(
+                "/",
+                name,
+                &append_src,
+                Some("retry"),
+                Some(&json!({"uuid":"retry", "size":3})),
+            )
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(retry("Retry.txt").contains("Restored the original"));
+    assert_eq!(
+        files.lock().unwrap().get("/Retry.txt").map(Vec::as_slice),
+        Some(&b"OLD"[..])
+    );
+
+    // A file appeared while the retry was in flight. Keep both copies.
+    let error = retry("Occupied.txt");
+    let (_, backup) = error.rsplit_once("Original saved at ").unwrap();
+    assert_eq!(fs::read(backup).unwrap(), b"OLD");
+    fs::remove_file(backup).unwrap();
+    assert_eq!(files.lock().unwrap()["/Occupied.txt"], b"OTHER");
 
     // 2. Same-size overwrite not flushed at delay==0: verify_upload must retry at
     //    300ms and succeed without deleting/re-uploading.

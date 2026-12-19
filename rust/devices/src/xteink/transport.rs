@@ -382,14 +382,16 @@ impl Reader {
             ))
         })
     }
-    fn verify_upload(
+    fn write_and_verify(
         &self,
         dir: &str,
         name: &str,
-        path: &str,
+        file: &mut File,
         size: u64,
         digest: &[u8; 32],
     ) -> io::Result<Option<String>> {
+        let path = join(dir, name);
+        self.post_upload(&path, file, size)?;
         for delay in [0, 300, 800] {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
@@ -398,7 +400,7 @@ impl Reader {
                 && !entry.folder
                 && entry.size.is_none_or(|s| s == size)
                 && self
-                    .download(path, Some(size), &mut io::sink())
+                    .download(&path, Some(size), &mut io::sink())
                     .is_ok_and(|actual| actual == *digest)
             {
                 return Ok(Some(entry.name));
@@ -500,45 +502,89 @@ impl Reader {
                 hash.update(&buf[..n]);
             }
         }
+        if file.stream_position()? != size {
+            return Err(io::Error::other("The book size changed during transfer."));
+        }
         let digest: [u8; 32] = digest.finalize().into();
         let verified = |name| (name, size, super::hex(&digest));
         if original == Some(digest) && existing.as_ref().is_some_and(|e| e.name == name) {
             return Ok(verified(name.to_owned()));
         }
-        self.post_upload(&path, &mut file, size)?;
-        if let Some(actual_name) = self.verify_upload(&dir, name, &path, size, &digest)? {
-            if let Some(ref old) = existing
+        if let Some(actual_name) = self.write_and_verify(&dir, name, &mut file, size, &digest)? {
+            if let (Some(old), Some(original)) = (&existing, original)
                 && old.name != name
             {
                 let entries = self.files(&dir)?;
                 if entries.iter().any(|e| e.name == name && !e.folder)
-                    && let Some(stale) = entries
-                        .into_iter()
-                        .find(|e| e.name == old.name && !e.folder)
+                    && entries.contains(old)
+                    && self
+                        .download(&join(&dir, &old.name), old.size, &mut io::sink())
+                        .is_ok_and(|bytes| bytes == original)
                 {
-                    let _ = self.delete(&dir, &stale);
+                    let _ = self.delete(&dir, old);
                 }
             }
             return Ok(verified(actual_name));
         }
         // A stale or failed readback is not permission to delete the original.
         // Retry only after confirming the exact old bytes followed by our upload.
-        if let Some(appended) = appended
+        let unverified = || {
+            io::Error::other(format!(
+                "Could not verify {path} on the reader. Check it before retrying."
+            ))
+        };
+        if let (Some(appended), Some(original)) = (appended, original)
             && let Some(current) = self.lookup(&dir, name)?
             && !current.folder
-            && self.download(&path, current.size, &mut io::sink())?
-                == <[u8; 32]>::from(appended.finalize())
         {
-            self.delete(&dir, &current)?;
-            self.post_upload(&path, &mut file, size)?;
-            if let Some(actual) = self.verify_upload(&dir, name, &path, size, &digest)? {
-                return Ok(verified(actual));
+            let mut backup = tempfile::NamedTempFile::new()?;
+            if self.download(&path, current.size, &mut backup)?
+                != <[u8; 32]>::from(appended.finalize())
+            {
+                return Err(unverified());
             }
+            // Keep just the original prefix before the destructive retry.
+            let old_size = backup
+                .stream_position()?
+                .checked_sub(size)
+                .ok_or_else(unverified)?;
+            backup.as_file().set_len(old_size)?;
+            backup.as_file().sync_all()?;
+            let retry = self
+                .delete(&dir, &current)
+                .and_then(|()| self.write_and_verify(&dir, name, &mut file, size, &digest))
+                .and_then(|actual| actual.ok_or_else(unverified));
+            return retry.map(verified).map_err(|e| {
+                self.restore_original(&dir, &current.name, backup, old_size, &original, e)
+            });
         }
-        Err(io::Error::other(format!(
-            "Could not verify {path} on the reader. Check it before retrying."
-        )))
+        Err(unverified())
     }
+
+    fn restore_original(
+        &self,
+        dir: &str,
+        name: &str,
+        mut backup: tempfile::NamedTempFile,
+        size: u64,
+        digest: &[u8; 32],
+        error: io::Error,
+    ) -> io::Error {
+        if self.check(3).is_ok()
+            && matches!(self.lookup(dir, name), Ok(None))
+            && self
+                .write_and_verify(dir, name, backup.as_file_mut(), size, digest)
+                .is_ok_and(|actual| actual.is_some())
+        {
+            return io::Error::other(format!("{error} Restored the original book."));
+        }
+        backup.disable_cleanup(true);
+        io::Error::other(format!(
+            "{error} Original saved at {}",
+            backup.path().display()
+        ))
+    }
+
     pub fn delete(&self, directory: &str, entry: &Entry) -> io::Result<()> {
         // Post-order traversal also supports folders that exceed the call stack.
         let mut pending = vec![(directory.to_string(), entry.clone(), false)];
