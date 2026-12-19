@@ -30,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux desktop build dependencies
         run: |
@@ -71,7 +73,7 @@ jobs:
           done
 
   test:
-    # All eight manifests share dependency artifacts on the same runner.
+    # Share dependency artifacts across manifests on the same runner.
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     name: Test (${{ matrix.os }})
@@ -82,6 +84,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
@@ -99,16 +103,21 @@ jobs:
       - name: Fetch locked desktop dependency sources
         run: cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
 
-      - name: Test macOS reader mounts
-        if: runner.os == 'macOS'
-        run: cargo test --locked --manifest-path rust/devices/src/mounts/mac/Cargo.toml
+      - name: Lint and test native reader mounts
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) cd rust/devices/src/mounts/mac ;;
+            Windows) cd rust/devices/src/mounts/win32 ;;
+          esac
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
 
-      - name: Test Windows reader mounts
-        if: runner.os == 'Windows'
-        run: cargo test --locked --manifest-path rust/devices/src/mounts/win32/Cargo.toml
-
-      - name: Run library and packager test suites (Unix)
-        if: runner.os != 'Windows'
+      - name: Run library and packager test suites
+        shell: bash
         run: |
           set -euo pipefail
           for crate in formats catalogue providers repair devices packager protected; do
@@ -116,35 +125,20 @@ jobs:
             (cd "rust/$crate" && cargo test --locked)
           done
 
-      - name: Test desktop and check Rune layout/key warnings (Unix)
-        if: runner.os != 'Windows'
+      - name: Test desktop and check Rune layout/key warnings
+        shell: bash
         working-directory: rust/desktop
         env:
           RUNE_PERF_WARN: "0"
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/desktop-tests.log"
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
           cargo test --locked -- --nocapture 2>&1 | tee "$log"
           if grep -i 'rune:' "$log"; then
             echo "Unexpected Rune warnings"
             exit 1
           fi
-
-      - name: Run crate test suites (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($crate in @('formats', 'catalogue', 'providers', 'repair', 'devices', 'packager', 'protected', 'desktop')) {
-            Write-Host "=== Test $crate ==="
-            Push-Location "rust/$crate"
-            try {
-              cargo test --locked
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } finally {
-              Pop-Location
-            }
-          }
 
   package-verify:
     name: Package & Verify (${{ matrix.os }})
@@ -155,6 +149,8 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
