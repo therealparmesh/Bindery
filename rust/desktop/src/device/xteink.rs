@@ -389,7 +389,7 @@ impl State {
         };
         let session = st.session.clone();
         let path = b.path.clone();
-        let name = path.rsplit('/').next().unwrap_or("book.epub").to_string();
+        let name = safe_remote_filename(&path);
         if import {
             let Some(root) = self.root() else { return };
             self.run("Adding X4 book to library…", move || {
@@ -793,4 +793,39 @@ pub(crate) fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -
         p,
     )
     .key("xteink-confirm-box")
+}
+
+fn safe_remote_filename(path: &str) -> String {
+    let seg = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stripped =
+        if seg.as_bytes().get(1) == Some(&b':') && seg.as_bytes()[0].is_ascii_alphabetic() {
+            &seg[2..]
+        } else {
+            seg
+        };
+    Path::new(stripped)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("book.epub")
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_remote_filename;
+
+    #[test]
+    fn safe_remote_filename_blocks_traversal_and_falls_back() {
+        assert_eq!(safe_remote_filename("/books/Novel.epub"), "Novel.epub");
+        assert_eq!(safe_remote_filename(r"\..\..\evil.epub"), "evil.epub");
+        assert_eq!(
+            safe_remote_filename(r"C:\Users\victim\evil.epub"),
+            "evil.epub"
+        );
+        assert_eq!(safe_remote_filename("C:evil.epub"), "evil.epub");
+        for bad in ["", "/", "/books/", "/..", "..", ".", "C:", r"C:\"] {
+            assert_eq!(safe_remote_filename(bad), "book.epub", "input={bad:?}");
+        }
+    }
 }

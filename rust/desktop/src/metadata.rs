@@ -1882,9 +1882,18 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
             }
         },
     );
+    let raw_rating = editor.value("rating").trim();
     let has_fractional = current > 0.0 && current.fract().abs() > 1e-6;
+    let original_fractional = editor
+        .original
+        .get("rating")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .is_some_and(|v| v > 0.0 && v.fract().abs() > 1e-6);
+    let show_raw = has_fractional
+        || original_fractional
+        || !matches!(raw_rating, "" | "0" | "1" | "2" | "3" | "4" | "5");
     let mut controls = row().w_full().gap(8.).center_y().flex_wrap().child(stars);
-    if has_fractional {
+    if show_raw {
         controls = controls.child(el().grow(1.)).child(
             text_field(
                 &editor.fields[8],

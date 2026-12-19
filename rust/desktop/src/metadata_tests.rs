@@ -863,3 +863,50 @@ fn non_utf8_cover_path_saves_via_typed_metadata_changes() {
         );
     }
 }
+
+#[test]
+fn fractional_rating_input_stays_mounted_during_backspace_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("Half Star.txt");
+    fs::write(&src, b"body").unwrap();
+    let (book_id, _) = bindery_catalogue::import_file(&root, &src).unwrap();
+    bindery_catalogue::edit(
+        &root,
+        book_id,
+        &std::collections::BTreeMap::from([("rating".into(), "2.5".into())]),
+        None,
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        crate::ui::view,
+        (1100., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&root).unwrap());
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("field-8").is_some(),
+        "initial 2.5 shows raw rating input"
+    );
+
+    // Simulate backspacing "2.5" -> "2." -> "" while editing into another fractional value.
+    for intermediate in ["2.", "2", ""] {
+        rt.state
+            .editor
+            .as_mut()
+            .unwrap()
+            .set_field_text("rating", intermediate.to_owned());
+        rt.invalidate();
+        rt.frame(0.5);
+        assert!(
+            rt.find("field-8").is_some(),
+            "field-8 must stay mounted for intermediate text {intermediate:?}"
+        );
+    }
+}

@@ -339,6 +339,9 @@ impl Preferences {
             let options = object
                 .entry("extra_customization")
                 .or_insert_with(|| serde_json::json!([]));
+            if options.is_null() {
+                *options = serde_json::json!([]);
+            }
             let arr = options
                 .as_array_mut()
                 .ok_or_else(|| Error::other("Invalid original Kobo options"))?;
@@ -688,5 +691,22 @@ mod tests {
             .unwrap();
         }
         assert_eq!(fs::read_dir(&legacy_images).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn legacy_preferences_update_normalizes_null_extra_customization() {
+        let mut obj = serde_json::Map::from_iter([(
+            "extra_customization".to_owned(),
+            serde_json::Value::Null,
+        )]);
+        let prefs = Preferences {
+            upload_covers: false,
+            upload_grayscale: true,
+            ..Preferences::default()
+        };
+        prefs.update(&mut obj, true).unwrap();
+        let arr = obj["extra_customization"].as_array().unwrap();
+        assert_eq!(arr[1], serde_json::json!(false));
+        assert_eq!(arr[2], serde_json::json!(true));
     }
 }

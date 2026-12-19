@@ -482,6 +482,10 @@ impl State {
             return;
         }
         self.devices.drivers = bindery_devices::drivers();
+        self.devices.ignore_reader_space = false;
+        self.devices.wireless_autostart = false;
+        self.devices.password = TextEdit::new("").secure();
+        self.devices.bind = TextEdit::new("0.0.0.0");
         let mut fixed_port: u16 = 0;
         if let Ok(v) = folder::config_file(bindery_devices::wireless::preferences::FILE) {
             let prefs = &v["extra_customization"];
@@ -2908,6 +2912,40 @@ mod transfer_tests {
         s.load_device_settings();
         assert_eq!(s.devices.port.text(), "0");
         assert_eq!(s.wireless_settings().unwrap().1, 0);
+
+        // 4. Reload after switching to empty bind/short array/missing config must reset stale values
+        fs::write(
+            cfg.join(FILE),
+            serde_json::json!({
+                "extra_customization": [
+                    true, "", "secret", "", false, 0, false, "", "", "", false, "127.0.0.1",
+                    false, false, false, false, false, true
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        s.devices.invalidate_settings_if_idle();
+        s.load_device_settings();
+        assert_eq!(s.devices.bind.text, "127.0.0.1");
+        assert_eq!(s.devices.password.text, "secret");
+        assert!(s.devices.ignore_reader_space);
+        assert!(s.devices.wireless_autostart);
+
+        fs::write(
+            cfg.join(FILE),
+            serde_json::json!({
+                "extra_customization": [false, ""]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        s.devices.invalidate_settings_if_idle();
+        s.load_device_settings();
+        assert_eq!(s.devices.bind.text, "0.0.0.0");
+        assert_eq!(s.devices.password.text, "");
+        assert!(!s.devices.ignore_reader_space);
+        assert!(!s.devices.wireless_autostart);
     }
 
     #[test]

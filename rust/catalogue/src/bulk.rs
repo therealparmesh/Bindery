@@ -696,7 +696,10 @@ impl MergedMetadata {
             let value = col.text(&meta[&col.key]);
             if col.kind == "comments" {
                 self.append_comment(&col.key, value);
-            } else if !value.trim().is_empty() && !self.fields.contains_key(&col.key) {
+            } else if !value.trim().is_empty()
+                && !(col.kind == "datetime" && crate::is_undefined_datetime(&value))
+                && !self.fields.contains_key(&col.key)
+            {
                 self.fields.insert(col.key.clone(), value);
                 if col.kind == "series" {
                     self.series_index(meta, &col.key);
@@ -1932,5 +1935,69 @@ mod tests {
 
         assert!(empty_trash(&root).is_err());
         assert!(sentinel.is_file());
+    }
+
+    #[test]
+    fn merge_books_ignores_undefined_custom_datetime_and_linked_fk_update_aborts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+
+        crate::custom::create(
+            &root,
+            "read_date",
+            "Read date",
+            "datetime",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let shelf_id = crate::custom::create(
+            &root,
+            "shelf",
+            "Shelf",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+
+        let target_src = dir.path().join("Target.txt");
+        let source_src = dir.path().join("Source.txt");
+        std::fs::write(&target_src, b"target").unwrap();
+        std::fs::write(&source_src, b"source").unwrap();
+        let (target, _) = crate::import_file(&root, &target_src).unwrap();
+        let (source, _) = crate::import_file(&root, &source_src).unwrap();
+
+        // Target has Calibre's undefined date sentinel; source has a valid date.
+        let target_fields = BTreeMap::from([
+            ("#read_date".to_owned(), "0101-01-01".to_owned()),
+            ("#shelf".to_owned(), "Favorites".to_owned()),
+        ]);
+        crate::edit(&root, target, &target_fields, None).unwrap();
+        let source_fields = BTreeMap::from([("#read_date".to_owned(), "2024-05-01".to_owned())]);
+        crate::edit(&root, source, &source_fields, None).unwrap();
+
+        merge_books(&root, target, &[source], true).unwrap();
+        let merged = metadata(&root, target).unwrap();
+        assert_eq!(
+            crate::display_date(merged["#read_date"].as_str().unwrap_or_default()),
+            "2024-05-01",
+            "undefined custom datetime sentinel on target must not block real date from source"
+        );
+
+        // Linked custom column UPDATE trigger must enforce FK on `value`, not a nonexistent `author` column.
+        let db = rusqlite::Connection::open(root.join("metadata.db")).unwrap();
+        let link_table = format!("books_custom_column_{shelf_id}_link");
+        let err = db
+            .execute(
+                &format!("UPDATE {link_table} SET value = 999999 WHERE book = ?1"),
+                [target],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Foreign key violation"),
+            "expected FK violation from update trigger, got: {err}"
+        );
     }
 }

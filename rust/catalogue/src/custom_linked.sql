@@ -23,7 +23,7 @@ CREATE TRIGGER fkc_update_{lt}_a
             END;
         END;
 CREATE TRIGGER fkc_update_{lt}_b
-        BEFORE UPDATE OF author ON {lt}
+        BEFORE UPDATE OF value ON {lt}
         BEGIN
             SELECT CASE
                 WHEN (SELECT id from {table} WHERE id=NEW.value) IS NULL

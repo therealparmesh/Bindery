@@ -255,6 +255,9 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                     } else {
                         val
                     };
+                    if kind.is_empty() || val.trim().is_empty() {
+                        continue;
+                    }
                     db.execute(
                         "INSERT OR REPLACE INTO identifiers(book,type,val) VALUES(?,?,?)",
                         params![id, kind, val],
@@ -1531,5 +1534,32 @@ mod tests {
         }
         assert_eq!(display_date("1965-08-01T00:00:00Z"), "1965-08-01");
         assert_eq!(display_date("2024-05-01"), "2024-05-01");
+    }
+
+    #[test]
+    fn edit_skips_empty_identifier_values_and_keeps_search_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("No ISBN.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let (book_id, _) = crate::import_file(&root, &src).unwrap();
+
+        let fields = std::collections::BTreeMap::from([(
+            "identifiers".to_owned(),
+            "isbn:, amazon:B001".to_owned(),
+        )]);
+        crate::edit(&root, book_id, &fields, None).unwrap();
+
+        let meta = crate::metadata(&root, book_id).unwrap();
+        assert_eq!(
+            meta["identifiers"],
+            serde_json::json!({"amazon": "B001"}),
+            "empty identifier values must not be written to SQLite"
+        );
+        let lib = crate::library::Library::open(&root).unwrap();
+        assert!(!lib.search("isbn:true").matches(&lib.books[0]));
+        assert!(!lib.search("identifiers:isbn:true").matches(&lib.books[0]));
+        assert!(lib.search("identifiers:amazon:true").matches(&lib.books[0]));
     }
 }
