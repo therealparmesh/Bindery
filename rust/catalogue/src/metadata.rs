@@ -536,42 +536,43 @@ pub(super) fn format_change(
                 format!("Book #{id} already has an unregistered file named {stem}.{ext}").into(),
             );
         }
-        if existing.is_some()
-            && matches!(
-                change,
-                FormatChange::Remove
-                    | FormatChange::Update {
-                        replace: true,
-                        archive: true,
-                        ..
-                    }
-            )
-        {
-            let staged_book = path_inside(root, &old)?;
-            // Some existing libraries have a file with a different on-disk basename.
-            let registered = crate::library::Format {
-                name: fmt.clone(),
-                stem: stem.clone(),
-            };
-            match crate::library::format_file(root, &old, &title, &registered) {
-                Ok(actual) => {
-                    let trash = journal::stage_format_trash(root, next, id)?;
-                    let saved = trash.join(&ext);
-                    if saved.exists() {
-                        fs::remove_file(&saved)?;
-                    }
-                    let staged = path_inside(next, actual.strip_prefix(&staged_book)?)?;
-                    fs::rename(staged, saved)?;
-                    let mi = crate::read_metadata(db, id)?;
-                    let mut file = tempfile::NamedTempFile::new_in(&trash)?;
-                    serde_json::to_writer(
-                        file.as_file_mut(),
-                        &serde_json::json!({"title":title,"authors":mi["authors"]}),
-                    )?;
-                    file.persist(trash.join("metadata.json"))?;
+        let archive = matches!(
+            change,
+            FormatChange::Remove
+                | FormatChange::Update {
+                    replace: true,
+                    archive: true,
+                    ..
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
+        );
+        if existing.is_some()
+            && (archive || incoming.is_some())
+            && let Some(actual) = crate::library::existing_format(
+                next,
+                &title,
+                &crate::library::Format {
+                    name: fmt.clone(),
+                    stem: stem.clone(),
+                },
+            )?
+        {
+            if archive {
+                let trash = journal::stage_format_trash(root, next, id)?;
+                let saved = trash.join(&ext);
+                if saved.try_exists()? {
+                    fs::remove_file(&saved)?;
+                }
+                fs::rename(actual, saved)?;
+                let mi = crate::read_metadata(db, id)?;
+                let mut file = tempfile::NamedTempFile::new_in(&trash)?;
+                serde_json::to_writer(
+                    file.as_file_mut(),
+                    &serde_json::json!({"title":title,"authors":mi["authors"]}),
+                )?;
+                file.persist(trash.join("metadata.json"))?;
+            } else if actual != target {
+                // The replacement is installed at the registered name below.
+                fs::remove_file(actual)?;
             }
         }
         if let Some(src) = incoming {
@@ -893,19 +894,21 @@ pub(crate) fn edit_validated(
             let stem = basename(&title, &author);
             let mut q = db.prepare("SELECT name,format FROM data WHERE book=?")?;
             for row in q.query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok(crate::library::Format {
+                    stem: r.get(0)?,
+                    name: r.get(1)?,
+                })
             })? {
-                let (previous, ext) = row?;
-                let from = path_inside(
-                    next,
-                    Path::new(&format!("{previous}.{}", ext.to_ascii_lowercase())),
-                )?;
+                let format = row?;
+                let Some(from) = crate::library::existing_format(next, &title, &format)? else {
+                    continue;
+                };
                 let to = path_inside(
                     next,
-                    Path::new(&format!("{stem}.{}", ext.to_ascii_lowercase())),
+                    Path::new(&format!("{stem}.{}", format.name.to_ascii_lowercase())),
                 )?;
-                if from != to && from.exists() {
-                    if to.exists() && !same_file::is_same_file(&to, &from)? {
+                if from != to {
+                    if to.try_exists()? && !same_file::is_same_file(&to, &from)? {
                         return Err(format!("Format filename collision: {}", to.display()).into());
                     }
                     fs::rename(from, to)?;

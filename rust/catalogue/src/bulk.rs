@@ -795,6 +795,14 @@ pub fn merge_books(
             let path = src_book.file(root, fmt)?;
             if existing_formats.insert(fmt.name.to_ascii_uppercase()) {
                 formats_to_attach.push(path.clone());
+            } else if delete_others
+                && let Some(kept) = target_book
+                    .formats
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&fmt.name))
+            {
+                // A missing target format must not send its only usable copy to trash.
+                target_book.file(root, kept)?;
             }
             managed.push(path);
         }
@@ -858,12 +866,20 @@ pub fn embed_metadata(root: &Path, ids: &[i64]) -> Result<EmbedReport> {
 
     for &id in ids {
         let Some(book) = lib.books.iter().find(|b| b.id == id) else {
+            report
+                .errors
+                .push(format!("Book #{id} is no longer in the library."));
             continue;
         };
         for fmt in &book.formats {
-            let Ok(src) = book.file(root, fmt) else {
-                report.skipped_formats += 1;
-                continue;
+            let src = match book.file(root, fmt) {
+                Ok(src) => src,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("Book #{id} ({}): {e}", fmt.name));
+                    continue;
+                }
             };
             if !crate::conversion::can_embed(&src) {
                 report.skipped_formats += 1;

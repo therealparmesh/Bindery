@@ -50,25 +50,34 @@ pub fn format_file(
     title: &str,
     format: &Format,
 ) -> io::Result<PathBuf> {
+    let dir = crate::journal::path_inside(root, directory).map_err(io::Error::other)?;
+    existing_format(&dir, title, format)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Missing {} file for {}", format.name, title),
+        )
+    })
+}
+
+/// Resolve a format in a validated book directory or its staged copy.
+pub(crate) fn existing_format(
+    dir: &Path,
+    title: &str,
+    format: &Format,
+) -> io::Result<Option<PathBuf>> {
     let ext = format.name.to_lowercase();
     let file = format!("{}.{ext}", format.stem);
-    if !directory
-        .components()
-        .all(|c| matches!(c, Component::Normal(_)))
-        || Path::new(&file).file_name() != Some(file.as_ref())
-        || ext.contains(['/', '\\'])
-    {
+    if Path::new(&file).file_name() != Some(file.as_ref()) || ext.contains(['/', '\\']) {
         return Err(io::Error::other("Invalid format path in catalogue"));
     }
-    let dir = crate::journal::path_inside(root, directory).map_err(io::Error::other)?;
-    let path = crate::journal::path_inside(&dir, Path::new(&file)).map_err(io::Error::other)?;
+    let path = crate::journal::path_inside(dir, Path::new(&file)).map_err(io::Error::other)?;
     if path.is_file() {
-        return Ok(path);
+        return Ok(Some(path));
     }
     // A synced copy can differ in case or basename. Never let directory
     // iteration order decide which of several files a removal will trash.
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(&dir)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         if crate::config::file_manager_metadata(&name)
@@ -95,13 +104,7 @@ pub fn format_file(
             ),
         ));
     }
-    if let Some(name) = candidates.first() {
-        return Ok(dir.join(name));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("Missing {} file for {}", format.name, title),
-    ))
+    Ok(candidates.first().map(|name| dir.join(name)))
 }
 
 #[derive(Debug, Clone)]

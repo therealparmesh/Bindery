@@ -4556,6 +4556,33 @@ fn failed_library_move_leaves_no_partial_destination_and_can_be_retried() {
 }
 
 #[test]
+fn missing_books_and_formats_are_errors_during_embed_and_merge() {
+    let (dir, root) = new_library();
+    let epub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/tests/fixtures/harbour.epub");
+    let (target, _) = bindery_catalogue::import_file(&root, &epub).unwrap();
+    let source = add_txt(
+        &root,
+        dir.path(),
+        "notes.txt",
+        "notes",
+        import("Second", &["Author"], &[]),
+    );
+    attach_format(&root, source, &epub, false).unwrap();
+    let lib = Library::open(&root).unwrap();
+    let first = lib.books.iter().find(|b| b.id == target).unwrap();
+    fs::remove_file(first.file(&root, &first.formats[0]).unwrap()).unwrap();
+
+    let report = bindery_catalogue::bulk::embed_metadata(&root, &[target, source, -1]).unwrap();
+    assert_eq!(report.updated_formats, 1);
+    assert_eq!(report.skipped_formats, 1); // TXT has no writer.
+    assert_eq!(report.errors.len(), 2);
+    assert!(report.errors.iter().any(|e| e.contains("Missing EPUB")));
+    assert!(bindery_catalogue::bulk::merge_books(&root, target, &[source], true).is_err());
+    assert!(metadata(&root, source).is_ok());
+    assert!(!removed(&root).unwrap().contains(&source));
+}
+
+#[test]
 fn merge_rejects_missing_formats_and_preserves_conflicting_supplements() {
     let (dir, root) = new_library();
     let target = add_txt(
@@ -4802,6 +4829,46 @@ fn synced_format_lookup_preserves_ambiguous_files_and_ignores_appledouble() {
         [],
     )
     .unwrap();
+    assert!(check::library(&lib).unwrap().is_empty());
+}
+
+#[test]
+fn edits_and_replacements_follow_the_same_synced_file_as_the_catalogue() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "in.txt",
+        "first",
+        import("Before", &["Author"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let registered = book.file(&lib, &book.formats[0]).unwrap();
+    let synced = registered.with_file_name("synced.TXT");
+    fs::rename(&registered, &synced).unwrap();
+    let supplement = registered.with_file_name("After - Author.txt");
+    fs::write(&supplement, "unrelated").unwrap();
+    let update = || edit(&lib, id, &fields(&[("title", "After")]), None);
+    assert!(update().is_err());
+    assert_eq!(metadata(&lib, id).unwrap()["title"], "Before");
+    let replacement = dir.path().join("replacement.txt");
+    fs::write(&replacement, "new text").unwrap();
+    assert!(attach_format(&lib, id, &replacement, true).is_err());
+    assert_eq!(fs::read(&synced).unwrap(), b"first");
+    assert_eq!(fs::read(&supplement).unwrap(), b"unrelated");
+
+    fs::remove_file(supplement).unwrap();
+    update().unwrap();
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let canonical = lib.join(&book.directory).join("After - Author.txt");
+    assert_eq!(fs::read(&canonical).unwrap(), b"first");
+    let renamed = canonical.with_file_name("another.TXT");
+    fs::rename(&canonical, &renamed).unwrap();
+    attach_format(&lib, id, &replacement, true).unwrap();
+    assert_eq!(fs::read(canonical).unwrap(), b"new text");
+    assert!(!renamed.exists());
     assert!(check::library(&lib).unwrap().is_empty());
 }
 
