@@ -582,6 +582,8 @@ mod tests {
         let other = drop_dir.join("Other.txt");
         fs::write(&novel, "novel prose").unwrap();
         fs::write(&other, "other prose").unwrap();
+        fs::write(drop_dir.join("._Other.txt"), "Finder resource fork").unwrap();
+        fs::write(nested.join("._Novel.epub"), "orphaned resource fork").unwrap();
 
         let batch = Batch::read(&root, vec![drop_dir, nested, novel.clone(), novel]);
         assert_eq!(batch.added, 2);

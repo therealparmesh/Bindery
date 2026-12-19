@@ -32,6 +32,7 @@ pub mod search;
 #[path = "../../shared/state.rs"]
 mod state;
 pub mod wireless_sync;
+pub use config::file_manager_metadata;
 pub use metadata::{
     Import, UNDEFINED_DATE, add, add_checked, add_unless_same_title, attach_format, display_date,
     edit, edit_checked, import_file, is_undefined_datetime, local_today, normalize_datetime,

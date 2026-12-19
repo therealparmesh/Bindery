@@ -2247,6 +2247,7 @@ pub(crate) fn collect_folder_books(
             } else if ft.is_file()
                 && let Some(ext) = path.extension().and_then(|e| e.to_str())
                 && is_importable_extension(ext)
+                && !bindery_catalogue::file_manager_metadata(&entry.file_name())
             {
                 files.push(path);
             }

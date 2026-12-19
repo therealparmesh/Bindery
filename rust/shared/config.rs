@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(crate) fn file_manager_metadata(name: &OsStr) -> bool {
+pub fn file_manager_metadata(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._")
         || [".DS_Store", "Thumbs.db", "desktop.ini"]
             .iter()
