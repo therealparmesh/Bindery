@@ -443,6 +443,9 @@ impl State {
             self.format = 0;
             self.devices.disconnect();
             self.duplicate_review = None;
+            if self.library.is_some() {
+                self.pending_external_files.clear();
+            }
             self.protected = Default::default();
             let prefs = std::mem::take(&mut self.tools.prefs);
             self.tools = Default::default();
@@ -2224,33 +2227,24 @@ pub(crate) fn collect_folder_books(
                 }
             };
             let path = entry.path();
-            // Windows also needs the reparse attributes. Elsewhere file_type
-            // usually avoids a separate stat for each entry in a large folder.
-            #[cfg(windows)]
-            let metadata = entry.metadata();
-            #[cfg(not(windows))]
-            let metadata = entry.file_type();
-            let metadata = match metadata {
-                Ok(metadata) => metadata,
+            // `file_type()` avoids a separate stat per entry and treats both Unix symlinks and
+            // Windows symlinks/junctions as symlinks without skipping cloud placeholder folders.
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
                 Err(e) => {
                     errors.push(format!("Could not inspect {}: {e}", path.display()));
                     continue;
                 }
             };
-            if metadata.is_dir() {
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        continue;
-                    }
-                }
                 stack.push(path);
-            } else if metadata.is_file()
+            } else if ft.is_file()
                 && let Some(ext) = path.extension().and_then(|e| e.to_str())
                 && is_importable_extension(ext)
             {

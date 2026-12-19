@@ -9289,6 +9289,40 @@ fn external_files_wait_for_duplicate_review() {
 }
 
 #[test]
+fn switching_library_clears_queued_imports_while_initial_open_keeps_them() {
+    let (dir_a, lib_a) = make_library(0);
+    let (_dir_b, lib_b) = make_library(0);
+    let startup_book = dir_a.path().join("Startup.txt");
+    let queued_for_a = dir_a.path().join("QueuedForA.txt");
+    fs::write(&startup_book, "startup book").unwrap();
+    fs::write(&queued_for_a, "queued for library A").unwrap();
+
+    // Queueing an OS file-open during initial startup load (library == None) keeps it for lib_a.
+    let mut state = State {
+        busy: true,
+        ..Default::default()
+    };
+    state.import(vec![startup_book]);
+    assert_eq!(state.pending_external_files.len(), 1);
+    state.set_library(Library::open(&lib_a).unwrap());
+    state.busy = false;
+    assert_eq!(state.pending_external_files.len(), 1);
+    assert!(state.flush_pending_external_files());
+    drain_job(&mut state);
+    assert_eq!(state.library.as_ref().unwrap().books.len(), 1);
+
+    // Queueing an import while lib_a is open and then switching to lib_b discards the stale queue.
+    state.busy = true;
+    state.import(vec![queued_for_a]);
+    assert_eq!(state.pending_external_files.len(), 1);
+    state.set_library(Library::open(&lib_b).unwrap());
+    state.busy = false;
+    assert!(state.pending_external_files.is_empty());
+    assert!(!state.flush_pending_external_files());
+    assert_eq!(state.library.as_ref().unwrap().books.len(), 0);
+}
+
+#[test]
 fn table_selection_and_sort_stay_synced_on_busy_and_modifier_clicks() {
     let (_dir, lib_path) = make_library(3);
     let mut rt = rune::Runtime::new(
