@@ -1,8 +1,8 @@
 //! Search the contents of library formats with a local, incrementally refreshed FTS5 index.
 use crate::{Result, library::Library};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -51,43 +51,49 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
         |r| r.get::<_, i64>(0),
     )
     .map_err(|e| format!("Invalid book text search: {e}"))?;
-    let mut seen = HashSet::new();
+    // Load each stamp once. Entries left over after the scan are no longer in the library.
+    let mut indexed = tx
+        .prepare("SELECT book,format,stamp FROM docs")?
+        .query_map([], |r| {
+            Ok((
+                (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     let mut unreadable = 0;
     for book in &library.books {
+        let uuid = book
+            .extra
+            .get("uuid")
+            .and_then(|v| v.first())
+            .map_or("", String::as_str);
         for format in &book.formats {
             let ext = format.name.to_ascii_lowercase();
             if !bindery_formats::INPUT_FORMATS.contains(&ext.as_str()) || ext == "cbz" {
                 continue;
             }
-            let read = || -> Result<()> {
+            let key = (book.id, format.name.clone());
+            let old = indexed.get(&key);
+            let read = || -> Result<Option<(String, String)>> {
                 let path = book.file(&library.root, format)?;
                 let meta = path.metadata()?;
-                let mtime_nanos: i128 = match meta.modified()?.duration_since(UNIX_EPOCH) {
-                    Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
-                    Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
+                let mtime_nanos = match meta.modified()?.duration_since(UNIX_EPOCH) {
+                    Ok(d) => i128::try_from(d.as_nanos())?,
+                    Err(e) => -i128::try_from(e.duration().as_nanos())?,
                 };
-                let stamp = format!(
-                    "{}|{}|{}|{}",
-                    book.extra
-                        .get("uuid")
-                        .and_then(|v| v.first())
-                        .map_or("", String::as_str),
-                    path.display(),
-                    meta.len(),
-                    mtime_nanos
-                );
-                let old = tx
-                    .query_row(
-                        "SELECT stamp FROM docs WHERE book=? AND format=?",
-                        params![book.id, format.name],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if old.as_ref() != Some(&stamp) {
-                    let text: String = bindery_formats::searchable_text(&path)?
-                        .nfc()
-                        .filter(|c| *c != '\u{ad}')
-                        .collect();
+                let stamp = format!("{uuid}|{}|{}|{mtime_nanos}", path.display(), meta.len());
+                if old == Some(&stamp) {
+                    return Ok(None);
+                }
+                let text = bindery_formats::searchable_text(&path)?
+                    .nfc()
+                    .filter(|c| *c != '\u{ad}')
+                    .collect();
+                Ok(Some((stamp, text)))
+            };
+            match read() {
+                Ok(Some((stamp, text))) => {
                     tx.execute(
                         "DELETE FROM docs WHERE book=? AND format=?",
                         params![book.id, format.name],
@@ -97,29 +103,27 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
                         params![book.id, format.name, stamp, text],
                     )?;
                 }
-                Ok(())
-            };
-            seen.insert((book.id, format.name.clone()));
-            if read().is_err() {
-                unreadable += 1;
+                Ok(None) => {}
+                Err(_) => {
+                    unreadable += 1;
+                    // Keep cached text through a temporary read failure only for the same book.
+                    if uuid.is_empty()
+                        || old
+                            .and_then(|s| s.split_once('|'))
+                            .is_none_or(|(id, _)| id != uuid)
+                    {
+                        continue;
+                    }
+                }
             }
+            indexed.remove(&key);
         }
     }
-    let mut stmt = tx.prepare("SELECT id,book,format FROM docs")?;
-    let stale = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    for (id, book, fmt) in stale {
-        if !seen.contains(&(book, fmt)) {
-            tx.execute("DELETE FROM docs WHERE id=?", [id])?;
-        }
+    for (book, format) in indexed.into_keys() {
+        tx.execute(
+            "DELETE FROM docs WHERE book=? AND format=?",
+            params![book, format],
+        )?;
     }
     let mut stmt=tx.prepare(&format!("SELECT d.book,d.format,snippet({table},0,'','','…',24) FROM {table} JOIN docs d ON d.id={table}.rowid WHERE {table} MATCH ? ORDER BY {table}.rank,d.book,d.format"))?;
     let hits = stmt
@@ -141,23 +145,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fnv1a64_is_deterministic_and_transient_read_error_does_not_evict() {
-        assert_eq!(
-            crate::preferences::fnv1a64(b"/tmp/library"),
-            crate::preferences::fnv1a64(b"/tmp/library")
-        );
-        assert_ne!(
-            crate::preferences::fnv1a64(b"/tmp/library_a"),
-            crate::preferences::fnv1a64(b"/tmp/library_b")
-        );
-
+    fn search_preserves_only_matching_cached_books_and_reports_index_errors() {
         let child = "BINDERY_FTS_TRANSIENT_CHILD";
         if std::env::var_os(child).is_none() {
             let cfg = tempfile::tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "full_text::tests::fnv1a64_is_deterministic_and_transient_read_error_does_not_evict",
+                    "full_text::tests::search_preserves_only_matching_cached_books_and_reports_index_errors",
                     "--nocapture",
                 ])
                 .env(child, "1")
@@ -202,5 +197,25 @@ mod tests {
         assert_eq!(res2.unreadable, 1);
         assert_eq!(res2.hits.len(), 1);
         assert_eq!(res2.hits[0].book_id, id);
+
+        // A restored or replaced library can reuse the same numeric id.
+        crate::connect(&lib)
+            .unwrap()
+            .execute("UPDATE books SET uuid=uuid4() WHERE id=?", [id])
+            .unwrap();
+        let replaced = search(&lib, "Andromeda", false).unwrap();
+        assert_eq!(replaced.unreadable, 1);
+        assert!(
+            replaced.hits.is_empty(),
+            "matched a different book's cached text"
+        );
+
+        fs::write(&book_file, "A different book about Vega").unwrap();
+        let index = Connection::open(index_path(&lib).unwrap()).unwrap();
+        index.execute_batch(
+            "CREATE TRIGGER block_insert BEFORE INSERT ON docs BEGIN SELECT RAISE(ABORT, 'index write failed'); END;",
+        ).unwrap();
+        let error = search(&lib, "Vega", false).unwrap_err();
+        assert!(error.to_string().contains("index write failed"));
     }
 }
