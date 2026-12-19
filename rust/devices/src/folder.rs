@@ -2091,12 +2091,7 @@ pub fn remove_mounted(
         plan.commit()
     })();
     if let Err(e) = edit {
-        for file in written {
-            let _ = fs::remove_file(file);
-        }
-        for (temp, source) in moved.into_iter().rev() {
-            let _ = fs::rename(temp, source);
-        }
+        let e = undo_removal(e, written, moved);
         if let Some(s) = main_stage {
             let _ = fs::remove_dir(s);
         }
@@ -2131,6 +2126,35 @@ pub fn remove_mounted(
         }
     }
     mounted_books(&root, profile, storage)
+}
+
+fn undo_removal(
+    mut error: io::Error,
+    written: Vec<PathBuf>,
+    moved: Vec<(PathBuf, PathBuf)>,
+) -> io::Error {
+    for file in written {
+        error = undo_transfer(error, None, &file);
+    }
+    for (backup, target) in moved.into_iter().rev() {
+        // A reader can recreate a path while its catalogue is being updated.
+        let restore = match fs::symlink_metadata(&target) {
+            Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(&backup, &target),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = restore {
+            error = io::Error::new(
+                error.kind(),
+                format!(
+                    "{error} Could not restore {} from {}. {e}",
+                    target.display(),
+                    backup.display()
+                ),
+            );
+        }
+    }
+    error
 }
 
 pub fn send_to_folder(root: &Path, library: &Path, id: i64) -> io::Result<DeviceBook> {
@@ -2726,6 +2750,36 @@ pub fn config_file(name: &str) -> io::Result<Value> {
 mod driver_prefs_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn removal_rollback_reports_a_conflict_and_restores_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("book.epub");
+        let cache = dir.path().join("metadata.calibre");
+        let saved_book = dir.path().join("0");
+        let saved_cache = dir.path().join("1");
+        fs::write(&saved_book, b"original book").unwrap();
+        fs::write(&book, b"new book").unwrap();
+        fs::write(&saved_cache, b"original cache").unwrap();
+        fs::write(&cache, b"failed edit").unwrap();
+        let error = undo_removal(
+            io::Error::other("Commit failed."),
+            vec![cache.clone()],
+            vec![
+                (saved_cache, cache.clone()),
+                (saved_book.clone(), book.clone()),
+            ],
+        );
+        assert!(error.to_string().contains("Commit failed."));
+        assert!(
+            error
+                .to_string()
+                .contains(&saved_book.display().to_string())
+        );
+        assert_eq!(fs::read(book).unwrap(), b"new book");
+        assert_eq!(fs::read(saved_book).unwrap(), b"original book");
+        assert_eq!(fs::read(cache).unwrap(), b"original cache");
+    }
 
     #[test]
     fn failed_transfer_rollback_keeps_and_reports_the_old_file() {
