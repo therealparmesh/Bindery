@@ -234,16 +234,16 @@ impl State {
         let n_files = report.files_migrated.len();
         let n_libs = report.libraries_found.len();
         self.tools.prefs.migrated_libraries = report.libraries_found;
-        self.tools.prefs.adding_dirty = false;
-        self.tools.prefs.conversion_dirty = false;
-        self.tools.prefs.metadata_dirty = false;
-        self.tools.prefs.loaded = false;
-        self.devices.invalidate_settings_if_idle();
-        self.reload_prefs();
+        if n_files > 0 {
+            // apply_loaded_prefs keeps unsaved edits in each dirty section.
+            self.tools.prefs.loaded = false;
+            self.devices.invalidate_settings_if_idle();
+            self.reload_prefs();
+        }
         let msg = match (n_files, n_libs) {
-            (0, 0) => "No Calibre settings files or libraries were found to import.".into(),
+            (0, 0) => "No settings were imported and no Calibre libraries were found.".into(),
             (0, l) => format!(
-                "Settings already share this folder; found {}.",
+                "Found {}. No settings were imported.",
                 theme::plural(l, "Calibre library", "Calibre libraries")
             ),
             (f, 0) => format!(

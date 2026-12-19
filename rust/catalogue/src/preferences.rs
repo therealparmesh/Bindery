@@ -473,14 +473,31 @@ pub(crate) fn edit_config(
     fs::create_dir_all(dir)?;
     let _lock = config_lock(dir, lock_name)?;
     let path = dir.join(filename);
-    let mut prefs: serde_json::Map<String, serde_json::Value> = match fs::read(&path) {
-        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Default::default(),
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e),
-    };
+    let mut prefs = read_json_map(&path)?.unwrap_or_default();
     change(&mut prefs)?;
     write_json_atomic(dir, &path, b"", &prefs)
+}
+
+fn settings_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(None),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn invalid_settings(path: &Path, error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Could not parse settings in {} — {error}", path.display()),
+    )
+}
+
+fn read_json_map(path: &Path) -> io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    settings_bytes(path)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_settings(path, e)))
+        .transpose()
 }
 
 fn write_json_atomic(
@@ -545,6 +562,15 @@ pub fn discover_calibre_libraries(calibre_config_dir: &Path) -> Vec<PathBuf> {
 
 fn migration_lock(parent: &Path, dst: &Path) -> io::Result<fs::File> {
     let filename = dst.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    // Serialize imports with the same writers that save these files in the app.
+    if parent.ends_with("metadata_sources")
+        || matches!(filename, "customize.py.json" | "ebook_metadata_repair.json")
+    {
+        return acquire_path_lock("prov", dst);
+    }
+    if filename == "mtp_devices.json" || filename.starts_with("device_drivers_") {
+        return acquire_path_lock("driver", parent);
+    }
     let lock_name = match filename {
         "global.py.json" => ".bindery-global.lock".to_owned(),
         "gui.json" => ".bindery-gui-prefs.lock".to_owned(),
@@ -559,6 +585,14 @@ fn migration_lock(parent: &Path, dst: &Path) -> io::Result<fs::File> {
     config_lock(parent, &lock_name)
 }
 
+fn read_conversion_map(path: &Path) -> io::Result<serde_json::Map<String, serde_json::Value>> {
+    let Some(bytes) = settings_bytes(path)? else {
+        return Ok(Default::default());
+    };
+    crate::conversion_preferences::decode_recommendations(&bytes)
+        .map_err(|e| invalid_settings(path, e))
+}
+
 fn merge_json_map(
     dst: &Path,
     incoming: serde_json::Map<String, serde_json::Value>,
@@ -568,12 +602,7 @@ fn merge_json_map(
         .ok_or_else(|| io::Error::other("Invalid destination config path"))?;
     fs::create_dir_all(parent)?;
     let _lock = migration_lock(parent, dst)?;
-    let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(dst) {
-        Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
-            serde_json::from_slice(&b).unwrap_or_default()
-        }
-        _ => serde_json::Map::new(),
-    };
+    let mut merged = read_json_map(dst)?.unwrap_or_default();
     // Preserve all Calibre keys (including unknown keys for backwards compatibility),
     // with imported Calibre preferences updating matching keys cleanly.
     merged.extend(incoming);
@@ -581,27 +610,15 @@ fn merge_json_map(
 }
 
 fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
-    let bytes = match fs::read(src) {
-        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+    let Some(incoming) = read_json_map(src)? else {
+        return Ok(false);
     };
-    let incoming: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     merge_json_map(dst, incoming)?;
     Ok(true)
 }
 
 fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
-    let bytes = match fs::read(src) {
-        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let incoming =
-        crate::conversion_preferences::decode_recommendations(&bytes).map_err(io::Error::other)?;
+    let incoming = read_conversion_map(src)?;
     if incoming.is_empty() {
         return Ok(false);
     }
@@ -610,13 +627,31 @@ fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
         .ok_or_else(|| io::Error::other("Invalid destination conversion config path"))?;
     fs::create_dir_all(parent)?;
     let _lock = migration_lock(parent, dst)?;
-    let mut merged = match fs::read(dst) {
-        Ok(b) => crate::conversion_preferences::decode_recommendations(&b).unwrap_or_default(),
-        Err(_) => serde_json::Map::new(),
-    };
+    let mut merged = read_conversion_map(dst)?;
     merged.extend(incoming);
     write_json_atomic(parent, dst, b"json:", &merged)?;
     Ok(true)
+}
+
+fn settings_files(dir: &Path, prefix: &str, suffix: &str) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().into_string()
+            && name.starts_with(prefix)
+            && name.ends_with(suffix)
+            && entry.file_type()?.is_file()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// Non-destructively migrate Calibre preferences into a Bindery configuration directory.
@@ -690,61 +725,31 @@ pub fn migrate_calibre_preferences(
         }
     }
 
-    // 4. Device driver configs (`device_drivers_*.py.json`).
-    if let Ok(entries) = fs::read_dir(source_calibre_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.to_owned();
-                (e.file_type().ok()?.is_file()
-                    && name.starts_with("device_drivers_")
-                    && name.ends_with(".py.json"))
-                .then_some(name)
-            })
-            .collect();
-        names.sort();
-        for name in names {
-            if merge_json_object_file(
-                &source_calibre_dir.join(&name),
-                &dest_bindery_dir.join(&name),
-            )? {
-                files_migrated.push(name);
+    // 4. Device drivers and metadata sources.
+    for (folder, prefix, suffix) in [
+        ("", "device_drivers_", ".py.json"),
+        ("metadata_sources", "", ".json"),
+    ] {
+        for name in settings_files(&source_calibre_dir.join(folder), prefix, suffix)? {
+            let rel = if folder.is_empty() {
+                name
+            } else {
+                format!("{folder}/{name}")
+            };
+            if merge_json_object_file(&source_calibre_dir.join(&rel), &dest_bindery_dir.join(&rel))?
+            {
+                files_migrated.push(rel);
             }
         }
     }
 
-    // 5. Metadata source configs (`metadata_sources/*.json`).
-    let src_ms = source_calibre_dir.join("metadata_sources");
-    if src_ms.is_dir()
-        && let Ok(entries) = fs::read_dir(&src_ms)
-    {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.to_owned();
-                (e.file_type().ok()?.is_file() && name.ends_with(".json")).then_some(name)
-            })
-            .collect();
-        names.sort();
-        for name in names {
-            if merge_json_object_file(
-                &src_ms.join(&name),
-                &dest_bindery_dir.join("metadata_sources").join(&name),
-            )? {
-                files_migrated.push(format!("metadata_sources/{name}"));
-            }
-        }
-    }
-
-    // 6. Supported plugin settings, if present.
+    // 5. Supported plugin settings, if present.
     for plugin_rel in [
         "plugins/ebook_metadata_repair.json",
         "plugins/xteink_wifi.json",
     ] {
         let src_plugin = source_calibre_dir.join(plugin_rel);
-        if src_plugin.is_file()
-            && merge_json_object_file(&src_plugin, &dest_bindery_dir.join(plugin_rel))?
-        {
+        if merge_json_object_file(&src_plugin, &dest_bindery_dir.join(plugin_rel))? {
             files_migrated.push(plugin_rel.into());
         }
     }
@@ -988,6 +993,28 @@ save_template_title_series_sorting = "strictly_alphabetic"
         let global = read_json("global.py.json");
         assert_eq!(global["output_format"], "KEPUB");
         assert_eq!(global["calibre_custom_flag"], "keep_me");
+    }
+
+    #[test]
+    fn migration_preserves_malformed_local_preferences() {
+        for (name, incoming) in [
+            ("gui.json", r#"{"incoming":true}"#),
+            ("conversion/look_and_feel.py", r#"json:{"incoming":true}"#),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let src = root.path().join("calibre");
+            let dst = root.path().join("bindery");
+            for dir in [&src, &dst] {
+                fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+            }
+            fs::write(src.join(name), incoming).unwrap();
+            let original = br#"{"local":true,"broken":"#;
+            fs::write(dst.join(name), original).unwrap();
+
+            let error = migrate_calibre_preferences(&src, &dst).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(dst.join(name)).unwrap(), original);
+        }
     }
 
     #[test]

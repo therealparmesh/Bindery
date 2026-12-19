@@ -114,6 +114,14 @@ impl LoadedPrefs {
 }
 
 impl State {
+    fn import_calibre_settings(&mut self, src: PathBuf, dst: PathBuf) {
+        self.run("Importing Calibre settings…", move || {
+            cat_prefs::migrate_calibre_preferences(&src, &dst)
+                .map(Update::CalibreMigrated)
+                .map_err(|e| e.to_string())
+        });
+    }
+
     pub(crate) fn apply_loaded_prefs(&mut self, loaded: LoadedPrefs) {
         if !loaded.recent_libraries.is_empty() {
             self.recent_libraries = loaded.recent_libraries;
@@ -242,15 +250,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             "Import detected Calibre settings",
             p,
             ready,
-            move |s, _| {
-                let src = src.clone();
-                let dst = dst.clone();
-                s.run("Importing Calibre settings…", move || {
-                    let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
-                        .map_err(|e| e.to_string())?;
-                    Ok(Update::CalibreMigrated(report))
-                });
-            },
+            move |s, _| s.import_calibre_settings(src.clone(), dst.clone()),
         ));
     }
     migrate_actions = migrate_actions.child(tonal_button(
@@ -273,11 +273,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 crate::dialog("Choose Calibre settings folder to import"),
                 move |s: &mut State, answer, _| {
                     if let Some(src) = s.picked(answer) {
-                        s.run("Importing Calibre settings…", move || {
-                            let report = cat_prefs::migrate_calibre_preferences(&src, &dst)
-                                .map_err(|e| e.to_string())?;
-                            Ok(Update::CalibreMigrated(report))
-                        });
+                        s.import_calibre_settings(src, dst);
                     }
                 },
             );

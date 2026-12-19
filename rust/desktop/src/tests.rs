@@ -248,6 +248,23 @@ fn state_set_library_and_search_filter_select_and_sort_books() {
 }
 
 #[test]
+fn calibre_import_keeps_unsaved_preference_edits() {
+    let mut state = State::default();
+    state.mark_adding_prefs_dirty();
+    state.mark_conversion_prefs_dirty();
+    state.mark_metadata_prefs_dirty();
+    state.tools.prefs.output_format = "KEPUB".into();
+    state.calibre_migrated(bindery_catalogue::preferences::MigrationReport {
+        files_migrated: vec!["global.py.json".into()],
+        libraries_found: Vec::new(),
+    });
+    state.apply_loaded_prefs(crate::prefs_ui::LoadedPrefs::load(true));
+    let prefs = &state.tools.prefs;
+    assert!(prefs.adding_dirty && prefs.conversion_dirty && prefs.metadata_dirty);
+    assert_eq!(prefs.output_format, "KEPUB");
+}
+
+#[test]
 fn state_switching_library_clears_transient_panes_and_query() {
     let (_d1, lib1) = make_library(2);
     let (_d2, lib2) = make_library(1);
