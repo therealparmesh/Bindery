@@ -89,6 +89,22 @@ pub(crate) fn sync_tree(path: &Path) -> Result<()> {
     }
     sync_directory(path)
 }
+
+// Keep the manifest and SQLite receipt until the last backup is gone, so
+// recovery can resume the commit if deleting a large book is interrupted.
+fn discard_committed_backups(dir: &Path) -> std::io::Result<()> {
+    for name in ["previous", "replaced-dest", "trash-previous"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(path)?,
+            Ok(_) => fs::remove_file(path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn restore(root: &Path, db: &Connection) -> Result<()> {
     let dir = path_inside(root, Path::new(PENDING))?;
     if !dir.try_exists()? {
@@ -96,7 +112,7 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
     }
     let manifest = path_inside(&dir, Path::new("change.json"))?;
     if manifest.try_exists()? {
-        let change: Change = serde_json::from_slice(&fs::read(manifest)?)?;
+        let change: Change = serde_json::from_slice(&fs::read(&manifest)?)?;
         let committed: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM rune_file_commits WHERE id=?1)",
             [&change.id],
@@ -132,6 +148,7 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
                 // A renamed or removed last book can leave an empty author directory.
                 let _ = fs::remove_dir(path_inside(root, author)?);
             }
+            discard_committed_backups(&dir)?;
         } else {
             let next = path_inside(&dir, Path::new("next"))?;
             let previous = path_inside(&dir, Path::new("previous"))?;
@@ -175,28 +192,37 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
                 fs::rename(previous, old)?;
             }
         }
-    } else {
-        // Before the manifest is installed, only disposable staging files
-        // can exist. A previous tree might be the only copy of a book.
-        for entry in fs::read_dir(&dir)? {
-            let name = entry?.file_name();
-            if !matches!(name.to_str(), Some("next" | "trash-next" | "change.tmp"))
-                && !crate::config::file_manager_metadata(&name)
-            {
-                return Err(format!(
-                    "Missing change.json. Recovery files kept in {}.",
-                    dir.display()
-                )
-                .into());
-            }
+        fs::remove_file(manifest)?;
+    }
+    discard_staging(&dir, db)
+}
+
+fn discard_staging(dir: &Path, db: &Connection) -> Result<()> {
+    // Without a manifest only disposable staging files can remain, either
+    // before the first rename or after all the renames have been resolved.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let disposable = match name.to_str() {
+            Some("next" | "trash-next") => entry.file_type()?.is_dir(),
+            Some("change.tmp") => entry.file_type()?.is_file(),
+            _ => crate::config::file_manager_metadata(&name) && entry.file_type()?.is_file(),
+        };
+        if !disposable {
+            return Err(format!(
+                "Missing change.json. Recovery files kept in {}.",
+                dir.display()
+            )
+            .into());
         }
     }
-    // Rename the finished journal out of the way before recursive removal.
-    // A crash halfway through removing the backup cannot make it replayable.
-    let garbage = root.join(format!(".bindery-finished-{}", Uuid::new_v4()));
-    fs::rename(&dir, &garbage)?;
-    fs::remove_dir_all(garbage)?;
-    db.execute("DELETE FROM rune_file_commits", [])?;
+    // The manifest must be durably gone before the receipt. Leave the pending
+    // directory discoverable until everything else has succeeded.
+    sync_directory(dir)?;
+    if db.table_exists(None, "rune_file_commits")? {
+        db.execute("DELETE FROM rune_file_commits", [])?;
+    }
+    fs::remove_dir_all(dir)?;
     Ok(())
 }
 
@@ -401,6 +427,43 @@ mod tests {
         fs::create_dir_all(root.join(&change.dest)).unwrap();
         restore(root, &db).unwrap();
         assert!(!pending.exists());
+    }
+
+    #[test]
+    fn committed_cleanup_resumes_if_the_database_cannot_clear_the_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        crate::create(root).unwrap();
+        let db = crate::connect(root).unwrap();
+        db.execute_batch(
+            "CREATE TABLE rune_file_commits(id TEXT PRIMARY KEY);
+             CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON rune_file_commits
+             BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END;",
+        )
+        .unwrap();
+        let dest = Path::new("Author/Book (1)");
+        fs::create_dir_all(root.join(dest)).unwrap();
+        fs::write(root.join(dest).join("book.txt"), b"original").unwrap();
+        write_book(root, |_, next| {
+            fs::create_dir(next)?;
+            fs::write(next.join("book.txt"), b"committed")?;
+            Ok(((), Some(dest.to_owned()), dest.to_owned()))
+        })
+        .unwrap();
+
+        db.execute_batch("DROP TRIGGER interrupt_cleanup").unwrap();
+        recover(root).unwrap();
+        assert_eq!(
+            fs::read(root.join(dest).join("book.txt")).unwrap(),
+            b"committed"
+        );
+        assert!(!root.join(PENDING).exists());
+        assert!(
+            !db.prepare("SELECT 1 FROM rune_file_commits")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
     }
 
     #[test]
