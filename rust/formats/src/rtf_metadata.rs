@@ -6,36 +6,64 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 pub(crate) const FIELDS: &[&str] = &["title", "authors", "comments", "tags", "publisher"];
 
 fn get_document_info(src: &[u8]) -> Option<(usize, usize)> {
+    let mut escaped = false;
+    let mut depth = 0usize;
     let mut i = 0;
     let start = loop {
-        if i + 6 > src.len() {
+        if i >= src.len() {
             return None;
         }
-        if &src[i..i + 6] == br"{\info" && src.get(i + 6).is_none_or(|b| !b.is_ascii_alphabetic()) {
-            break i;
-        }
-        if src[i..].starts_with(br"\sect") && !src.get(i + 5).is_some_and(u8::is_ascii_alphabetic) {
+        let b = src[i];
+        if !escaped
+            && depth == 1
+            && b == b'\\'
+            && src[i..].starts_with(br"\sect")
+            && src.get(i + 5).is_none_or(|c| !c.is_ascii_alphabetic())
+        {
             return None;
         }
+        if b == b'\\' {
+            escaped = !escaped;
+            i += 1;
+            continue;
+        }
+        if !escaped {
+            if b == b'{' {
+                if depth == 1
+                    && src[i..].starts_with(br"{\info")
+                    && src.get(i + 6).is_none_or(|c| !c.is_ascii_alphabetic())
+                {
+                    break i;
+                }
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        escaped = false;
         i += 1;
     };
     let mut pos = start;
-    let mut depth = 0i32;
+    let mut group_escaped = false;
+    let mut group_depth = 0usize;
     while pos < src.len() {
         let b = src[pos];
         if b == b'\\' {
-            pos = (pos + 2).min(src.len());
-            continue;
-        }
-        if b == b'{' {
-            depth += 1;
-        } else if b == b'}' {
-            depth -= 1;
+            group_escaped = !group_escaped;
+        } else {
+            if !group_escaped {
+                if b == b'{' {
+                    group_depth += 1;
+                } else if b == b'}' {
+                    group_depth -= 1;
+                    if group_depth == 0 {
+                        return Some((start, pos + 1));
+                    }
+                }
+            }
+            group_escaped = false;
         }
         pos += 1;
-        if depth == 0 {
-            return Some((start, pos));
-        }
     }
     None
 }
@@ -377,38 +405,55 @@ fn find_tag_bytes(info: &[u8], name: &[u8]) -> Option<(usize, usize, usize)> {
     if info.len() < needle.len() {
         return None;
     }
+    let mut escaped = false;
+    let mut depth = 0usize;
     let mut i = 0;
-    while i + needle.len() <= info.len() {
-        if &info[i..i + needle.len()] == needle.as_slice() {
-            let body_start = i + needle.len();
-            if body_start < info.len() && info[body_start].is_ascii_alphabetic() {
-                i += 1;
-                continue;
-            }
-            let mut pos = body_start;
-            let mut escaped = false;
-            let mut depth = 0usize;
-            while pos < info.len() {
-                let b = info[pos];
-                if b == b'\\' {
-                    escaped = !escaped;
-                } else {
-                    if !escaped {
-                        if b == b'{' {
-                            depth += 1;
-                        } else if b == b'}' {
-                            if depth == 0 {
-                                return Some((i, body_start, pos));
-                            }
-                            depth -= 1;
-                        }
-                    }
-                    escaped = false;
-                }
-                pos += 1;
-            }
-            return None;
+    while i < info.len() {
+        let b = info[i];
+        if b == b'\\' {
+            escaped = !escaped;
+            i += 1;
+            continue;
         }
+        if !escaped {
+            if b == b'{' {
+                if depth == 1
+                    && info[i..].starts_with(&needle)
+                    && info
+                        .get(i + needle.len())
+                        .is_none_or(|c| !c.is_ascii_alphabetic())
+                {
+                    let body_start = i + needle.len();
+                    let mut pos = body_start;
+                    let mut tag_escaped = false;
+                    let mut tag_depth = 0usize;
+                    while pos < info.len() {
+                        let tb = info[pos];
+                        if tb == b'\\' {
+                            tag_escaped = !tag_escaped;
+                        } else {
+                            if !tag_escaped {
+                                if tb == b'{' {
+                                    tag_depth += 1;
+                                } else if tb == b'}' {
+                                    if tag_depth == 0 {
+                                        return Some((i, body_start, pos));
+                                    }
+                                    tag_depth -= 1;
+                                }
+                            }
+                            tag_escaped = false;
+                        }
+                        pos += 1;
+                    }
+                    return None;
+                }
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        escaped = false;
         i += 1;
     }
     None
@@ -602,4 +647,93 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         }
     };
     save_edited(path, |f| f.write_all(&updated).map_err(|e| e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_braces_balanced(src: &[u8]) {
+        let mut escaped = false;
+        let mut depth = 0i32;
+        for &b in src {
+            if b == b'\\' {
+                escaped = !escaped;
+                continue;
+            }
+            if !escaped {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    assert!(depth >= 0, "unbalanced closing brace in RTF");
+                }
+            }
+            escaped = false;
+        }
+        assert_eq!(depth, 0, "unbalanced braces in RTF");
+    }
+
+    #[test]
+    fn escaped_tag_in_earlier_info_field_is_ignored_on_read_and_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("escaped.rtf");
+        let rtf = br"{\rtf1\ansi{\info{\subject A \{\title B\}}{\title Real}}Body}";
+        fs::write(&path, rtf).unwrap();
+
+        let meta = read(&path).unwrap();
+        assert_eq!(meta.title, "Real");
+        assert_eq!(meta.comments.as_deref(), Some("A {\\title B}"));
+
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), "Updated".into());
+        edit(&path, &fields).unwrap();
+
+        let raw = fs::read(&path).unwrap();
+        assert_braces_balanced(&raw);
+        let after = read(&path).unwrap();
+        assert_eq!(after.title, "Updated");
+        assert_eq!(after.comments.as_deref(), Some("A {\\title B}"));
+    }
+
+    #[test]
+    fn nested_groups_inside_info_do_not_shadow_direct_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested.rtf");
+        let rtf = br"{\rtf1\ansi{\info{\*\userprops {\title Fake}}{\title Real}}Body}";
+        fs::write(&path, rtf).unwrap();
+
+        let meta = read(&path).unwrap();
+        assert_eq!(meta.title, "Real");
+
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), "Edited".into());
+        edit(&path, &fields).unwrap();
+
+        let raw = fs::read(&path).unwrap();
+        assert_braces_balanced(&raw);
+        assert!(
+            std::str::from_utf8(&raw)
+                .unwrap()
+                .contains(r"{\*\userprops {\title Fake}}"),
+            "nested userprops group must remain intact"
+        );
+        let after = read(&path).unwrap();
+        assert_eq!(after.title, "Edited");
+    }
+
+    #[test]
+    fn document_info_ignores_escaped_or_nested_info_and_nested_sect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.rtf");
+        let rtf = br"{\rtf1\ansi{\*\ignore \sect {\info{\title Nested}}} \{\info{\title Escaped}\} {\info{\title Real}}\sect Body}";
+        fs::write(&path, rtf).unwrap();
+
+        let meta = read(&path).unwrap();
+        assert_eq!(meta.title, "Real");
+
+        // Top-level \sect before \info still aborts info detection.
+        let after_sect = br"{\rtf1\ansi\sect {\info{\title Late}}}";
+        assert!(get_document_info(after_sect).is_none());
+    }
 }

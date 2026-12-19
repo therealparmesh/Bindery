@@ -367,7 +367,7 @@ impl Reader {
             if settings[key].is_null() {
                 settings[key] = model
                     .map(|s| serde_json::json!(s))
-                    .or_else(|| prefs.get(key).cloned())
+                    .or_else(|| prefs.get(key).filter(|v| !v.is_null()).cloned())
                     .unwrap_or_else(|| serde_json::json!(fallback));
             }
         }
@@ -711,10 +711,7 @@ impl Reader {
         if info.storage_id == StorageId::default() {
             object_path(&storage, info.clone()).await?;
         }
-        let mut tmp = NamedTempFile::new_in(
-            path.parent()
-                .ok_or_else(|| io::Error::other("Select a destination file"))?,
-        )?;
+        let mut tmp = NamedTempFile::new_in(folder::dest_parent(path)?)?;
         catalogue::transfer(&storage, info.handle, entry.size, &mut tmp).await?;
         tmp.as_file().sync_all()?;
         tmp.persist(path)?;
@@ -1451,5 +1448,115 @@ mod tests {
                 "Harbour Ledger"
             );
         }
+    }
+
+    #[test]
+    fn reader_settings_ignores_explicit_null_overrides_in_mtp_devices_json() {
+        let child = "BINDERY_MTP_NULL_PREFS_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mtp::tests::reader_settings_ignores_explicit_null_overrides_in_mtp_devices_json",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        std::fs::write(
+            cfg.join("mtp_devices.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format_map": null,
+                "send_to": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Reader".into(),
+                capacity: 1_000_000,
+                backing_dir: dir.path().to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let reader = Reader {
+            device,
+            vendor: 0x1234,
+            product: 0x5678,
+            cover_warning: None,
+            catalogue: Default::default(),
+        };
+        let settings = reader.settings().unwrap();
+        assert!(settings["format_map"].is_array());
+        assert!(settings["send_to"].is_array());
+        let formats = reader.formats().unwrap();
+        assert!(formats.iter().any(|f| f == "epub"));
+    }
+
+    #[test]
+    fn download_supports_bare_relative_destination_filename() {
+        let child = "BINDERY_MTP_BARE_DOWNLOAD_CHILD";
+        if std::env::var_os(child).is_none() {
+            let out_dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mtp::tests::download_supports_bare_relative_destination_filename",
+                    "--nocapture",
+                ])
+                .current_dir(out_dir.path())
+                .env(child, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read(out_dir.path().join("bare-book.txt")).unwrap(),
+                b"downloaded payload"
+            );
+            return;
+        }
+        let storage_dir = tempfile::tempdir().unwrap();
+        std::fs::write(storage_dir.path().join("book.txt"), b"downloaded payload").unwrap();
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Reader".into(),
+                capacity: 1_000_000,
+                backing_dir: storage_dir.path().to_owned(),
+                read_only: false,
+            }],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let reader = Reader {
+            device,
+            vendor: 0x1234,
+            product: 0x5678,
+            cover_warning: None,
+            catalogue: Default::default(),
+        };
+        let vol = reader.volumes().unwrap()[0].id;
+        let entry = reader
+            .list(vol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "book.txt")
+            .unwrap();
+        reader
+            .download(vol, &entry, Path::new("bare-book.txt"))
+            .unwrap();
     }
 }

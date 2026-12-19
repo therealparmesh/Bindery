@@ -181,41 +181,7 @@ pub(crate) fn plan(
                     plan.covers
                         .insert(b.path.clone(), super::Artwork::new(&dir, &fields));
                 }
-                for k in [
-                    "title",
-                    "title_sort",
-                    "authors",
-                    "author_sort",
-                    "tags",
-                    "languages",
-                    "identifiers",
-                ] {
-                    m[k] = fields[k].clone();
-                }
-                for k in ["series", "publisher", "comments"] {
-                    m[k] = match fields[k].as_str() {
-                        Some(s) if !s.trim().is_empty() => Value::String(s.to_owned()),
-                        _ => Value::Null,
-                    };
-                }
-                m["series_index"] = if m["series"].is_null() {
-                    Value::Null
-                } else {
-                    fields["series_index"].clone()
-                };
-                for k in ["pubdate", "last_modified"] {
-                    m[k] = Value::String(folder::format_sqlite_timestamp(
-                        fields[k].as_str().map(str::to_owned),
-                    ));
-                }
-                m["rating"] = fields["rating"]
-                    .as_f64()
-                    .filter(|&r| r > 0.0)
-                    .map_or(Value::Null, |r| serde_json::json!((r * 2.0).round() as i64));
-                m["user_metadata"] = Value::Object(
-                    bindery_catalogue::custom::device_fields(lib, Some(id))
-                        .map_err(io::Error::other)?,
-                );
+                folder::apply_library_metadata(&mut m, &fields, lib, id)?;
                 refresh = true;
             }
         }

@@ -1,35 +1,42 @@
 use crate::Library;
 
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MetadataChanges {
+    pub fields: BTreeMap<String, String>,
+    pub cover: Option<Option<PathBuf>>,
+}
+
+impl MetadataChanges {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.cover.is_none()
+    }
+}
 
 pub fn create(dir: &Path) -> Result<Library> {
     bindery_catalogue::create(dir).map_err(|e| e.to_string())?;
     Library::open(dir)
 }
 
-pub fn set_fields(dir: &Path, id: i64, changes: &[std::ffi::OsString]) -> Result<()> {
-    let mut fields = std::collections::BTreeMap::new();
-    let mut cover = None;
-    for change in changes {
-        let (key, val) = change
-            .to_str()
-            .ok_or("Invalid field encoding")?
-            .split_once(':')
-            .ok_or("Invalid metadata change")?;
-        if key == "cover" {
-            cover = Some(if val.is_empty() {
-                None
-            } else {
-                Some(std::fs::read(val).map_err(|e| e.to_string())?)
-            });
-        } else {
-            fields.insert(key.to_owned(), val.to_owned());
-        }
-    }
-    bindery_catalogue::edit(dir, id, &fields, cover.as_ref().map(|v| v.as_deref()))
-        .map_err(|e| e.to_string())
+pub fn set_fields(dir: &Path, id: i64, changes: &MetadataChanges) -> Result<()> {
+    let cover = match &changes.cover {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(path)) => Some(Some(std::fs::read(path).map_err(|e| e.to_string())?)),
+    };
+    bindery_catalogue::edit(
+        dir,
+        id,
+        &changes.fields,
+        cover.as_ref().map(Option::as_deref),
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {

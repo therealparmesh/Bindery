@@ -1,11 +1,13 @@
 //! Edit selected OPF nodes in place within the package document. All other ZIP
 //! entries are carried over directly, including their compressed payloads.
 use crate::escape_xml_text as xml_escape;
-use crate::metadata::{DC, OPF, OPF12, archive_package, parse_xml_dtd, resolve, xml_source};
+use crate::metadata::{
+    DC, OPF, OPF12, archive_package, parse_xml_dtd, resolve, save_edited_with_meta, xml_source,
+};
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::File,
     io::{Cursor, Write},
     ops::Range,
     path::Path,
@@ -38,10 +40,10 @@ pub fn split_authors(s: &str) -> Vec<String> {
     authors
 }
 
-pub(crate) fn join_authors(authors: &[String]) -> String {
+pub fn join_authors<S: AsRef<str>>(authors: impl IntoIterator<Item = S>) -> String {
     authors
-        .iter()
-        .map(|a| a.replace('&', "&&"))
+        .into_iter()
+        .map(|a| a.as_ref().replace('&', "&&"))
         .collect::<Vec<_>>()
         .join(" & ")
 }
@@ -1031,73 +1033,66 @@ pub fn edit_epub(
         .as_ref()
         .map(|cu| cu.extra_entries.iter().cloned().collect())
         .unwrap_or_default();
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    {
-        let mut writer = ZipWriter::new(stage.as_file_mut());
-        writer
-            .set_raw_comment(archive.comment().to_vec().into_boxed_slice())
-            .map_err(|e| e.to_string())?;
-        let mut wrote_cover = false;
-        let mut wrote_package = false;
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            let name = entry.name().map_err(|e| e.to_string())?.into_owned();
-            let data = if name == package {
-                wrote_package = true;
-                Some(package_bytes.as_slice())
-            } else if cover_update.as_ref().is_some_and(|cu| cu.path == name) {
-                wrote_cover = true;
-                cover_update.as_ref().map(|cu| cu.bytes.as_slice())
-            } else {
-                extra_map.get(&name).map(Vec::as_slice)
-            };
-            if let Some(data) = data {
-                writer
-                    .start_file(name, entry.options())
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(data).map_err(|e| e.to_string())?;
-            } else {
-                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+    save_edited_with_meta(
+        path,
+        &original,
+        Some((
+            false,
+            "This EPUB changed during the edit. Reopen it and try again.",
+        )),
+        move |out| {
+            let mut writer = ZipWriter::new(out);
+            writer
+                .set_raw_comment(archive.comment().to_vec().into_boxed_slice())
+                .map_err(|e| e.to_string())?;
+            let mut wrote_cover = false;
+            let mut wrote_package = false;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+                let data = if name == package {
+                    wrote_package = true;
+                    Some(package_bytes.as_slice())
+                } else if cover_update.as_ref().is_some_and(|cu| cu.path == name) {
+                    wrote_cover = true;
+                    cover_update.as_ref().map(|cu| cu.bytes.as_slice())
+                } else {
+                    extra_map.get(&name).map(Vec::as_slice)
+                };
+                if let Some(data) = data {
+                    writer
+                        .start_file(name, entry.options())
+                        .map_err(|e| e.to_string())?;
+                    writer.write_all(data).map_err(|e| e.to_string())?;
+                } else {
+                    writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+                }
             }
-        }
-        if !package_existed && !wrote_package {
-            writer
-                .start_file(
-                    &package,
-                    SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated),
-                )
-                .map_err(|e| e.to_string())?;
-            writer
-                .write_all(&package_bytes)
-                .map_err(|e| e.to_string())?;
-        }
-        if !wrote_cover && let Some(cu) = &cover_update {
-            writer
-                .start_file(
-                    &cu.path,
-                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-                )
-                .map_err(|e| e.to_string())?;
-            writer.write_all(&cu.bytes).map_err(|e| e.to_string())?;
-        }
-        writer.finish().map_err(|e| e.to_string())?;
-    }
-    drop(archive);
-    stage.flush().map_err(|e| e.to_string())?;
-    stage
-        .as_file()
-        .set_permissions(original.permissions())
-        .map_err(|e| e.to_string())?;
-    stage.as_file().sync_all().map_err(|e| e.to_string())?;
-    let now = fs::metadata(path).map_err(|e| e.to_string())?;
-    if now.len() != original.len() || now.modified().ok() != original.modified().ok() {
-        return Err("This EPUB changed during the edit. Reopen it and try again.".into());
-    }
-    stage.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
+            if !package_existed && !wrote_package {
+                writer
+                    .start_file(
+                        &package,
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated),
+                    )
+                    .map_err(|e| e.to_string())?;
+                writer
+                    .write_all(&package_bytes)
+                    .map_err(|e| e.to_string())?;
+            }
+            if !wrote_cover && let Some(cu) = &cover_update {
+                writer
+                    .start_file(
+                        &cu.path,
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .map_err(|e| e.to_string())?;
+                writer.write_all(&cu.bytes).map_err(|e| e.to_string())?;
+            }
+            writer.finish().map_err(|e| e.to_string())?;
+            drop(archive);
+            Ok(())
+        },
+    )
 }

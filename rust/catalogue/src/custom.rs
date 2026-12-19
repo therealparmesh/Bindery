@@ -59,18 +59,14 @@ impl Column {
     pub fn text(&self, value: &Value) -> String {
         let is_names = self.display["is_names"] == true;
         match value {
-            Value::Array(v) => v
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| {
-                    if is_names {
-                        s.replace('&', "&&")
-                    } else {
-                        s.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(self.separator()),
+            Value::Array(v) => {
+                let items = v.iter().filter_map(Value::as_str);
+                if is_names {
+                    bindery_formats::join_authors(items)
+                } else {
+                    items.collect::<Vec<_>>().join(self.separator())
+                }
+            }
             Value::String(s) => s.clone(),
             Value::Null => String::new(),
             v => v.to_string(),
@@ -127,11 +123,7 @@ impl Column {
         let value = if self.kind == "datetime" {
             match value {
                 Value::String(s) if !s.is_empty() && s != "None" => {
-                    let mut iso = s.replace(' ', "T");
-                    if iso.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
-                        iso.push_str("+00:00");
-                    }
-                    json!({"__class__": "datetime.datetime", "__value__": iso})
+                    json!({"__class__": "datetime.datetime", "__value__": crate::metadata::iso_with_tz(&s)})
                 }
                 other => other,
             }
@@ -527,13 +519,7 @@ pub fn device_fields(
         if book.is_some() && c.kind == "datetime" {
             value = value
                 .as_str()
-                .map(|s| {
-                    let mut date = s.replace(' ', "T");
-                    if date.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
-                        date.push_str("+00:00");
-                    }
-                    json!(date)
-                })
+                .map(|s| json!(crate::metadata::iso_with_tz(s)))
                 .unwrap_or_else(|| json!("None"));
         }
         let mut entry = if book.is_some() && c.kind == "datetime" {

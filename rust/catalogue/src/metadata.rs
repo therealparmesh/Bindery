@@ -97,7 +97,7 @@ pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
     }
     Ok(result.join(" & "))
 }
-pub use bindery_formats::split_authors;
+pub use bindery_formats::{join_authors, split_authors};
 fn csv(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
@@ -1334,7 +1334,7 @@ pub fn normalize_pubdate(raw: &str) -> Result<String> {
     normalize_datetime_inner(s, true)
 }
 
-fn normalize_iso_string(s: &str) -> String {
+pub(crate) fn normalize_iso_string(s: &str) -> String {
     let mut iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
         format!("{}T{}", &s[..10], &s[11..])
     } else {
@@ -1347,6 +1347,14 @@ fn normalize_iso_string(s: &str) -> String {
     {
         let colon_pos = iso.len() - 2;
         iso.insert(colon_pos, ':');
+    }
+    iso
+}
+
+pub(crate) fn iso_with_tz(raw: &str) -> String {
+    let mut iso = normalize_iso_string(raw);
+    if iso.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
+        iso.push_str("+00:00");
     }
     iso
 }
@@ -1429,40 +1437,14 @@ pub fn is_undefined_datetime(raw: &str) -> bool {
     {
         return true;
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+    let iso = normalize_iso_string(trimmed);
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso)
+        .or_else(|_| DateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M%:z"))
+    {
         return dt.with_timezone(&Utc).year() <= 101;
     }
-    if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
-        let iso = format!("{}T{}", &trimmed[..10], &trimmed[11..]);
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
-            return dt.with_timezone(&Utc).year() <= 101;
-        }
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f%:z",
-        "%Y-%m-%d %H:%M:%S%:z",
-        "%Y-%m-%d %H:%M:%S%.f%z",
-        "%Y-%m-%d %H:%M:%S%z",
-        "%Y-%m-%dT%H:%M:%S%.f%z",
-        "%Y-%m-%dT%H:%M:%S%z",
-        "%Y-%m-%dT%H:%M%:z",
-        "%Y-%m-%d %H:%M%:z",
-        "%Y-%m-%dT%H:%M%z",
-        "%Y-%m-%d %H:%M%z",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
-            return dt.with_timezone(&Utc).year() <= 101;
-        }
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&iso, fmt) {
             return naive.year() <= 101;
         }
     }
@@ -1501,14 +1483,8 @@ impl Import {
             self.fields.insert("title".into(), self.title);
         }
         if !self.authors.is_empty() {
-            self.fields.insert(
-                "authors".into(),
-                self.authors
-                    .iter()
-                    .map(|name| name.replace('&', "&&"))
-                    .collect::<Vec<_>>()
-                    .join(" & "),
-            );
+            self.fields
+                .insert("authors".into(), join_authors(&self.authors));
         }
         (self.fields, self.cover)
     }

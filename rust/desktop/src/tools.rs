@@ -2058,3 +2058,63 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .child(sidebar)
         .child(content)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Library, actions};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn open_bulk_editor_delegates_to_open_tools_and_resets_stale_tool_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_path = dir.path().join("Library");
+        actions::create(&lib_path).unwrap();
+        bindery_catalogue::custom::create(
+            &lib_path,
+            "mood",
+            "Mood",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+
+        let mut s = State::default();
+        s.set_library(Library::open(&lib_path).unwrap());
+        s.tools.check_report = Some(BTreeMap::from([(
+            "missing",
+            vec![("stale".into(), "detail".into())],
+        )]));
+        s.tools.duplicate_groups = Some(Vec::new());
+        s.tools.confirm_empty_trash = true;
+        s.tools.confirm_delete_column = Some("mood".into());
+        s.tools
+            .bulk
+            .sr_preview
+            .push((1, "before".into(), "after".into()));
+        s.tools.prefs.loaded = false;
+
+        s.open_bulk_editor();
+
+        assert!(s.tools_visible);
+        assert_eq!(s.tools.tab, Tab::Bulk);
+        assert!(
+            s.tools.check_report.is_none(),
+            "open_bulk_editor must clear stale check_report via open_tools()"
+        );
+        assert!(
+            s.tools.duplicate_groups.is_none(),
+            "open_bulk_editor must clear stale duplicate_groups via open_tools()"
+        );
+        assert!(
+            !s.tools.confirm_empty_trash && s.tools.confirm_delete_column.is_none(),
+            "open_bulk_editor must clear stale tool confirmations via open_tools()"
+        );
+        assert!(s.tools.bulk.sr_preview.is_empty());
+        assert!(
+            s.tools.bulk.custom_values.contains_key("#mood"),
+            "open_bulk_editor must sync custom columns for bulk editing"
+        );
+    }
+}

@@ -67,14 +67,7 @@ impl Settings {
     }
 
     pub(crate) fn load_raw_for_device(device: &str) -> io::Result<Value> {
-        let mut raw = folder::config_file(&format!("device_drivers_{device}.py.json"))?;
-        if raw.is_null() && device != "KOBOTOUCH" {
-            raw = folder::config_file("device_drivers_KOBOTOUCH.py.json")?;
-        }
-        if raw.is_null() && device != "KOBO" {
-            raw = folder::config_file("device_drivers_KOBO.py.json")?;
-        }
-        Ok(raw)
+        folder::config_file(&format!("device_drivers_{device}.py.json"))
     }
 
     pub(crate) fn load_for_device(device: &str) -> io::Result<Self> {
@@ -109,10 +102,7 @@ fn formatted(value: &Value, sep: &str) -> String {
 }
 
 fn format_datetime(value: &Value) -> String {
-    match value
-        .as_str()
-        .or_else(|| value.get("__value__").and_then(Value::as_str))
-    {
+    match folder::device_timestamp_str(value) {
         Some(s) if !bindery_catalogue::is_undefined_datetime(s) => s.to_owned(),
         _ => String::new(),
     }
@@ -413,27 +403,10 @@ fn clean_pubdate(raw: Option<&str>) -> Option<String> {
     if bindery_catalogue::is_undefined_datetime(s) {
         return None;
     }
-    let iso = s.replace(' ', "T");
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
-        let utc = dt.with_timezone(&chrono::Utc);
+    if let Some(utc) = folder::parse_device_timestamp(s) {
         return (utc.year() > 101).then(|| utc.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
-        if let Ok(dt) = chrono::DateTime::parse_from_str(&iso, fmt) {
-            let utc = dt.with_timezone(&chrono::Utc);
-            return (utc.year() > 101).then(|| utc.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        }
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-    ] {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, fmt) {
-            return (naive.year() > 101)
-                .then(|| naive.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        }
-    }
+    let iso = s.replace(' ', "T");
     if let Ok(date) = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d") {
         return (date.year() > 101).then(|| format!("{date}T00:00:00Z"));
     }
@@ -1073,6 +1046,63 @@ mod tests {
         assert_eq!(
             clean_pubdate(Some("2024-05-01T18:30")),
             Some("2024-05-01T18:30:00Z".into())
+        );
+    }
+
+    #[test]
+    fn load_raw_for_device_does_not_cross_fallback_between_kobo_and_kobotouch() {
+        let child = "BINDERY_KOBO_NO_CROSS_FALLBACK_CHILD";
+        if std::env::var_os(child).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "kobo_metadata::tests::load_raw_for_device_does_not_cross_fallback_between_kobo_and_kobotouch",
+                    "--nocapture",
+                ])
+                .env(child, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = bindery_catalogue::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let touch_path = dir.join("device_drivers_KOBOTOUCH.py.json");
+        let kobo_path = dir.join("device_drivers_KOBO.py.json");
+        std::fs::write(
+            &touch_path,
+            serde_json::to_vec(&serde_json::json!({
+                "support_newer_firmware": true,
+                "update_core_metadata": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let legacy_raw = Settings::load_raw_for_device("KOBO").unwrap();
+        assert!(
+            legacy_raw.is_null(),
+            "legacy KOBO must not inherit KOBOTOUCH settings: {legacy_raw}"
+        );
+        assert!(
+            crate::kobo_catalogue::check_database(180, &[4, 38, 0], &legacy_raw, true).is_err()
+        );
+
+        std::fs::remove_file(&touch_path).unwrap();
+        std::fs::write(
+            &kobo_path,
+            serde_json::to_vec(&serde_json::json!({
+                "update_core_metadata": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let touch_raw = Settings::load_raw_for_device("KOBOTOUCH").unwrap();
+        assert!(
+            touch_raw.is_null(),
+            "KOBOTOUCH must not inherit legacy KOBO settings: {touch_raw}"
         );
     }
 }

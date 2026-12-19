@@ -8,31 +8,26 @@ fn edit_extra_customization(
     min_index: usize,
     edit: impl FnOnce(&mut [serde_json::Value]),
 ) -> io::Result<()> {
-    let config = bindery_catalogue::preferences::config_dir()
-        .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
-    let _lock = folder::driver_config_lock(&config)?;
-    let mut prefs = folder::config_file(FILE)?;
-    if prefs.is_null() {
-        prefs = serde_json::json!({})
-    }
     let defaults = serde_json::json!([
         true, "", "", "", false, "9090", false, "", "", "", false, "", true, "75", true, "", "",
         false
     ]);
-    if !prefs.is_object() {
-        return Err(io::Error::other("Invalid wireless preferences"));
-    }
-    if prefs["extra_customization"].is_null() {
-        prefs["extra_customization"] = defaults.clone();
-    }
-    let opts = prefs["extra_customization"]
-        .as_array_mut()
-        .ok_or_else(|| io::Error::other("Invalid wireless preferences"))?;
-    if opts.len() <= min_index {
-        opts.extend_from_slice(&defaults.as_array().unwrap()[opts.len()..=min_index]);
-    }
-    edit(opts);
-    folder::save_json(&config.join(FILE), &prefs)
+    folder::edit_config_json(FILE, |prefs| {
+        let entry = prefs
+            .entry("extra_customization")
+            .or_insert_with(|| defaults.clone());
+        if entry.is_null() {
+            *entry = defaults.clone();
+        }
+        let opts = entry
+            .as_array_mut()
+            .ok_or_else(|| io::Error::other("Invalid wireless preferences"))?;
+        if opts.len() <= min_index {
+            opts.extend_from_slice(&defaults.as_array().unwrap()[opts.len()..=min_index]);
+        }
+        edit(opts);
+        Ok(())
+    })
 }
 
 pub fn set_autostart(value: bool) -> io::Result<()> {

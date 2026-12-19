@@ -651,8 +651,22 @@ pub(crate) fn edit_config(
         Err(e) => return Err(e),
     };
     change(&mut prefs)?;
+    write_json_atomic(dir, &path, b"", &prefs)
+}
+
+fn write_json_atomic(
+    dir: &Path,
+    path: &Path,
+    prefix: &[u8],
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> io::Result<()> {
+    use std::io::Write;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(tmp.as_file_mut(), &prefs)?;
+    if !prefix.is_empty() {
+        tmp.write_all(prefix)?;
+    }
+    serde_json::to_writer_pretty(tmp.as_file_mut(), value)?;
+    tmp.as_file_mut().flush()?;
     tmp.as_file_mut().sync_all()?;
     tmp.persist(path)?;
     Ok(())
@@ -716,15 +730,10 @@ fn migration_lock(parent: &Path, dst: &Path) -> io::Result<fs::File> {
     config_lock(parent, &lock_name)
 }
 
-fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
-    let bytes = match fs::read(src) {
-        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let incoming: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+fn merge_json_map(
+    dst: &Path,
+    incoming: serde_json::Map<String, serde_json::Value>,
+) -> io::Result<()> {
     let parent = dst
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination config path"))?;
@@ -739,10 +748,19 @@ fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
     // Preserve all Calibre keys (including unknown keys for backwards compatibility),
     // with imported Calibre preferences updating matching keys cleanly.
     merged.extend(incoming);
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(tmp.as_file_mut(), &merged)?;
-    tmp.as_file_mut().sync_all()?;
-    tmp.persist(dst)?;
+    write_json_atomic(parent, dst, b"", &merged)
+}
+
+fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
+    let bytes = match fs::read(src) {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Ok(false),
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let incoming: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    merge_json_map(dst, incoming)?;
     Ok(true)
 }
 
@@ -768,12 +786,7 @@ fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
         Err(_) => serde_json::Map::new(),
     };
     merged.extend(incoming);
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(b"json:")?;
-    serde_json::to_writer_pretty(tmp.as_file_mut(), &merged)?;
-    tmp.as_file_mut().sync_all()?;
-    tmp.persist(dst)?;
+    write_json_atomic(parent, dst, b"json:", &merged)?;
     Ok(true)
 }
 
@@ -827,19 +840,7 @@ pub fn migrate_calibre_preferences(
     } else if source_calibre_dir.join("tweaks.py").is_file() {
         let parsed = read_tweaks_in(source_calibre_dir);
         if !parsed.is_empty() {
-            let dst = dest_bindery_dir.join("tweaks.json");
-            let _lock = migration_lock(dest_bindery_dir, &dst)?;
-            let mut merged: serde_json::Map<String, serde_json::Value> = match fs::read(&dst) {
-                Ok(b) if !b.iter().all(u8::is_ascii_whitespace) => {
-                    serde_json::from_slice(&b).unwrap_or_default()
-                }
-                _ => serde_json::Map::new(),
-            };
-            merged.extend(parsed);
-            let mut tmp = tempfile::NamedTempFile::new_in(dest_bindery_dir)?;
-            serde_json::to_writer_pretty(tmp.as_file_mut(), &merged)?;
-            tmp.as_file_mut().sync_all()?;
-            tmp.persist(&dst)?;
+            merge_json_map(&dest_bindery_dir.join("tweaks.json"), parsed)?;
             files_migrated.push("tweaks.json (from tweaks.py)".into());
         }
     }

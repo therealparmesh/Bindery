@@ -142,14 +142,9 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
             }
         }
         "id" => id.to_string(),
-        "authors" => v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|a| a.replace('&', "&&"))
-            .collect::<Vec<_>>()
-            .join(" & "),
+        "authors" => bindery_formats::join_authors(
+            v.as_array().into_iter().flatten().filter_map(Value::as_str),
+        ),
         "tags" => {
             let mut tags: Vec<_> = v
                 .as_array()

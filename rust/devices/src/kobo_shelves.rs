@@ -264,11 +264,7 @@ fn configured(
                     dev_book.title = t;
                 }
                 if let Some(a) = attr.filter(|s| !s.trim().is_empty()) {
-                    dev_book.authors = a
-                        .split('&')
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    dev_book.authors = bindery_formats::split_authors(&a);
                 }
             }
         } else if let Ok(embedded) = bindery_formats::read_metadata(&root.join(path)) {
@@ -1135,5 +1131,61 @@ mod tests {
             shelves,
             BTreeSet::from(["4.0", "Sci-Fi", "★★★★"].map(String::from))
         );
+    }
+
+    #[test]
+    fn configured_resolves_uncached_kobo_book_with_escaped_ampersand_in_author() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Kobo");
+        let lib = tmp.path().join("Library");
+        fs::create_dir_all(root.join(".kobo")).unwrap();
+        let root = root.canonicalize().unwrap();
+        bindery_catalogue::create(&lib).unwrap();
+
+        let src = tmp.path().join("style.txt");
+        fs::write(&src, "Clear prose").unwrap();
+        let id = bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("title".into(), "The Elements of Style".into());
+        fields.insert("authors".into(), "Strunk && White".into());
+        fields.insert("tags".into(), "Reference".into());
+        bindery_catalogue::edit(&lib, id, &fields, None).unwrap();
+
+        let db = Connection::open(root.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content (
+                ContentID TEXT PRIMARY KEY,
+                BookID TEXT,
+                Title TEXT,
+                Attribution TEXT
+            );
+            INSERT INTO content (ContentID, BookID, Title, Attribution)
+            VALUES ('file:///mnt/onboard/Style.epub', NULL, 'The Elements of Style', 'Strunk && White');",
+        )
+        .unwrap();
+        drop(db);
+
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        let prefs = json!({
+            "manage_collections": true,
+            "use_collections_columns": true,
+            "collections_columns": "tags",
+            "create_collections": true
+        });
+        let (shelves, create) = configured(
+            &root,
+            &root,
+            profile,
+            Storage::Main,
+            "Style.epub",
+            &prefs,
+            Some(&lib),
+        )
+        .unwrap();
+        assert!(create);
+        assert_eq!(shelves, BTreeSet::from(["Reference".to_string()]));
     }
 }

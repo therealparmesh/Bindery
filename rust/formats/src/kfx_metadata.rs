@@ -25,6 +25,10 @@ pub(crate) const FIELDS: &[&str] = &[
 
 const DRMION: [u8; 8] = *b"\xeaDRMION\xee";
 const SYM_NULL_EID: u32 = 348;
+// Amazon KFX YJ_symbols shared table IDs.
+const SYM_RESOURCE_WIDTH: u64 = 422;
+const SYM_RESOURCE_HEIGHT: u64 = 423;
+const SYM_COVER_IMAGE: u64 = 424;
 const ENTY_PREAMBLE: [u8; 21] =
     *b"ENTY\x01\x00\x15\x00\x00\x00\xe0\x01\x00\xea\xd6\x03\x9a\x20\x03\x9b\x20";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
@@ -294,7 +298,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                         fallback.insert(name.to_owned(), vec![clean(val)]);
                     }
                 }
-                if let Some(cov) = v.get_field(422) {
+                if let Some(cov) = v.get_field(SYM_COVER_IMAGE) {
                     if let Some(s) = cov.as_str() {
                         fallback.insert("cover_image".to_owned(), vec![clean(s)]);
                     } else if let Some(sym) = cov.as_symbol().and_then(|s| u32::try_from(s).ok()) {
@@ -302,7 +306,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                     }
                 }
             } else {
-                if let Some(cov) = v.get_field(422) {
+                if let Some(cov) = v.get_field(SYM_COVER_IMAGE) {
                     if let Some(s) = cov.as_str() {
                         result
                             .values
@@ -1385,7 +1389,7 @@ fn extract_existing_cover_ref(container: &EditableContainer) -> Option<CoverRef>
         };
         for v in &vals {
             if ent.type_id == 490 {
-                if let Some(cov) = v.get_field(422) {
+                if let Some(cov) = v.get_field(SYM_COVER_IMAGE) {
                     if let Some(s) = cov.as_str().filter(|s| !s.is_empty()) {
                         return Some(CoverRef::Name(s.to_owned()));
                     }
@@ -1421,7 +1425,7 @@ fn extract_existing_cover_ref(container: &EditableContainer) -> Option<CoverRef>
                 }
             } else if ent.type_id == 258
                 && from_258.is_none()
-                && let Some(cov) = v.get_field(422)
+                && let Some(cov) = v.get_field(SYM_COVER_IMAGE)
             {
                 if let Some(s) = cov.as_str().filter(|s| !s.is_empty()) {
                     from_258 = Some(CoverRef::Name(s.to_owned()));
@@ -1524,8 +1528,12 @@ fn update_ext_resource_164(
         set_struct_field(fields, 161, IonValue::Symbol(u64::from(fmt_sym)));
         set_struct_field(fields, 162, IonValue::String(mime.to_owned()));
         if width > 0 && height > 0 {
-            set_struct_field(fields, 422, IonValue::Int(i64::from(width)));
-            set_struct_field(fields, 423, IonValue::Int(i64::from(height)));
+            set_struct_field(fields, SYM_RESOURCE_WIDTH, IonValue::Int(i64::from(width)));
+            set_struct_field(
+                fields,
+                SYM_RESOURCE_HEIGHT,
+                IonValue::Int(i64::from(height)),
+            );
         }
         let new_body = encode_stream(&vals);
         ent.raw = wrap_enty(hdr, &new_body);
@@ -1577,7 +1585,7 @@ fn apply_fields_to_490(
 ) -> Result<(), String> {
     let root_fields = as_struct_mut(book_meta_val).ok_or("Invalid KFX 490 metadata struct")?;
     if matches!(cover_action, CoverAction::Remove | CoverAction::Set(_)) {
-        remove_struct_field(root_fields, 422);
+        remove_struct_field(root_fields, SYM_COVER_IMAGE);
     }
     if !root_fields.iter().any(|(k, _)| *k == 491) {
         root_fields.push((491, IonValue::List(Vec::new())));
@@ -1760,7 +1768,7 @@ fn sync_legacy_258(
     };
     // Only sync legacy bibliographic 258 entities (modern KFX v2 entity 258 only holds
     // field 169 `reading_orders`; adding 222/232 there would duplicate authors/publishers).
-    const LEGACY_KEYS: &[u64] = &[10, 153, 154, 222, 232, 422];
+    const LEGACY_KEYS: &[u64] = &[10, 153, 154, 222, 232, SYM_COVER_IMAGE];
     if !sf.iter().any(|(k, _)| LEGACY_KEYS.contains(k)) {
         return Ok(());
     }
@@ -1819,13 +1827,13 @@ fn sync_legacy_258(
     match cover_action {
         CoverAction::Keep => {}
         CoverAction::Set(CoverRef::Name(name)) => {
-            set_struct_field(sf, 422, IonValue::String(name.clone()));
+            set_struct_field(sf, SYM_COVER_IMAGE, IonValue::String(name.clone()));
         }
         CoverAction::Set(CoverRef::Symbol(sym)) => {
-            set_struct_field(sf, 422, IonValue::Symbol(u64::from(*sym)));
+            set_struct_field(sf, SYM_COVER_IMAGE, IonValue::Symbol(u64::from(*sym)));
         }
         CoverAction::Remove => {
-            remove_struct_field(sf, 422);
+            remove_struct_field(sf, SYM_COVER_IMAGE);
         }
     }
     let new_body = encode_stream(&vals);
@@ -1914,8 +1922,8 @@ pub(crate) fn edit(
                     (175, IonValue::Symbol(u64::from(ext_sym_id))),
                 ];
                 if w > 0 && h > 0 {
-                    ext_fields.push((422, IonValue::Int(i64::from(w))));
-                    ext_fields.push((423, IonValue::Int(i64::from(h))));
+                    ext_fields.push((SYM_RESOURCE_WIDTH, IonValue::Int(i64::from(w))));
+                    ext_fields.push((SYM_RESOURCE_HEIGHT, IonValue::Int(i64::from(h))));
                 }
                 let ext_body = encode_stream(&[IonValue::Struct(ext_fields)]);
                 container.entities.push(EditableEntity {
@@ -2064,5 +2072,155 @@ mod tests {
         );
         assert_eq!(normalize_issue_date("2024-05"), Some("2024-05".into()));
         assert_eq!(normalize_issue_date("2024"), Some("2024".into()));
+    }
+
+    fn tiny_jpeg(r: u8, g: u8, b: u8, w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([r, g, b]));
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn legacy_258_cover_uses_yj_symbol_424_not_422() {
+        use super::{
+            BTreeMap, ContainerLayout, ENTY_PREAMBLE, EditableContainer, EditableEntity, IonValue,
+            SYM_COVER_IMAGE, SYM_NULL_EID, SYM_RESOURCE_HEIGHT, SYM_RESOURCE_WIDTH,
+            YJ_MAX_SYMBOL_ID, decode_stream, edit, encode_stream, read, split_enty, wrap_enty,
+        };
+
+        let cover_a = tiny_jpeg(220, 20, 20, 4, 6);
+        let body_img = tiny_jpeg(20, 220, 20, 2, 2);
+        let cover_b = tiny_jpeg(20, 20, 220, 8, 10);
+
+        let sym_base = YJ_MAX_SYMBOL_ID as u32;
+        let sym_body_rsrc = sym_base + 1;
+        let sym_cover_ext = sym_base + 2;
+        let sym_cover_rsrc = sym_base + 3;
+        let doc_symbols = vec![
+            "rsrc_body".to_owned(),
+            "e_cover".to_owned(),
+            "rsrc_cover".to_owned(),
+        ];
+
+        // Build an Ion KFX container with legacy $258 metadata (using $424 cover_image)
+        // plus an earlier body raw media entity so cover lookup must follow $424 -> $164 -> $417.
+        let meta_258 = encode_stream(&[IonValue::Struct(vec![
+            (153, IonValue::String("Legacy Cover Book".into())),
+            (222, IonValue::String("Ada Lovelace".into())),
+            (SYM_COVER_IMAGE, IonValue::String("e_cover".into())),
+        ])]);
+        let ext_164 = encode_stream(&[IonValue::Struct(vec![
+            (161, IonValue::Symbol(285)),
+            (162, IonValue::String("image/jpeg".into())),
+            (165, IonValue::String("rsrc_cover".into())),
+            (175, IonValue::Symbol(u64::from(sym_cover_ext))),
+            (SYM_RESOURCE_WIDTH, IonValue::Int(4)),
+            (SYM_RESOURCE_HEIGHT, IonValue::Int(6)),
+        ])]);
+        let container_info = IonValue::Struct(vec![
+            (409, IonValue::String("LEGACY258TEST".into())),
+            (412, IonValue::Int(4096)),
+            (411, IonValue::Int(0)),
+        ]);
+        let c = EditableContainer {
+            version: 2,
+            doc_symbols,
+            local_sym_base: YJ_MAX_SYMBOL_ID,
+            doc_symbols_modified: true,
+            layout: ContainerLayout::Ion {
+                info_val: container_info,
+                doc_symbols_raw: None,
+                doc_symbols_val: None,
+                fcap_raw: None,
+                trailer: Vec::new(),
+            },
+            entities: vec![
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &meta_258),
+                },
+                EditableEntity {
+                    entity_id: sym_body_rsrc,
+                    type_id: 417,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &body_img),
+                },
+                EditableEntity {
+                    entity_id: sym_cover_ext,
+                    type_id: 164,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ext_164),
+                },
+                EditableEntity {
+                    entity_id: sym_cover_rsrc,
+                    type_id: 417,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &cover_a),
+                },
+            ],
+        };
+        let bytes = c.serialize().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy258.kfx");
+        std::fs::write(&path, &bytes).unwrap();
+
+        // 1. Read: resolves $258 field $424 ("e_cover") -> cover_a (not body_img).
+        let before = read(&path).unwrap();
+        assert_eq!(before.title, "Legacy Cover Book");
+        assert_eq!(before.cover.as_deref(), Some(cover_a.as_slice()));
+
+        // 2. Edit: replace cover image; updates $417 in place and updates $164 $422/$423 dimensions.
+        edit(&path, &BTreeMap::new(), Some(Some(&cover_b))).unwrap();
+        let after_replace = read(&path).unwrap();
+        assert_eq!(after_replace.cover.as_deref(), Some(cover_b.as_slice()));
+        let parsed = EditableContainer::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let ent_164 = parsed.entities.iter().find(|e| e.type_id == 164).unwrap();
+        let (_, body_164) = split_enty(&ent_164.raw).unwrap();
+        let vals_164 = decode_stream(body_164).unwrap();
+        assert_eq!(
+            vals_164[0].get_field(SYM_RESOURCE_WIDTH),
+            Some(&IonValue::Int(8))
+        );
+        assert_eq!(
+            vals_164[0].get_field(SYM_RESOURCE_HEIGHT),
+            Some(&IonValue::Int(10))
+        );
+        let ent_258 = parsed.entities.iter().find(|e| e.type_id == 258).unwrap();
+        let (_, body_258) = split_enty(&ent_258.raw).unwrap();
+        let vals_258 = decode_stream(body_258).unwrap();
+        assert!(vals_258[0].get_field(SYM_RESOURCE_WIDTH).is_none());
+        assert_eq!(
+            vals_258[0].get_field(SYM_COVER_IMAGE),
+            Some(&IonValue::String("e_cover".into()))
+        );
+
+        // 3. Remove: clears $424 from $258 (and $490) so read() sees no cover, then re-add works.
+        edit(&path, &BTreeMap::new(), Some(None)).unwrap();
+        let after_remove = read(&path).unwrap();
+        assert!(after_remove.cover.is_none());
+        let parsed_rm = EditableContainer::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let ent_258_rm = parsed_rm
+            .entities
+            .iter()
+            .find(|e| e.type_id == 258)
+            .unwrap();
+        let (_, body_258_rm) = split_enty(&ent_258_rm.raw).unwrap();
+        let vals_258_rm = decode_stream(body_258_rm).unwrap();
+        assert!(vals_258_rm[0].get_field(SYM_COVER_IMAGE).is_none());
+        assert!(vals_258_rm[0].get_field(SYM_RESOURCE_WIDTH).is_none());
+
+        // 4. Re-set cover after removal writes $424 on $258 (never $422).
+        edit(&path, &BTreeMap::new(), Some(Some(&cover_a))).unwrap();
+        let after_readd = read(&path).unwrap();
+        assert_eq!(after_readd.cover.as_deref(), Some(cover_a.as_slice()));
+        let parsed_re = EditableContainer::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let ent_258_re = parsed_re
+            .entities
+            .iter()
+            .find(|e| e.type_id == 258)
+            .unwrap();
+        let (_, body_258_re) = split_enty(&ent_258_re.raw).unwrap();
+        let vals_258_re = decode_stream(body_258_re).unwrap();
+        assert!(vals_258_re[0].get_field(SYM_COVER_IMAGE).is_some());
+        assert!(vals_258_re[0].get_field(SYM_RESOURCE_WIDTH).is_none());
     }
 }

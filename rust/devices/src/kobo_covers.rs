@@ -10,7 +10,7 @@ use std::{
     error::Error,
     fs,
     io::Cursor,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -43,7 +43,7 @@ pub(crate) fn main_volume(mounts: &[std::path::PathBuf]) -> Option<std::path::Pa
     candidates.next().is_none().then(|| first.clone())
 }
 
-pub(super) fn version_info(main: &Path) -> String {
+fn version_info(main: &Path) -> String {
     let path = main.join(".kobo/version");
     if path
         .symlink_metadata()
@@ -59,16 +59,78 @@ pub(super) fn version_info(main: &Path) -> String {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct KoboVersion {
+    pub(crate) firmware_raw: String,
+    pub(crate) firmware: Vec<u32>,
+    pub(crate) model: String,
+}
+
+impl KoboVersion {
+    pub(crate) fn read(main: &Path) -> Self {
+        let raw = version_info(main);
+        let trimmed = raw.trim();
+        let firmware_raw = trimmed.split(',').nth(2).unwrap_or("").trim().to_owned();
+        let firmware = firmware_raw
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap_or_default();
+        let model = trimmed.rsplit(',').next().unwrap_or("").trim().to_owned();
+        Self {
+            firmware_raw,
+            firmware,
+            model,
+        }
+    }
+
+    pub(crate) fn model_suffix(&self) -> Option<&str> {
+        self.model.get(self.model.len().saturating_sub(3)..)
+    }
+}
+
+pub(crate) fn cover_cache_dir<'a>(
+    main: &'a Path,
+    card_root: Option<&'a Path>,
+    legacy: bool,
+    tolino: bool,
+    tree: bool,
+    image: &str,
+) -> (&'a Path, PathBuf) {
+    let (cache_root, prefix) = if let Some(root) = card_root.filter(|_| !legacy) {
+        (
+            root,
+            if tree {
+                "koboExtStorage/images-cache"
+            } else {
+                "koboExtStorage/images"
+            },
+        )
+    } else {
+        (
+            main,
+            if !legacy && (tree || tolino) {
+                ".kobo-images"
+            } else {
+                ".kobo/images"
+            },
+        )
+    };
+    let mut dir = PathBuf::from(prefix);
+    if tree {
+        let hash = image_hash(image);
+        dir.push((hash & 255).to_string());
+        dir.push(((hash >> 8) & 255).to_string());
+    }
+    (cache_root, dir)
+}
+
 pub(crate) fn is_tolino(product: u16, main: Option<&Path>) -> bool {
     if matches!(product, 0x5237..=0x5239) {
         return true;
     }
     matches!(product, 0 | 0x4237)
-        && main.is_some_and(|p| {
-            let version = version_info(p);
-            let model = version.trim().rsplit(',').next().unwrap_or("");
-            screen(product, model).1
-        })
+        && main.is_some_and(|p| screen(product, &KoboVersion::read(p).model).1)
 }
 
 /// KOBOTOUCH.set_device_name reads the final version-file field for
@@ -101,9 +163,8 @@ pub(crate) fn device_name(product: u16, main: Option<&Path>) -> &'static str {
         0x5238 => "Tolino Shine Color",
         0x5239 => "Tolino Shine 5",
         0x4237 => {
-            let version = main.map(version_info).unwrap_or_default();
-            let model = version.trim().rsplit(',').next().unwrap_or_default();
-            match model.get(model.len().saturating_sub(3)..) {
+            let version = main.map(KoboVersion::read).unwrap_or_default();
+            match version.model_suffix() {
                 Some("390") => "Kobo Libra Colour",
                 Some("391") => "Kobo Clara BW",
                 Some("393") => "Kobo Clara Colour",
@@ -264,23 +325,16 @@ impl Preferences {
         ))
     }
     pub fn save(&self, legacy: bool) -> std::io::Result<()> {
-        use std::io::Error;
-        let name = Self::filename(legacy);
-        let dir = bindery_catalogue::preferences::config_dir()
-            .ok_or_else(|| Error::other("No Bindery settings directory"))?;
-        let _lock = crate::folder::driver_config_lock(&dir)?;
-        let mut settings = crate::folder::config_file(name)?;
-        self.update(&mut settings, legacy)?;
-        crate::folder::save_json(&dir.join(name), &settings)
+        crate::folder::edit_config_json(Self::filename(legacy), |object| {
+            self.update(object, legacy)
+        })
     }
-    fn update(&self, settings: &mut Value, legacy: bool) -> std::io::Result<()> {
+    fn update(
+        &self,
+        object: &mut serde_json::Map<String, Value>,
+        legacy: bool,
+    ) -> std::io::Result<()> {
         use std::io::Error;
-        if settings.is_null() {
-            *settings = serde_json::json!({});
-        }
-        let object = settings
-            .as_object_mut()
-            .ok_or_else(|| Error::other("Invalid Kobo driver settings"))?;
         if legacy {
             let options = object
                 .entry("extra_customization")
@@ -428,23 +482,17 @@ pub(crate) fn write(
     let db = &crate::kobo_db::read(&main)?.db;
     let db_version: i64 =
         db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
-    let version = version_info(&main);
-    let parts: Vec<_> = version.trim().split(',').collect();
-    let fw_str = parts.get(2).copied().unwrap_or("");
-    let fw = fw_str
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap_or_default();
-    let (screen, tolino) = screen(profile.usb_product, parts.last().copied().unwrap_or(""));
-    let tree = !legacy && !tolino && fw.as_slice() >= &[2, 9, 0][..];
+    let version = KoboVersion::read(&main);
+    let fw = version.firmware.as_slice();
+    let (screen, tolino) = screen(profile.usb_product, &version.model);
+    let tree = !legacy && !tolino && fw >= &[2, 9, 0][..];
     let card = slot != Storage::Main;
-    if !legacy && card && (db_version < 77 || fw.as_slice() < &[2, 4, 1][..]) {
+    if !legacy && card && (db_version < 77 || fw < &[2, 4, 1][..]) {
         return Ok(());
     }
     let relative = rel.to_string_lossy().replace('\\', "/");
     let raw = legacy
-        && matches!(fw_str, "1.0" | "1.4" | "1.7.4")
+        && matches!(version.firmware_raw.as_str(), "1.0" | "1.4" | "1.7.4")
         && matches!(
             rel.extension().and_then(|s| s.to_str()),
             Some("rtf" | "txt" | "htm" | "html")
@@ -478,31 +526,14 @@ pub(crate) fn write(
     {
         return Ok(());
     }
-    let (cache_root, dir) = if !legacy && card {
-        (
-            root,
-            if tree {
-                "koboExtStorage/images-cache"
-            } else {
-                "koboExtStorage/images"
-            },
-        )
-    } else {
-        (
-            main.as_path(),
-            if !legacy && (tree || tolino) {
-                ".kobo-images"
-            } else {
-                ".kobo/images"
-            },
-        )
-    };
-    let mut dir = Path::new(dir).to_owned();
-    if tree {
-        let hash = image_hash(&image);
-        dir.push((hash & 255).to_string());
-        dir.push(((hash >> 8) & 255).to_string());
-    }
+    let (cache_root, dir) = cover_cache_dir(
+        main.as_path(),
+        card.then_some(root),
+        legacy,
+        tolino,
+        tree,
+        &image,
+    );
     let Some(dir) = subdir(cache_root, &dir, !legacy)? else {
         return Ok(());
     };
@@ -554,7 +585,7 @@ mod tests {
             p.upload_grayscale = false;
             p.keep_cover_aspect = true;
             p.letterbox_fs_covers_color = "#3f2233".into();
-            p.update(&mut settings, legacy).unwrap();
+            p.update(settings.as_object_mut().unwrap(), legacy).unwrap();
             let loaded = Preferences::from_config(&settings, legacy);
             assert!(loaded.upload_covers);
             assert!(!loaded.upload_grayscale);

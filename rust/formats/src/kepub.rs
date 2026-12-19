@@ -1,6 +1,6 @@
 //! Undo Kobo renderer additions on the private copy of a sideloaded book.
 use crate::metadata::{
-    epub_has_encrypted_content, package_path, parse_xml_dtd, resolve, xml_source,
+    epub_has_encrypted_content, package_path, parse_xml_dtd, resolve, save_edited, xml_source,
 };
 use roxmltree::Node;
 use std::{
@@ -208,49 +208,45 @@ pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
     let mut removed = HashSet::new();
     let mut documents = HashMap::new();
     let opf = clean_package(&src, &package, &mut removed, &mut documents)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    let mut writer = ZipWriter::new(stage.as_file_mut());
-    for i in 0..archive.len() {
-        let name = archive
-            .by_index(i)
-            .map_err(|e| e.to_string())?
-            .name()
-            .map_err(|e| e.to_string())?
-            .into_owned();
-        if removed.contains(&name) {
-            continue;
-        }
-        let data = if name == package {
-            Some(encoding.encode(&opf))
-        } else if let Some(sheet) = documents.get(&name) {
-            let (text, codec) = xml_source(&mut archive, &name)?;
-            let cleaned = if *sheet {
-                restore_css(&text)
+    save_edited(path, move |out| {
+        let mut writer = ZipWriter::new(out);
+        for i in 0..archive.len() {
+            let name = archive
+                .by_index(i)
+                .map_err(|e| e.to_string())?
+                .name()
+                .map_err(|e| e.to_string())?
+                .into_owned();
+            if removed.contains(&name) {
+                continue;
+            }
+            let data = if name == package {
+                Some(encoding.encode(&opf))
+            } else if let Some(sheet) = documents.get(&name) {
+                let (text, codec) = xml_source(&mut archive, &name)?;
+                let cleaned = if *sheet {
+                    restore_css(&text)
+                } else {
+                    clean_html(&text).map_err(|e| format!("{name}: {e}"))?
+                };
+                (cleaned != text).then(|| codec.encode(&cleaned))
             } else {
-                clean_html(&text).map_err(|e| format!("{name}: {e}"))?
+                None
             };
-            (cleaned != text).then(|| codec.encode(&cleaned))
-        } else {
-            None
-        };
-        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        if let Some(bytes) = data {
-            writer
-                .start_file(name, entry.options())
-                .map_err(|e| e.to_string())?;
-            writer.write_all(&bytes).map_err(|e| e.to_string())?;
-        } else {
-            writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if let Some(bytes) = data {
+                writer
+                    .start_file(name, entry.options())
+                    .map_err(|e| e.to_string())?;
+                writer.write_all(&bytes).map_err(|e| e.to_string())?;
+            } else {
+                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+            }
         }
-    }
-    writer.finish().map_err(|e| e.to_string())?;
-    drop(archive);
-    stage.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
+        writer.finish().map_err(|e| e.to_string())?;
+        drop(archive);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

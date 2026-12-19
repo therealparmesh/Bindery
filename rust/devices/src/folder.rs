@@ -37,6 +37,92 @@ pub(crate) fn format_sqlite_timestamp(v: Option<String>) -> String {
     iso
 }
 
+/// Unwrap a plain string or Calibre JSONCodec `datetime.datetime` object.
+pub(crate) fn device_timestamp_str(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(map)
+            if map.get("__class__").and_then(Value::as_str) == Some("datetime.datetime") =>
+        {
+            map.get("__value__").and_then(Value::as_str)
+        }
+        _ => None,
+    }
+}
+
+/// Parse a Calibre/ISO device timestamp into UTC, returning `None` for undefined sentinels.
+pub(crate) fn parse_device_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let s = raw.trim();
+    if bindery_catalogue::is_undefined_datetime(s) {
+        return None;
+    }
+    let iso = s.replace(' ', "T");
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&iso, fmt) {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&iso, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
+/// Project library metadata from `bindery_catalogue::metadata` + custom `device_fields`
+/// onto a device metadata record, normalizing empty strings, ratings, and timestamps.
+pub(crate) fn apply_library_metadata(
+    target: &mut Value,
+    fields: &Value,
+    library: &Path,
+    id: i64,
+) -> io::Result<()> {
+    for key in [
+        "title",
+        "title_sort",
+        "authors",
+        "author_sort",
+        "tags",
+        "languages",
+        "identifiers",
+        "uuid",
+    ] {
+        target[key] = fields[key].clone();
+    }
+    for key in ["series", "publisher", "comments"] {
+        target[key] = match fields[key].as_str() {
+            Some(s) if !s.trim().is_empty() => Value::String(s.to_owned()),
+            _ => Value::Null,
+        };
+    }
+    target["series_index"] = if target["series"].is_null() {
+        Value::Null
+    } else {
+        fields["series_index"].clone()
+    };
+    for key in ["pubdate", "last_modified", "timestamp"] {
+        target[key] = Value::String(format_sqlite_timestamp(
+            fields[key].as_str().map(str::to_owned),
+        ));
+    }
+    target["rating"] = fields["rating"]
+        .as_f64()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map_or(Value::Null, |r| json!(r * 2.0));
+    target["user_metadata"] = Value::Object(
+        bindery_catalogue::custom::device_fields(library, Some(id)).map_err(io::Error::other)?,
+    );
+    Ok(())
+}
+
 /// Acquire an exclusive lock for a mounted device root outside the device volume,
 /// avoiding leaving `.bindery-device.lock` files on the mounted e-reader.
 pub(crate) fn device_lock(root: &Path) -> io::Result<File> {
@@ -1837,11 +1923,7 @@ pub fn update_mounted_metadata(
         }
     }
     if updated > 0 {
-        let mut cache = NamedTempFile::new_in(&root)?;
-        serde_json::to_writer_pretty(&mut cache, &records)?;
-        cache.flush()?;
-        cache.as_file().sync_all()?;
-        cache.persist(root.join(profile.mounted_cache()))?;
+        save_json(&root.join(profile.mounted_cache()), &records)?;
     }
     Ok(updated)
 }
@@ -2478,8 +2560,6 @@ impl DriverPreferences {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let dir = bindery_catalogue::preferences::config_dir()
-            .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
         let mut seen = std::collections::BTreeSet::new();
         let formats: Vec<String> = self
             .format_map
@@ -2500,18 +2580,13 @@ impl DriverPreferences {
                 "Save template cannot be empty.",
             ));
         }
-        let _lock = driver_config_lock(&dir)?;
         let name = format!("device_drivers_{}.py.json", self.config);
-        let mut settings = config_file(&name)?;
-        if !settings.is_object() {
-            settings = serde_json::json!({});
-        }
-        let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
-        let global_template = save_to_disk["send_template"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(obj) = settings.as_object_mut() {
+        edit_config_json(&name, |obj| {
+            let save_to_disk = config_file("save_to_disk.py.json").unwrap_or(Value::Null);
+            let global_template = save_to_disk["send_template"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let had_driver_template = obj
                 .get("save_template")
                 .and_then(Value::as_str)
@@ -2526,19 +2601,47 @@ impl DriverPreferences {
             if self.supports_subdirs {
                 obj.insert("use_subdirs".into(), Value::from(self.use_subdirs));
             }
-        }
-        save_json(&dir.join(name), &settings)
+            Ok(())
+        })
     }
 }
 
-pub(crate) fn driver_config_lock(dir: &Path) -> io::Result<File> {
+fn driver_config_lock(dir: &Path) -> io::Result<File> {
     bindery_catalogue::preferences::acquire_path_lock("driver", dir)
 }
 
+pub(crate) fn dest_parent(path: &Path) -> io::Result<&Path> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(io::Error::other("Select a destination file")),
+    }
+}
+
+pub(crate) fn edit_config_json(
+    name: &str,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = bindery_catalogue::preferences::config_dir()
+        .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
+    let _lock = driver_config_lock(&dir)?;
+    let mut settings = config_file(name)?;
+    if settings.is_null() {
+        settings = serde_json::json!({});
+    }
+    let obj = settings
+        .as_object_mut()
+        .ok_or_else(|| io::Error::other(format!("Invalid settings in {name}")))?;
+    edit(obj)?;
+    save_json(&dir.join(name), &settings)
+}
+
 pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("Missing settings directory"))?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return Err(io::Error::other("Missing settings directory")),
+    };
     fs::create_dir_all(dir)?;
     let mut tmp = NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&mut tmp, data)?;
@@ -3007,5 +3110,54 @@ mod driver_prefs_tests {
                 Some(format!("{{title}}_{today}").as_str())
             );
         }
+    }
+
+    #[test]
+    fn dest_parent_normalizes_bare_filename_and_rejects_empty_or_root() {
+        assert_eq!(dest_parent(Path::new("book.epub")).unwrap(), Path::new("."));
+        assert_eq!(
+            dest_parent(Path::new("sub/book.epub")).unwrap(),
+            Path::new("sub")
+        );
+        assert!(dest_parent(Path::new("")).is_err());
+        assert!(dest_parent(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn apply_library_metadata_formats_naive_timestamps_and_rating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = tmp.path().join("book.txt");
+        fs::write(&src, "text").unwrap();
+        let id = bindery_catalogue::add(&lib, &src, &bindery_catalogue::Import::default()).unwrap();
+        let fields = json!({
+            "title": "Dune",
+            "title_sort": "Dune",
+            "authors": ["Frank Herbert"],
+            "author_sort": "Herbert, Frank",
+            "tags": ["Sci-Fi"],
+            "languages": ["eng"],
+            "identifiers": {"isbn": "123"},
+            "uuid": "u-1",
+            "series": "Dune",
+            "series_index": 1.0,
+            "publisher": "   ",
+            "comments": "",
+            "pubdate": "1965-08-01 00:00:00",
+            "last_modified": "2024-05-01 12:30:00",
+            "timestamp": "0101-01-01T00:00:00+00:00",
+            "rating": 4.5
+        });
+        let mut target = json!({});
+        apply_library_metadata(&mut target, &fields, &lib, id).unwrap();
+        assert_eq!(target["pubdate"], "1965-08-01T00:00:00+00:00");
+        assert_eq!(target["last_modified"], "2024-05-01T12:30:00+00:00");
+        assert_eq!(target["timestamp"], "None");
+        assert_eq!(target["rating"], 9.0);
+        assert!(target["publisher"].is_null());
+        assert!(target["comments"].is_null());
+        assert_eq!(target["series"], "Dune");
+        assert_eq!(target["series_index"], 1.0);
     }
 }

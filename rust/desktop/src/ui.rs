@@ -1786,27 +1786,35 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         })
         .on_sort(|s: &mut State, col_id: &str, dir: rune_kit::SortDir, _| {
             if s.busy {
+                s.sync_table_sort();
                 return;
             }
             if let Some(column) = Sort::ALL.into_iter().find(|c| c.names().0 == col_id) {
                 let desc = (column != s.order && column.descending_by_default())
                     || dir == rune_kit::SortDir::Descending;
                 s.set_sort(column, desc);
+            } else {
+                s.sync_table_sort();
             }
         })
         .on_select(|s: &mut State, row_id: &str, tx: &mut rune::Tx| {
             if s.busy {
+                s.sync_table_selection();
                 return;
             }
             if let Some(id) = row_book_id(row_id) {
                 let mods = tx.mods();
                 if mods.shift {
                     s.select_range_checked(id);
+                    s.sync_table_selection();
                 } else if mods.cmd || mods.ctrl {
                     s.toggle_book_checked(id);
+                    s.sync_table_selection();
                 } else {
                     s.select(Some(id));
                 }
+            } else {
+                s.sync_table_selection();
             }
         })
         .on_open(|s: &mut State, row_id: &str, tx: &mut rune::Tx| {

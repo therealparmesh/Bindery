@@ -49,7 +49,7 @@ fn is_utc_midnight(raw: &str, time: DateTime<Utc>) -> bool {
     if time.hour() != 0 || time.minute() != 0 || time.second() != 0 {
         return false;
     }
-    let iso = raw.trim().replacen(' ', "T", 1);
+    let iso = crate::metadata::normalize_iso_string(raw.trim());
     match DateTime::parse_from_rfc3339(&iso) {
         Ok(dt) => dt.offset().local_minus_utc() == 0,
         Err(_) => true,
@@ -61,19 +61,9 @@ fn date(raw: &str) -> String {
     if crate::is_undefined_datetime(trimmed) {
         return String::new();
     }
-    let iso = trimmed.replacen(' ', "T", 1);
-    let time = DateTime::parse_from_rfc3339(&iso)
-        .map(|v| v.to_utc())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
-                .map(|v| Utc.from_utc_datetime(&v))
-        });
-    let Ok(time) = time else {
+    let Some(time) = parse_utc_datetime(trimmed) else {
         return raw.to_owned();
     };
-    if time.year() <= 101 {
-        return String::new();
-    }
     if is_utc_midnight(trimmed, time) {
         return format!("{}+00:00", time.format("%Y-%m-%dT%H:%M:%S"));
     }
@@ -140,10 +130,7 @@ impl Entry {
                 .map(str::to_ascii_lowercase)
                 .collect::<Vec<_>>()
                 .join(", "),
-            "authors" => strings(&m["authors"])
-                .map(|s| s.replace('&', "&&"))
-                .collect::<Vec<_>>()
-                .join(" & "),
+            "authors" => bindery_formats::join_authors(strings(&m["authors"])),
             "languages" => strings(&m["languages"]).collect::<Vec<_>>().join(","),
             "rating" => m["rating"]
                 .as_f64()
@@ -346,7 +333,7 @@ fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
     if crate::is_undefined_datetime(trimmed) {
         return None;
     }
-    let iso = trimmed.replacen(' ', "T", 1);
+    let iso = crate::metadata::normalize_iso_string(trimmed);
     DateTime::parse_from_rfc3339(&iso)
         .map(|v| v.to_utc())
         .or_else(|_| {

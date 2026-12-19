@@ -3,7 +3,7 @@ mod css;
 use crate::folder::{
     self, Profile, Storage, TransferBook, nullable_bool_false, nullable_bool_true, nullable_text,
 };
-use crate::kobo_covers::{self, image_id, screen, version_info};
+use crate::kobo_covers::{self, KoboVersion, image_id, screen};
 use serde_json::Value;
 use std::{
     fs::{self, File},
@@ -90,21 +90,13 @@ impl Settings {
     pub fn save(&self) -> io::Result<()> {
         let _: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&self.per_device_css).map_err(io::Error::other)?;
-        let dir = bindery_catalogue::preferences::config_dir()
-            .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
-        let _lock = folder::driver_config_lock(&dir)?;
-        let mut v = folder::config_file(Self::FILE)?;
-        if v.is_null() {
-            v = serde_json::json!({});
-        }
-        let dst = v
-            .as_object_mut()
-            .ok_or_else(|| io::Error::other("Invalid KoboTouch settings"))?;
-        let Value::Object(fields) = serde_json::to_value(self)? else {
-            unreachable!()
-        };
-        dst.extend(fields);
-        folder::save_json(&dir.join(Self::FILE), &v)
+        folder::edit_config_json(Self::FILE, |dst| {
+            let Value::Object(fields) = serde_json::to_value(self)? else {
+                unreachable!()
+            };
+            dst.extend(fields);
+            Ok(())
+        })
     }
 }
 
@@ -117,8 +109,8 @@ fn css_product(product: u16, main: Option<&Path>) -> (u16, Option<u16>) {
     let Some(main) = main.filter(|_| product == 0x4237) else {
         return (product, None);
     };
-    let version = version_info(main);
-    let model = version.trim().rsplit(',').next().unwrap_or("");
+    let version = KoboVersion::read(main);
+    let model = version.model.as_str();
     if model.ends_with("690") {
         // Earlier Rust builds used the dedicated Vision Color ID on shared USB hardware.
         return (product, Some(0x5237));
@@ -419,37 +411,11 @@ pub(super) fn after_send(
     }
     tx.commit().map_err(io::Error::other)?;
     if config["upload_covers"] != true {
-        let version = version_info(&main);
-        let fields: Vec<_> = version.trim().split(',').collect();
-        let (full, tolino) = screen(profile.usb_product, fields.last().copied().unwrap_or(""));
-        let fw = fields
-            .get(2)
-            .copied()
-            .unwrap_or("")
-            .split('.')
-            .filter_map(|s| s.parse::<u32>().ok())
-            .collect::<Vec<_>>();
-        let tree = !tolino && fw.as_slice() >= &[2, 9, 0][..];
-        let card = slot != Storage::Main && ver >= 77 && fw.as_slice() >= &[2, 4, 1][..];
-        let (base, prefix) = if card {
-            (
-                root,
-                if tree {
-                    "koboExtStorage/images-cache"
-                } else {
-                    "koboExtStorage/images"
-                },
-            )
-        } else {
-            (
-                main.as_path(),
-                if tree || tolino {
-                    ".kobo-images"
-                } else {
-                    ".kobo/images"
-                },
-            )
-        };
+        let version = KoboVersion::read(&main);
+        let (full, tolino) = screen(profile.usb_product, &version.model);
+        let fw = version.firmware.as_slice();
+        let tree = !tolino && fw >= &[2, 9, 0][..];
+        let card = slot != Storage::Main && ver >= 77 && fw >= &[2, 4, 1][..];
         let name = image_id(&id, tolino, ver);
         let mut names = vec![name];
         if tolino && ver >= 191 {
@@ -457,12 +423,14 @@ pub(super) fn after_send(
             names.push(image_id(&id, false, ver));
         }
         for name in names {
-            let mut dir = PathBuf::from(prefix);
-            if tree {
-                let h = kobo_covers::image_hash(&name);
-                dir.push((h & 255).to_string());
-                dir.push(((h >> 8) & 255).to_string());
-            }
+            let (base, dir) = kobo_covers::cover_cache_dir(
+                main.as_path(),
+                card.then_some(root),
+                false,
+                tolino,
+                tree,
+                &name,
+            );
             let Some(dir) = crate::kindle::subdir(base, &dir, false)? else {
                 continue;
             };

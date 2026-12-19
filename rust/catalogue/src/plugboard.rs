@@ -117,20 +117,18 @@ pub fn apply_with_stored<'a>(
                     .map(|n| n.to_string())
                     .unwrap_or_default(),
                 "pubdate" | "timestamp" | "last_modified" => format_datetime(v),
-                "authors" | "author" => book["authors"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|s| {
-                        if escape_names {
-                            Cow::Owned(s.replace('&', "&&"))
-                        } else {
-                            Cow::Borrowed(s)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" & "),
+                "authors" | "author" => {
+                    let authors = book["authors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str);
+                    if escape_names {
+                        bindery_formats::join_authors(authors)
+                    } else {
+                        authors.collect::<Vec<_>>().join(" & ")
+                    }
+                }
                 "tags" | "tag" => {
                     let mut v: Vec<_> = book["tags"]
                         .as_array()
@@ -168,18 +166,14 @@ pub fn apply_with_stored<'a>(
                     Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
                     Value::Array(xs) => {
                         let is_names = custom_def.is_some_and(|d| d["display"]["is_names"] == true);
-                        let sep = if is_names { " & " } else { ", " };
-                        xs.iter()
-                            .filter_map(Value::as_str)
-                            .map(|s| {
-                                if is_names && escape_names {
-                                    Cow::Owned(s.replace('&', "&&"))
-                                } else {
-                                    Cow::Borrowed(s)
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(sep)
+                        let items = xs.iter().filter_map(Value::as_str);
+                        if is_names && escape_names {
+                            bindery_formats::join_authors(items)
+                        } else {
+                            items
+                                .collect::<Vec<_>>()
+                                .join(if is_names { " & " } else { ", " })
+                        }
                     }
                     Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
                     _ => String::new(),

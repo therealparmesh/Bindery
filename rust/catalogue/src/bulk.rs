@@ -154,19 +154,12 @@ fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
                 .and_then(|u| u.get(field))
                 .is_some_and(|c| c["display"]["is_names"] == true);
             let escape_amp = field == "authors" || is_names;
-            let sep = if escape_amp { " & " } else { ", " };
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(|item| {
-                    if escape_amp {
-                        item.replace('&', "&&")
-                    } else {
-                        item.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(sep)
+            let vals = items.iter().filter_map(serde_json::Value::as_str);
+            if escape_amp {
+                bindery_formats::join_authors(vals)
+            } else {
+                vals.collect::<Vec<_>>().join(", ")
+            }
         }
         serde_json::Value::Object(map) if field == "identifiers" => map
             .iter()
@@ -1325,13 +1318,10 @@ pub fn rename_category(
             if field == "authors"
                 && let Some(book) = lib.books.iter().find(|b| b.id == *book_id)
             {
-                let joined = book
-                    .authors
-                    .iter()
-                    .map(|a| a.replace('&', "&&"))
-                    .collect::<Vec<_>>()
-                    .join(" & ");
-                fields.insert("authors".into(), joined);
+                fields.insert(
+                    "authors".into(),
+                    bindery_formats::join_authors(&book.authors),
+                );
             }
             edit(root, *book_id, &fields, None)?;
         }
@@ -1367,12 +1357,7 @@ pub fn rename_category(
                 if next.is_empty() {
                     next.push("Unknown".into());
                 }
-                let joined = next
-                    .into_iter()
-                    .map(|a| a.replace('&', "&&"))
-                    .collect::<Vec<_>>()
-                    .join(" & ");
-                fields.insert("authors".into(), joined);
+                fields.insert("authors".into(), bindery_formats::join_authors(&next));
             }
             "tags" => {
                 if !book.tags.iter().any(|t| t.to_lowercase() == old_lower) {

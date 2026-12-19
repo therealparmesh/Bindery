@@ -10,17 +10,10 @@ const OPF: &str = "http://www.idpf.org/2007/opf";
 const EMPTY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="2.0"><metadata></metadata><guide></guide></package>"#;
 
+use crate::metadata::iso_with_tz;
 use bindery_formats::escape_xml_text as escaped;
 fn string<'a>(m: &'a Value, key: &str) -> &'a str {
     m[key].as_str().unwrap_or_default()
-}
-
-fn iso_with_tz(raw: &str) -> String {
-    let mut s = raw.replace(' ', "T");
-    if s.get(10..).is_some_and(|v| !v.contains(['+', '-', 'Z'])) {
-        s.push_str("+00:00");
-    }
-    s
 }
 
 fn fields(m: &Value) -> String {

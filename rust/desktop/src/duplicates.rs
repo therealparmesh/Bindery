@@ -52,7 +52,17 @@ impl Batch {
             replace: bindery_catalogue::preferences::replace_duplicate_formats(),
             ..Default::default()
         };
-        let canonical_root = root.canonicalize().ok();
+        let canonical_root = match root.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                batch.had_errors = true;
+                batch.notes.push(format!(
+                    "Could not verify active library {}: {e}",
+                    root.display()
+                ));
+                return batch;
+            }
+        };
         let merge = bindery_catalogue::automerge::AutoMerge::configured();
         let mut expanded = Vec::with_capacity(files.len());
         for path in files {
@@ -71,19 +81,32 @@ impl Batch {
                         batch.notes.push(format!("{}: {e}", path.display()));
                     }
                 }
-            } else if let Some(lib_root) = &canonical_root
-                && path.canonicalize().is_ok_and(|p| p.starts_with(lib_root))
-            {
-                batch.had_errors = true;
-                batch.notes.push(format!(
-                    "{}: Already inside the active library.",
-                    path.display()
-                ));
             } else {
-                expanded.push(path);
+                match path.canonicalize() {
+                    Ok(canon) if canon.starts_with(&canonical_root) => {
+                        batch.had_errors = true;
+                        batch.notes.push(format!(
+                            "{}: Already inside the active library.",
+                            path.display()
+                        ));
+                    }
+                    Ok(_) => expanded.push(path),
+                    Err(e) => {
+                        batch.had_errors = true;
+                        batch.notes.push(format!("{}: {e}", path.display()));
+                    }
+                }
             }
         }
+        let mut seen = std::collections::HashSet::with_capacity(expanded.len());
+        let mut deduped = Vec::with_capacity(expanded.len());
         for file in expanded {
+            let key = file.canonicalize().unwrap_or_else(|_| file.clone());
+            if seen.insert(key) {
+                deduped.push(file);
+            }
+        }
+        for file in deduped {
             if let Err(e) = batch.consider(root, &file, merge.as_ref()) {
                 batch.had_errors = true;
                 batch.notes.push(format!("{}: {e}", file.display()));
@@ -472,10 +495,12 @@ mod tests {
     #[test]
     fn batch_read_expands_dropped_folders_and_guards_active_library() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Library");
+        let parent = dir.path().join("Workspace");
+        let root = parent.join("Library");
+        fs::create_dir_all(&parent).unwrap();
         bindery_catalogue::create(&root).unwrap();
 
-        // Seed an existing book inside the active library.
+        // Seed an existing book inside the active library from outside `parent`.
         let seed = dir.path().join("Existing.txt");
         fs::write(&seed, "already in library").unwrap();
         let seed_id = bindery_catalogue::import_file(&root, &seed).unwrap().0;
@@ -486,25 +511,171 @@ mod tests {
         assert!(existing_in_lib.is_file());
         assert_eq!(lib.books[0].id, seed_id);
 
-        // Dropping a parent folder that contains both new books (.txt + .kfx-zip) and the library
-        // imports the external books while skipping the active library and hidden folders.
-        let incoming = dir.path().join("Drop");
-        let nested = incoming.join("Nested");
-        let hidden = incoming.join(".hidden");
+        // Dropping a parent folder that truly contains both new books (.txt + .kfx-zip) and the
+        // active `Library` directory imports only external books while skipping the active library
+        // and hidden folders. Direct library root and in-library file drops are also rejected.
+        let nested = parent.join("Nested");
+        let hidden = parent.join(".hidden");
         fs::create_dir_all(&nested).unwrap();
         fs::create_dir_all(&hidden).unwrap();
         fs::write(nested.join("Novel.txt"), "novel prose").unwrap();
         fs::write(nested.join("KindleBook.kfx-zip"), "kfx bundle").unwrap();
         fs::write(hidden.join("Secret.txt"), "hidden").unwrap();
 
-        let batch = Batch::read(&root, vec![incoming, root.clone(), existing_in_lib]);
+        let batch = Batch::read(&root, vec![parent, root.clone(), existing_in_lib]);
         assert_eq!(batch.added, 2);
+        assert!(
+            batch.pending.is_empty(),
+            "in-library book must not be re-scanned as a duplicate when dropping parent folder"
+        );
         assert!(batch.had_errors);
         let summary = batch.summary();
         assert!(summary.contains("inside the active library"));
         assert!(summary.contains("Already inside the active library"));
         let reloaded = Library::open(&root).unwrap();
         assert_eq!(reloaded.books.len(), 3);
+    }
+
+    #[test]
+    fn batch_read_deduplicates_overlapping_folder_subfolder_and_file_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        bindery_catalogue::create(&root).unwrap();
+
+        let drop_dir = dir.path().join("Drop");
+        let nested = drop_dir.join("Nested");
+        fs::create_dir_all(&nested).unwrap();
+        let novel = nested.join("Novel.txt");
+        let other = drop_dir.join("Other.txt");
+        fs::write(&novel, "novel prose").unwrap();
+        fs::write(&other, "other prose").unwrap();
+
+        let batch = Batch::read(&root, vec![drop_dir, nested, novel.clone(), novel]);
+        assert_eq!(batch.added, 2);
+        assert!(batch.pending.is_empty());
+        assert!(!batch.had_errors);
+        assert_eq!(Library::open(&root).unwrap().books.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_import_and_batch_read_guard_symlinks_cycles_and_dedup_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        bindery_catalogue::create(&root).unwrap();
+
+        let seed = dir.path().join("Existing.txt");
+        fs::write(&seed, "already in library").unwrap();
+        bindery_catalogue::import_file(&root, &seed).unwrap();
+        let lib = Library::open(&root).unwrap();
+        let existing_in_lib = root
+            .join(&lib.books[0].directory)
+            .join(format!("{}.txt", lib.books[0].formats[0].stem));
+
+        let drop_dir = dir.path().join("Drop");
+        fs::create_dir(&drop_dir).unwrap();
+        let real_book = drop_dir.join("Real.txt");
+        fs::write(&real_book, "real external book").unwrap();
+
+        // Symlinks inside the dropped folder: to active library, to in-library file, and a cycle.
+        symlink(&root, drop_dir.join("lib_link")).unwrap();
+        symlink(&existing_in_lib, drop_dir.join("lib_file_link.txt")).unwrap();
+        symlink(&drop_dir, drop_dir.join("cycle_link")).unwrap();
+
+        let found = crate::collect_folder_books(&drop_dir, Some(&root))
+            .expect("folder traversal must skip symlinks and cycles cleanly");
+        assert_eq!(found, vec![real_book.clone()]);
+
+        // Direct symlinks outside the folder pointing at the active library, an in-library file,
+        // and the same external book target.
+        let link_to_lib = dir.path().join("LinkToLibrary");
+        let link_to_lib_file = dir.path().join("LinkToLibBook.txt");
+        let link_to_real = dir.path().join("LinkToReal.txt");
+        symlink(&root, &link_to_lib).unwrap();
+        symlink(&existing_in_lib, &link_to_lib_file).unwrap();
+        symlink(&real_book, &link_to_real).unwrap();
+
+        let dir_err = crate::collect_folder_books(&link_to_lib, Some(&root)).unwrap_err();
+        assert!(dir_err.contains("inside the active library"));
+
+        let batch = Batch::read(
+            &root,
+            vec![drop_dir, link_to_real, link_to_lib, link_to_lib_file],
+        );
+        assert_eq!(
+            batch.added, 1,
+            "symlink + target must deduplicate and import Real.txt only once"
+        );
+        assert!(batch.pending.is_empty());
+        assert!(batch.had_errors);
+        let summary = batch.summary();
+        assert!(summary.contains("inside the active library"));
+        assert!(summary.contains("Already inside the active library"));
+        assert_eq!(Library::open(&root).unwrap().books.len(), 2);
+    }
+
+    #[test]
+    fn reparse_point_attribute_helper_detects_windows_junction_flag() {
+        assert!(crate::has_reparse_point_attr(0x0400));
+        assert!(crate::has_reparse_point_attr(0x0410));
+        assert!(!crate::has_reparse_point_attr(0x0010));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn collect_folder_books_skips_windows_junctions() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        bindery_catalogue::create(&root).unwrap();
+        let drop_dir = dir.path().join("Drop");
+        let target_dir = dir.path().join("Target");
+        fs::create_dir(&drop_dir).unwrap();
+        fs::create_dir(&target_dir).unwrap();
+        let real = drop_dir.join("Real.txt");
+        fs::write(&real, "real book").unwrap();
+        fs::write(target_dir.join("ViaJunction.txt"), "junction book").unwrap();
+
+        let junction = drop_dir.join("Junction");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let found = crate::collect_folder_books(&drop_dir, Some(&root)).unwrap();
+        assert_eq!(found, vec![real]);
+    }
+
+    #[test]
+    fn nonexistent_library_root_fails_closed_in_folder_import_and_batch_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_lib = dir.path().join("MissingLibrary");
+        let drop_dir = dir.path().join("Drop");
+        fs::create_dir(&drop_dir).unwrap();
+        let book = drop_dir.join("Book.txt");
+        fs::write(&book, "book text").unwrap();
+
+        let err = crate::collect_folder_books(&drop_dir, Some(&missing_lib)).unwrap_err();
+        assert!(
+            err.contains("Could not verify active library"),
+            "collect_folder_books must fail closed when library_root cannot be canonicalized: {err}"
+        );
+
+        let batch = Batch::read(&missing_lib, vec![drop_dir, book]);
+        assert!(batch.had_errors);
+        assert_eq!(batch.added, 0);
+        assert!(batch.pending.is_empty());
+        assert!(
+            batch.summary().contains("Could not verify active library"),
+            "Batch::read must fail closed when root cannot be canonicalized: {}",
+            batch.summary()
+        );
     }
 
     #[test]

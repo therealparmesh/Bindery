@@ -3,7 +3,7 @@ use crate::{
     parse_library_arg, ui,
 };
 use rune::TextEdit;
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
 
 fn drain_job(state: &mut State) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -64,7 +64,7 @@ fn parse_library_arg_extracts_path_across_flag_positions() {
 }
 
 #[test]
-fn actions_create_and_set_fields_updates_metadata_and_rejects_bad_pairs() {
+fn actions_create_and_set_fields_updates_metadata_and_cover() {
     let (dir, lib) = make_library(1);
     let opened = Library::open(&lib).unwrap();
     assert_eq!(opened.books.len(), 1);
@@ -73,10 +73,13 @@ fn actions_create_and_set_fields_updates_metadata_and_rejects_bad_pairs() {
     actions::set_fields(
         &lib,
         id,
-        &[
-            OsString::from("title:Updated Novel"),
-            OsString::from("publisher:Harbour Press"),
-        ],
+        &actions::MetadataChanges {
+            fields: BTreeMap::from([
+                ("title".into(), "Updated Novel".into()),
+                ("publisher".into(), "Harbour Press".into()),
+            ]),
+            cover: None,
+        },
     )
     .unwrap();
     let reloaded = Library::open(&lib).unwrap();
@@ -86,21 +89,42 @@ fn actions_create_and_set_fields_updates_metadata_and_rejects_bad_pairs() {
         "Harbour Press"
     );
 
-    // Malformed pair without colon returns an error.
-    assert!(actions::set_fields(&lib, id, &[OsString::from("badentry")]).is_err());
+    // Missing cover path returns an error.
+    assert!(
+        actions::set_fields(
+            &lib,
+            id,
+            &actions::MetadataChanges {
+                fields: BTreeMap::new(),
+                cover: Some(Some(dir.path().join("missing-cover.jpg"))),
+            },
+        )
+        .is_err()
+    );
 
-    // Cover update from valid JPEG file succeeds and clearing with empty string removes cover.
+    // Cover update from valid JPEG file succeeds and clearing with Some(None) removes cover.
     let jpg = dir.path().join("c.jpg");
     let img = image::RgbImage::from_pixel(24, 36, image::Rgb([10, 60, 120]));
     img.save(&jpg).unwrap();
     actions::set_fields(
         &lib,
         id,
-        &[OsString::from(format!("cover:{}", jpg.display()))],
+        &actions::MetadataChanges {
+            fields: BTreeMap::new(),
+            cover: Some(Some(jpg)),
+        },
     )
     .unwrap();
     assert!(Library::open(&lib).unwrap().books[0].cover(&lib).is_some());
-    actions::set_fields(&lib, id, &[OsString::from("cover:")]).unwrap();
+    actions::set_fields(
+        &lib,
+        id,
+        &actions::MetadataChanges {
+            fields: BTreeMap::new(),
+            cover: Some(None),
+        },
+    )
+    .unwrap();
     assert!(Library::open(&lib).unwrap().books[0].cover(&lib).is_none());
 }
 
@@ -147,10 +171,13 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
     actions::set_fields(
         &lib,
         id,
-        &[
-            OsString::from("title:Exported Title"),
-            OsString::from("#shelf:Vault"),
-        ],
+        &actions::MetadataChanges {
+            fields: BTreeMap::from([
+                ("title".into(), "Exported Title".into()),
+                ("#shelf".into(), "Vault".into()),
+            ]),
+            cover: None,
+        },
     )
     .unwrap();
     let opened = Library::open(&lib).unwrap();
@@ -9228,4 +9255,101 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
     assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
     assert!(!rt.state.poll_background_loads());
     assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 4);
+}
+
+#[test]
+fn table_selection_and_sort_stay_synced_on_busy_and_modifier_clicks() {
+    let (_dir, lib_path) = make_library(3);
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1280., 820.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let ordered_ids: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(ordered_ids.len(), 3);
+    let (id1, id2, id3) = (ordered_ids[0], ordered_ids[1], ordered_ids[2]);
+    let row1 = format!("book-{id1}");
+    let row2 = format!("book-{id2}");
+    let row3 = format!("book-{id3}");
+
+    assert_eq!(rt.state.selected, Some(id1));
+    assert_eq!(
+        rt.state.book_table.selected().collect::<Vec<_>>(),
+        vec![row1.as_str()]
+    );
+    assert_eq!(
+        rt.state.book_table.sort(),
+        Some(("title", rune_kit::SortDir::Ascending))
+    );
+
+    let click_key = |rt: &mut rune::Runtime<State>, key: &str| {
+        rt.invalidate();
+        rt.frame(0.5);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing control `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+    };
+
+    // 1. Cmd-click on row 2 checks book 2 without desyncing TableState selection from s.selected (id1).
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+        cmd: true,
+        ..Default::default()
+    }));
+    click_key(&mut rt, &format!("{row2}/title"));
+    assert!(rt.state.selected_books.contains(&id2));
+    assert_eq!(rt.state.selected, Some(id1));
+    assert_eq!(
+        rt.state.book_table.selected().collect::<Vec<_>>(),
+        vec![row1.as_str()],
+        "Cmd-click multi-select must keep TableState selection synced to s.selected"
+    );
+
+    // 2. Shift-click on row 3 range-checks books without desyncing TableState selection from s.selected (id1).
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+        shift: true,
+        ..Default::default()
+    }));
+    click_key(&mut rt, &format!("{row3}/title"));
+    assert!(rt.state.selected_books.contains(&id3));
+    assert_eq!(rt.state.selected, Some(id1));
+    assert_eq!(
+        rt.state.book_table.selected().collect::<Vec<_>>(),
+        vec![row1.as_str()],
+        "Shift-click multi-select must keep TableState selection synced to s.selected"
+    );
+
+    // Clear modifiers before testing busy clicks.
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::default()));
+
+    // 3. Clicking row 3 or a sortable header while s.busy is true must resync TableState selection and sort.
+    rt.state.busy = true;
+    click_key(&mut rt, &format!("{row3}/title"));
+    assert_eq!(rt.state.selected, Some(id1));
+    assert_eq!(
+        rt.state.book_table.selected().collect::<Vec<_>>(),
+        vec![row1.as_str()],
+        "row click while busy must resync TableState selection to s.selected"
+    );
+
+    click_key(&mut rt, "book-table/header/rating");
+    assert!(rt.state.order == Sort::Title);
+    assert!(!rt.state.sort_desc);
+    assert_eq!(
+        rt.state.book_table.sort(),
+        Some(("title", rune_kit::SortDir::Ascending)),
+        "header sort click while busy must resync TableState sort to (s.order, s.sort_desc)"
+    );
 }

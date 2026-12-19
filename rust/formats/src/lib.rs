@@ -25,7 +25,7 @@ mod pdf_metadata;
 mod rtf_metadata;
 mod search_text;
 
-pub use edit::{edit_epub, split_authors, split_identifier_pairs};
+pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
 pub use kepub::unkepubify_staged;
 pub use metadata::{BookMetadata, epub_has_encrypted_content, read_metadata, read_opf_metadata};
 pub use search_text::searchable_text;
@@ -159,21 +159,30 @@ fn ebook_rs_export_format(output: &str) -> &str {
     if output == "oebzip" { "oeb" } else { output }
 }
 
-fn destination_parent(destination: &Path) -> &Path {
+pub(crate) fn destination_parent(destination: &Path) -> &Path {
     destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
 
-fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_atomic(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+) -> Result<(), String> {
     let mut tmp = tempfile::NamedTempFile::new_in(destination_parent(destination))
         .map_err(|e| e.to_string())?;
-    tmp.write_all(bytes).map_err(|e| e.to_string())?;
-    tmp.flush().map_err(|e| e.to_string())?;
+    write(tmp.as_file_mut())?;
+    tmp.as_file_mut().flush().map_err(|e| e.to_string())?;
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     tmp.persist(destination).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_atomic(destination, |out| {
+        out.write_all(bytes).map_err(|e| e.to_string())
+    })
 }
 
 fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> {
@@ -416,17 +425,11 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
         metadata::check_epub_content(source)?;
     }
     if input == output && output != "oeb" {
-        let mut tmp = tempfile::NamedTempFile::new_in(destination_parent(destination))
-            .map_err(|e| e.to_string())?;
-        io::copy(
-            &mut fs::File::open(source).map_err(|e| e.to_string())?,
-            tmp.as_file_mut(),
-        )
-        .map_err(|e| e.to_string())?;
-        tmp.flush().map_err(|e| e.to_string())?;
-        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        tmp.persist(destination).map_err(|e| e.to_string())?;
-        return Ok(());
+        return write_file_atomic(destination, |out| {
+            let mut src = fs::File::open(source).map_err(|e| e.to_string())?;
+            io::copy(&mut src, out).map_err(|e| e.to_string())?;
+            Ok(())
+        });
     }
     let book = open_ebook_rs(source, &input)?;
     if output == "oeb" {

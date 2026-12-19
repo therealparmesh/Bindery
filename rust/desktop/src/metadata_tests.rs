@@ -170,7 +170,15 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let state = &mut rt.state;
     state.edit();
     // An unrelated edit must not split a pre-existing author's name at "and".
-    actions::set_fields(&root, 1, &[OsString::from("publisher:New press")]).unwrap();
+    actions::set_fields(
+        &root,
+        1,
+        &actions::MetadataChanges {
+            fields: BTreeMap::from([("publisher".into(), "New press".into())]),
+            cover: None,
+        },
+    )
+    .unwrap();
     state.set_library(Library::open(&root).unwrap());
     assert_eq!(
         state.book().unwrap().authors,
@@ -251,11 +259,8 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     state.change_cover(CoverEdit::Crop);
     wait_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
-    assert!(
-        changes
-            .iter()
-            .all(|arg| arg.to_string_lossy().split_once(':').is_some())
-    );
+    assert!(!changes.fields.is_empty());
+    assert!(changes.cover.as_ref().is_some_and(Option::is_some));
     assert_eq!(fs::read(&original_cover).unwrap(), original_bytes);
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
@@ -305,7 +310,13 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     state.edit();
     state.set_cover_draft(None);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
-    assert_eq!(changes, [OsString::from("cover:")]);
+    assert_eq!(
+        changes,
+        actions::MetadataChanges {
+            fields: BTreeMap::new(),
+            cover: Some(None),
+        }
+    );
     assert!(new_cover.exists());
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
@@ -668,4 +679,187 @@ fn metadata_lookup_pubdate_cover_toggle_ignored_cover_revert_and_edition_cache()
         Some(2),
         "Cached edition chooser must still be preserved after picking an edition"
     );
+}
+
+#[test]
+fn custom_float_column_ending_in_index_is_not_treated_as_series_index() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("library");
+    bindery_catalogue::create(&root).unwrap();
+    let src = work.path().join("book.txt");
+    fs::write(&src, b"body").unwrap();
+    let (book_id, _) = bindery_catalogue::import_file(&root, &src).unwrap();
+    bindery_catalogue::custom::create(
+        &root,
+        "price_index",
+        "Price Index",
+        "float",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&root, "arc", "Arc", "series", false, serde_json::json!({}))
+        .unwrap();
+    bindery_catalogue::edit(
+        &root,
+        book_id,
+        &BTreeMap::from([
+            ("#price_index".into(), "12.5".into()),
+            ("#arc".into(), "Saga".into()),
+            ("#arc_index".into(), "2.0".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    {
+        let ed = state.editor.as_ref().unwrap();
+        let price = ed.custom.iter().find(|c| c.key == "#price_index").unwrap();
+        assert!(
+            !price.is_series_index,
+            "user-defined float column ending in _index must not be flagged as series index"
+        );
+        let arc_idx = ed.custom.iter().find(|c| c.key == "#arc_index").unwrap();
+        assert!(
+            arc_idx.is_series_index,
+            "synthetic series-index row must be flagged as series index"
+        );
+    }
+
+    // Render editor with negative value on #price_index; it must not clamp to 0.0.
+    {
+        let ed = state.editor.as_mut().unwrap();
+        let price = ed
+            .custom
+            .iter_mut()
+            .find(|c| c.key == "#price_index")
+            .unwrap();
+        price.draft = TextEdit::new("-2.5");
+        price.sync_typed_state();
+    }
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (1100., 780.),
+        Env {
+            system_dark: false,
+            scale: 1.,
+        },
+    );
+    rt.frame(0.5);
+    let changes = rt.state.editor.as_ref().unwrap().changes().unwrap();
+    assert_eq!(
+        changes.fields.get("#price_index").map(String::as_str),
+        Some("-2.5")
+    );
+    actions::set_fields(&root, book_id, &changes).unwrap();
+    rt.state.set_library(Library::open(&root).unwrap());
+    rt.state.edit();
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("#price_index"),
+        "-2.5"
+    );
+
+    // Clearing #price_index to empty must succeed (unlike synthetic series-index rows).
+    {
+        let ed = rt.state.editor.as_mut().unwrap();
+        let price = ed
+            .custom
+            .iter_mut()
+            .find(|c| c.key == "#price_index")
+            .unwrap();
+        price.draft = TextEdit::new("");
+        price.sync_typed_state();
+    }
+    let clear_changes = rt.state.editor.as_ref().unwrap().changes().unwrap();
+    assert_eq!(
+        clear_changes.fields.get("#price_index").map(String::as_str),
+        Some("")
+    );
+    actions::set_fields(&root, book_id, &clear_changes).unwrap();
+    rt.state.set_library(Library::open(&root).unwrap());
+    assert!(
+        rt.state
+            .book()
+            .unwrap()
+            .extra
+            .get("#price_index")
+            .is_none_or(|v| v.is_empty() || v[0].is_empty()),
+        "cleared #price_index should be empty in library"
+    );
+
+    // Clearing synthetic #arc_index must still be rejected as non-numeric.
+    rt.state.edit();
+    {
+        let ed = rt.state.editor.as_mut().unwrap();
+        let arc_idx = ed
+            .custom
+            .iter_mut()
+            .find(|c| c.key == "#arc_index")
+            .unwrap();
+        arc_idx.draft = TextEdit::new("");
+        arc_idx.sync_typed_state();
+    }
+    let err = rt.state.editor.as_ref().unwrap().changes().unwrap_err();
+    assert_eq!(err, "Arc number must be a number.");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_cover_path_saves_via_typed_metadata_changes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("library");
+    bindery_catalogue::create(&root).unwrap();
+    let src = work.path().join("book.txt");
+    fs::write(&src, b"body").unwrap();
+    let (book_id, _) = bindery_catalogue::import_file(&root, &src).unwrap();
+
+    let non_utf8_name = OsStr::from_bytes(b"cover-\xff-nonutf8.jpg");
+    let cover_path = work.path().join(non_utf8_name);
+    assert!(
+        cover_path.to_str().is_none(),
+        "test fixture path must be non-UTF-8"
+    );
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+
+    // Some filesystems (e.g. macOS APFS) reject creating non-UTF-8 filenames with EILSEQ.
+    // When creation succeeds (e.g. Linux), stage via set_cover_draft and verify full save;
+    // otherwise stage cover_path directly and verify Editor::changes() + actions::set_fields()
+    // preserve the PathBuf to fs::read instead of failing UTF-8 encoding.
+    let img = image::RgbImage::from_pixel(24, 36, image::Rgb([30, 90, 150]));
+    let created_on_disk = img.save(&cover_path).is_ok();
+    if created_on_disk {
+        state.set_cover_draft(Some(cover_path.clone()));
+    } else {
+        state.editor.as_mut().unwrap().cover_path = Some(cover_path.clone());
+    }
+
+    let changes = state.editor.as_ref().unwrap().changes().unwrap();
+    assert!(!changes.is_empty());
+    assert!(changes.fields.is_empty());
+    assert_eq!(changes.cover, Some(Some(cover_path)));
+
+    if created_on_disk {
+        actions::set_fields(&root, book_id, &changes).unwrap();
+        let reloaded = Library::open(&root).unwrap();
+        assert!(
+            reloaded.books[0].cover(&root).is_some(),
+            "non-UTF-8 cover path must save into library without UTF-8 encoding failure"
+        );
+    } else {
+        let err = actions::set_fields(&root, book_id, &changes).unwrap_err();
+        assert!(
+            !err.contains("Invalid field encoding"),
+            "set_fields must not reject non-UTF-8 cover paths before fs::read: {err}"
+        );
+    }
 }

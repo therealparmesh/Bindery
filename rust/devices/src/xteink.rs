@@ -257,7 +257,7 @@ impl Session {
             .lookup(dir, name)?
             .filter(|e| !e.folder)
             .ok_or_else(|| io::Error::other(format!("Book no longer present at {remote}.")))?;
-        let mut tmp = NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
+        let mut tmp = NamedTempFile::new_in(folder::dest_parent(dest)?)?;
         self.reader.download(remote, entry.size, &mut tmp)?;
         tmp.as_file().sync_all()?;
         tmp.persist(dest)?;

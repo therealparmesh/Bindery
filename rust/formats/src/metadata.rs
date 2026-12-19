@@ -1032,27 +1032,41 @@ fn html_cover_src(html: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn save_edited(
+pub(crate) fn save_edited_with_meta(
     path: &Path,
+    original: &std::fs::Metadata,
+    freshness: Option<(bool, &str)>,
     write: impl FnOnce(&mut File) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut stage = tempfile::NamedTempFile::new_in(crate::destination_parent(path))
+        .map_err(|e| e.to_string())?;
     write(stage.as_file_mut())?;
     stage.as_file_mut().flush().map_err(|e| e.to_string())?;
     stage
         .as_file()
-        .set_permissions(
-            std::fs::metadata(path)
-                .map_err(|e| e.to_string())?
-                .permissions(),
-        )
+        .set_permissions(original.permissions())
         .map_err(|e| e.to_string())?;
     stage.as_file().sync_all().map_err(|e| e.to_string())?;
+    if let Some((use_symlink_metadata, err_msg)) = freshness {
+        let now = if use_symlink_metadata {
+            std::fs::symlink_metadata(path)
+        } else {
+            std::fs::metadata(path)
+        }
+        .map_err(|e| e.to_string())?;
+        if now.len() != original.len() || now.modified().ok() != original.modified().ok() {
+            return Err(err_msg.into());
+        }
+    }
     stage.persist(path).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub(crate) fn save_edited(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    let original = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    save_edited_with_meta(path, &original, None, write)
 }

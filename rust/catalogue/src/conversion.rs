@@ -56,22 +56,18 @@ fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Re
         fields.insert(key.into(), val);
     }
     for key in ["authors", "tags", "languages"] {
+        let items = m[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
         fields.insert(
             key.into(),
-            m[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str())
-                .map(|v| {
-                    if key == "authors" {
-                        v.replace('&', "&&")
-                    } else {
-                        v.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(if key == "authors" { " & " } else { ", " }),
+            if key == "authors" {
+                bindery_formats::join_authors(items)
+            } else {
+                items.collect::<Vec<_>>().join(", ")
+            },
         );
     }
     let has_series = m["series"].as_str().is_some_and(|s| !s.trim().is_empty());

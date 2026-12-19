@@ -1,10 +1,6 @@
 //! The optional key is shared with calibre's Ebook Metadata Repair preferences.
 use serde_json::{Map, Value};
-use std::{
-    fs,
-    io::{Error, ErrorKind, Write},
-    path::Path,
-};
+use std::{fs, io::ErrorKind, path::Path};
 
 pub(super) const FILE: &str = "plugins/ebook_metadata_repair.json";
 
@@ -26,22 +22,12 @@ pub fn google_key_configured() -> Result<bool, String> {
 }
 pub fn set_google_key(key: &str) -> Result<(), String> {
     let path = crate::Providers::new()?.config.join(FILE);
-    save(&path, key).map_err(|e| e.to_string())
+    save(&path, key)
 }
-fn save(path: &Path, key: &str) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| Error::other("Invalid edition repair settings path"))?;
-    fs::create_dir_all(dir)?;
-    let _lock = crate::preferences::acquire_config_lock(path)?;
-    let mut prefs = read(path)?;
-    prefs.insert("google_key".into(), key.trim().into());
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut temp, &prefs)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+fn save(path: &Path, key: &str) -> Result<(), String> {
+    crate::preferences::edit_json_object(path, |prefs| {
+        prefs.insert("google_key".into(), key.trim().into());
+    })
 }
 #[cfg(test)]
 mod tests {

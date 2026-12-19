@@ -7,21 +7,6 @@ use std::io;
 
 const FILE: &str = "mtp_devices.json";
 
-fn edit(update: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<()> {
-    let dir = bindery_catalogue::preferences::config_dir()
-        .ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
-    let _lock = folder::driver_config_lock(&dir)?;
-    let mut prefs = folder::config_file(FILE)?;
-    if prefs.is_null() {
-        prefs = json!({});
-    }
-    if !prefs.is_object() {
-        return Err(io::Error::other("Invalid MTP settings"));
-    }
-    update(&mut prefs)?;
-    folder::save_json(&dir.join(FILE), &prefs)
-}
-
 pub(super) fn friendly_name(device: &mtp_rs::DeviceInfo) -> &str {
     device
         .friendly_name
@@ -42,11 +27,18 @@ impl Reader {
             return Ok(());
         };
         let name = friendly_name(self.device.device_info());
-        edit(|prefs| {
-            if !prefs["history"].is_null() && !prefs["history"].is_object() {
-                return Err(io::Error::other("Invalid MTP connection history"));
+        folder::edit_config_json(FILE, |prefs| {
+            let history = prefs.entry("history").or_insert_with(|| json!({}));
+            if history.is_null() {
+                *history = json!({});
             }
-            prefs["history"][serial] = json!([name, chrono::Utc::now().to_rfc3339()]);
+            let map = history
+                .as_object_mut()
+                .ok_or_else(|| io::Error::other("Invalid MTP connection history"))?;
+            map.insert(
+                serial.to_owned(),
+                json!([name, chrono::Utc::now().to_rfc3339()]),
+            );
             Ok(())
         })
     }
@@ -74,16 +66,23 @@ pub fn set_ignored(serial: &str, ignored: bool) -> io::Result<()> {
     if serial.trim().is_empty() {
         return Err(io::Error::other("The reader has no serial number"));
     }
-    edit(|prefs| {
-        if prefs["blacklist"].is_null() {
-            prefs["blacklist"] = json!([]);
-        }
-        if ignored && !prefs["history"][serial][0].is_string() {
+    folder::edit_config_json(FILE, |prefs| {
+        if ignored
+            && !prefs
+                .get("history")
+                .and_then(|h| h.get(serial))
+                .and_then(|r| r.get(0))
+                .is_some_and(Value::is_string)
+        {
             return Err(io::Error::other(
                 "Reconnect the reader to save its name first",
             ));
         }
-        let list = prefs["blacklist"]
+        let blacklist = prefs.entry("blacklist").or_insert_with(|| json!([]));
+        if blacklist.is_null() {
+            *blacklist = json!([]);
+        }
+        let list = blacklist
             .as_array_mut()
             .ok_or_else(|| io::Error::other("Invalid ignored reader list"))?;
         if ignored {

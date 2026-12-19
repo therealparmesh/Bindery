@@ -446,20 +446,12 @@ impl State {
     }
 
     pub(crate) fn open_bulk_editor(&mut self) {
-        self.tools_visible = true;
-        self.close_devices();
-        self.conversion_editor = None;
+        self.open_tools();
         self.protected = Default::default();
-        self.tools.bulk.confirm = None;
-        self.tools.bulk.sr_preview.clear();
-        self.tools.bulk.close_popovers();
         if let Some(lib) = &self.library {
             self.tools.bulk.sync_custom_columns(&lib.custom_columns);
         }
         self.tools.open_bulk_tab();
-        self.refresh_trash();
-        self.focused_inputs.clear();
-        self.clear_message();
     }
 
     pub(crate) fn preview_bulk_sr(&mut self) {

@@ -1,7 +1,7 @@
 //! Apply negotiated reader changes only after the configured handshake succeeds.
 use super::{Event, LibraryIdentity, peer::Peer};
-use crate::{DeviceBook, TransferBook};
-use bindery_catalogue::{custom, wireless_sync};
+use crate::{DeviceBook, TransferBook, folder};
+use bindery_catalogue::wireless_sync;
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::{
@@ -162,48 +162,10 @@ impl Peer {
                         if library["uuid"] != item["uuid"] {
                             continue;
                         }
-                        let mut m = json!({
-                            "thumbnail": Value::Null,
-                            "user_metadata": custom::device_fields(&root, Some(id)).map_err(io::Error::other)?
-                        });
-                        for key in [
-                            "title",
-                            "authors",
-                            "author_sort",
-                            "title_sort",
-                            "identifiers",
-                            "tags",
-                            "languages",
-                            "uuid",
-                        ] {
-                            m[key] = library[key].clone();
-                        }
-                        for key in ["series", "publisher", "comments"] {
-                            m[key] = match library[key].as_str().map(str::trim) {
-                                Some(s) if !s.is_empty() => json!(library[key].as_str().unwrap()),
-                                _ => Value::Null,
-                            };
-                        }
-                        m["series_index"] = if m["series"].is_null() {
-                            Value::Null
-                        } else {
-                            library["series_index"].clone()
-                        };
-                        for key in ["last_modified", "pubdate", "timestamp"] {
-                            m[key] = match library[key].as_str() {
-                                Some(s) if !bindery_catalogue::is_undefined_datetime(s) => {
-                                    json!(s.replace(' ', "T"))
-                                }
-                                _ => json!("None"),
-                            };
-                        }
-                        m["rating"] = match library["rating"].as_f64() {
-                            Some(r) if r.is_finite() && r > 0.0 => json!(r * 2.0),
-                            _ => Value::Null,
-                        };
+                        let mut m = json!({ "thumbnail": Value::Null });
+                        folder::apply_library_metadata(&mut m, &library, &root, id)?;
                         let dir = library["path"].as_str().and_then(|rel_dir| {
-                            crate::folder::verify_no_symlinks_within(&root, &root.join(rel_dir))
-                                .ok()
+                            folder::verify_no_symlinks_within(&root, &root.join(rel_dir)).ok()
                         });
                         self.decorate_metadata(dir.as_deref(), &mut m);
                         m

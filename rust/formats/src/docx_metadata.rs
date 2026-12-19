@@ -1,6 +1,6 @@
 //! Selective edits to OPC properties and the package thumbnail. Document parts stay intact.
 use crate::escape_xml_text as xml_escape;
-use crate::metadata::{self, BookMetadata, DC, xml_source};
+use crate::metadata::{self, BookMetadata, DC, save_edited_with_meta, xml_source};
 use roxmltree::Document;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -271,7 +271,7 @@ pub(crate) fn edit(
             "authors" => core.push((
                 DC,
                 "creator",
-                crate::edit::join_authors(&crate::edit::split_authors(value)),
+                crate::edit::join_authors(crate::edit::split_authors(value)),
             )),
             "comments" => core.push((DC, "description", v)),
             "tags" => core.push((CP, "keywords", v)),
@@ -346,49 +346,40 @@ pub(crate) fn edit(
     if types != original_types {
         changes.insert(TYPES.into(), ce.encode(&types));
     }
-    let mut stage = tempfile::NamedTempFile::new_in(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut writer = ZipWriter::new(stage.as_file_mut());
-    writer
-        .set_raw_comment(z.comment().to_vec().into_boxed_slice())
-        .map_err(|e| e.to_string())?;
-    let mut seen = HashSet::new();
-    for i in 0..z.len() {
-        let f = z.by_index(i).map_err(|e| e.to_string())?;
-        let key = f.name().map_err(|e| e.to_string())?.into_owned();
-        if !seen.insert(key.clone()) {
-            return Err(format!("Duplicate document part {key}"));
-        }
-        if let Some(bytes) = changes.remove(&key) {
+    save_edited_with_meta(
+        path,
+        &info,
+        Some((true, "Document changed during the edit")),
+        move |out| {
+            let mut writer = ZipWriter::new(out);
             writer
-                .start_file(key, f.options())
+                .set_raw_comment(z.comment().to_vec().into_boxed_slice())
                 .map_err(|e| e.to_string())?;
-            writer.write_all(&bytes).map_err(|e| e.to_string())?;
-        } else {
-            writer.raw_copy_file(f).map_err(|e| e.to_string())?;
-        }
-    }
-    for (key, data) in changes {
-        writer
-            .start_file(key, SimpleFileOptions::default())
-            .map_err(|e| e.to_string())?;
-        writer.write_all(&data).map_err(|e| e.to_string())?;
-    }
-    writer.finish().map_err(|e| e.to_string())?;
-    drop(z);
-    stage
-        .as_file()
-        .set_permissions(info.permissions())
-        .map_err(|e| e.to_string())?;
-    stage.as_file().sync_all().map_err(|e| e.to_string())?;
-    let now = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if now.len() != info.len() || now.modified().ok() != info.modified().ok() {
-        return Err("Document changed during the edit".into());
-    }
-    stage.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
+            let mut seen = HashSet::new();
+            for i in 0..z.len() {
+                let f = z.by_index(i).map_err(|e| e.to_string())?;
+                let key = f.name().map_err(|e| e.to_string())?.into_owned();
+                if !seen.insert(key.clone()) {
+                    return Err(format!("Duplicate document part {key}"));
+                }
+                if let Some(bytes) = changes.remove(&key) {
+                    writer
+                        .start_file(key, f.options())
+                        .map_err(|e| e.to_string())?;
+                    writer.write_all(&bytes).map_err(|e| e.to_string())?;
+                } else {
+                    writer.raw_copy_file(f).map_err(|e| e.to_string())?;
+                }
+            }
+            for (key, data) in changes {
+                writer
+                    .start_file(key, SimpleFileOptions::default())
+                    .map_err(|e| e.to_string())?;
+                writer.write_all(&data).map_err(|e| e.to_string())?;
+            }
+            writer.finish().map_err(|e| e.to_string())?;
+            drop(z);
+            Ok(())
+        },
+    )
 }

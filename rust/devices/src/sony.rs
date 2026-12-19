@@ -782,15 +782,11 @@ pub(crate) fn reconnect(
     library: Option<&Path>,
 ) -> io::Result<()> {
     let cache = root.join(&profile.cache);
-    if !cache.try_exists()? {
-        return Ok(());
-    }
-    if !cache.canonicalize()?.starts_with(root) {
-        return Err(io::Error::other("Sony cache points outside the reader"));
-    }
     let _lock = crate::folder::device_lock(root)?;
-    let raw = fs::read(&cache)?;
-    let mut rows: Vec<Value> = serde_json::from_slice(&raw)?;
+    let mut rows = match crate::folder::read_device_json::<Vec<Value>>(root, &profile.cache, None) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
+        result => result?,
+    };
     if rows.is_empty() {
         return Ok(());
     }
@@ -1085,5 +1081,32 @@ mod tests {
         let master_raw = fs::read_to_string(main.join("database/cache/media.xml")).unwrap();
         let master_doc = Document::parse(&master_raw).unwrap();
         assert_eq!(master_doc.root_element().attribute("nextID"), Some("13"));
+    }
+
+    #[test]
+    fn reconnect_tolerates_empty_whitespace_and_corrupt_cache_and_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Sony");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "PRST1"))
+            .unwrap();
+        let cache = root.join(&profile.cache);
+
+        for content in [b"".as_slice(), b"  \t\r\n ", b"{corrupt json"] {
+            fs::write(&cache, content).unwrap();
+            reconnect(&root, profile, Storage::Main, None).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&cache).unwrap();
+            let outside = tmp.path().join("outside.calibre");
+            fs::write(&outside, b"[]").unwrap();
+            std::os::unix::fs::symlink(&outside, &cache).unwrap();
+            assert!(reconnect(&root, profile, Storage::Main, None).is_err());
+        }
     }
 }

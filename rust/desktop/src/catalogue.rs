@@ -160,17 +160,28 @@ fn tag_query(lib: &Library, field: &str, value: &str) -> String {
 }
 
 impl State {
-    pub(crate) fn set_sort(&mut self, column: Sort, desc: bool) {
-        self.order = column;
-        self.sort_desc = desc;
+    pub(crate) fn sync_table_selection(&mut self) {
+        match self.selected {
+            Some(bid) => self.book_table.select(format!("book-{bid}")),
+            None => self.book_table.clear_selection(),
+        }
+    }
+
+    pub(crate) fn sync_table_sort(&mut self) {
         self.book_table.set_sort(
-            column.names().0,
-            if desc {
+            self.order.names().0,
+            if self.sort_desc {
                 rune_kit::SortDir::Descending
             } else {
                 rune_kit::SortDir::Ascending
             },
         );
+    }
+
+    pub(crate) fn set_sort(&mut self, column: Sort, desc: bool) {
+        self.order = column;
+        self.sort_desc = desc;
+        self.sync_table_sort();
         self.filter();
     }
 
@@ -293,10 +304,7 @@ impl State {
         if next_id != self.selected {
             self.select(next_id);
         } else {
-            match next_id {
-                Some(bid) => self.book_table.select(format!("book-{bid}")),
-                None => self.book_table.clear_selection(),
-            }
+            self.sync_table_selection();
         }
         self.refresh_grid_covers();
     }

@@ -1,5 +1,5 @@
 //! Edit Palm database metadata and image records without decoding or rebuilding a book.
-use crate::metadata::BookMetadata;
+use crate::metadata::{BookMetadata, save_edited_with_meta};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -171,40 +171,31 @@ impl Database {
         if pos > u64::from(u32::MAX) {
             return Err("Kindle file exceeds 4 GiB".into());
         }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        let out = temp.as_file_mut();
-        out.write_all(&self.directory).map_err(|e| e.to_string())?;
-        let mut copy = |range: Range<u64>, out: &mut File| -> Result<(), String> {
-            self.source
-                .seek(SeekFrom::Start(range.start))
-                .map_err(|e| e.to_string())?;
-            if io::copy(&mut (&mut self.source).take(range.end - range.start), out)
-                .map_err(|e| e.to_string())?
-                != range.end - range.start
-            {
-                return Err("Kindle file changed while writing".into());
+        save_edited_with_meta(path, &meta, None, move |out| {
+            out.write_all(&self.directory).map_err(|e| e.to_string())?;
+            let mut copy = |range: Range<u64>, out: &mut File| -> Result<(), String> {
+                self.source
+                    .seek(SeekFrom::Start(range.start))
+                    .map_err(|e| e.to_string())?;
+                if io::copy(&mut (&mut self.source).take(range.end - range.start), out)
+                    .map_err(|e| e.to_string())?
+                    != range.end - range.start
+                {
+                    return Err("Kindle file changed while writing".into());
+                }
+                Ok(())
+            };
+            copy(self.directory_end as u64..self.offsets[0], out)?;
+            for (i, r) in self.offsets.windows(2).enumerate() {
+                if let Some(data) = changes.get(&i) {
+                    out.write_all(data).map_err(|e| e.to_string())?;
+                } else {
+                    copy(r[0]..r[1], out)?;
+                }
             }
+            drop(self.source);
             Ok(())
-        };
-        copy(self.directory_end as u64..self.offsets[0], out)?;
-        for (i, r) in self.offsets.windows(2).enumerate() {
-            if let Some(data) = changes.get(&i) {
-                out.write_all(data).map_err(|e| e.to_string())?;
-            } else {
-                copy(r[0]..r[1], out)?;
-            }
-        }
-        drop(self.source);
-        out.flush().map_err(|e| e.to_string())?;
-        out.set_permissions(meta.permissions())
-            .map_err(|e| e.to_string())?;
-        out.sync_all().map_err(|e| e.to_string())?;
-        temp.persist(path).map_err(|e| e.to_string())?;
-        Ok(())
+        })
     }
 }
 

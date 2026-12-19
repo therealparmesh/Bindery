@@ -594,68 +594,70 @@ impl State {
         let events: Vec<_> = w.events.try_iter().collect();
         let changed = xteink_changed || !events.is_empty();
         for e in events {
-            self.devices.confirm_delete = false;
-            match e {
-                Event::Connected {
-                    name,
-                    formats,
-                    books,
-                } => {
-                    self.devices.generation = self.devices.generation.wrapping_add(1);
-                    self.devices.reader = Some(name);
-                    self.devices.accepted = formats;
-                    self.devices.selected = None;
-                    self.devices.remote = books;
-                    self.devices.wireless_filter = TextEdit::new("");
-                    self.devices.status.clear();
-                    self.sync_on_device_filter();
-                }
-                Event::Books(books) => {
-                    self.devices.selected = None;
-                    self.devices.remote = books;
-                    self.sync_on_device_filter();
-                }
-                Event::Synchronized {
-                    changed,
-                    marks,
-                    future,
-                    transfer_error,
-                } => {
-                    if let Some(marks) = marks {
-                        self.devices.sync_marks = marks.into_iter().collect();
-                    }
-                    if changed {
-                        if self.busy
-                            || self
-                                .editor
-                                .as_ref()
-                                .is_some_and(crate::metadata::Editor::is_dirty)
-                        {
-                            self.pending_refresh = true;
-                        } else {
-                            self.refresh();
-                        }
-                    }
-                    let mut warnings = Vec::new();
-                    if !future.is_empty() {
-                        warnings.push(format!("These library files have dates in the future and could not be sent: {}", future.join(", ")));
-                    }
-                    if let Some(err) = transfer_error {
-                        warnings.push(format!("Wireless format update failed: {err}"));
-                    }
-                    self.devices.status = warnings.join("\n");
-                }
-                Event::Disconnected(reason) => {
-                    self.devices.reader = None;
-                    self.devices.remote.clear();
-                    self.devices.wireless_filter = TextEdit::new("");
-                    self.devices.selected = None;
-                    self.devices.status = reason;
-                    self.sync_on_device_filter();
-                }
-            }
+            self.handle_wireless_event(e);
         }
         changed
+    }
+
+    fn handle_wireless_event(&mut self, e: Event) {
+        self.devices.confirm_delete = false;
+        match e {
+            Event::Connected {
+                name,
+                formats,
+                books,
+            } => {
+                self.devices.generation = self.devices.generation.wrapping_add(1);
+                self.devices.reader = Some(name);
+                self.devices.accepted = formats;
+                self.devices.selected = None;
+                self.devices.remote = books;
+                self.devices.wireless_filter = TextEdit::new("");
+                self.devices.status.clear();
+                self.sync_on_device_filter();
+            }
+            Event::Books(books) => {
+                self.devices.selected = None;
+                self.devices.remote = books;
+                self.sync_on_device_filter();
+            }
+            Event::Synchronized {
+                changed,
+                marks,
+                future,
+                transfer_error,
+            } => {
+                if let Some(marks) = marks {
+                    self.devices.sync_marks = marks.into_iter().collect();
+                }
+                if changed {
+                    if self.busy || self.editor.is_some() {
+                        self.pending_refresh = true;
+                    } else {
+                        self.refresh();
+                    }
+                }
+                let mut warnings = Vec::new();
+                if !future.is_empty() {
+                    warnings.push(format!(
+                        "These library files have dates in the future and could not be sent: {}",
+                        future.join(", ")
+                    ));
+                }
+                if let Some(err) = transfer_error {
+                    warnings.push(format!("Wireless format update failed: {err}"));
+                }
+                self.devices.status = warnings.join("\n");
+            }
+            Event::Disconnected(reason) => {
+                self.devices.reader = None;
+                self.devices.remote.clear();
+                self.devices.wireless_filter = TextEdit::new("");
+                self.devices.selected = None;
+                self.devices.status = reason;
+                self.sync_on_device_filter();
+            }
+        }
     }
     fn wireless_settings(&self) -> Result<(Ipv4Addr, u16, String), String> {
         let bind = self.devices.bind.text.trim().parse::<Ipv4Addr>().map_err(
@@ -2906,5 +2908,52 @@ mod transfer_tests {
         s.load_device_settings();
         assert_eq!(s.devices.port.text(), "0");
         assert_eq!(s.wireless_settings().unwrap().1, 0);
+    }
+
+    #[test]
+    fn wireless_sync_defers_refresh_while_clean_metadata_editor_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = tmp.path().join("Quiet.txt");
+        fs::write(&src, b"Quiet text.").unwrap();
+        bindery_catalogue::import_file(&lib, &src).unwrap();
+
+        let mut s = State::default();
+        s.set_library(Library::open(&lib).unwrap());
+        s.edit();
+        let editor = s.editor.as_ref().expect("metadata editor should be open");
+        assert!(!editor.is_dirty(), "editor starts clean");
+
+        s.handle_wireless_event(Event::Synchronized {
+            changed: true,
+            marks: None,
+            future: Vec::new(),
+            transfer_error: None,
+        });
+        assert!(
+            s.pending_refresh,
+            "wireless sync must defer refresh while clean metadata editor is open"
+        );
+        assert!(
+            !s.busy,
+            "wireless sync must not start background refresh while editor is open"
+        );
+        assert!(
+            s.editor.is_some(),
+            "clean open metadata editor must remain open"
+        );
+        assert!(
+            !s.flush_pending_refresh(),
+            "flush_pending_refresh must remain deferred while editor is open"
+        );
+        assert!(s.pending_refresh);
+
+        // Once the editor closes, the deferred refresh flushes.
+        s.editor = None;
+        assert!(s.flush_pending_refresh());
+        assert!(!s.pending_refresh);
+        assert!(s.busy);
+        let _ = wait_job(&mut s);
     }
 }

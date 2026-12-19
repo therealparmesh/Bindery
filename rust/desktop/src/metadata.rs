@@ -16,7 +16,6 @@ use rune_kit::{
 };
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -130,6 +129,7 @@ pub(crate) struct CustomField {
     pub(crate) key: String,
     pub(crate) name: String,
     pub(crate) kind: String,
+    pub(crate) is_series_index: bool,
     pub(crate) enum_values: Vec<String>,
     pub(crate) original: String,
     pub(crate) draft: TextEdit,
@@ -144,6 +144,7 @@ impl CustomField {
         key: String,
         name: String,
         kind: String,
+        is_series_index: bool,
         enum_values: Vec<String>,
         original: String,
     ) -> Self {
@@ -160,6 +161,7 @@ impl CustomField {
             key,
             name,
             kind,
+            is_series_index,
             enum_values,
             original,
             draft,
@@ -699,6 +701,7 @@ impl Editor {
                 c.key.clone(),
                 c.name.clone(),
                 c.kind.clone(),
+                false,
                 c.enum_values.clone(),
                 value,
             ));
@@ -714,6 +717,7 @@ impl Editor {
                     idx_key,
                     format!("{} number", c.name),
                     "float".to_owned(),
+                    true,
                     Vec::new(),
                     idx_val,
                 ));
@@ -851,11 +855,11 @@ impl Editor {
         self.scratch_dir().join(format!("cover-{gen_id}.jpg"))
     }
 
-    pub(crate) fn changes(&self) -> Result<Vec<OsString>> {
+    pub(crate) fn changes(&self) -> Result<actions::MetadataChanges> {
         if self.value("title").trim().is_empty() {
             return Err("Enter a book title.".into());
         }
-        let mut changes = Vec::new();
+        let mut changes = actions::MetadataChanges::default();
         for ((key, _), field) in FIELDS.iter().zip(&self.fields) {
             if *key == "series_index" {
                 let raw = self.series_index_live_text();
@@ -866,7 +870,7 @@ impl Editor {
                 if !trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
                     return Err("Enter a numeric series number.".into());
                 }
-                changes.push(OsString::from(format!("{key}:{trimmed}")));
+                changes.fields.insert((*key).to_owned(), trimmed.to_owned());
                 continue;
             }
             if self.original[*key] == field.text {
@@ -888,7 +892,7 @@ impl Editor {
                 }
                 _ => {}
             }
-            changes.push(OsString::from(format!("{key}:{}", field.text)));
+            changes.fields.insert((*key).to_owned(), field.text.clone());
         }
         for c in &self.custom {
             if c.is_dirty() {
@@ -899,7 +903,7 @@ impl Editor {
                         return Err(format!("{} must be a whole number.", c.name));
                     }
                     "float"
-                        if c.key.ends_with("_index")
+                        if c.is_series_index
                             && !trimmed.parse::<f64>().is_ok_and(f64::is_finite) =>
                     {
                         return Err(format!("{} must be a number.", c.name));
@@ -917,15 +921,11 @@ impl Editor {
                 } else {
                     raw
                 };
-                changes.push(OsString::from(format!("{}:{out}", c.key)));
+                changes.fields.insert(c.key.clone(), out.to_owned());
             }
         }
         if self.cover_path != self.original_cover {
-            let mut arg = OsString::from("cover:");
-            if let Some(ref path) = self.cover_path {
-                arg.push(path)
-            }
-            changes.push(arg);
+            changes.cover = Some(self.cover_path.clone());
         }
         Ok(changes)
     }
@@ -2376,7 +2376,7 @@ fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
     let kit = theme::kit_ref(p);
     let field_key = format!("custom-{}", cf.key);
     let is_int = cf.kind == "int";
-    let is_series_index = cf.key.ends_with("_index");
+    let is_series_index = cf.is_series_index;
     let empty_num = NumberFieldState::empty();
     let num_state = cf.number.as_ref().unwrap_or(&empty_num);
     let mut nf = NumberField::new(num_state)

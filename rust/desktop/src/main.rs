@@ -644,10 +644,7 @@ impl State {
 
     fn select(&mut self, id: Option<i64>) {
         self.selected = id;
-        match id {
-            Some(bid) => self.book_table.select(format!("book-{bid}")),
-            None => self.book_table.clear_selection(),
-        }
+        self.sync_table_selection();
         self.confirming_removal = false;
         self.details_description_expanded = false;
         self.details_tags_expanded = false;
@@ -778,10 +775,7 @@ impl State {
     }
 
     pub(crate) fn flush_pending_refresh(&mut self) -> bool {
-        if self.pending_refresh
-            && !self.busy
-            && !self.editor.as_ref().is_some_and(metadata::Editor::is_dirty)
-        {
+        if self.pending_refresh && !self.busy && self.editor.is_none() {
             self.pending_refresh = false;
             self.refresh();
             return true;
@@ -2208,11 +2202,33 @@ pub(crate) fn is_importable_extension(ext: &str) -> bool {
             .any(|i| i.eq_ignore_ascii_case(ext))
 }
 
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(any(windows, test))]
+pub(crate) fn has_reparse_point_attr(attrs: u32) -> bool {
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(windows)]
+fn is_reparse_point_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| has_reparse_point_attr(m.file_attributes()))
+        .unwrap_or(true)
+}
+
 pub(crate) fn collect_folder_books(
     dir: &Path,
     library_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
-    let canonical_root = library_root.and_then(|r| r.canonicalize().ok());
+    let canonical_root = match library_root {
+        Some(r) => Some(
+            r.canonicalize()
+                .map_err(|e| format!("Could not verify active library {}: {e}", r.display()))?,
+        ),
+        None => None,
+    };
     let canonical_dir = dir
         .canonicalize()
         .map_err(|e| format!("Could not open folder {}: {e}", dir.display()))?;
@@ -2224,6 +2240,7 @@ pub(crate) fn collect_folder_books(
                 .into(),
         );
     }
+    let mut visited = std::collections::HashSet::from([canonical_dir]);
     let mut files = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     let mut is_root = true;
@@ -2245,9 +2262,20 @@ pub(crate) fn collect_folder_books(
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
-                if let Some(lib_root) = &canonical_root
-                    && path.canonicalize().is_ok_and(|p| p.starts_with(lib_root))
+                #[cfg(windows)]
+                if is_reparse_point_dir(&path) {
+                    continue;
+                }
+                let Ok(canon) = path.canonicalize() else {
+                    continue;
+                };
+                if canonical_root
+                    .as_ref()
+                    .is_some_and(|lib_root| canon.starts_with(lib_root))
                 {
+                    continue;
+                }
+                if !visited.insert(canon) {
                     continue;
                 }
                 stack.push(path);

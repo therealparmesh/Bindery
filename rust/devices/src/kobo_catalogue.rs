@@ -91,20 +91,12 @@ impl Visibility {
         Ok(serde_json::from_value(crate::folder::config_file(Self::FILE)?).unwrap_or_default())
     }
     pub fn save(self) -> io::Result<()> {
-        let dir = bindery_catalogue::preferences::config_dir()
-            .ok_or_else(|| io::Error::other("Missing reader settings directory"))?;
-        let _lock = crate::folder::driver_config_lock(&dir)?;
-        let mut config = crate::folder::config_file(Self::FILE)?;
-        if config.is_null() {
-            config = serde_json::json!({});
-        }
-        let obj = config
-            .as_object_mut()
-            .ok_or_else(|| io::Error::other("Invalid KoboTouch settings"))?;
-        for (name, v) in serde_json::to_value(self)?.as_object().unwrap() {
-            obj.insert(name.clone(), v.clone());
-        }
-        crate::folder::save_json(&dir.join(Self::FILE), &config)
+        crate::folder::edit_config_json(Self::FILE, |obj| {
+            for (name, v) in serde_json::to_value(self)?.as_object().unwrap() {
+                obj.insert(name.clone(), v.clone());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -193,14 +185,7 @@ impl Reader {
 }
 
 pub(super) fn firmware(main: &Path) -> Vec<u32> {
-    kobo_covers::version_info(main)
-        .split(',')
-        .nth(2)
-        .unwrap_or("")
-        .split('.')
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .unwrap_or_default()
+    kobo_covers::KoboVersion::read(main).firmware
 }
 
 /// Pre-shelf KOBO readers support targeted content edits, but not Touch

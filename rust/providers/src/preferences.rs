@@ -274,7 +274,7 @@ pub(crate) fn acquire_config_lock(path: &Path) -> std::io::Result<fs::File> {
     }
 }
 
-fn edit_json_object(
+pub(crate) fn edit_json_object(
     path: &Path,
     change: impl FnOnce(&mut Map<String, Value>),
 ) -> Result<(), String> {
