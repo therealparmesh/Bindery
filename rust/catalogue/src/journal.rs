@@ -133,6 +133,27 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
                 let _ = fs::remove_dir(path_inside(root, author)?);
             }
         } else {
+            let next = path_inside(&dir, Path::new("next"))?;
+            let previous = path_inside(&dir, Path::new("previous"))?;
+            let old = change
+                .old
+                .as_deref()
+                .map(|p| path_inside(root, p))
+                .transpose()?;
+            // Before the first rename (or after rollback) both the staged
+            // copy and the original exist. In between, we need the backup.
+            let can_rollback = match &old {
+                Some(original) => previous.is_dir() || (next.is_dir() && original.is_dir()),
+                None => !previous.try_exists()?,
+            };
+            if !can_rollback {
+                return Err(format!(
+                    "Incomplete rollback for {}. Recovery files kept in {}.",
+                    dest.display(),
+                    dir.display()
+                )
+                .into());
+            }
             if let Some(id) = change.format_trash {
                 let trash = path_inside(root, &format_trash_path(id))?;
                 if !dir.join("trash-next").try_exists()? && trash.try_exists()? {
@@ -142,16 +163,16 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
                     fs::rename(dir.join("trash-previous"), trash)?;
                 }
             }
-            if !dir.join("next").try_exists()? && dest.try_exists()? {
-                fs::rename(&dest, dir.join("next"))?;
+            if !next.try_exists()? && dest.try_exists()? {
+                fs::rename(&dest, next)?;
             }
             if dir.join("replaced-dest").try_exists()? {
                 fs::rename(dir.join("replaced-dest"), &dest)?;
             }
-            if let Some(old) = &change.old
-                && dir.join("previous").try_exists()?
+            if let Some(old) = old
+                && previous.try_exists()?
             {
-                fs::rename(dir.join("previous"), path_inside(root, old)?)?;
+                fs::rename(previous, old)?;
             }
         }
     } else {
@@ -209,7 +230,7 @@ pub(crate) fn format_trash_path(id: i64) -> PathBuf {
 pub(crate) fn stage_format_trash(root: &Path, next: &Path, id: i64) -> Result<PathBuf> {
     let trash = path_inside(root, &format_trash_path(id))?;
     let staged = next.with_file_name("trash-next");
-    if trash.exists() {
+    if trash.try_exists()? {
         duplicate(&trash, &staged)?;
     } else {
         fs::create_dir(&staged)?;
@@ -242,22 +263,32 @@ fn write_book_inner<T>(
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (value, old, dest) = work(&tx, &dir.join("next"))?;
         let target = path_inside(&root, &dest)?;
-        let current = old.as_ref().map(|p| path_inside(&root, p)).transpose()?;
-        let target_is_distinct_existing = target.exists()
-            && current
-                .as_ref()
-                .is_none_or(|p| !same_file::is_same_file(p, &target).unwrap_or(false));
+        let mut current = old.as_ref().map(|p| path_inside(&root, p)).transpose()?;
+        // A catalogue entry can outlive its folder. Don't promise a backup
+        // in the journal when there is no original to move.
+        if let Some(path) = &current
+            && !path.try_exists()?
+        {
+            current = None;
+        }
+        let target_is_distinct_existing = target.try_exists()?
+            && match &current {
+                Some(path) => !same_file::is_same_file(path, &target)?,
+                None => true,
+            };
         if target_is_distinct_existing && !replace_dest {
             return Err(format!("Another book already uses {}", target.display()).into());
         }
         sync_tree(&dir.join("next"))?;
-        let format_trash = book_id.filter(|_| dir.join("trash-next").exists());
-        if format_trash.is_some() {
+        let format_trash = if dir.join("trash-next").try_exists()? {
             sync_tree(&dir.join("trash-next"))?;
-        }
+            book_id
+        } else {
+            None
+        };
         let change = Change {
             id: Uuid::new_v4().to_string(),
-            old,
+            old: old.filter(|_| current.is_some()),
             dest,
             format_trash,
         };
@@ -270,9 +301,7 @@ fn write_book_inner<T>(
         sync_directory(&root)?;
         tx.execute("INSERT INTO rune_file_commits VALUES (?)", [&change.id])?;
         fs::create_dir_all(target.parent().ok_or("Book path has no parent")?)?;
-        if let Some(p) = &current
-            && p.exists()
-        {
+        if let Some(p) = &current {
             fs::rename(p, dir.join("previous"))?;
         }
         if target_is_distinct_existing {
@@ -283,7 +312,7 @@ fn write_book_inner<T>(
             let trash = path_inside(&root, &format_trash_path(id))?;
             let parent = trash.parent().ok_or("Invalid trash path")?;
             fs::create_dir_all(parent)?;
-            if trash.exists() {
+            if trash.try_exists()? {
                 fs::rename(&trash, dir.join("trash-previous"))?;
             }
             fs::rename(dir.join("trash-next"), &trash)?;
@@ -302,7 +331,7 @@ fn write_book_inner<T>(
             parent = path.parent();
         }
         if let Some(old) = current.as_ref().and_then(|p| p.parent())
-            && old.exists()
+            && old.try_exists()?
         {
             sync_directory(old)?;
         }
@@ -326,7 +355,7 @@ fn write_book_inner<T>(
 
 pub(crate) fn stage(root: &Path, old: &Path, next: &Path) -> Result<()> {
     let src = path_inside(root, old)?;
-    if src.exists() {
+    if src.try_exists()? {
         duplicate(&src, next)
     } else {
         fs::create_dir_all(next)?;
@@ -372,6 +401,44 @@ mod tests {
         fs::create_dir_all(root.join(&change.dest)).unwrap();
         restore(root, &db).unwrap();
         assert!(!pending.exists());
+    }
+
+    #[test]
+    fn incomplete_rollback_does_not_discard_the_only_book_tree() {
+        for staged in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path();
+            crate::create(root).unwrap();
+            let db = crate::connect(root).unwrap();
+            db.execute_batch("CREATE TABLE rune_file_commits(id TEXT PRIMARY KEY)")
+                .unwrap();
+            let pending = root.join(PENDING);
+            let dest = PathBuf::from("Author/Book (1)");
+            let change = Change {
+                id: "incomplete".into(),
+                old: Some(dest.clone()),
+                dest: dest.clone(),
+                format_trash: None,
+            };
+            let remaining = if staged {
+                pending.join("next")
+            } else {
+                root.join(dest)
+            };
+            fs::create_dir_all(&pending).unwrap();
+            fs::create_dir_all(&remaining).unwrap();
+            fs::write(remaining.join("book.txt"), b"only copy").unwrap();
+            fs::write(
+                pending.join("change.json"),
+                serde_json::to_vec(&change).unwrap(),
+            )
+            .unwrap();
+
+            let result = restore(root, &db);
+            assert_eq!(fs::read(remaining.join("book.txt")).unwrap(), b"only copy");
+            assert!(result.is_err());
+            assert!(pending.join("change.json").is_file());
+        }
     }
 
     #[test]
