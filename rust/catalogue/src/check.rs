@@ -44,6 +44,10 @@ fn basename(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+fn is_file_manager_entry(entry: &fs::DirEntry) -> std::io::Result<bool> {
+    Ok(crate::config::file_manager_metadata(&entry.file_name()) && entry.file_type()?.is_file())
+}
+
 fn inspect_book(
     root: &Path,
     dir: &Path,
@@ -64,7 +68,11 @@ fn inspect_book(
     let folder = journal::path_inside(root, dir)?;
     if folder.is_dir() {
         for entry in fs::read_dir(folder)? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
+            let entry = entry?;
+            if is_file_manager_entry(&entry)? {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
             files.insert(normalize(&name), name);
         }
     }
@@ -127,6 +135,9 @@ pub fn library(root: &Path) -> Result<Report> {
     let mut report = Report::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
+        if is_file_manager_entry(&entry)? {
+            continue;
+        }
         let author = entry.file_name().to_string_lossy().into_owned();
         let is_pre_restore = author == "metadata_pre_restore.db"
             || author
@@ -165,6 +176,9 @@ pub fn library(root: &Path) -> Result<Report> {
         let mut has_books = false;
         for child in children {
             let child = child?;
+            if is_file_manager_entry(&child)? {
+                continue;
+            }
             let title = child.file_name().to_string_lossy().into_owned();
             let dir = rel.join(&title);
             let id = title

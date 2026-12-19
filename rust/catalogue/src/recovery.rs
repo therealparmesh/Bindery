@@ -329,7 +329,7 @@ fn restore_book(
     let mut formats = Vec::new();
     for file in fs::read_dir(dir)? {
         let file = file?;
-        if !file.file_type()?.is_file() {
+        if !file.file_type()?.is_file() || crate::config::file_manager_metadata(&file.file_name()) {
             continue;
         }
         let path = file.path();

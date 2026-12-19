@@ -399,26 +399,19 @@ impl Search {
                 ),
                 Node::Not(a) => Search::Not(Box::new(bind(*a, fields, saved, stack, budget)?)),
                 Node::Term(field, raw) if matches!(field.as_str(), "search" | "vl") => {
-                    let (name, q) = if field == "search" {
-                        let name = raw.strip_prefix('=').unwrap_or(&raw).to_lowercase();
-                        let q = saved
-                            .iter()
-                            .find(|(k, _)| k.to_lowercase() == name)
-                            .map(|(_, s)| s)
-                            .ok_or_else(|| format!("No such saved search: {name}"))?;
-                        (name, q)
+                    let name = raw.strip_prefix('=').unwrap_or(&raw);
+                    let (queries, label) = if field == "search" {
+                        (saved, "saved search")
                     } else {
-                        let name = raw.strip_prefix('=').unwrap_or(&raw).to_lowercase();
-                        let q = fields
-                            .virtual_libraries
-                            .iter()
-                            .find(|(k, _)| k.to_lowercase() == name)
-                            .map(|(_, s)| s)
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| format!("No such virtual library: {name}"))?;
-                        (name, q)
+                        (&fields.virtual_libraries, "virtual library")
                     };
-                    let reference = format!("{field}:{name}");
+                    let folded = name.to_lowercase();
+                    let (resolved, q) = queries
+                        .get_key_value(name)
+                        .or_else(|| queries.iter().find(|(k, _)| k.to_lowercase() == folded))
+                        .filter(|(_, q)| field == "search" || !q.trim().is_empty())
+                        .ok_or_else(|| format!("No such {label}: {name}"))?;
+                    let reference = format!("{field}:{resolved}");
                     if stack.contains(&reference) || stack.len() >= 32 || *budget == 0 {
                         return Err(format!("Recursive library search: {reference}"));
                     }

@@ -402,6 +402,13 @@ fn search_queries_cover_fields_booleans_negation_regex_comparisons_and_saved_sea
     assert_eq!(matching_ids(&opened, "#badge:Dune-"), vec![id1]);
     assert_eq!(matching_ids(&opened, "search:favorites"), vec![id1]);
 
+    // Prefer exact names when the library contains searches differing only in case.
+    saved::update(&lib, "Favorites", Some("not search:favorites")).unwrap();
+    let both = Library::open(&lib).unwrap();
+    assert_eq!(matching_ids(&both, "search:Favorites"), vec![id2]);
+    assert_eq!(matching_ids(&both, "search:favorites"), vec![id1]);
+    saved::update(&lib, "Favorites", None).unwrap();
+
     // Remove saved search cleanly.
     saved::update(&lib, "favorites", None).unwrap();
     let reopened = Library::open(&lib).unwrap();
@@ -4738,6 +4745,64 @@ fn save_to_disk_batch_rejects_clashes_and_continues() {
             .unwrap()
             .contains("One")
     );
+}
+
+#[test]
+fn synced_format_lookup_preserves_ambiguous_files_and_ignores_appledouble() {
+    let (dir, lib) = new_library();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "novel",
+        import("Notes", &["Writer"], &[]),
+    );
+    let opened = Library::open(&lib).unwrap();
+    let book = &opened.books[0];
+    let registered = book.file(&lib, &book.formats[0]).unwrap();
+    let synced = registered.with_file_name("synced.TXT");
+    fs::rename(&registered, &synced).unwrap();
+    let resource = registered.with_file_name("._synced.txt");
+    fs::write(&resource, "resource fork").unwrap();
+    assert_eq!(book.file(&lib, &book.formats[0]).unwrap(), synced);
+
+    let extra = registered.with_file_name("draft.txt");
+    fs::write(&extra, "draft").unwrap();
+    assert!(remove_format(&lib, id, "TXT").is_err());
+    assert_eq!(fs::read(&extra).unwrap(), b"draft");
+    assert_eq!(fs::read(&synced).unwrap(), b"novel");
+    fs::remove_file(extra).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&resource)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    recovery::restore(&lib).unwrap();
+    let recovered = Library::open(&lib).unwrap();
+    assert_eq!(recovered.books[0].formats[0].stem, "synced");
+    remove_format(&lib, id, "TXT").unwrap();
+    assert!(!synced.exists());
+    assert_eq!(fs::read(&resource).unwrap(), b"resource fork");
+    restore_format(&lib, id, "TXT").unwrap();
+    let restored = Library::open(&lib).unwrap();
+    let book = &restored.books[0];
+    assert_eq!(
+        fs::read(book.file(&lib, &book.formats[0]).unwrap()).unwrap(),
+        b"novel"
+    );
+    fs::write(lib.join(".DS_Store"), []).unwrap();
+    fs::write(
+        resource
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Desktop.ini"),
+        [],
+    )
+    .unwrap();
+    assert!(check::library(&lib).unwrap().is_empty());
 }
 
 #[test]

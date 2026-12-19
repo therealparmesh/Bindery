@@ -91,18 +91,27 @@ pub(crate) fn sync_tree(path: &Path) -> Result<()> {
 }
 fn restore(root: &Path, db: &Connection) -> Result<()> {
     let dir = path_inside(root, Path::new(PENDING))?;
-    if !dir.exists() {
+    if !dir.try_exists()? {
         return Ok(());
     }
-    let manifest = dir.join("change.json");
-    if manifest.is_file() {
+    let manifest = path_inside(&dir, Path::new("change.json"))?;
+    if manifest.try_exists()? {
         let change: Change = serde_json::from_slice(&fs::read(manifest)?)?;
         let committed: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM rune_file_commits WHERE id=?1)",
             [&change.id],
             |r| r.get(0),
         )?;
+        let dest = path_inside(root, &change.dest)?;
         if committed {
+            if !dest.is_dir() {
+                return Err(format!(
+                    "Missing committed book folder {}. Recovery files kept in {}.",
+                    dest.display(),
+                    dir.display()
+                )
+                .into());
+            }
             if let Some(id) = change.format_trash {
                 let trash = path_inside(root, &format_trash_path(id))?;
                 if trash.is_dir() {
@@ -126,24 +135,38 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
         } else {
             if let Some(id) = change.format_trash {
                 let trash = path_inside(root, &format_trash_path(id))?;
-                if !dir.join("trash-next").exists() && trash.exists() {
+                if !dir.join("trash-next").try_exists()? && trash.try_exists()? {
                     fs::rename(&trash, dir.join("trash-next"))?;
                 }
-                if dir.join("trash-previous").exists() {
+                if dir.join("trash-previous").try_exists()? {
                     fs::rename(dir.join("trash-previous"), trash)?;
                 }
             }
-            let dest = path_inside(root, &change.dest)?;
-            if !dir.join("next").exists() && dest.exists() {
+            if !dir.join("next").try_exists()? && dest.try_exists()? {
                 fs::rename(&dest, dir.join("next"))?;
             }
-            if dir.join("replaced-dest").exists() {
+            if dir.join("replaced-dest").try_exists()? {
                 fs::rename(dir.join("replaced-dest"), &dest)?;
             }
             if let Some(old) = &change.old
-                && dir.join("previous").exists()
+                && dir.join("previous").try_exists()?
             {
                 fs::rename(dir.join("previous"), path_inside(root, old)?)?;
+            }
+        }
+    } else {
+        // Before the manifest is installed, only disposable staging files
+        // can exist. A previous tree might be the only copy of a book.
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            if !matches!(name.to_str(), Some("next" | "trash-next" | "change.tmp"))
+                && !crate::config::file_manager_metadata(&name)
+            {
+                return Err(format!(
+                    "Missing change.json. Recovery files kept in {}.",
+                    dir.display()
+                )
+                .into());
             }
         }
     }
@@ -157,7 +180,7 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn recover(root: &Path) -> Result<()> {
-    if root.join(PENDING).exists() {
+    if root.join(PENDING).try_exists()? {
         let _lock = LibraryLock::take(root)?;
         restore(root, &connect(root)?)?;
     }
@@ -314,6 +337,42 @@ pub(crate) fn stage(root: &Path, old: &Path, next: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_keeps_backups_when_the_manifest_or_committed_book_is_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        crate::create(root).unwrap();
+        let db = crate::connect(root).unwrap();
+        db.execute_batch(
+            "CREATE TABLE rune_file_commits(id TEXT PRIMARY KEY);
+            INSERT INTO rune_file_commits VALUES ('committed')",
+        )
+        .unwrap();
+        let pending = root.join(PENDING);
+        let backup = pending.join("previous/book.txt");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, "only copy").unwrap();
+        assert!(restore(root, &db).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"only copy");
+
+        let change = Change {
+            id: "committed".into(),
+            old: Some("Author/Old (1)".into()),
+            dest: "Author/New (1)".into(),
+            format_trash: None,
+        };
+        fs::write(
+            pending.join("change.json"),
+            serde_json::to_vec(&change).unwrap(),
+        )
+        .unwrap();
+        assert!(restore(root, &db).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"only copy");
+        fs::create_dir_all(root.join(&change.dest)).unwrap();
+        restore(root, &db).unwrap();
+        assert!(!pending.exists());
+    }
 
     #[test]
     fn recover_format_replacement_at_each_rename() {

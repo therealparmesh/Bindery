@@ -65,17 +65,38 @@ pub fn format_file(
     if path.is_file() {
         return Ok(path);
     }
-    // Some synced libraries have a different basename. Match calibre's read-only lookup.
-    for entry in fs::read_dir(dir)? {
+    // A synced copy can differ in case or basename. Never let directory
+    // iteration order decide which of several files a removal will trash.
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("._")
-            && name.ends_with(&format!(".{ext}"))
-            && entry.file_type()?.is_file()
+        if crate::config::file_manager_metadata(&name)
+            || name.eq_ignore_ascii_case("cover.jpg")
+            || name.eq_ignore_ascii_case("metadata.opf")
+            || !Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&ext))
+            || !entry.file_type()?.is_file()
         {
-            return Ok(entry.path());
+            continue;
         }
+        candidates.push(name);
+    }
+    if candidates.iter().any(|n| n.eq_ignore_ascii_case(&file)) {
+        candidates.retain(|n| n.eq_ignore_ascii_case(&file));
+    }
+    if candidates.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Multiple {} files for {title}. Restore the expected filename {file}.",
+                format.name
+            ),
+        ));
+    }
+    if let Some(name) = candidates.first() {
+        return Ok(dir.join(name));
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,

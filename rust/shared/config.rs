@@ -1,5 +1,16 @@
 //! Active preferences for the catalogue, metadata providers and ebook readers.
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+};
+
+pub(crate) fn file_manager_metadata(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
+        || [".DS_Store", "Thumbs.db", "desktop.ini"]
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
 
 pub(crate) fn platform_config_base() -> Option<PathBuf> {
     let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
@@ -44,16 +55,10 @@ pub(crate) fn resolve_config_dir(
             return Some(bindery);
         };
         let name = entry.file_name();
-        if ![
-            "locks",
-            "exports",
-            "rune-full-text",
-            ".DS_Store",
-            "Thumbs.db",
-            "desktop.ini",
-        ]
-        .iter()
-        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+        if !file_manager_metadata(&name)
+            && !["locks", "exports", "rune-full-text"]
+                .iter()
+                .any(|ignored| name.eq_ignore_ascii_case(ignored))
         {
             return Some(bindery);
         }
