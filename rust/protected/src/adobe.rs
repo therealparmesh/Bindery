@@ -1,7 +1,7 @@
 use super::*;
 use percent_encoding::percent_decode_str;
 use roxmltree::{Document, Node};
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
+use rsa::{Pkcs1v15Encrypt, PrivateKey, pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 const ENC: &str = "http://www.w3.org/2001/04/xmlenc#";
@@ -51,14 +51,14 @@ pub(super) fn bookkey(rights: &str, user: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         aes_blocks(&kek, &mut wrapped, Some(iv))?;
         unpad(&mut wrapped)?
     }
-    let key = RsaPrivateKey::from_pkcs1_der(user)
+    let key = PrivateKey::from_pkcs1_der(user)
         .ok()
-        .or_else(|| RsaPrivateKey::from_pkcs8_der(user).ok())
+        .or_else(|| PrivateKey::from_pkcs8_der(user).ok())
         .or_else(|| {
             let pem = std::str::from_utf8(user).ok()?;
-            RsaPrivateKey::from_pkcs1_pem(pem)
+            PrivateKey::from_pkcs1_pem(pem)
                 .ok()
-                .or_else(|| RsaPrivateKey::from_pkcs8_pem(pem).ok())
+                .or_else(|| PrivateKey::from_pkcs8_pem(pem).ok())
         })
         .ok_or("Choose the exported Adobe Digital Editions private key for this book")?;
     Ok(Zeroizing::new(
