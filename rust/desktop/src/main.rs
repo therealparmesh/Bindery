@@ -110,7 +110,6 @@ enum Update {
     ReplaceDuplicateFormats(bool),
     BulkSrPreview(Vec<(i64, String, String)>),
     XteinkMatch(Option<i64>),
-    FolderFilesFound(Vec<PathBuf>),
     Notice(String, theme::StatusLevel),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
     ExtractedMetadata(i64, String, Box<bindery_formats::BookMetadata>),
@@ -699,21 +698,6 @@ impl State {
         });
     }
 
-    pub(crate) fn import_folder_recursive(&mut self, dir: &Path) {
-        let dir = dir.to_path_buf();
-        let root = self.root();
-        self.run("Scanning folder for ebooks…", move || {
-            let files = collect_folder_books(&dir, root.as_deref())?;
-            if files.is_empty() {
-                return Ok(Update::Notice(
-                    format!("No supported ebook files found in {}.", dir.display()),
-                    theme::StatusLevel::Error,
-                ));
-            }
-            Ok(Update::FolderFilesFound(files))
-        });
-    }
-
     pub(crate) fn poll_job(&mut self, tx: &mut Tx) -> bool {
         let Some(res) = self.job.take() else {
             return false;
@@ -784,11 +768,11 @@ impl State {
     }
 
     pub(crate) fn flush_pending_external_files(&mut self) -> bool {
-        if self.pending_external_files.is_empty() || self.busy {
+        if self.pending_external_files.is_empty() || self.busy || self.duplicate_review.is_some() {
             return false;
         }
         let files = std::mem::take(&mut self.pending_external_files);
-        self.open_external_files(&files);
+        self.import(files);
         true
     }
 
@@ -978,7 +962,6 @@ impl State {
                 self.clear_message();
             }
             Update::XteinkMatch(matched) => self.apply_xteink_match(matched),
-            Update::FolderFilesFound(files) => self.import(files),
             Update::Xteink(response) => self.apply_xteink(response),
             Update::XteinkSaved(settings) => self.apply_xteink_saved(settings),
             Update::Kobo(path, books) => self.set_kobo_source(path, books),
@@ -1094,26 +1077,6 @@ impl State {
         self.devices.visible = false;
         self.devices.clear_conversion();
         self.devices.dismiss_inline_state();
-    }
-
-    pub(crate) fn open_external_files(&mut self, files: &[PathBuf]) {
-        if files.is_empty() {
-            return;
-        }
-        if self.busy {
-            self.pending_external_files.extend(files.iter().cloned());
-            return;
-        }
-        if self.library.is_none() {
-            self.set_info("Open or create a library before adding books.");
-            return;
-        }
-        if self.can_leave_editor() {
-            self.leave_transient_screens();
-            self.close_tools();
-            self.close_devices();
-            self.import(files.to_vec());
-        }
     }
 
     pub(crate) fn leave_transient_screens(&mut self) {
@@ -1719,6 +1682,17 @@ impl State {
         );
     }
 
+    fn choose_book_folder(tx: &mut Tx) {
+        tx.open_folder(
+            dialog("Choose a folder of books to import"),
+            |s: &mut State, result, _| {
+                if let Some(dir) = s.picked(result) {
+                    s.import(vec![dir]);
+                }
+            },
+        );
+    }
+
     fn open(tx: &mut Tx, create: bool) {
         let title = if create {
             "Choose an empty folder for the new library"
@@ -2167,7 +2141,7 @@ fn main() {
             s.popup_menu = Some(req);
         })
         .on_open_files(|s: &mut State, files, _| {
-            s.open_external_files(files);
+            s.import(files.to_vec());
         })
         .on_close_request(|s: &mut State, _| {
             if !s.can_leave_editor() {
@@ -2202,84 +2176,81 @@ pub(crate) fn is_importable_extension(ext: &str) -> bool {
             .any(|i| i.eq_ignore_ascii_case(ext))
 }
 
-#[cfg(any(windows, test))]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-#[cfg(any(windows, test))]
-pub(crate) fn has_reparse_point_attr(attrs: u32) -> bool {
-    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(windows)]
-fn is_reparse_point_dir(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(path)
-        .map(|m| has_reparse_point_attr(m.file_attributes()))
-        .unwrap_or(true)
-}
-
 pub(crate) fn collect_folder_books(
     dir: &Path,
-    library_root: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    let canonical_root = match library_root {
-        Some(r) => Some(
-            r.canonicalize()
-                .map_err(|e| format!("Could not verify active library {}: {e}", r.display()))?,
-        ),
-        None => None,
-    };
-    let canonical_dir = dir
-        .canonicalize()
-        .map_err(|e| format!("Could not open folder {}: {e}", dir.display()))?;
-    if let Some(lib_root) = &canonical_root
-        && canonical_dir.starts_with(lib_root)
-    {
-        return Err(
-            "That folder is inside the active library. Choose a folder outside the library to import books."
-                .into(),
-        );
-    }
-    let mut visited = std::collections::HashSet::from([canonical_dir]);
+    canonical_root: &Path,
+    errors: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let mut visited = std::collections::HashSet::new();
     let mut files = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
-    let mut is_root = true;
+    let mut stack = vec![dir.to_owned()];
+    let before = errors.len();
     while let Some(current) = stack.pop() {
-        let rd = match std::fs::read_dir(&current) {
-            Ok(rd) => rd,
-            Err(e) if is_root => {
-                return Err(format!("Could not read folder {}: {e}", dir.display()));
-            }
-            Err(_) => continue,
-        };
-        is_root = false;
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
+        let canonical = match current.canonicalize() {
+            Ok(path) => path,
+            Err(e) => {
+                errors.push(format!("Could not open folder {}: {e}", current.display()));
                 continue;
+            }
+        };
+        if canonical.starts_with(canonical_root) {
+            if current == dir {
+                errors.push(format!(
+                    "{} is inside the active library. Choose another folder.",
+                    dir.display()
+                ));
+            }
+            continue;
+        }
+        if !visited.insert(canonical) {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(format!("Could not read folder {}: {e}", current.display()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(format!(
+                        "Could not read an entry in {}: {e}",
+                        current.display()
+                    ));
+                    continue;
+                }
             };
-            if ft.is_dir() {
+            let path = entry.path();
+            // Windows also needs the reparse attributes. Elsewhere file_type
+            // usually avoids a separate stat for each entry in a large folder.
+            #[cfg(windows)]
+            let metadata = entry.metadata();
+            #[cfg(not(windows))]
+            let metadata = entry.file_type();
+            let metadata = match metadata {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    errors.push(format!("Could not inspect {}: {e}", path.display()));
+                    continue;
+                }
+            };
+            if metadata.is_dir() {
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
                 #[cfg(windows)]
-                if is_reparse_point_dir(&path) {
-                    continue;
-                }
-                let Ok(canon) = path.canonicalize() else {
-                    continue;
-                };
-                if canonical_root
-                    .as_ref()
-                    .is_some_and(|lib_root| canon.starts_with(lib_root))
                 {
-                    continue;
-                }
-                if !visited.insert(canon) {
-                    continue;
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        continue;
+                    }
                 }
                 stack.push(path);
-            } else if ft.is_file()
+            } else if metadata.is_file()
                 && let Some(ext) = path.extension().and_then(|e| e.to_str())
                 && is_importable_extension(ext)
             {
@@ -2287,8 +2258,14 @@ pub(crate) fn collect_folder_books(
             }
         }
     }
+    if files.is_empty() && errors.len() == before {
+        errors.push(format!(
+            "No supported ebook files found in {}.",
+            dir.display()
+        ));
+    }
     files.sort();
-    Ok(files)
+    files
 }
 
 pub(crate) fn format_is_convertible(name: &str) -> bool {

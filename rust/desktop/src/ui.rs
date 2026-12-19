@@ -299,16 +299,7 @@ fn open_import_menu(_: &mut State, tx: &mut rune::Tx) {
                 return;
             }
             match picked {
-                Some("add-folder") => {
-                    tx.open_folder(
-                        crate::dialog("Choose a folder of books to import"),
-                        |s: &mut State, result, _| {
-                            if let Some(dir) = s.picked(result) {
-                                s.import_folder_recursive(&dir);
-                            }
-                        },
-                    );
-                }
+                Some("add-folder") => State::choose_book_folder(tx),
                 Some("add-empty") => s.add_empty_book(),
                 Some("purchased") => s.open_protected(),
                 _ => {}

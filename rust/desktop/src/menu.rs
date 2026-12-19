@@ -1,5 +1,5 @@
 //! Native menu definitions and their navigation rules.
-use crate::{State, dialog};
+use crate::State;
 use rune::Tx;
 
 impl State {
@@ -82,7 +82,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Add Books…",
         Some("mod+i"),
         |s, tx| {
-            if s.library.is_some() && s.return_to_catalogue() {
+            if s.library.is_some() && s.dismiss_editor() {
                 State::choose_books(tx);
             }
         },
@@ -93,15 +93,8 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Add Books from Folder…",
         None,
         |s, tx| {
-            if s.library.is_some() && s.return_to_catalogue() {
-                tx.open_folder(
-                    dialog("Choose a folder of books to import"),
-                    |s: &mut State, result, _| {
-                        if let Some(dir) = s.picked(result) {
-                            s.import_folder_recursive(&dir);
-                        }
-                    },
-                );
+            if s.library.is_some() && s.dismiss_editor() {
+                State::choose_book_folder(tx);
             }
         },
     ),

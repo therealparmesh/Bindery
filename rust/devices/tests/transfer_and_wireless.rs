@@ -479,15 +479,6 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                 ),
                 14 => {
                     // GET_BOOK_FILE_SEGMENT
-                    assert_eq!(body["totalBooks"], 2);
-                    assert_eq!(
-                        body["thisBook"],
-                        if body["lpath"] == "sideloaded.txt" {
-                            0
-                        } else {
-                            1
-                        }
-                    );
                     if body["lpath"] == "sideloaded.txt" {
                         let data = b"Hello sideloaded text";
                         write_wireless_frame(
@@ -518,7 +509,13 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                     assert_eq!(body["length"], body["metadata"]["size"]);
                     assert_eq!(body["metadata"]["thumbnail"][1], 160);
                     let len = body["length"].as_u64().unwrap() as usize;
-                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                    // The reader normalizes the path on the single-book resend.
+                    let ack = if body["totalBooks"] == 1 {
+                        json!({"lpath": body["lpath"].as_str().unwrap().to_ascii_uppercase()})
+                    } else {
+                        json!({})
+                    };
+                    write_wireless_frame(reader.get_mut(), 0, ack);
                     let mut payload = vec![0u8; len];
                     reader.read_exact(&mut payload).unwrap();
                 }
@@ -604,14 +601,17 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
 
     // A later batch must retain the other book's derived collections.
     server.connection.send(b1).unwrap();
-    assert!(matches!(
-        server.events.recv_timeout(Duration::from_secs(5)).unwrap(),
-        Event::Books(_)
-    ));
+    let renamed = uploaded_path.to_ascii_uppercase();
+    let Event::Books(books) = server.events.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("missing inventory after resend");
+    };
+    assert_eq!(books.len(), 4);
+    assert!(books.iter().any(|book| book.path == renamed));
+    assert!(!books.iter().any(|book| book.path == uploaded_path));
 
     // Delete 1 book (updates cache in-memory without GET_BOOK_COUNT)
-    server.connection.delete(uploaded_path.clone()).unwrap();
-    let stale = server.connection.delete(uploaded_path).unwrap_err();
+    server.connection.delete(renamed.clone()).unwrap();
+    let stale = server.connection.delete(renamed.clone()).unwrap_err();
     assert_eq!(stale.kind(), std::io::ErrorKind::NotFound);
     let after_delete = server
         .events
@@ -621,6 +621,28 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         Event::Books(books) => assert_eq!(books.len(), 3),
         other => panic!("expected Books, got {other:?}"),
     }
+
+    // A local save error before requesting bytes must leave the connection usable.
+    let missing = dir.path().join("missing").join("book.txt");
+    let err = server
+        .connection
+        .download("sideloaded.txt".into(), missing)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    // A complete rejection must preserve the previous file and allow another transfer.
+    let saved = dir.path().join("saved.txt");
+    fs::write(&saved, "previous").unwrap();
+    let err = server
+        .connection
+        .download("missing_on_reader.txt".into(), saved.clone())
+        .unwrap_err();
+    assert_eq!(err.to_string(), "File missing");
+    assert_eq!(fs::read(&saved).unwrap(), b"previous");
+    server
+        .connection
+        .download("sideloaded.txt".into(), saved.clone())
+        .unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), b"Hello sideloaded text");
 
     // Eject sends NOOP {"ejecting": true}
     server.connection.eject().unwrap();
@@ -697,6 +719,20 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     let book_count_calls = ops.iter().filter(|(c, _)| *c == 6).count();
     assert_eq!(book_count_calls, 1);
     assert_eq!(ops.iter().filter(|(op, _)| *op == 13).count(), 1);
+    let downloads: Vec<_> = ops
+        .iter()
+        .filter(|(op, _)| *op == 14)
+        .map(|(_, b)| json!([b["lpath"], b["thisBook"], b["totalBooks"]]))
+        .collect();
+    assert_eq!(
+        downloads,
+        [
+            json!(["sideloaded.txt", 0, 2]),
+            json!(["missing_on_reader.txt", 1, 2]),
+            json!(["missing_on_reader.txt", 0, 1]),
+            json!(["sideloaded.txt", 0, 1]),
+        ]
+    );
 
     // Verify batch SEND_BOOKLISTS (7) included computed collections from OPT_COLLECTIONS="tags"
     let batch_booklist = ops
@@ -728,7 +764,15 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     assert_eq!(classics.len(), 1);
     let (_, resend) = ops.iter().rev().find(|(op, _)| *op == 7).unwrap();
     assert_eq!(resend["count"], 1);
-    assert_eq!(resend["collections"], batch_booklist.1["collections"]);
+    let mut expected = batch_booklist.1["collections"].clone();
+    for paths in expected.as_object_mut().unwrap().values_mut() {
+        for path in paths.as_array_mut().unwrap() {
+            if *path == uploaded_path {
+                *path = json!(renamed);
+            }
+        }
+    }
+    assert_eq!(resend["collections"], expected);
 
     // Verify ejecting NOOP was sent
     assert!(ops.iter().any(|(c, b)| *c == 12 && b["ejecting"] == true));

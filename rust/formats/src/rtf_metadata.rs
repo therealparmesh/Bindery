@@ -5,67 +5,51 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 pub(crate) const FIELDS: &[&str] = &["title", "authors", "comments", "tags", "publisher"];
 
-fn get_document_info(src: &[u8]) -> Option<(usize, usize)> {
-    let mut escaped = false;
-    let mut depth = 0usize;
+// Positions of unescaped braces and controls, with the nesting depth before each.
+// Binary data can contain any of those bytes, including entire fake metadata groups.
+fn structure(src: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut i = 0;
-    let start = loop {
-        if i >= src.len() {
-            return None;
-        }
-        let b = src[i];
-        if !escaped
-            && depth == 1
-            && b == b'\\'
-            && src[i..].starts_with(br"\sect")
-            && src.get(i + 5).is_none_or(|c| !c.is_ascii_alphabetic())
-        {
-            return None;
-        }
-        if b == b'\\' {
-            escaped = !escaped;
+    let mut depth = 0usize;
+    std::iter::from_fn(move || {
+        while i < src.len() {
+            let pos = i;
+            let before = depth;
             i += 1;
-            continue;
-        }
-        if !escaped {
-            if b == b'{' {
-                if depth == 1
-                    && src[i..].starts_with(br"{\info")
-                    && src.get(i + 6).is_none_or(|c| !c.is_ascii_alphabetic())
+            match src[pos] {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b'\\' if matches!(src.get(i), Some(b'\\' | b'{' | b'}')) => {
+                    i += 1;
+                    continue;
+                }
+                b'\\'
+                    if src[i..].starts_with(b"bin")
+                        && src.get(i + 3).is_some_and(u8::is_ascii_digit) =>
                 {
-                    break i;
-                }
-                depth += 1;
-            } else if b == b'}' {
-                depth = depth.saturating_sub(1);
-            }
-        }
-        escaped = false;
-        i += 1;
-    };
-    let mut pos = start;
-    let mut group_escaped = false;
-    let mut group_depth = 0usize;
-    while pos < src.len() {
-        let b = src[pos];
-        if b == b'\\' {
-            group_escaped = !group_escaped;
-        } else {
-            if !group_escaped {
-                if b == b'{' {
-                    group_depth += 1;
-                } else if b == b'}' {
-                    group_depth -= 1;
-                    if group_depth == 0 {
-                        return Some((start, pos + 1));
+                    i += 3;
+                    let mut count = 0usize;
+                    while let Some(&digit) = src.get(i).filter(|b| b.is_ascii_digit()) {
+                        count = count
+                            .saturating_mul(10)
+                            .saturating_add(usize::from(digit - b'0'));
+                        i += 1;
                     }
+                    i += usize::from(src.get(i) == Some(&b' '));
+                    i = i.saturating_add(count);
+                    continue;
                 }
+                b'\\' => {}
+                _ => continue,
             }
-            group_escaped = false;
+            return Some((pos, before));
         }
-        pos += 1;
-    }
-    None
+        None
+    })
+}
+
+fn get_document_info(src: &[u8]) -> Option<(usize, usize)> {
+    let (start, _, close) = find_tag_bytes(src, b"info")?;
+    Some((start, close + 1))
 }
 
 fn detect_codepage(src: &[u8]) -> Option<&'static Encoding> {
@@ -111,47 +95,19 @@ fn detect_codepage(src: &[u8]) -> Option<&'static Encoding> {
 
 fn detect_scope_uc(src: &[u8], initial_uc: usize) -> usize {
     let mut uc = initial_uc;
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < src.len() {
-        match src[i] {
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth = (depth - 1).max(0);
-                i += 1;
-            }
-            b'\\' => {
-                if i + 1 >= src.len() {
-                    break;
-                }
-                if matches!(src[i + 1], b'\\' | b'{' | b'}') {
-                    i += 2;
-                    continue;
-                }
-                if depth == 1 && src[i..].starts_with(br"\uc") {
-                    let mut k = i + 3;
-                    if k < src.len() && src[k] == b'-' {
-                        k += 1;
-                    }
-                    let dstart = k;
-                    while k < src.len() && src[k].is_ascii_digit() {
-                        k += 1;
-                    }
-                    if k > dstart
-                        && let Ok(s) = std::str::from_utf8(&src[i + 3..k])
-                        && let Ok(val) = s.parse::<i32>()
-                    {
-                        uc = val.max(0) as usize;
-                        i = k;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            _ => i += 1,
+    for (pos, depth) in structure(src) {
+        if depth != 1 || !src[pos..].starts_with(br"\uc") {
+            continue;
+        }
+        let start = pos + 3;
+        let mut end = start + usize::from(src.get(start) == Some(&b'-'));
+        while src.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if let Ok(s) = std::str::from_utf8(&src[start..end])
+            && let Ok(val) = s.parse::<i32>()
+        {
+            uc = val.max(0) as usize;
         }
     }
     uc
@@ -398,63 +354,26 @@ fn find_info_insert_offset(raw: &[u8]) -> usize {
     pos
 }
 
-fn find_tag_bytes(info: &[u8], name: &[u8]) -> Option<(usize, usize, usize)> {
-    let mut needle = Vec::with_capacity(name.len() + 2);
-    needle.extend_from_slice(br"{\");
-    needle.extend_from_slice(name);
-    if info.len() < needle.len() {
-        return None;
-    }
-    let mut escaped = false;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < info.len() {
-        let b = info[i];
-        if b == b'\\' {
-            escaped = !escaped;
-            i += 1;
+fn find_tag_bytes(src: &[u8], name: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut tokens = structure(src);
+    while let Some((pos, depth)) = tokens.next() {
+        if depth != 1 {
             continue;
         }
-        if !escaped {
-            if b == b'{' {
-                if depth == 1
-                    && info[i..].starts_with(&needle)
-                    && info
-                        .get(i + needle.len())
-                        .is_none_or(|c| !c.is_ascii_alphabetic())
-                {
-                    let body_start = i + needle.len();
-                    let mut pos = body_start;
-                    let mut tag_escaped = false;
-                    let mut tag_depth = 0usize;
-                    while pos < info.len() {
-                        let tb = info[pos];
-                        if tb == b'\\' {
-                            tag_escaped = !tag_escaped;
-                        } else {
-                            if !tag_escaped {
-                                if tb == b'{' {
-                                    tag_depth += 1;
-                                } else if tb == b'}' {
-                                    if tag_depth == 0 {
-                                        return Some((i, body_start, pos));
-                                    }
-                                    tag_depth -= 1;
-                                }
-                            }
-                            tag_escaped = false;
-                        }
-                        pos += 1;
-                    }
-                    return None;
-                }
-                depth += 1;
-            } else if b == b'}' {
-                depth = depth.saturating_sub(1);
-            }
+        let tail = &src[pos..];
+        if tail[0] == b'}'
+            || (name == b"info"
+                && tail.starts_with(br"\sect")
+                && tail.get(5).is_none_or(|b| !b.is_ascii_alphabetic()))
+        {
+            return None;
         }
-        escaped = false;
-        i += 1;
+        if let Some(body) = tail.strip_prefix(br"{\").and_then(|s| s.strip_prefix(name))
+            && body.first().is_none_or(|b| !b.is_ascii_alphabetic())
+        {
+            let (close, _) = tokens.find(|&(i, level)| level == 2 && src[i] == b'}')?;
+            return Some((pos, src.len() - body.len(), close));
+        }
     }
     None
 }
@@ -473,37 +392,6 @@ fn decode_tag(raw: &[u8], codec: Option<&'static Encoding>, initial_uc: usize) -
         },
     };
     decode(text.trim(), codec, initial_uc)
-}
-
-fn replace_or_create_bytes(src: &[u8], name: &[u8], value: &str, header_uc: usize) -> Vec<u8> {
-    if let Some((tag_start, _, close_pos)) = find_tag_bytes(src, name) {
-        let scope_uc = detect_scope_uc(&src[..tag_start], header_uc);
-        let encoded = encode(value, scope_uc);
-        let mut out = Vec::with_capacity(src.len() + encoded.len() + 4);
-        out.extend_from_slice(&src[..tag_start]);
-        out.extend_from_slice(br"{\");
-        out.extend_from_slice(name);
-        out.push(b' ');
-        out.extend_from_slice(encoded.as_bytes());
-        out.push(b'}');
-        out.extend_from_slice(&src[close_pos + 1..]);
-        return out;
-    }
-    if let Some(end) = src.iter().rposition(|&b| b == b'}') {
-        let scope_uc = detect_scope_uc(&src[..end], header_uc);
-        let encoded = encode(value, scope_uc);
-        let mut out = Vec::with_capacity(src.len() + name.len() + encoded.len() + 6);
-        out.extend_from_slice(&src[..end]);
-        out.extend_from_slice(br"{\");
-        out.extend_from_slice(name);
-        out.push(b' ');
-        out.extend_from_slice(encoded.as_bytes());
-        out.extend_from_slice(b"}}");
-        out.extend_from_slice(&src[end + 1..]);
-        out
-    } else {
-        src.to_vec()
-    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
@@ -592,61 +480,43 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
             .collect::<Vec<_>>()
             .join(", ")
     });
-    let updated = if let Some((start, end)) = get_document_info(&raw) {
-        let header_uc = detect_scope_uc(&raw[..start], 1);
-        let mut info = raw[start..end].to_vec();
-        if let Some(v) = fields.get("title") {
-            info = replace_or_create_bytes(&info, b"title", v, header_uc);
-        }
-        if let Some(v) = fields.get("comments") {
-            info = replace_or_create_bytes(&info, b"subject", v, header_uc);
-        }
-        if let Some(v) = &authors_joined {
-            info = replace_or_create_bytes(&info, b"author", v, header_uc);
-        }
-        if let Some(v) = &tags_joined {
-            info = replace_or_create_bytes(&info, b"category", v, header_uc);
-        }
-        if let Some(v) = fields.get("publisher") {
-            info = replace_or_create_bytes(&info, b"manager", v, header_uc);
-        }
-        let mut out = Vec::with_capacity(raw.len() + info.len());
-        out.extend_from_slice(&raw[..start]);
-        out.extend_from_slice(&info);
-        out.extend_from_slice(&raw[end..]);
-        out
+    let (start, end) = get_document_info(&raw).unwrap_or_else(|| {
+        let offset = find_info_insert_offset(&raw);
+        (offset, offset)
+    });
+    let header_uc = detect_scope_uc(&raw[..start], 1);
+    let mut info = if start == end {
+        br"{\info}".to_vec()
     } else {
-        let split = find_info_insert_offset(&raw);
-        let header_uc = detect_scope_uc(&raw[..split], 1);
-        let mut md = vec![String::from("{\\info")];
-        if let Some(v) = fields.get("title").filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\title {}}}", encode(v, header_uc)));
-        }
-        if let Some(v) = authors_joined.as_deref().filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\author {}}}", encode(v, header_uc)));
-        }
-        if let Some(v) = fields.get("comments").filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\subject {}}}", encode(v, header_uc)));
-        }
-        if let Some(v) = fields.get("publisher").filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\manager {}}}", encode(v, header_uc)));
-        }
-        if let Some(v) = tags_joined.as_deref().filter(|s| !s.is_empty()) {
-            md.push(format!("{{\\category {}}}", encode(v, header_uc)));
-        }
-        if md.len() > 1 {
-            md.push(String::from("}"));
-            let block = md.concat();
-            let mut out = Vec::with_capacity(raw.len() + block.len());
-            out.extend_from_slice(&raw[..split]);
-            out.extend_from_slice(block.as_bytes());
-            out.extend_from_slice(&raw[split..]);
-            out
-        } else {
-            raw
-        }
+        raw[start..end].to_vec()
     };
-    save_edited(path, |f| f.write_all(&updated).map_err(|e| e.to_string()))
+    for (tag, value) in [
+        ("title", fields.get("title")),
+        ("author", authors_joined.as_ref()),
+        ("subject", fields.get("comments")),
+        ("manager", fields.get("publisher")),
+        ("category", tags_joined.as_ref()),
+    ] {
+        let Some(value) = value else { continue };
+        if start == end && value.is_empty() {
+            continue;
+        }
+        let insert = info.len() - 1;
+        let range = find_tag_bytes(&info, tag.as_bytes())
+            .map_or(insert..insert, |(pos, _, close)| pos..close + 1);
+        let uc = detect_scope_uc(&info[..range.start], header_uc);
+        let replacement = format!("{{\\{tag} {}}}", encode(value, uc));
+        info.splice(range, replacement.bytes());
+    }
+    if start == end && info == br"{\info}" {
+        return Ok(());
+    }
+    save_edited(path, |f| {
+        f.write_all(&raw[..start])
+            .and_then(|()| f.write_all(&info))
+            .and_then(|()| f.write_all(&raw[end..]))
+            .map_err(|e| e.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -720,6 +590,21 @@ mod tests {
         );
         let after = read(&path).unwrap();
         assert_eq!(after.title, "Edited");
+    }
+
+    #[test]
+    fn binary_payload_is_preserved_when_editing_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("picture.rtf");
+        // The opening brace after \bin1 is picture data.
+        let document = br"{\rtf1\ansi{\pict\bin1 {}{\info{\title Original}{\author A}}Body}";
+        fs::write(&path, document).unwrap();
+        assert_eq!(read(&path).unwrap().title, "Original");
+        edit(&path, &BTreeMap::from([("title".into(), "Edited".into())])).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            br"{\rtf1\ansi{\pict\bin1 {}{\info{\title Edited}{\author A}}Body}"
+        );
     }
 
     #[test]

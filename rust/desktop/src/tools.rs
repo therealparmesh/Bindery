@@ -1075,17 +1075,7 @@ fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
                     "Add books from folder…",
                     p,
                     ready,
-                    |_, tx| {
-                        tx.open_folder(
-                            crate::dialog("Choose a folder of books to import"),
-                            |s: &mut State, answer, _| {
-                                if let Some(dir) = s.picked(answer) {
-                                    s.close_tools();
-                                    s.import_folder_recursive(&dir);
-                                }
-                            },
-                        );
-                    },
+                    |_, tx| State::choose_book_folder(tx),
                 ))
                 .child(button(
                     "create-library",

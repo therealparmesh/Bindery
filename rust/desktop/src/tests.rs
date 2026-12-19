@@ -2415,9 +2415,9 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     );
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
 
-    // Reset confirm_discard and test OS open_external_files while editor is dirty.
+    // Reset confirm_discard and simulate an OS file-open while the editor is dirty.
     rt.state.editor.as_mut().unwrap().confirm_discard = false;
-    rt.state.open_external_files(std::slice::from_ref(&extra));
+    rt.state.import(vec![extra.clone()]);
     assert!(
         !rt.state.busy,
         "on_open_files must not import while editor has unconfirmed edits"
@@ -2429,7 +2429,7 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
 
     // A repeated OS event cannot approve an outstanding discard prompt.
-    rt.state.open_external_files(std::slice::from_ref(&extra));
+    rt.state.import(vec![extra.clone()]);
     assert!(!rt.state.busy);
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
     assert!(!rt.state.can_leave_editor());
@@ -2441,7 +2441,7 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
     rt.key(rune::Key::Escape.into());
     discard_draft(&mut rt);
-    rt.state.open_external_files(std::slice::from_ref(&extra));
+    rt.state.import(vec![extra]);
     assert!(rt.state.busy);
     drain_job(&mut rt.state);
     assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 2);
@@ -3373,7 +3373,7 @@ fn pass3_audit_regressions() {
     // Empty folder scans report the path without starting a second import job.
     let empty = dir.path().join("empty");
     fs::create_dir(&empty).unwrap();
-    s.import_folder_recursive(&empty);
+    s.import(vec![empty.clone()]);
     drain_job(&mut s);
     assert!(!s.busy);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
@@ -5909,7 +5909,7 @@ fn round8_open_external_files_closes_transient_screens() {
     rt.key(rune::Key::Text(" Edited".into()).into());
     rt.frame(0.5);
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
-    rt.state.open_external_files(std::slice::from_ref(&src));
+    rt.state.import(vec![src.clone()]);
     assert!(!rt.state.busy);
     assert!(rt.state.editor.as_ref().is_some_and(|e| e.confirm_discard));
     rt.state.editor = None;
@@ -5921,7 +5921,7 @@ fn round8_open_external_files_closes_transient_screens() {
     rt.state.devices.visible = true;
     rt.state.protected.visible = true;
 
-    rt.state.open_external_files(std::slice::from_ref(&src));
+    rt.state.import(vec![src]);
     assert!(rt.state.full_text.is_none());
     assert!(rt.state.annotations.is_none());
     assert!(!rt.state.tools_visible);
@@ -9156,8 +9156,10 @@ fn collect_folder_books_traverses_many_subdirs_without_holding_open_dirs() {
     fs::create_dir(&active_lib).unwrap();
     fs::write(active_lib.join("inside_lib.txt"), "inside library").unwrap();
 
-    let files = crate::collect_folder_books(&imports, Some(&active_lib))
-        .expect("traversing 320+ subdirectories must succeed");
+    let mut errors = Vec::new();
+    let active_lib = active_lib.canonicalize().unwrap();
+    let files = crate::collect_folder_books(&imports, &active_lib, &mut errors);
+    assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(files.len(), SUBDIR_COUNT + 1);
     assert!(files.windows(2).all(|w| w[0] <= w[1]));
     assert!(files.contains(&nested_book));
@@ -9165,16 +9167,11 @@ fn collect_folder_books_traverses_many_subdirs_without_holding_open_dirs() {
     assert!(!files.iter().any(|p| p.ends_with("inside_lib.txt")));
 
     // Root validation still reports errors for unreadable/non-directory roots and paths in library.
-    let err = crate::collect_folder_books(&nested_book, Some(&active_lib)).unwrap_err();
-    assert!(
-        err.contains("Could not read folder"),
-        "unexpected error for non-directory root: {err}"
-    );
-    let inside_err = crate::collect_folder_books(&active_lib, Some(&active_lib)).unwrap_err();
-    assert!(
-        inside_err.contains("inside the active library"),
-        "unexpected error for library root: {inside_err}"
-    );
+    crate::collect_folder_books(&nested_book, &active_lib, &mut errors);
+    crate::collect_folder_books(&active_lib, &active_lib, &mut errors);
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].contains("Could not read folder"));
+    assert!(errors[1].contains("inside the active library"));
 }
 
 #[test]
@@ -9200,12 +9197,9 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
     // 1. Queue files while a real background job is running, then flush via poll_job().
     rt.state.refresh();
     assert!(rt.state.busy);
-    rt.state.open_external_files(std::slice::from_ref(&first));
-    rt.state.open_external_files(std::slice::from_ref(&second));
-    assert_eq!(
-        rt.state.pending_external_files,
-        vec![first.clone(), second.clone()]
-    );
+    rt.state.import(vec![first.clone()]);
+    rt.state.import(vec![second.clone()]);
+    assert_eq!(rt.state.pending_external_files, [first, second]);
 
     drain_job(&mut rt.state);
     assert!(
@@ -9222,7 +9216,7 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
 
     // 2. Queued files also flush via poll_background_loads() once !busy.
     rt.state.busy = true;
-    rt.state.open_external_files(std::slice::from_ref(&third));
+    rt.state.import(vec![third.clone()]);
     assert_eq!(rt.state.pending_external_files, vec![third.clone()]);
     assert!(!rt.state.poll_background_loads());
     assert_eq!(rt.state.pending_external_files, vec![third]);
@@ -9246,7 +9240,7 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
 
     rt.state.busy = true;
-    rt.state.open_external_files(std::slice::from_ref(&fourth));
+    rt.state.import(vec![fourth]);
     assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
     rt.state.busy = false;
     assert!(rt.state.poll_background_loads());
@@ -9255,6 +9249,43 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
     assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
     assert!(!rt.state.poll_background_loads());
     assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 4);
+}
+
+#[test]
+fn external_files_wait_for_duplicate_review() {
+    let (dir, library) = make_library(0);
+    let first = dir.path().join("First.txt");
+    let second = dir.path().join("Second.txt");
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    bindery_catalogue::import_file(&library, &first).unwrap();
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1100., 760.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&library).unwrap());
+    rt.state.import(vec![first]);
+    rt.state.import(vec![second.clone()]);
+    drain_job(&mut rt.state);
+    assert!(rt.state.duplicate_review.is_some());
+    assert!(!rt.state.busy);
+    // Opening a picker and then cancelling it must leave the review intact.
+    for command in ["menu-add-books", "menu-add-folder"] {
+        rt.update(|s, tx| assert!(crate::trigger_native_menu(s, command, tx)));
+        assert!(rt.state.duplicate_review.is_some(), "{command}");
+    }
+    rt.state.import(vec![second]);
+    assert!(!rt.state.flush_pending_external_files());
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.flush_pending_external_files());
+    drain_job(&mut rt.state);
+    assert!(rt.state.duplicate_review.is_none());
+    assert_eq!(rt.state.library.unwrap().books.len(), 2);
 }
 
 #[test]

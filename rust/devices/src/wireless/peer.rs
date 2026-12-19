@@ -22,7 +22,7 @@ impl std::fmt::Display for PeerRejected {
 }
 impl std::error::Error for PeerRejected {}
 
-// A complete response before the first content byte leaves framing synchronized.
+// Local failures and complete refusals can leave the connection ready for another request.
 #[derive(Debug)]
 pub(super) struct TransferRefused {
     message: String,
@@ -89,6 +89,14 @@ impl UploadTargets {
         }
         self.0.insert(key, incoming.map(str::to_owned));
         Ok(())
+    }
+
+    // Reservations are case-insensitive, but the inventory uses the reader's exact spelling.
+    fn acknowledge(&mut self, path: &str) -> Option<String> {
+        let actual = unicase::UniCase::new(path.to_owned());
+        let (previous, uuid) = self.0.remove_entry(&actual)?;
+        self.0.insert(actual, uuid);
+        Some(previous.into_inner())
     }
 }
 
@@ -936,12 +944,11 @@ impl Peer {
             match self.send_payload(&book.file, prepared, path, &mut targets, size, (pos, total)) {
                 Ok(mut meta) => {
                     if let Some(path) = meta["lpath"].as_str().map(str::to_owned) {
-                        if let Some(existing) = cache
-                            .books
-                            .get(&path)
-                            .and_then(|b| b.get("device_collections"))
+                        if let Some(previous) = targets.acknowledge(&path)
+                            && let Some(existing) = cache.books.remove(&previous)
+                            && let Some(shelves) = existing.get("device_collections")
                         {
-                            meta["device_collections"] = existing.clone();
+                            meta["device_collections"] = shelves.clone();
                         }
                         cache.books.insert(path, meta.clone());
                     }
@@ -1092,10 +1099,11 @@ impl Peer {
     }
 
     fn check_space(&mut self, len: u64) -> io::Result<()> {
-        let ignore_space = folder::config_file(super::preferences::FILE)?["extra_customization"]
-            [17]
-        .as_bool()
-        .unwrap_or(false);
+        let settings =
+            folder::config_file(super::preferences::FILE).map_err(TransferRefused::wrap)?;
+        let ignore_space = settings["extra_customization"][17]
+            .as_bool()
+            .unwrap_or(false);
         if !ignore_space {
             let available = self.space_value(5, "free_space_on_device")?;
             if available < len.saturating_add(2 * 1024 * 1024) {
@@ -1116,7 +1124,7 @@ impl Peer {
         len: u64,
         position: (usize, usize),
     ) -> io::Result<Value> {
-        let mut file = File::open(&prepared.path)?;
+        let mut file = File::open(&prepared.path).map_err(TransferRefused::wrap)?;
         let mut metadata = prepared.metadata;
         self.decorate_metadata(book_file.parent(), &mut metadata);
         if self.sync.formats() {
@@ -1150,7 +1158,13 @@ impl Peer {
         Ok(metadata)
     }
     pub(super) fn download(&mut self, lpath: &str, output: &Path) -> io::Result<()> {
-        self.download_at(lpath, output, 0, 1)
+        match self.download_at(lpath, output, 0, 1) {
+            // The reader sent a complete error frame instead of starting a payload.
+            Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => {
+                Err(TransferRefused::wrap(e))
+            }
+            result => result,
+        }
     }
 
     fn download_at(
@@ -1160,7 +1174,9 @@ impl Peer {
         position: usize,
         total: usize,
     ) -> io::Result<()> {
-        let mut file = NamedTempFile::new_in(folder::dest_parent(output)?)?;
+        let mut file = folder::dest_parent(output)
+            .and_then(NamedTempFile::new_in)
+            .map_err(TransferRefused::wrap)?;
         let length = json_u64(
             &self.call(
                 14,
@@ -1174,8 +1190,10 @@ impl Peer {
                 "Reader disconnected before the transfer finished",
             ));
         }
-        file.as_file().sync_all()?;
-        file.persist(output)?;
+        // The entire payload has been consumed. Saving it can fail independently.
+        file.as_file().sync_all().map_err(TransferRefused::wrap)?;
+        file.persist(output)
+            .map_err(|e| TransferRefused::wrap(e.error))?;
         Ok(())
     }
     pub(super) fn delete(

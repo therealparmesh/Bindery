@@ -43,6 +43,14 @@ pub enum Choice {
     Skip,
 }
 
+fn external_file(file: &Path, canonical_root: &Path) -> bindery_catalogue::Result<PathBuf> {
+    let path = file.canonicalize()?;
+    if path.starts_with(canonical_root) {
+        return Err("Already inside the active library.".into());
+    }
+    Ok(path)
+}
+
 impl Batch {
     pub(crate) fn set_replace(&mut self, replace: bool) {
         self.replace = replace;
@@ -63,51 +71,30 @@ impl Batch {
                 return batch;
             }
         };
-        let merge = bindery_catalogue::automerge::AutoMerge::configured();
         let mut expanded = Vec::with_capacity(files.len());
         for path in files {
             if path.is_dir() {
-                match crate::collect_folder_books(&path, Some(root)) {
-                    Ok(found) if found.is_empty() => {
-                        batch.had_errors = true;
-                        batch.notes.push(format!(
-                            "No supported ebook files found in {}.",
-                            path.display()
-                        ));
-                    }
-                    Ok(found) => expanded.extend(found),
-                    Err(e) => {
-                        batch.had_errors = true;
-                        batch.notes.push(format!("{}: {e}", path.display()));
-                    }
-                }
+                expanded.extend(crate::collect_folder_books(
+                    &path,
+                    &canonical_root,
+                    &mut batch.notes,
+                ));
             } else {
-                match path.canonicalize() {
-                    Ok(canon) if canon.starts_with(&canonical_root) => {
-                        batch.had_errors = true;
-                        batch.notes.push(format!(
-                            "{}: Already inside the active library.",
-                            path.display()
-                        ));
-                    }
-                    Ok(_) => expanded.push(path),
-                    Err(e) => {
-                        batch.had_errors = true;
-                        batch.notes.push(format!("{}: {e}", path.display()));
-                    }
-                }
+                expanded.push(path);
             }
         }
+        batch.had_errors = !batch.notes.is_empty();
+        let merge = bindery_catalogue::automerge::AutoMerge::configured();
         let mut seen = std::collections::HashSet::with_capacity(expanded.len());
-        let mut deduped = Vec::with_capacity(expanded.len());
         for file in expanded {
-            let key = file.canonicalize().unwrap_or_else(|_| file.clone());
-            if seen.insert(key) {
-                deduped.push(file);
-            }
-        }
-        for file in deduped {
-            if let Err(e) = batch.consider(root, &file, merge.as_ref()) {
+            let result = external_file(&file, &canonical_root).and_then(|path| {
+                if seen.insert(path) {
+                    batch.consider(root, &file, merge.as_ref())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(e) = result {
                 batch.had_errors = true;
                 batch.notes.push(format!("{}: {e}", file.display()));
             }
@@ -121,6 +108,9 @@ impl Batch {
         merge: Option<&bindery_catalogue::automerge::AutoMerge>,
     ) -> bindery_catalogue::Result<()> {
         let stat = fs::metadata(file)?;
+        if !stat.is_file() {
+            return Err("Choose a regular file to import.".into());
+        }
         let (mi, warning) = read_import(file);
         if let Some(warning) = warning {
             self.notes.push(warning);
@@ -184,8 +174,10 @@ impl Batch {
         if matches!(choice, Choice::Skip) {
             self.skipped += 1;
         } else {
-            let stat = fs::metadata(&input.file)?;
-            if stat.len() != input.size || stat.modified().ok() != input.modified {
+            let path = external_file(&input.file, &root.canonicalize()?)?;
+            let stat = fs::metadata(path)?;
+            if !stat.is_file() || stat.len() != input.size || stat.modified().ok() != input.modified
+            {
                 return Err("The incoming file changed during review. Add it again to review the new version.".into());
             }
             let (mi, _) = read_import(&input.file);
@@ -223,12 +215,32 @@ impl State {
         if files.is_empty() {
             return;
         }
-        if let Some(root) = self.root() {
-            self.run("Adding books…", move || {
-                let batch = Batch::read(&root, files);
-                Ok(Update::Duplicates(Library::open(&root)?, batch))
-            });
+        if self.busy || self.duplicate_review.is_some() {
+            self.pending_external_files.extend(files);
+            return;
         }
+        let Some(root) = self.root() else {
+            self.set_info("Open or create a library before adding books.");
+            return;
+        };
+        if !self.can_leave_editor() {
+            return;
+        }
+        self.leave_transient_screens();
+        self.close_tools();
+        self.close_devices();
+        self.run("Adding books…", move || {
+            let batch = Batch::read(&root, files);
+            if batch.had_errors
+                && batch.pending.is_empty()
+                && batch.added == 0
+                && batch.updated == 0
+                && batch.skipped == 0
+            {
+                return Err(batch.notes.join("\n"));
+            }
+            Ok(Update::Duplicates(Library::open(&root)?, batch))
+        });
     }
     fn resolve_duplicate(&mut self, choice: Choice) {
         let Some(root) = self.root() else { return };
@@ -460,6 +472,27 @@ mod tests {
         assert!(batch.summary().contains("Skipped 1 duplicate"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_review_rechecks_a_file_moved_into_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Library");
+        bindery_catalogue::create(&root).unwrap();
+        let path = dir.path().join("Example.txt");
+        fs::write(&path, "same file").unwrap();
+        bindery_catalogue::import_file(&root, &path).unwrap();
+        let mut batch = Batch::default();
+        batch.consider(&root, &path, None).unwrap();
+
+        // Moving the file preserves both its size and modification time.
+        let moved = root.join("Moved.txt");
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        let err = batch.apply(&root, Choice::New).unwrap_err();
+        assert!(err.to_string().contains("inside the active library"));
+        assert_eq!(Library::open(&root).unwrap().books.len(), 1);
+    }
+
     #[test]
     fn skipping_remaining_duplicates_preserves_error_level_and_escape_exits() {
         let dir = tempfile::tempdir().unwrap();
@@ -584,8 +617,10 @@ mod tests {
         symlink(&existing_in_lib, drop_dir.join("lib_file_link.txt")).unwrap();
         symlink(&drop_dir, drop_dir.join("cycle_link")).unwrap();
 
-        let found = crate::collect_folder_books(&drop_dir, Some(&root))
-            .expect("folder traversal must skip symlinks and cycles cleanly");
+        let mut errors = Vec::new();
+        let found =
+            crate::collect_folder_books(&drop_dir, &root.canonicalize().unwrap(), &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(found, vec![real_book.clone()]);
 
         // Direct symlinks outside the folder pointing at the active library, an in-library file,
@@ -596,9 +631,6 @@ mod tests {
         symlink(&root, &link_to_lib).unwrap();
         symlink(&existing_in_lib, &link_to_lib_file).unwrap();
         symlink(&real_book, &link_to_real).unwrap();
-
-        let dir_err = crate::collect_folder_books(&link_to_lib, Some(&root)).unwrap_err();
-        assert!(dir_err.contains("inside the active library"));
 
         let batch = Batch::read(
             &root,
@@ -614,13 +646,6 @@ mod tests {
         assert!(summary.contains("inside the active library"));
         assert!(summary.contains("Already inside the active library"));
         assert_eq!(Library::open(&root).unwrap().books.len(), 2);
-    }
-
-    #[test]
-    fn reparse_point_attribute_helper_detects_windows_junction_flag() {
-        assert!(crate::has_reparse_point_attr(0x0400));
-        assert!(crate::has_reparse_point_attr(0x0410));
-        assert!(!crate::has_reparse_point_attr(0x0010));
     }
 
     #[cfg(windows)]
@@ -648,7 +673,10 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let found = crate::collect_folder_books(&drop_dir, Some(&root)).unwrap();
+        let mut errors = Vec::new();
+        let found =
+            crate::collect_folder_books(&drop_dir, &root.canonicalize().unwrap(), &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(found, vec![real]);
     }
 
@@ -660,12 +688,6 @@ mod tests {
         fs::create_dir(&drop_dir).unwrap();
         let book = drop_dir.join("Book.txt");
         fs::write(&book, "book text").unwrap();
-
-        let err = crate::collect_folder_books(&drop_dir, Some(&missing_lib)).unwrap_err();
-        assert!(
-            err.contains("Could not verify active library"),
-            "collect_folder_books must fail closed when library_root cannot be canonicalized: {err}"
-        );
 
         let batch = Batch::read(&missing_lib, vec![drop_dir, book]);
         assert!(batch.had_errors);
@@ -687,7 +709,7 @@ mod tests {
         assert_eq!(mi.title, "Unknown");
 
         let mut s = State::default();
-        s.open_external_files(std::slice::from_ref(&blank_stem));
+        s.import(vec![blank_stem]);
         assert_eq!(s.message, "Open or create a library before adding books.");
         assert_eq!(s.message_level, crate::theme::StatusLevel::Info);
     }
