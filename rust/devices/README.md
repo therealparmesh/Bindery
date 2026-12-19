@@ -26,8 +26,9 @@
 
 ## Safety and Compatibility Behavior
 
-- **Non-destructive transfers:** Outgoing transfers always stage a temporary copy with fresh library metadata, cover art, and matching plugboards. Original library files are never modified.
-- **UUID-checked overwrites:** Mounted storage, MTP, wireless readers, and XTEINK X4 only replace an existing file when both the reader record and incoming book share a matching, non-empty UUID. Otherwise Bindery skips the transfer and reports the filename.
+- **Originals stay in the library.** Bindery applies metadata, covers, and plugboards to the outgoing copy when the format and reader support them.
+- **Replacing books requires a matching UUID.** If either book lacks an identifier or the identifiers differ, choose another filename or remove the reader copy first. For new X4 transfers, Bindery also saves a checksum and checks it before replacing the file.
+- **If a transfer fails**, check the reader before retrying. If Bindery reports a backup path, copy that file somewhere safe before disconnecting the reader or clearing temporary files.
 - **Automatic conversion on send:** If a reader accepts none of a book's formats, Bindery prompts to convert to the reader's top-priority format, attaches the result to the library, and sends it. Declining leaves both library and reader untouched.
 - **Filename and space protection:** Enforces FAT32/Windows reserved names (`CON`, `AUX`, etc.) and transport path budgets (250 characters on mounted storage, 230 on MTP) while preserving `.kepub.epub` extensions. Mounted transfers verify free space before writing (reserving 2 MiB on main storage, 1 MiB on cards) and roll back if the cache write fails.
 - **USB discovery and ejection:** **Scan for USB readers** mounts matching unmounted volumes via UDisks on Linux and scans writable, ejectable leaf volumes on macOS. **Eject** unmounts a reader's companion volumes before the selected volume; **Close folder** only disconnects it inside Bindery.
