@@ -11,7 +11,7 @@ regex = "1"
 fancy-regex = "0.10"
 icu_collator = "2.4.1"
 icu_locale_core = "2.4"
-rusqlite = { version = "0.38", features = ["bundled", "functions"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 py_literal = "0.4"

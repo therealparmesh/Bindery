@@ -981,11 +981,7 @@ fn snapshot(db: &Connection, id: i64) -> Result<Vec<SavedTable>> {
     for name in tables_for_book(db)? {
         let key = if name == "books" { "id" } else { "book" };
         let mut q = db.prepare(&format!("SELECT * FROM {} WHERE {key}=?", sql_ident(&name)))?;
-        let columns = q
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let columns = q.column_names().map(str::to_owned).collect::<Vec<_>>();
         let rows = q
             .query_map([id], |r| {
                 (0..columns.len())
