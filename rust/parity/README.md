@@ -26,11 +26,12 @@ Close any running Calibre processes first (the Calibre CLI holds a global proces
   trap 'rm -rf "$config"' EXIT
   export BINDERY_CONFIG_DIRECTORY="$config"
   cd rust/devices
+  cargo test --locked --package mtp-rs --features virtual-device --lib
   cargo test --locked --lib --test transfer_and_wireless --test comprehensive --test driver_parity --test calibre_compatibility -- --include-ignored --test-threads=1
 )
 ```
 
-Standard `cargo test` runs the recorded driver cases and skips the five tests requiring external Calibre binaries. CI verifies each Linux Calibre archive against its pinned SHA-512 digest before extraction.
+Standard `cargo test` runs the recorded driver cases and skips the five tests requiring external Calibre binaries. CI verifies each Linux Calibre archive against its pinned SHA-512 digest before extraction. The separate MTP suite uses virtual readers and leaves its six physical-device tests disabled.
 
 ## Scope and Limits
 

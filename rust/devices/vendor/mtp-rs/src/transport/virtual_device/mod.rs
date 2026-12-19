@@ -3579,6 +3579,8 @@ mod tests {
         tweak: impl FnOnce(&mut VirtualDeviceConfig),
     ) -> MtpDevice {
         let mut config = VirtualDeviceConfig {
+            // Android forces per-handle reads even when it advertises bulk listings.
+            android: false,
             utc_offset: offset(120),
             ..test_config_with_serial(dir, serial)
         };
@@ -3646,8 +3648,15 @@ mod tests {
         let dir = listing_tree();
         let camera_files = 3;
 
-        for (use_prop_list, serial) in [(true, "prop-list-on"), (false, "prop-list-off")] {
-            let device = open_listing_device(dir.path(), serial, use_prop_list, |_| {}).await;
+        // A bulk listing requests four required properties and two dates.
+        // The fallback asks for each child's ObjectInfo instead.
+        for (serial, enabled, android, expected) in [
+            ("prop-list-on", true, false, (6, 0)),
+            ("prop-list-off", false, false, (0, 3)),
+            ("prop-list-android", true, true, (0, 3)),
+        ] {
+            let device =
+                open_listing_device(dir.path(), serial, enabled, |c| c.android = android).await;
             let storage = device.storages().await.unwrap().remove(0);
             let dcim = storage.list_objects(None).await.unwrap();
             let dcim = dcim.iter().find(|o| o.filename == "DCIM").unwrap().handle;
@@ -3663,12 +3672,7 @@ mod tests {
             assert_eq!(listed.len(), camera_files);
             let prop_lists = prop_list_requests(serial) - prop_lists;
             let infos = object_info_requests(serial) - infos;
-            if use_prop_list {
-                // One request per property: the required four, then the two dates.
-                assert_eq!((prop_lists, infos), (6, 0), "no GetObjectInfo");
-            } else {
-                assert_eq!((prop_lists, infos), (0, 3), "one GetObjectInfo per child");
-            }
+            assert_eq!((prop_lists, infos), expected, "{serial}");
         }
     }
 
@@ -3713,6 +3717,7 @@ mod tests {
         let music = storage.list_objects(None).await.unwrap();
         let music = music.iter().find(|o| o.filename == "Music").unwrap().handle;
         let before = prop_list_requests(serial);
+        assert!(before > 0, "the device must decline a bulk request first");
         storage.list_objects(Some(music)).await.unwrap();
         assert_eq!(prop_list_requests(serial), before);
     }

@@ -17,6 +17,11 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Test the MTP library and virtual readers
+        working-directory: rust/devices
+        run: cargo test --locked --package mtp-rs --features virtual-device --lib
+
       - name: Install isolated stock calibre releases
         run: |
           set -euo pipefail

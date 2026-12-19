@@ -46,3 +46,7 @@ percent-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
 bindery-win-mounts = { path = "src/mounts/win32" }
+
+[workspace]
+members = ["vendor/mtp-rs"]
+exclude = ["src/mounts/mac", "src/mounts/win32"]

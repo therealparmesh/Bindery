@@ -477,7 +477,7 @@ impl VirtualDeviceState {
                 self.objects.insert(
                     h.0,
                     VirtualObject {
-                        rel_path: rel_path.clone(),
+                        rel_path,
                         storage_id,
                         parent,
                     },
