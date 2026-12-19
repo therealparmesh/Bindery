@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -25,6 +25,10 @@ fn supported(ext: &str) -> bool {
 }
 
 const SETTINGS: &str = "plugins/xteink_wifi.json";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn json_read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     match fs::read(path) {
@@ -65,7 +69,11 @@ impl Settings {
             endpoint: endpoint.into(),
             directory: folder_path(&self.directory)?,
         };
-        folder::save_json(&config()?.join(SETTINGS), &clean)?;
+        let path = config()?.join(SETTINGS);
+        let mut settings: serde_json::Map<String, Value> = json_read(&path)?;
+        settings.insert("endpoint".into(), clean.endpoint.clone().into());
+        settings.insert("directory".into(), clean.directory.clone().into());
+        folder::save_json(&path, &settings)?;
         Ok(clean)
     }
 }
@@ -137,10 +145,7 @@ pub struct Session {
 impl Session {
     pub fn open(endpoint: &str) -> io::Result<Self> {
         let reader = Reader::find(endpoint)?;
-        let key: String = Sha256::digest(reader.identity.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let key = hex(&Sha256::digest(reader.identity.as_bytes()));
         let catalog = config()?
             .join("plugins/xteink_wifi_books")
             .join(format!("{key}.json"));
@@ -149,6 +154,15 @@ impl Session {
     pub fn books(&self) -> io::Result<Vec<Book>> {
         self.reader.check(3)?;
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
+        // FAT32 can preserve different casing for any component of the path.
+        // Never guess which record to use when an old catalogue has aliases.
+        let mut index = HashMap::with_capacity(cache.len());
+        for key in cache.keys() {
+            index
+                .entry(UniCase::new(key.as_str()))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(key));
+        }
         let mut dirs = vec![String::from("/")];
         let mut result = Vec::new();
         let mut seen = HashSet::new();
@@ -184,17 +198,21 @@ impl Session {
                     size: e.size,
                     uuid: None,
                 };
-                if let Some(c) = cache.get(&path)
-                    && c["size"].as_u64() == e.size
-                    && let Some(title) = c["title"].as_str()
-                    && let Ok(authors) = serde_json::from_value(c["authors"].clone())
-                    && c.get("uuid").is_some()
+                if let Some(&Some(key)) = index.get(&UniCase::new(path.as_str()))
+                    && let Some(c) = cache.get(key)
+                    && (e.size.is_none() || c["size"].as_u64() == e.size)
                 {
-                    book.title = title.into();
-                    book.authors = authors;
-                    book.uuid = c["uuid"].as_str().map(str::to_owned);
+                    seen.insert(key.clone());
+                    if e.size.is_some()
+                        && let Some(title) = c["title"].as_str()
+                        && let Ok(authors) = serde_json::from_value(c["authors"].clone())
+                        && c.get("uuid").is_some()
+                    {
+                        book.title = title.into();
+                        book.authors = authors;
+                        book.uuid = c["uuid"].as_str().map(str::to_owned);
+                    }
                 }
-                seen.insert(path);
                 result.push(book)
             }
         }
@@ -233,7 +251,7 @@ impl Session {
             .iter()
             .filter(|(key, _)| UniCase::new(key.as_str()) == UniCase::new(path.as_str()));
         let prior = matches.next().filter(|_| matches.next().is_none());
-        let (actual_name, size) = self.reader.upload_book(
+        let (actual_name, size, sha256) = self.reader.upload_checked(
             dir,
             &leaf,
             &prepared.path,
@@ -245,8 +263,18 @@ impl Session {
             let key = key.clone();
             cache.remove(&key);
         }
-        cache.insert(actual_path.clone(),serde_json::json!({"title":title,"authors":authors,"uuid":prepared.metadata["uuid"],"size":size}));
-        folder::save_json(&self.catalog, &cache)?;
+        cache.insert(
+            actual_path.clone(),
+            serde_json::json!({
+                "title": title, "authors": authors, "uuid": prepared.metadata["uuid"],
+                "size": size, "sha256": sha256,
+            }),
+        );
+        folder::save_json(&self.catalog, &cache).map_err(|e| {
+            io::Error::other(format!(
+                "Sent {actual_path}, but could not save the reader catalogue. {e}"
+            ))
+        })?;
         Ok(actual_path)
     }
     pub fn download(&self, remote: &str, dest: &Path) -> io::Result<()> {
@@ -265,12 +293,24 @@ impl Session {
     }
     pub fn remove(&self, dir: &str, entry: &Entry) -> io::Result<()> {
         self.reader.check(3)?;
-        self.reader.delete(dir, entry)?;
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
         let path = transport::join(dir, &entry.name);
-        let prefix = format!("{path}/");
-        cache.retain(|p, _| *p != path && !p.starts_with(&prefix));
-        folder::save_json(&self.catalog, &cache)
+        let old = cache.len();
+        cache.retain(|p, _| {
+            !Path::new(p).ancestors().any(|a| {
+                a.to_str()
+                    .is_some_and(|s| UniCase::new(s) == UniCase::new(path.as_str()))
+            })
+        });
+        self.reader.delete(dir, entry)?;
+        if cache.len() != old {
+            folder::save_json(&self.catalog, &cache).map_err(|e| {
+                io::Error::other(format!(
+                    "Removed {path}, but could not save the reader catalogue. {e}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 }
 pub fn split_file(path: &str) -> io::Result<(&str, &str)> {

@@ -389,7 +389,7 @@ impl Reader {
         path: &str,
         size: u64,
         digest: &[u8; 32],
-    ) -> io::Result<Option<(String, u64)>> {
+    ) -> io::Result<Option<String>> {
         for delay in [0, 300, 800] {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
@@ -401,7 +401,7 @@ impl Reader {
                     .download(path, Some(size), &mut io::sink())
                     .is_ok_and(|actual| actual == *digest)
             {
-                return Ok(Some((entry.name, size)));
+                return Ok(Some(entry.name));
             }
         }
         Ok(None)
@@ -421,6 +421,18 @@ impl Reader {
         incoming: Option<&str>,
         cached: Option<&Value>,
     ) -> io::Result<(String, u64)> {
+        self.upload_checked(directory, name, source, incoming, cached)
+            .map(|(name, size, _)| (name, size))
+    }
+
+    pub(super) fn upload_checked(
+        &self,
+        directory: &str,
+        name: &str,
+        source: &Path,
+        incoming: Option<&str>,
+        cached: Option<&Value>,
+    ) -> io::Result<(String, u64, String)> {
         let dir = folder_path(directory)?;
         if !valid_name(name) || name.contains('"') {
             return Err(io::Error::other("Invalid destination filename."));
@@ -463,6 +475,19 @@ impl Reader {
             None
         };
         let original = appended.clone().map(|h| <[u8; 32]>::from(h.finalize()));
+        // Older catalogues have only the size. For new sends we can also
+        // recognize a different file of the same length without another GET.
+        if let Some(original) = &original
+            && let Some(saved) = cached.and_then(|row| row.get("sha256"))
+            && saved != &super::hex(original)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Skipped {path}. The file on the reader has changed since the last transfer."
+                ),
+            ));
+        }
         let mut digest = Sha256::new();
         let mut buf = [0; 65536];
         loop {
@@ -476,11 +501,12 @@ impl Reader {
             }
         }
         let digest: [u8; 32] = digest.finalize().into();
+        let verified = |name| (name, size, super::hex(&digest));
         if original == Some(digest) && existing.as_ref().is_some_and(|e| e.name == name) {
-            return Ok((name.to_owned(), size));
+            return Ok(verified(name.to_owned()));
         }
         self.post_upload(&path, &mut file, size)?;
-        if let Some((actual_name, size)) = self.verify_upload(&dir, name, &path, size, &digest)? {
+        if let Some(actual_name) = self.verify_upload(&dir, name, &path, size, &digest)? {
             if let Some(ref old) = existing
                 && old.name != name
             {
@@ -493,7 +519,7 @@ impl Reader {
                     let _ = self.delete(&dir, &stale);
                 }
             }
-            return Ok((actual_name, size));
+            return Ok(verified(actual_name));
         }
         // A stale or failed readback is not permission to delete the original.
         // Retry only after confirming the exact old bytes followed by our upload.
@@ -505,8 +531,8 @@ impl Reader {
         {
             self.delete(&dir, &current)?;
             self.post_upload(&path, &mut file, size)?;
-            if let Some(verified) = self.verify_upload(&dir, name, &path, size, &digest)? {
-                return Ok(verified);
+            if let Some(actual) = self.verify_upload(&dir, name, &path, size, &digest)? {
+                return Ok(verified(actual));
             }
         }
         Err(io::Error::other(format!(

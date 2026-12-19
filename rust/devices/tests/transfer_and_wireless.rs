@@ -945,6 +945,49 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
         b"Version 2 updated content"
     );
 
+    // A file copied onto the card by another app can reuse both name and length.
+    let replacement = vec![b'x'; b"Version 2 updated content".len()];
+    files
+        .lock()
+        .unwrap()
+        .insert(remote.clone(), replacement.clone());
+    assert_eq!(
+        session.send("/", &book1).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(files.lock().unwrap()[&remote], replacement);
+
+    // A damaged local catalogue must not cause a failed Remove to delete the book.
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    let cache = fs::read_dir(cfg.join("plugins/xteink_wifi_books"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = fs::read(&cache).unwrap();
+    fs::write(&cache, b"{").unwrap();
+    let entry = session.reader.files("/").unwrap().pop().unwrap();
+    assert!(session.remove("/", &entry).is_err());
+    assert_eq!(files.lock().unwrap()[&remote], replacement);
+    fs::write(&cache, saved).unwrap();
+    session.remove("/", &entry).unwrap();
+    assert!(files.lock().unwrap().is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&cache).unwrap()).unwrap(),
+        json!({})
+    );
+
+    let settings = cfg.join("plugins/xteink_wifi.json");
+    fs::write(&settings, br#"{"custom":true,"directory":"/Books/"}"#).unwrap();
+    let prefs = xteink::Settings::load().unwrap().save().unwrap();
+    assert_eq!(prefs.directory, "/Books");
+    let stored: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(stored["custom"], true);
+    fs::write(&settings, "{").unwrap();
+    assert!(prefs.save().is_err());
+    assert_eq!(fs::read(&settings).unwrap(), b"{");
+
     stop.store(true, std::sync::atomic::Ordering::Release);
     handle.join().unwrap();
 }
@@ -1876,6 +1919,23 @@ fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
             .map(Vec::as_slice),
         Some(&b"THIRD EDITION"[..])
     );
+
+    // A firmware-side case change should neither drop the UUID nor reuse
+    // it after an unrelated file of a different size is seen at this path.
+    let renamed = first.to_uppercase();
+    {
+        let mut map = files.lock().unwrap();
+        let data = map.remove(&first).unwrap();
+        map.insert(renamed.clone(), data);
+    }
+    assert_eq!(
+        session.books().unwrap()[0].uuid.as_deref(),
+        Some("uuid-dune-fat32")
+    );
+    for data in [b"UNRELATED".as_slice(), b"THIRD EDITION"] {
+        files.lock().unwrap().insert(renamed.clone(), data.to_vec());
+        assert!(session.books().unwrap()[0].uuid.is_none());
+    }
 
     stop.store(true, Ordering::Release);
     handle.join().unwrap();
