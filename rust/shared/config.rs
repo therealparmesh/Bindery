@@ -43,12 +43,18 @@ pub(crate) fn resolve_config_dir(
         let Ok(entry) = entry else {
             return Some(bindery);
         };
-        if !matches!(
-            entry.file_name().to_str(),
-            Some(
-                "locks" | "exports" | "rune-full-text" | ".DS_Store" | "Thumbs.db" | "desktop.ini"
-            )
-        ) {
+        let name = entry.file_name();
+        if ![
+            "locks",
+            "exports",
+            "rune-full-text",
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+        ]
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+        {
             return Some(bindery);
         }
     }

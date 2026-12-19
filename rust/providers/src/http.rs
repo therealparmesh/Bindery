@@ -329,9 +329,16 @@ mod tests {
             fs::create_dir_all(bindery.join(state)).unwrap();
             assert_eq!(active(), calibre);
         }
-        for filename in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+        for filename in [
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "Desktop.ini",
+            "THUMBS.DB",
+        ] {
             fs::write(bindery.join(filename), []).unwrap();
-            assert_eq!(active(), calibre);
+            assert_eq!(active(), calibre, "{filename}");
+            fs::remove_file(bindery.join(filename)).unwrap();
         }
         fs::write(bindery.join("gui.json"), "{}").unwrap();
         assert_eq!(active(), bindery);
