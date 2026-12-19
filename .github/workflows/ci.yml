@@ -49,13 +49,8 @@ jobs:
             git ls-files '*.py'
             exit 1
           fi
-          allow_hits=$(grep -rn '#\[allow(' \
-            rust/formats/src rust/catalogue/src rust/providers/src \
-            rust/repair/src rust/devices/src rust/packager/src rust/protected/src rust/desktop/src \
-            | grep -v '/vendor/' || true)
-          if [ -n "$allow_hits" ]; then
+          if git grep -nF '#[allow(' -- 'rust/**/*.rs' ':!**/vendor/**'; then
             echo "Unexpected #[allow(...)] attributes outside vendor:"
-            echo "$allow_hits"
             exit 1
           fi
 
@@ -103,6 +98,14 @@ jobs:
       # before the crate-by-crate test loop reaches the packager.
       - name: Fetch locked desktop dependency sources
         run: cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
+
+      - name: Test macOS reader mounts
+        if: runner.os == 'macOS'
+        run: cargo test --locked --manifest-path rust/devices/src/mounts/mac/Cargo.toml
+
+      - name: Test Windows reader mounts
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path rust/devices/src/mounts/win32/Cargo.toml
 
       - name: Run library and packager test suites (Unix)
         if: runner.os != 'Windows'

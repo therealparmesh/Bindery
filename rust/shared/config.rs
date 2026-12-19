@@ -34,24 +34,25 @@ pub(crate) fn resolve_config_dir(
     if !bindery.is_dir() {
         return Some(calibre);
     }
-    // A lock, export or index alone doesn't mean preferences were migrated.
-    // Keep the existing priority for empty or unreadable Bindery directories.
-    let mut state_only = false;
-    if let Ok(entries) = bindery.read_dir() {
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return Some(bindery);
-            };
-            if !matches!(
-                entry.file_name().to_str(),
-                Some("locks" | "exports" | "rune-full-text")
-            ) {
-                return Some(bindery);
-            }
-            state_only = true;
+    // Empty directories, runtime state and file-manager metadata do not
+    // establish a Bindery profile. Preserve local priority on read errors.
+    let Ok(entries) = bindery.read_dir() else {
+        return Some(bindery);
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Some(bindery);
+        };
+        if !matches!(
+            entry.file_name().to_str(),
+            Some(
+                "locks" | "exports" | "rune-full-text" | ".DS_Store" | "Thumbs.db" | "desktop.ini"
+            )
+        ) {
+            return Some(bindery);
         }
     }
-    Some(if state_only { calibre } else { bindery })
+    Some(calibre)
 }
 
 /// Explicit overrides take priority, then local preferences, then an existing Calibre profile.

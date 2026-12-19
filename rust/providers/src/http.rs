@@ -323,8 +323,14 @@ mod tests {
         let active = || resolve_config_dir(None, None, Some(base.path().to_owned())).unwrap();
         fs::create_dir(&calibre).unwrap();
         assert_eq!(active(), calibre);
+        fs::create_dir(&bindery).unwrap();
+        assert_eq!(active(), calibre);
         for state in ["locks", "exports", "rune-full-text"] {
             fs::create_dir_all(bindery.join(state)).unwrap();
+            assert_eq!(active(), calibre);
+        }
+        for filename in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+            fs::write(bindery.join(filename), []).unwrap();
             assert_eq!(active(), calibre);
         }
         fs::write(bindery.join("gui.json"), "{}").unwrap();
