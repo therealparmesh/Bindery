@@ -45,6 +45,7 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 				<string>epub</string>
 				<string>kepub</string>
 				<string>kfx</string>
+				<string>kfx-zip</string>
 				<string>azw</string>
 				<string>azw3</string>
 				<string>azw4</string>
@@ -147,7 +148,7 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
         .status()
         .map_err(|e| format!("failed to launch {label}: {e}"))?;
     if !status.success() {
-        return Err(format!("{label} exited with status {status}"));
+        return Err(format!("{label} failed ({status})"));
     }
     Ok(())
 }
@@ -159,6 +160,8 @@ fn target_directory(
     let mut cmd = Command::new("cargo");
     cmd.args([
         "metadata",
+        "--locked",
+        "--offline",
         "--no-deps",
         "--format-version",
         "1",
@@ -312,13 +315,12 @@ fn default_windows_target() -> &'static str {
     }
 }
 
-fn validate_macos_target(target: Option<&str>) -> Result<(), String> {
-    if let Some(t) = target
-        && !matches!(t, "aarch64-apple-darwin" | "x86_64-apple-darwin")
-    {
-        return Err(format!("unsupported macOS target: {t}"));
+fn macos_arch_for_target(target: &str) -> Result<&'static str, String> {
+    match target {
+        "aarch64-apple-darwin" => Ok("arm64"),
+        "x86_64-apple-darwin" => Ok("x86_64"),
+        other => Err(format!("unsupported macOS target: {other}")),
     }
-    Ok(())
 }
 
 fn windows_arch_for_target(target: &str) -> Result<&'static str, String> {
@@ -376,7 +378,8 @@ fn package_macos(
     if !cfg!(target_os = "macos") {
         return Err("macOS app bundles must be built on macOS".into());
     }
-    validate_macos_target(target.as_deref())?;
+    let triple = target.clone().map_or_else(notices::host_target, Ok)?;
+    let arch = macos_arch_for_target(&triple)?;
     let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Bindery.app"));
     let parent = output_parent(&output)?;
     if fs::symlink_metadata(&output).is_ok() {
@@ -400,6 +403,12 @@ fn package_macos(
     };
     let desktop = mac.join("bindery");
     fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
+    run_checked(
+        Command::new("lipo")
+            .arg(&desktop)
+            .args(["-verify_arch", arch]),
+        &format!("verify macOS {arch} executable"),
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -422,7 +431,7 @@ fn package_macos(
     notices::write_notices(
         rust,
         &resources.join("Third-party notices.txt"),
-        target.as_deref(),
+        Some(&triple),
         offline,
     )?;
     fs::copy(root.join("LICENSE"), resources.join("LICENSE")).map_err(|e| e.to_string())?;
@@ -693,7 +702,9 @@ where
     }
     match cmd.as_str() {
         "macos" => {
-            validate_macos_target(target.as_deref())?;
+            if let Some(t) = &target {
+                macos_arch_for_target(t)?;
+            }
             Ok(CliCommand::Macos {
                 target,
                 bin_dir,
@@ -1153,7 +1164,9 @@ mod tests {
             MACOS_INFO_PLIST.contains("<string>io.github.therealparmesh.bindery</string>"),
             "missing reverse-DNS CFBundleIdentifier"
         );
-        for ext in ["epub", "kepub", "kfx", "azw3", "mobi", "pdf", "fb2", "cbz"] {
+        for ext in [
+            "epub", "kepub", "kfx", "kfx-zip", "azw3", "mobi", "pdf", "fb2", "cbz",
+        ] {
             assert!(
                 MACOS_INFO_PLIST.contains(&format!("<string>{ext}</string>")),
                 "missing CFBundleDocumentTypes extension {ext}"

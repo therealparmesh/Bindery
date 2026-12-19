@@ -1,9 +1,9 @@
 //! Collect third-party notices from the dependency graph used for a native build.
 
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -22,68 +22,58 @@ pub(crate) fn host_target() -> Result<String, String> {
         .ok_or_else(|| "could not determine rustc host target".into())
 }
 
-fn collect_license_files(dir: &Path, pkg: &Value) -> Vec<PathBuf> {
-    let mut files = BTreeMap::<PathBuf, ()>::new();
-    let prefixes = ["LICENSE", "COPYING", "NOTICE", "UNLICENSE"];
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && prefixes.iter().any(|p| name.starts_with(p))
+fn collect_license_files(dir: &Path, pkg: &Value) -> io::Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    let markers = [
+        "LICENSE",
+        "LICENCE",
+        "COPYING",
+        "COPYRIGHT",
+        "NOTICE",
+        "UNLICENSE",
+    ];
+    let mut pending = vec![dir.to_owned()];
+    while let Some(folder) = pending.pop() {
+        let assets = folder != dir;
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+            if kind.is_dir() && (assets || name == "ASSETS") {
+                pending.push(entry.path());
+            } else if markers.iter().any(|m| {
+                if assets {
+                    name.contains(m)
+                } else {
+                    name.starts_with(m)
+                }
+            }) && (kind.is_file()
+                || (kind.is_symlink() && fs::metadata(entry.path())?.is_file()))
             {
-                files.insert(path, ());
+                files.insert(entry.path());
             }
         }
     }
-    let assets = dir.join("assets");
-    if assets.is_dir() {
-        collect_asset_licenses(&assets, &mut files);
-    }
     if let Some(license_file) = pkg["license_file"].as_str() {
-        let path = dir.join(license_file);
-        if path.is_file() {
-            files.insert(path, ());
-        }
+        files.insert(dir.join(license_file));
     }
     if pkg["source"]
         .as_str()
         .is_some_and(|s| s.starts_with("git+"))
     {
-        let mut cursor = Some(dir);
-        while let Some(d) = cursor {
-            if d.join(".git").exists() {
+        for d in dir.ancestors() {
+            if d.join(".git").try_exists()? {
                 for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"] {
                     let path = d.join(name);
-                    if path.is_file() {
-                        files.insert(path, ());
+                    if path.try_exists()? {
+                        files.insert(path);
                     }
                 }
                 break;
             }
-            cursor = d.parent();
         }
     }
-    files.into_keys().collect()
-}
-
-fn collect_asset_licenses(dir: &Path, out: &mut BTreeMap<PathBuf, ()>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_asset_licenses(&path, out);
-        } else if path.is_file()
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        {
-            let upper = name.to_ascii_uppercase();
-            if upper.contains("LICENSE") || upper.contains("COPYING") {
-                out.insert(path, ());
-            }
-        }
-    }
+    Ok(files)
 }
 
 fn is_vendored_manifest(rust_dir: &Path, canon_rust: &Path, manifest: &Path) -> bool {
@@ -223,15 +213,19 @@ pub(crate) fn write_notices(
         if let Some(manifest_path) = pkg["manifest_path"].as_str()
             && let Some(dir) = Path::new(manifest_path).parent()
         {
-            for file in collect_license_files(dir, pkg) {
-                let data =
-                    String::from_utf8_lossy(&fs::read(&file).unwrap_or_default()).into_owned();
-                if copied.insert(data.clone()) {
+            let files = collect_license_files(dir, pkg)
+                .map_err(|e| format!("failed to collect notices in {}: {e}", dir.display()))?;
+            for file in files {
+                let bytes = fs::read(&file)
+                    .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                if !copied.contains(&bytes) {
+                    let data = String::from_utf8_lossy(&bytes);
                     let fname = file
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("LICENSE");
                     writeln!(out, "{fname}\n{data}").map_err(|e| e.to_string())?;
+                    copied.insert(bytes);
                 }
             }
         }
@@ -248,6 +242,32 @@ pub(crate) fn write_notices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_include_variant_spellings_and_nested_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir_all(dir.join("assets/fonts")).unwrap();
+        let expected = [
+            "LICENCE.md",
+            "COPYRIGHT",
+            "license-MIT",
+            "assets/fonts/Inter-License.txt",
+            "terms.txt",
+        ]
+        .map(|name| dir.join(name));
+        for file in &expected {
+            fs::write(file, "Terms").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, dir.join("assets/parent")).unwrap();
+        let pkg = serde_json::json!({"license_file": "terms.txt"});
+        assert_eq!(
+            collect_license_files(dir, &pkg).unwrap(),
+            BTreeSet::from(expected)
+        );
+        assert!(collect_license_files(&dir.join("missing"), &pkg).is_err());
+    }
 
     #[test]
     fn write_notices_includes_vendored_mtp_rs() {
