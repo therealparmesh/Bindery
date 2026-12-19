@@ -211,6 +211,40 @@ fn actions_export_copy_embeds_metadata_outside_and_refuses_inside_library() {
     let cover_dst = dir.path().join("cover-dst.jpg");
     actions::save_file_copy(Some(&lib), &cover_src, &cover_dst).unwrap();
     assert_eq!(fs::read(&cover_dst).unwrap(), b"jpeg-bytes");
+
+    // A failed cover read must not replace a good export with a partial copy.
+    drop(archive);
+    image::RgbImage::new(12, 18).save(&cover_src).unwrap();
+    actions::set_fields(
+        &lib,
+        id,
+        &actions::MetadataChanges {
+            fields: BTreeMap::new(),
+            cover: Some(Some(cover_src.clone())),
+        },
+    )
+    .unwrap();
+    let cover = src.with_file_name("cover.jpg");
+    fs::remove_file(&cover).unwrap();
+    fs::create_dir(&cover).unwrap();
+    let previous = fs::read(&out).unwrap();
+    assert!(actions::export_copy(&lib, id, &src, &out).is_err());
+    let folder = dir.path().join("Companions");
+    assert!(
+        bindery_catalogue::export::Options::default()
+            .save_book(&lib, &opened.books[0], &folder)
+            .is_err()
+    );
+    assert!(actions::convert(&lib, id, &src, &out).is_err());
+    assert_eq!(fs::read(&out).unwrap(), previous);
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&cover).unwrap();
+        std::os::unix::fs::symlink(&cover_src, &cover).unwrap();
+        let error = actions::export_copy(&lib, id, &src, &out).unwrap_err();
+        assert!(error.contains("Symbolic link"), "{error}");
+        assert_eq!(fs::read(&out).unwrap(), previous);
+    }
 }
 
 #[test]

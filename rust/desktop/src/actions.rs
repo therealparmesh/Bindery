@@ -76,15 +76,8 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
             Some(&stored),
         )
         .map_err(|e| e.to_string())?;
-        let cover = if m["has_cover"] == true {
-            source
-                .parent()
-                .map(|dir| dir.join("cover.jpg"))
-                .filter(|p| p.is_file())
-                .and_then(|p| std::fs::read(p).ok())
-        } else {
-            None
-        };
+        let cover =
+            bindery_catalogue::conversion::library_cover(root, &m).map_err(|e| e.to_string())?;
         bindery_catalogue::conversion::embed_export(&written, &temp, cover.as_deref())
             .map_err(|e| e.to_string())?;
     }

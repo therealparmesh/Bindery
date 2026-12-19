@@ -10,29 +10,34 @@ pub fn can_embed(path: &Path) -> bool {
 }
 pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
     let m = metadata_with_definitions(root, id, true)?;
-    let book_dir = Path::new(m["path"].as_str().ok_or("Missing book path")?);
-    write_metadata(&m, &crate::journal::path_inside(root, book_dir)?, path)
+    let cover = library_cover(root, &m)?;
+    embed_export(&m, path, cover.as_deref())
 }
 
-fn write_metadata(m: &serde_json::Value, dir: &Path, path: &Path) -> Result<()> {
-    let cover = if m["has_cover"] == true {
-        match fs::read(crate::journal::path_inside(dir, Path::new("cover.jpg"))?) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        }
+/// Use the registered cover when available. A missing cover preserves the
+/// embedded artwork, while a read error must abort the export.
+pub fn library_cover(root: &Path, m: &serde_json::Value) -> Result<Option<Vec<u8>>> {
+    let dir = Path::new(m["path"].as_str().ok_or("Missing book path")?);
+    let dir = crate::journal::path_inside(root, dir)?;
+    if m["has_cover"] == true {
+        read_cover(&dir)
     } else {
-        None
-    };
-    edit_metadata(m, path, cover.as_deref())
+        Ok(None)
+    }
+}
+
+pub(crate) fn read_cover(dir: &Path) -> Result<Option<Vec<u8>>> {
+    let path = crate::journal::path_inside(dir, Path::new("cover.jpg"))?;
+    match fs::metadata(&path) {
+        Ok(info) if info.is_file() => Ok(Some(fs::read(path)?)),
+        Ok(_) => Err(format!("Expected a cover image file at {}", path.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The Save to disk writer preserves embedded artwork when no new cover is supplied.
 pub fn embed_export(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Result<()> {
-    edit_metadata(m, path, cover)
-}
-
-fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Result<()> {
     let mut fields = BTreeMap::new();
     for key in [
         "title",
@@ -108,18 +113,8 @@ fn edit_metadata(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) -> Re
     Ok(())
 }
 pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
-    let m = crate::metadata_with_definitions(root, id, true)?;
-    let book_dir = Path::new(m["path"].as_str().ok_or("Missing book path")?);
-    let dir = crate::journal::path_inside(root, book_dir)?;
-    let cover = if m["has_cover"] == true {
-        match fs::read(crate::journal::path_inside(&dir, Path::new("cover.jpg"))?) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        None
-    };
+    let m = metadata_with_definitions(root, id, true)?;
+    let cover = library_cover(root, &m)?;
 
     // Check the original paths before a temporary copy obscures the input.
     if dest.is_dir() {
@@ -138,7 +133,7 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         let path = tmp
             .path()
             .join(source.file_name().ok_or("Missing source filename")?);
-        if fs::copy(source, &path).is_ok() && edit_metadata(&m, &path, cover.as_deref()).is_ok() {
+        if fs::copy(source, &path).is_ok() && embed_export(&m, &path, cover.as_deref()).is_ok() {
             Some((tmp, path))
         } else {
             None
@@ -184,7 +179,7 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             .path()
             .join(dest.file_name().ok_or("Missing output filename")?);
         bindery_formats::convert_with_options(convert_source, &output, &opts)?;
-        edit_metadata(&m, &output, cover.as_deref())?;
+        embed_export(&m, &output, cover.as_deref())?;
         fs::rename(output, dest)?;
     } else {
         bindery_formats::convert_with_options(convert_source, dest, &opts)?;

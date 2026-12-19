@@ -779,7 +779,7 @@ impl Options {
         let output =
             Destination::with_stored(out, &m, book.id, self, Some(&stored), Some(&library))?;
         let cover = if self.cover || self.update {
-            book.cover(root).map(fs::read).transpose()?
+            conversion::read_cover(&crate::journal::path_inside(root, &book.directory)?)?
         } else {
             None
         };
