@@ -323,6 +323,21 @@ fn macos_arch_for_target(target: &str) -> Result<&'static str, String> {
     }
 }
 
+// A standalone bundle ships no dylibs. Refuse unresolved @rpath references
+// as well as dependencies on software installed only on the build machine.
+fn check_macos_libraries(listing: &str) -> Result<(), String> {
+    let mut libraries = listing.lines().skip(1).map(str::trim).peekable();
+    if libraries.peek().is_none() {
+        return Err("otool reported no linked libraries for the macOS executable".into());
+    }
+    for library in libraries {
+        if !library.starts_with("/System/Library/") && !library.starts_with("/usr/lib/") {
+            return Err(format!("Unexpected macOS dynamic library: {library}"));
+        }
+    }
+    Ok(())
+}
+
 fn windows_arch_for_target(target: &str) -> Result<&'static str, String> {
     match target {
         "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => Ok("x64"),
@@ -409,6 +424,18 @@ fn package_macos(
             .args(["-verify_arch", arch]),
         &format!("verify macOS {arch} executable"),
     )?;
+    let linked = Command::new("otool")
+        .args(["-arch", arch, "-L"])
+        .arg(&desktop)
+        .output()
+        .map_err(|e| format!("failed to run otool: {e}"))?;
+    if !linked.status.success() {
+        return Err(format!(
+            "otool failed: {}",
+            String::from_utf8_lossy(&linked.stderr)
+        ));
+    }
+    check_macos_libraries(&String::from_utf8_lossy(&linked.stdout))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1144,6 +1171,22 @@ mod tests {
 
             assert!(fs::symlink_metadata(&dangling).is_ok());
         }
+    }
+
+    #[test]
+    fn standalone_macos_requires_system_libraries() {
+        let system = "Bindery.app/Contents/MacOS/bindery:\n\
+                      \t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n\
+                      \t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia";
+        check_macos_libraries(system).unwrap();
+        for library in [
+            "@rpath/libswiftCoreMedia.dylib",
+            "/opt/homebrew/lib/libextra.dylib",
+        ] {
+            let error = check_macos_libraries(&format!("{system}\n\t{library}")).unwrap_err();
+            assert!(error.contains(library));
+        }
+        assert!(check_macos_libraries("bindery:\n").is_err());
     }
 
     #[test]

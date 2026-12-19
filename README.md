@@ -57,6 +57,8 @@ cargo run --locked --manifest-path rust/packager/Cargo.toml -- windows
 cargo run --locked --manifest-path rust/packager/Cargo.toml -- linux --target x86_64-unknown-linux-gnu
 ```
 
+Build macOS packages from the repository root so Cargo reads the [deployment target](.cargo/config.toml). The defaults are macOS 10.14.4 for Intel and 11.0 for Apple Silicon.
+
 ## License
 
 Licensed under [GPL-3.0-only](LICENSE). New libraries use [Calibre 9.20.0's SQLite schema](rust/catalogue/assets/metadata_sqlite.sql) so both applications can open the same library. See [COPYRIGHT](COPYRIGHT) for Bindery and upstream credits.

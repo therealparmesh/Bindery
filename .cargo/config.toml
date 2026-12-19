@@ -1,0 +1,4 @@
+[env]
+# Older Intel targets link CoreMedia through a Swift library absent from the bundle.
+# Rust keeps the higher macOS 11 minimum for Apple Silicon.
+MACOSX_DEPLOYMENT_TARGET = "10.14.4"

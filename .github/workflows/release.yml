@@ -93,12 +93,6 @@ jobs:
             macos --target "${{ matrix.target }}" --output dist/Bindery.app
           plutil -lint dist/Bindery.app/Contents/Info.plist
           codesign --verify --deep --strict dist/Bindery.app
-          non_sys=$(otool -L dist/Bindery.app/Contents/MacOS/bindery | tail -n +2 | grep -Ev '^\s+(/System/Library/|/usr/lib/)' || true)
-          if [ -n "$non_sys" ]; then
-            echo "Unexpected non-system dynamic libraries:"
-            echo "$non_sys"
-            exit 1
-          fi
           ditto -c -k --keepParent dist/Bindery.app "dist/${{ matrix.artifact }}"
 
       - name: Notarize macOS archive (optional)

@@ -141,12 +141,19 @@ jobs:
           fi
 
   package-verify:
-    name: Package & Verify (${{ matrix.os }})
+    name: Package & Verify (${{ matrix.label || matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            label: macos-intel
+          - os: ubuntu-latest
+          - os: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
@@ -160,16 +167,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          rustup target add "${{ matrix.target }}"
           cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
-          cargo run --locked --manifest-path rust/packager/Cargo.toml -- macos --output dist/Bindery.app
+          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
+            macos --target "${{ matrix.target }}" --output dist/Bindery.app
           plutil -lint dist/Bindery.app/Contents/Info.plist
           codesign --verify --deep --strict dist/Bindery.app
-          non_sys=$(otool -L dist/Bindery.app/Contents/MacOS/bindery | tail -n +2 | grep -Ev '^\s+(/System/Library/|/usr/lib/)' || true)
-          if [ -n "$non_sys" ]; then
-            echo "Unexpected non-system dynamic libraries:"
-            echo "$non_sys"
-            exit 1
-          fi
 
       - name: Build and verify Linux standalone tarball in Docker Xvfb
         if: runner.os == 'Linux'
