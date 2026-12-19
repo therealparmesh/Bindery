@@ -127,12 +127,24 @@ fn connect_read(root: &Path) -> Result<Connection> {
     }
     open()
 }
+
+fn require_empty_library_folder(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file()
+            || (name != ".bindery.lock" && !file_manager_metadata(&name))
+        {
+            return Err("Choose an empty folder for the new library.".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn create(root: &Path) -> Result<()> {
     fs::create_dir_all(root)?;
     let _lock = journal::LibraryLock::take(root)?;
-    if fs::read_dir(root)?.any(|e| e.map_or(true, |e| e.file_name() != ".bindery.lock")) {
-        return Err("Choose an empty folder for a new library.".into());
-    }
+    require_empty_library_folder(root)?;
     let temp = tempfile::NamedTempFile::new_in(root)?;
     let mut db = Connection::open(temp.path())?;
     configure(&db)?;

@@ -59,7 +59,12 @@ fn create_rejects_non_empty_directory_and_opens_clean_empty_library() {
     assert!(create(&non_empty).is_err());
 
     let empty = dir.path().join("EmptyLib");
+    fs::create_dir_all(empty.join(".DS_Store")).unwrap();
+    assert!(create(&empty).is_err());
+    fs::remove_dir(empty.join(".DS_Store")).unwrap();
+    fs::write(empty.join(".DS_Store"), b"Finder view").unwrap();
     create(&empty).unwrap();
+    assert_eq!(fs::read(empty.join(".DS_Store")).unwrap(), b"Finder view");
     let lib = Library::open(&empty).unwrap();
     assert!(lib.books.is_empty());
 }
@@ -799,7 +804,16 @@ fn backup_recovery_clone_settings_and_integrity_check() {
     // Clone settings to a fresh empty folder preserves custom columns & saved searches.
     let cloned = dir.path().join("Cloned");
     fs::create_dir_all(&cloned).unwrap();
+    fs::write(cloned.join("Desktop.ini"), b"Folder view").unwrap();
+    fs::write(cloned.join("notes.txt"), b"Keep").unwrap();
+    assert!(recovery::clone_settings(&lib, &cloned).is_err());
+    assert!(!cloned.join("metadata.db").exists());
+    fs::remove_file(cloned.join("notes.txt")).unwrap();
     recovery::clone_settings(&lib, &cloned).unwrap();
+    assert_eq!(
+        fs::read(cloned.join("Desktop.ini")).unwrap(),
+        b"Folder view"
+    );
     assert_eq!(custom::descriptions(&cloned).unwrap().len(), 1);
     let cloned_lib = Library::open(&cloned).unwrap();
     assert_eq!(

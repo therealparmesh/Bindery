@@ -615,9 +615,7 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
         return Err("Choose a different folder for the cloned library".into());
     }
     let _lock = journal::LibraryLock::take(&dest)?;
-    if fs::read_dir(&dest)?.any(|e| e.map_or(true, |e| e.file_name() != ".bindery.lock")) {
-        return Err("Choose an empty folder for the cloned library".into());
-    }
+    crate::require_empty_library_folder(&dest)?;
     journal::recover(&source)?;
     let mut source_db = crate::connect_read(&source)?;
     let snapshot = source_db.transaction()?;
