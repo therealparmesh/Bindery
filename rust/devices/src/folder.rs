@@ -2204,6 +2204,45 @@ fn copy_payload(source: &mut (impl io::Read + Seek), target: &mut File) -> io::R
     }
 }
 
+fn transfer_backup(path: &Path, dir: &Path) -> io::Result<NamedTempFile> {
+    let backup = tempfile::Builder::new()
+        .prefix(".bindery-restore-")
+        .tempfile_in(dir)?;
+    fs::copy(path, backup.path())?;
+    backup.as_file().sync_all()?;
+    Ok(backup)
+}
+
+fn undo_transfer(error: io::Error, backup: Option<NamedTempFile>, target: &Path) -> io::Error {
+    if let Some(backup) = backup {
+        if let Err(mut failed) = backup.persist(target) {
+            // PersistError owns the old file. Dropping it normally deletes the
+            // only remaining copy if the reader cannot complete the rollback.
+            failed.file.disable_cleanup(true);
+            return io::Error::new(
+                error.kind(),
+                format!(
+                    "{error} Could not restore {}. The backup is at {}. {}",
+                    target.display(),
+                    failed.file.path().display(),
+                    failed.error
+                ),
+            );
+        }
+    } else if let Err(e) = fs::remove_file(target)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return io::Error::new(
+            error.kind(),
+            format!(
+                "{error} Could not remove the new file {}. {e}",
+                target.display()
+            ),
+        );
+    }
+    error
+}
+
 pub fn send_mounted(
     root: &Path,
     library: &Path,
@@ -2432,9 +2471,7 @@ pub fn send_mounted(
                     "Refusing to overwrite a symlink on the reader",
                 ));
             }
-            let backup = NamedTempFile::new_in(&dest)?;
-            fs::copy(&target, backup.path())?;
-            Some(backup)
+            Some(transfer_backup(&target, &dest)?)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -2447,11 +2484,7 @@ pub fn send_mounted(
                 "Refusing to overwrite a symlink metadata cache on the reader",
             ));
         }
-        Ok(meta) if meta.file_type().is_file() => {
-            let backup = NamedTempFile::new_in(&root)?;
-            fs::copy(&cache_path, backup.path())?;
-            Some(backup)
-        }
+        Ok(meta) if meta.file_type().is_file() => Some(transfer_backup(&cache_path, &root)?),
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -2461,16 +2494,8 @@ pub fn send_mounted(
     } else {
         file.persist_noclobber(&target)?;
     }
-    let rollback = |prev: Option<NamedTempFile>, target: &Path| {
-        if let Some(backup) = prev {
-            let _ = backup.persist(target);
-        } else {
-            let _ = fs::remove_file(target);
-        }
-    };
     if let Err(e) = cache.persist(&cache_path) {
-        rollback(previous, &target);
-        return Err(e.error);
+        return Err(undo_transfer(e.error, previous, &target));
     }
     if let (Some(plan), Some(fields)) = (&sony_plan, sony_fields) {
         for key in ["title", "title_sort", "authors", "author_sort"] {
@@ -2490,9 +2515,8 @@ pub fn send_mounted(
             )
         };
         if let Err(e) = index {
-            rollback(previous, &target);
-            rollback(previous_cache, &cache_path);
-            return Err(e);
+            let e = undo_transfer(e, previous, &target);
+            return Err(undo_transfer(e, previous_cache, &cache_path));
         }
     }
     let _ = update_driveinfo(&root, &profile, storage, Some(&library), None);
@@ -2702,6 +2726,26 @@ pub fn config_file(name: &str) -> io::Result<Value> {
 mod driver_prefs_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn failed_transfer_rollback_keeps_and_reports_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.epub");
+        fs::write(&path, b"previous edition").unwrap();
+        let backup = transfer_backup(&path, dir.path()).unwrap();
+        let saved_path = backup.path().to_owned();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = undo_transfer(io::Error::other("Cache failed."), Some(backup), &path);
+        assert!(error.to_string().contains("Cache failed."));
+        assert!(
+            error
+                .to_string()
+                .contains(&saved_path.display().to_string())
+        );
+        assert_eq!(fs::read(saved_path).unwrap(), b"previous edition");
+        assert!(path.is_dir());
+    }
 
     #[test]
     fn failed_copy_restarts_without_a_partial_prefix_or_tail() {
